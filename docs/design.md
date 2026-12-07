@@ -1,0 +1,490 @@
+# Teabloom 技术设计文档
+
+> **定位**：基于 Rust + GPUI 的原生高性能结构化数据表格与树状表格工具，面向 Todo、仓储管理等日常结构化数据场景。以 **PostgreSQL** 为中心数据引擎，内置 **QuickJS 共享公式引擎**、**原生 TreeGrid**、**多组件联动工作区** 与 **一等公民 MCP Server**。
+
+---
+
+## 1. 设计目标与非目标
+
+### 核心目标
+1. **原生极限性能**：冷启动 < 500 ms，数万行树状数据滚动、折叠、筛选保持 60/120 fps，UI 线程绝不阻塞在数据库网络往返上。
+2. **原生 TreeGrid（树状表格）**：支持任意表开启父子层级（`parent_id`）、节点展开/折叠、过滤时保留祖先上下文、以及自底向上的父节点公式汇总（如子任务进度、货位/BOM 库存汇总）。
+3. **解决并发写竞争**：以 PostgreSQL 为唯一事实来源，通过行版本乐观锁与数值原子增减彻底解决多端编辑与库存扣减冲突，并借助 `LISTEN/NOTIFY` 实现多端与 AI Agent 变更实时刷新。
+4. **GUI 与 MCP 共享核心引擎**：公式求值、防环校验、元数据管理全部下沉到 `crates/core`，保证桌面客户端和 AI Agent 看到的 Schema、树结构与公式计算结果完全一致。
+5. **面向扩展的架构边界**：核心高频视图用纯 Rust 编写，早期预留 `WidgetFactory` / `CommandHandler` 抽象边界，后续平滑接入 `gpui-shell`（QuickJS）承载自定义小组件与插件。
+
+### 明确非目标（避免范围失控）
+- 不兼容 `.grist` 文件格式与 Grist Python 公式运行时（历史数据通过独立外部脚本迁移）。
+- 不做离线文件同步（如 Syncthing / SQLite 双写合并），以直连 PostgreSQL 保证强一致性。
+- V0.1–V0.2 不做浏览器 Web/WASM 适配与多人细粒度 RBAC 权限系统。
+
+---
+
+## 2. 整体架构与 Cargo Workspace 划分
+
+项目采用 **3-Crate Cargo Workspace** 结构，核心业务逻辑与 UI、传输协议解耦：
+
+```mermaid
+flowchart TD
+    PG["PostgreSQL (teabloom_meta + teabloom_data + LISTEN/NOTIFY)"]
+    Core["crates/core (Storage / Snapshot / TreeIndex / QuickJS Formula Engine)"]
+    App["crates/app (GPUI + gpui-kit Desktop UI)"]
+    Mcp["crates/mcp (rmcp Server: stdio / Streamable HTTP)"]
+    Agent["AI Agents (Delta / Claude Code)"]
+    Plugin["Future V0.3: gpui-shell JS Plugins"]
+
+    App --> Core
+    Mcp --> Core
+    Agent --> Mcp
+    Core --> PG
+    PG -- "LISTEN/NOTIFY (lightweight invalidation)" --> Core
+    Plugin -. "WidgetFactory / CommandHandler" .-> App
+```
+
+### 目录规划
+
+```text
+teabloom/
+├── Cargo.toml                  # Workspace 定义 + dev profile 渲染优化
+├── docs/
+│   └── design.md               # 本文档
+├── migrations/                 # sqlx PostgreSQL 元数据表迁移脚本
+└── crates/
+    ├── core/                   # 领域模型、PG 访问层、内存快照、TreeIndex、QuickJS 公式引擎
+    ├── app/                    # GPUI 桌面应用（TreeGrid、内联编辑、DockArea、联动通道）
+    └── mcp/                    # 基于 rmcp 的独立 MCP Server 二进制
+```
+
+### 核心依赖选型基线
+
+| 领域 | Crate | 目标版本 | 说明 |
+| :--- | :--- | :--- | :--- |
+| UI 框架与组件库 | `gpui-kit` | `0.11.x`（待上游移除 unstable `trim_prefix` 或工具链稳定后升级 `0.12.x`） | 统一 re-export 上游 GPUI 快照（`gpui-pre`）、`DataTable`、`DockArea` 等组件 |
+| 数据库访问 | `sqlx` | `0.8.x` | 异步 PostgreSQL 驱动、连接池、`PgListener`、迁移管理 |
+| 公式引擎 | `rquickjs` | `0.15.x` | 嵌入式 QuickJS，与未来 `gpui-shell` 统一 JS 运行时 |
+| MCP Server | `rmcp` | `3.12.x` | 官方 Rust MCP SDK（Tokio + `#[tool]` 宏，支持 `stdio` 与 `StreamableHttpService`） |
+| 异步运行时 | `tokio` | `1.x` | 驱动 `sqlx`、`PgListener`、`rmcp` 与后台任务 |
+
+> **编译期性能约定**：在根 `Cargo.toml` 的 `[profile.dev.package.*]` 中为 `gpui-pre` / `gpui-component` 开启 `opt-level = 2`，避免 debug 模式下文本排版与布局计算卡顿，同时保持业务 crate 2–5 秒级增量编译。
+
+---
+
+## 3. PostgreSQL 数据模型与并发控制
+
+### 3.1 Schema 隔离策略
+
+为了兼顾「标准 SQL 可直接查询/外部脚本好迁移」与「元信息整洁」，数据库分为两个 Schema：
+
+- **`teabloom_meta`**：存放系统元数据（表注册信息、列类型、公式代码、视图、页面布局与组件联动规则）。
+- **`teabloom_data`**：存放用户的真实强类型业务表（每张逻辑表对应一张物理表，支持直接用 psql / BI / 迁移脚本访问）。
+
+### 3.2 元数据表结构（`teabloom_meta`）
+
+```sql
+CREATE SCHEMA IF NOT EXISTS teabloom_meta;
+CREATE SCHEMA IF NOT EXISTS teabloom_data;
+
+-- 1. 逻辑表注册
+CREATE TABLE teabloom_meta.tables (
+    id              BIGSERIAL PRIMARY KEY,
+    name            TEXT NOT NULL UNIQUE,      -- 物理表名，白名单校验 ^[a-z][a-z0-9_]{0,62}$
+    display_name    TEXT NOT NULL,
+    tree_enabled    BOOLEAN NOT NULL DEFAULT FALSE,
+    primary_col_id  BIGINT,                    -- 树视图缩进与引用展示列
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 2. 列定义与公式配置
+CREATE TABLE teabloom_meta.columns (
+    id              BIGSERIAL PRIMARY KEY,
+    table_id        BIGINT NOT NULL REFERENCES teabloom_meta.tables(id) ON DELETE CASCADE,
+    name            TEXT NOT NULL,             -- 物理列名（公式列为逻辑标识）
+    display_name    TEXT NOT NULL,
+    col_type        TEXT NOT NULL,             -- text|number|integer|boolean|date|datetime|single_select|multi_select|reference|formula
+    is_formula      BOOLEAN NOT NULL DEFAULT FALSE,
+    formula_expr    TEXT,                      -- QuickJS 表达式 / 函数体
+    formula_version INT NOT NULL DEFAULT 1,    -- 修改公式时自增，用于精确失效缓存
+    options_json    JSONB NOT NULL DEFAULT '{}'::jsonb, -- 下拉枚举、外键目标表、数字精度等
+    width_px        REAL NOT NULL DEFAULT 160,
+    position        INT NOT NULL,
+    UNIQUE (table_id, name)
+);
+
+-- 3. 视图配置（筛选、排序、列可见性/冻结列、默认展开层级）
+CREATE TABLE teabloom_meta.views (
+    id              BIGSERIAL PRIMARY KEY,
+    table_id        BIGINT NOT NULL REFERENCES teabloom_meta.tables(id) ON DELETE CASCADE,
+    name            TEXT NOT NULL,
+    view_type       TEXT NOT NULL,             -- grid | tree_grid | detail_card | summary_bar
+    config_json     JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+
+-- 4. 工作区页面与 DockArea 布局持久化
+CREATE TABLE teabloom_meta.pages (
+    id              BIGSERIAL PRIMARY KEY,
+    name            TEXT NOT NULL,
+    dock_state_json JSONB NOT NULL DEFAULT '{}'::jsonb, -- gpui-kit DockAreaState 序列化 JSON
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 5. 多组件联动规则
+CREATE TABLE teabloom_meta.widget_links (
+    id                  BIGSERIAL PRIMARY KEY,
+    page_id             BIGINT NOT NULL REFERENCES teabloom_meta.pages(id) ON DELETE CASCADE,
+    source_widget_id    TEXT NOT NULL,
+    target_widget_id    TEXT NOT NULL,
+    link_kind           TEXT NOT NULL,         -- detail_of_selected | filter_by_foreign_key
+    target_column_name  TEXT                   -- filter_by_foreign_key 时指定过滤列
+);
+```
+
+### 3.3 用户业务表标准系统列
+
+通过 Teabloom 创建的每张 `teabloom_data.<table_name>` 自动包含以下系统列：
+
+```sql
+id          BIGSERIAL PRIMARY KEY,
+parent_id   BIGINT REFERENCES teabloom_data.<table_name>(id) ON DELETE RESTRICT, -- 树表开启
+sort_order  DOUBLE PRECISION NOT NULL DEFAULT 0, -- 同级节点排序键（稀疏浮点数，重排时取中值）
+row_version BIGINT NOT NULL DEFAULT 1,           -- 乐观锁版本号
+created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+```
+
+- **同级排序（`sort_order`）**：拖拽或插入节点时取前后相邻节点 `sort_order` 的中点；当精度接近下限（差值 `< 1e-9`）时，仅对当前同一 `parent_id` 下的兄弟节点做一次事务内等距重排（`1000.0, 2000.0, ...`），避免全表重算。
+
+### 3.4 并发写竞争解决策略
+
+针对 Todo 多端编辑与仓储库存扣减两类写操作，提供两条明确路径：
+
+1. **常规字段编辑 → 行级乐观锁（Optimistic Locking）**
+   ```sql
+   UPDATE teabloom_data.todos
+   SET title = $1, status = $2, row_version = row_version + 1, updated_at = now()
+   WHERE id = $3 AND row_version = $4
+   RETURNING *;
+   ```
+   - 若影响行数为 `0`：说明记录已被其他设备或 MCP Agent 修改，返回 `CoreError::VersionConflict { current_row }`，UI 回滚该单元格乐观值并弹出冲突提示（允许「刷新覆盖」或「强制提交」）。
+
+2. **库存/计数变更 → 原子增量更新（Atomic Delta）**
+   ```sql
+   UPDATE teabloom_data.inventory
+   SET qty = qty + $1, row_version = row_version + 1, updated_at = now()
+   WHERE id = $2 AND ($3::double precision IS NULL OR qty + $1 >= $3)
+   RETURNING *;
+   ```
+   - 多个客户端或 MCP Agent 并发扣减同一 SKU 时，PostgreSQL 行锁保证增量严格串行生效，绝不发生「读旧值-减法-覆写」导致的丢更新；`min_value`（如 `0`）由数据库条件直接兜底防超扣。
+
+### 3.5 实时刷新机制（`LISTEN/NOTIFY`）
+
+在每张用户业务表上挂载同一个通用触发器函数：
+
+```sql
+CREATE OR REPLACE FUNCTION teabloom_meta.notify_row_change() RETURNS trigger AS $$
+DECLARE
+    payload JSONB;
+    rec_id  BIGINT;
+    rec_ver BIGINT;
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        rec_id  := OLD.id;
+        rec_ver := OLD.row_version;
+    ELSE
+        rec_id  := NEW.id;
+        rec_ver := NEW.row_version;
+    END IF;
+
+    payload := jsonb_build_object(
+        'table', TG_TABLE_NAME,
+        'op',    left(TG_OP, 1), -- I | U | D
+        'id',    rec_id,
+        'ver',   rec_ver
+    );
+    PERFORM pg_notify('teabloom_changes', payload::text);
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+```
+
+- **为什么只发轻量元数据而不发整行 JSON**：PostgreSQL `pg_notify` 负载上限为 **8,000 字节**，长文本字段会直接导致触发器报错。仅发 `{table, op, id, ver}`（约 70 字节）绝对安全。
+- **消费端合并策略**：`crates/core` 维护单条 `PgListener` 长连接，收到通知后做短窗口批合并（如 16 ms），跳过本客户端已应用的同版本号变更，对其余 `id` 发起一次 `WHERE id = ANY($1)` 批量回查并 patch 内存快照。若 `PgListener` 断线重连，则对当前打开的表触发一次全量快照重拉。
+
+### 3.6 动态 DDL 与 SQL 注入防护
+
+- 所有物理表名、列名必须通过严格正则白名单 `^[a-z][a-z0-9_]{0,62}$` 且不得与系统保留列名冲突。
+- 运行时拼接动态 SQL 前，所有标识符均从已加载的 `teabloom_meta` 缓存查验存在性，并使用双引号安全转义（禁止直接将用户输入拼入 SQL 片段）。
+- 建表、加列、改类型、删列等操作将 `teabloom_data` DDL 与 `teabloom_meta` 写入包裹在**单个 PostgreSQL 事务**中，确保元数据与物理表永远不会出现半成功漂移。
+
+---
+
+## 4. TreeGrid 内存数据结构与 GPUI 渲染（`crates/app`）
+
+### 4.1 内存快照与 `TreeIndex`
+
+打开一张表时，`crates/core` 加载全表行数据到内存快照（面向个人 Todo/仓储几千到十万行量级，10 万行中等宽表内存约几十 MB），所有滚动、排序、展开/折叠和本地筛选均在内存中以微秒级完成：
+
+```rust
+pub type RowId = i64;
+pub type ColId = i64;
+
+pub struct TableSnapshot {
+    pub schema: TableSchema,
+    pub rows: HashMap<RowId, RowData>,               // 原始列值 + row_version + parent_id + sort_order
+    pub computed: HashMap<(RowId, ColId), CellValue>,// QuickJS 公式结果缓存
+    pub tree: TreeIndex,
+}
+
+pub struct TreeIndex {
+    pub children_by_parent: HashMap<Option<RowId>, Vec<RowId>>, // 已按当前排序规则排好序
+    pub expanded: HashSet<RowId>,
+    pub visible_rows: Vec<VisibleRow>,               // 扁平化视图，直接喂给 DataTable
+}
+
+pub struct VisibleRow {
+    pub row_id: RowId,
+    pub depth: u16,
+    pub has_children: bool,
+    pub is_expanded: bool,
+    pub is_context_ancestor: bool, // 仅因后代命中筛选而被保留的上下文祖先节点
+}
+```
+
+### 4.2 树状交互的关键边界设计
+
+1. **筛选保留祖先上下文（Filter-with-Ancestors）**
+   - 当用户输入筛选条件（如 `status == 'Doing'` 或关键字搜索）时，先计算命中集合 `matched: HashSet<RowId>`，再向上收集所有命中节点的祖先链 `ancestors`。
+   - 扁平化遍历时保留 `matched ∪ ancestors`，其中属于 `ancestors \ matched` 的行标记 `is_context_ancestor = true`（UI 中降低透明度显示，且自动临时展开），保证层级归属清晰可见。
+2. **防环校验（Cycle Prevention）**
+   - 移动节点 `move_node(row_id, new_parent_id, new_sort_order)` 时：
+     - 先在 `TreeIndex` 中沿 `new_parent_id` 向上回溯至根，若遇到 `row_id` 立即拒绝；
+     - 写入 PostgreSQL 的同一事务内，先锁定相关行并用递归 CTE 二次验证无环再执行 `UPDATE`，防止并发修改成环。
+3. **删除父节点策略**
+   - 物理外键默认 `ON DELETE RESTRICT`，由应用层显式要求选择 `child_policy`：`reject`（有子节点拒绝删除）、`reparent`（子节点上移至祖父节点）、`cascade`（递归删除整棵子树）。
+
+### 4.3 `gpui-kit` `DataTable` 集成与内联编辑状态机
+
+基于 `gpui-kit` `0.12.x` 的 `DataTable` API（[DataTable 文档](https://gpui-kit.com/docs/components/data-table.md)）：
+
+- **`TreeGridDelegate` 实现 `TableDelegate`**：
+  - `rows_count(&self, _cx)` 返回 `snapshot.tree.visible_rows.len()`。
+  - `columns_count` / `column(col_ix, _cx)` 由 `TableSchema` 与当前视图配置生成，支持 `.sortable()`、`.fixed_left()`、`.resizable(true)`、`.movable(true)`。
+  - `render_td(row_ix, col_ix, window, cx)`：
+    - **第 0 列（主列）**：绘制 `depth * 16px` 缩进、展开/折叠三角图标（点击仅切换 `expanded` 并重算 `visible_rows`，不访问数据库），随后渲染单元格内容。
+    - **公式列**：只读渲染计算值（错误态显示红色 badge `#ERR` / `#TIMEOUT`，悬浮展示详细报错）。
+    - **普通列**：当 `cx.entity().read(cx).selected_cell() == Some((row_ix, col_ix))` 且 `active_edit` 命中该格时，渲染对应类型的内联编辑器，否则渲染轻量静态展示元素。
+  - `perform_sort(col_ix, sort, window, cx)`：仅在每个 `parent_id` 兄弟分组内做同级排序并重建 `visible_rows`，保持父子层级不被打散。
+  - `cell_label(row_ix, col_ix, _cx)`：返回纯文本以支持无障碍与复制。
+
+- **单元格内联编辑状态机**：
+
+```rust
+pub struct ActiveEdit {
+    pub row_id: RowId,
+    pub col_id: ColId,
+    pub original_value: CellValue,
+    pub editor: CellEditorState, // Text(Entity<InputState>) | Select(...) | Date(...) | RefPicker(...)
+    pub is_ime_composing: bool,
+}
+```
+
+| 交互事件 | 行为 |
+| :--- | :--- |
+| 单击单元格 | 仅选中（`TableState::cell_selectable(true)`），方向键/`Tab` 高速移动焦点 |
+| `TableEvent::DoubleClickedCell` / 按 `Enter` / 键入可打印字符 | 进入编辑态，初始化并 focus 对应列类型的编辑器；Checkbox 列支持空格直接翻转并提交 |
+| `Enter` / 失焦（且 `!is_ime_composing`） | 校验类型 → 乐观更新 `TableSnapshot` → 异步发起 PG 乐观锁 `UPDATE` → 退出编辑态 |
+| 中文 IME 组合输入中按 `Enter` | 仅确认输入法候选词，**不触发**单元格提交（避免 CJK 误提交） |
+| `Esc` | 丢弃草稿、恢复 `original_value` 并退出编辑态，焦点归还表格 |
+
+### 4.4 细粒度 GPUI 响应式隔离
+
+为避免 `cx.notify()` 引起整页重绘，前端状态拆分为三类独立 `Entity`：
+
+1. **`TableStore`（每张打开的表一个实体）**：持有 `TableSnapshot`、接收后台 `PgListener` patch 与公式增量更新，仅通知绑定到该表的组件。
+2. **`SelectionChannel`（每页共享的轻量路由实体）**：仅保存 `HashMap<WidgetId, Option<RowId>>`。主表切换选中行时只通知 `SelectionChannel`，仅订阅了该 `source_widget_id` 的详情卡片或关联子表局部重绘。
+3. **`WorkspaceShell` / `DockArea`**：只管理窗口壳与分屏布局，不持有表行数据。
+
+---
+
+## 5. 共享 QuickJS 公式引擎（`crates/core`）
+
+### 5.1 公式模型与上下文 API
+
+每条公式绑定在 `teabloom_meta.columns` 的公式列上，采用标准 JavaScript 表达式（或带 `return` 的多行语句），在沙箱内以只读视图方式访问数据：
+
+```js
+// 示例 1：行内计算（仓储库存货值）
+row.qty * row.unit_price
+
+// 示例 2：树状自底向上汇总（Todo 父任务完成率）
+children.length === 0
+  ? (row.done ? 100 : 0)
+  : Math.round(sum(children.map(c => c.progress)) / children.length)
+
+// 示例 3：仓储货位 / BOM 递归总库存
+(row.qty ?? 0) + sum(children.map(c => c.total_qty))
+
+// 示例 4：跨表外键引用
+ref("supplier_id")?.name ?? "未指定"
+```
+
+- **内置只读全局变量**：
+  - `row`：当前行原始列 + 拓扑上游已求值的公式列。
+  - `children`：直接子节点数组（每个子节点已包含其自身计算完成的公式列值）。
+  - `parent`：父节点原始列（为避免上下双向依赖成环，`parent` 仅暴露非树汇总列）。
+  - `ref(colName)`：按外键列同步查询已加载目标表的对应行（只读）。
+  - 纯函数辅助库：`sum`, `avg`, `min`, `max`, `count`, `round`, `clamp`, `daysBetween`, `formatDate`。
+- **禁用能力**：沙箱内不注入网络、文件系统、定时器或随机非确定性 API，保证公式纯函数、可重复求值。
+
+### 5.2 依赖 DAG 与自底向上求值
+
+1. **依赖分析与防环**：
+   - 保存公式列时，在 `crates/core` 对表达式做静态标识符扫描（提取 `row.<col>`、`children` 成员访问、`ref("<col>")`），结合可选显式依赖构建列依赖有向图 `FormulaGraph`。
+   - 对列依赖图做拓扑排序，若存在环依赖（如 A 依赖 B 且 B 依赖 A）直接在保存阶段拒绝并报错。
+2. **求值顺序**：
+   - 拓扑序逐列求值；
+   - 若某公式列引用了 `children`（树汇总列），对该列按 **后序 DFS（叶子节点 → 根节点）** 遍历整棵树，保证计算父节点时所有子节点的该列结果已经就绪，单趟完成整棵树汇总。
+3. **增量缓存与精确失效**：
+   - 缓存键概念上对应 `(row_id, row_version, formula_version)`。
+   - 单行编辑时，仅重算：
+     1. 该行受变更列影响的下游公式列；
+     2. 若存在树汇总公式列，沿 `parent_id` 向上仅重算该行的祖先链（`O(tree_depth)`），而非全表重算。
+
+### 5.3 `rquickjs` 线程模型与安全沙箱（`0.15.0`）
+
+- **执行线程模型**：在 `crates/core` 启动一个**专用的单线程 QuickJS Worker（`std::thread` + 有界 channel）**处理公式批次求值。
+  - 相比开启 `rquickjs` 的 `futures` + `parallel` 在 Tokio 多线程间加锁竞争，单线程 Worker 复用同一个 `Runtime`/`Context` 和预编译字节码，批量求值几千行几乎无锁开销，且完全不阻塞 GPUI 渲染线程与 Tokio 数据库 I/O 线程。
+- **硬性资源限制**（参考 [`rquickjs` 文档](https://docs.rs/rquickjs/latest/rquickjs/struct.AsyncRuntime.html)）：
+  - **栈上限**：`rt.set_max_stack_size(256 * 1024)`（256 KB）。
+  - **内存上限**：`rt.set_memory_limit(32 * 1024 * 1024)`（32 MB）。
+    > **关键坑点**：编译 `rquickjs` 时**严禁开启 `rust-alloc` 或 `allocator` feature**——在自定义分配器模式下，QuickJS 的 `set_memory_limit` 会退化为 no-op 而不生效。
+  - **防死循环超时中断**：`rquickjs` 不提供内置 timeout API，需注册 `rt.set_interrupt_handler(...)`，检查原子共享的本次求值 deadline（例如单格 50 ms / 整批 500 ms），超时返回 `true` 抛出不可捕获异常，由引擎接住并将该格标记为 `CellValue::Error(FormulaError::Timeout)`。
+
+### 5.4 SQL 与 QuickJS 的分工边界
+
+- 常规筛选、排序、分页、聚合接口直接基于 PostgreSQL 原生列（必要时加索引）。
+- 跨行、树汇总、复杂条件逻辑统一由 `crates/core` 的 QuickJS 引擎计算，GUI 与 MCP 共用同一结果。
+- 后续若有「高频按简单计算值走 PG 索引查询」的场景，可作为可选增强支持 PostgreSQL `GENERATED ALWAYS AS (...) STORED` 列，但非 V0.1–V0.2 必需项。
+
+---
+
+## 6. 多组件页面（`DockArea`）与插件扩展边界
+
+### 6.1 `DockArea` 页面组织与持久化
+
+基于 `gpui-kit` `0.12.x` 的 Dock API（[Dock 文档](https://gpui-kit.com/component/dock)）：
+
+- 初始化工作区：`let (dock_area, dock_skin) = DockSkin::dock_area("main-dock", Some(1), window, cx);`
+- 布局编排：使用 `DockLayout::h_split()` / `DockLayout::v_split()` / `DockLayout::tabs()` 组合多面板（例如左 65% `TreeGridPanel`，右 35% 上下分屏 `DetailCardPanel` + `LinkedSubTablePanel`）。
+- 每个内置面板实现 `EventEmitter<PanelEvent>`、`Focusable`、`BasePanel`、`Panel`、`Render`，并通过 `register_panel(cx, panel_type, factory)` 注册反序列化工厂。
+- 监听 `DockEvent::LayoutChanged`，防抖后调用 `dock_area.read(cx).dump(cx)` 将 `DockAreaState` 序列化为 JSON 写入 `teabloom_meta.pages.dock_state_json`；启动或切页时通过 `area.load(state, window, cx)` 一键还原。
+
+### 6.2 多组件联动机制
+
+通过 `teabloom_meta.widget_links` 声明式配置，支持两类核心联动：
+
+- **`detail_of_selected`**：目标 `DetailCardPanel` 订阅源面板的 `SelectionChannel`，自动展示当前选中记录的全部字段、备注与父子上下文，支持直接编辑并回写同一个 `TableStore`。
+- **`filter_by_foreign_key`**：目标子表订阅源面板选中行的 `RowId`，自动以 `target_column_name == selected_row_id` 过滤（例如左侧选中「仓库 A」，右侧自动列出「仓库 A」下的所有库存明细）。
+
+### 6.3 面向 V0.3 `gpui-shell` 的插件扩展边界
+
+`gpui-kit` 官方扩展运行时 [`gpui-shell`](https://gpui-kit.com/shell)（QuickJS + `gpui-shell.json` 清单）目前处于 M0 阶段（高阶 List/Tree 等元素仍在演进，见 [Elements 文档](https://gpui-kit.com/shell/elements)）。因此采用**「内置核心视图纯 Rust + 内部先抽清晰 trait + V0.3 接入 `gpui-shell`」**策略：
+
+```rust
+/// 所有内置视图与未来外部插件共享的注册边界
+pub trait WidgetFactory: Send + Sync {
+    fn kind(&self) -> &'static str;
+    fn create_panel(
+        &self,
+        widget_id: String,
+        config: serde_json::Value,
+        ctx: WidgetHostContext, // 提供 TableStore 句柄、SelectionChannel、受控命令执行器
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyPanelHandle;
+}
+
+/// 面向命令面板、快捷键与外部扩展插件（如自定义导入器、批量操作脚本）的命令边界
+#[async_trait]
+pub trait CommandHandler: Send + Sync {
+    fn id(&self) -> &'static str;
+    async fn execute(&self, input: serde_json::Value, core: Arc<CoreService>) -> Result<serde_json::Value>;
+}
+```
+
+V0.3 引入 `gpui-shell` 时，只需新增一个 `ShellWidgetFactory` 实现上述 trait，通过 `PluginManager::discover` 扫描插件目录的 `gpui-shell.json`，即可把用户编写的 JS/TS 自定义小组件（如自定义仪表盘、看板、入库扫码面板）直接挂载进 `DockArea` 并接入 `SelectionChannel` 与 `CoreService`，**核心表格与 Dock 代码零侵入改动**。
+
+---
+
+## 7. MCP Server 设计（`crates/mcp`）
+
+基于官方 Rust MCP SDK **[`rmcp` `3.12.x`](https://lib.rs/crates/rmcp)**（[modelcontextprotocol/rust-sdk](https://github.com/modelcontextprotocol/rust-sdk)）构建独立二进制 `teabloom-mcp`，直接链接 `crates/core`。
+
+### 7.1 传输模式与安全约束
+
+- **`stdio` 模式（默认）**：供本地 Claude Code、Delta 等客户端按需拉起，零端口暴露。
+- **`StreamableHttpService` 模式（可选 `--http`）**：默认仅绑定 `127.0.0.1:<port>`，强制支持通过环境变量配置 Bearer Token 校验，避免局域网未授权写库。
+- 所有写操作均走 `crates/core` 同一套白名单校验、事务提交与 `LISTEN/NOTIFY` 广播——AI Agent 修改数据后，开着的 Teabloom 桌面端自动实时刷新。
+
+### 7.2 MCP Tool 清单（精简高复用）
+
+| 分类 | Tool 名称 | 关键入参 | 行为与安全保障 |
+| :--- | :--- | :--- | :--- |
+| **发现** | `list_tables` | — | 返回所有注册表名、显示名、行数、是否开启树视图 |
+| **发现** | `describe_table` | `table` | 返回列定义（类型、枚举、外键、公式表达式）、树配置、视图列表 |
+| **查询** | `query_rows` | `table`, `filters?`, `sort?`, `limit?`, `offset?`, `include_formulas?` | 返回匹配行；默认经 `crates/core` QuickJS 引擎附带计算列结果 |
+| **查询** | `get_tree` | `table`, `root_id?`, `max_depth?`, `include_formulas?` | 通过 PG 递归 CTE 拉取子树并附带自底向上树汇总公式结果 |
+| **写入** | `create_row` | `table`, `values`, `parent_id?`, `sort_order?` | 校验列类型与 `parent_id` 存在性后插入并返回新行（含 `row_version`） |
+| **写入** | `update_row` | `table`, `id`, `patch`, `expected_row_version?` | 传 `expected_row_version` 时启用严格乐观锁，冲突返回最新行供 Agent 决策 |
+| **写入** | `delete_row` | `table`, `id`, `child_policy` (`reject`\|`reparent`\|`cascade`) | 显式声明子节点处理策略，防止 AI 误删整棵子树 |
+| **写入** | `move_node` | `table`, `id`, `new_parent_id?`, `new_sort_order?` | 事务内递归 CTE 防环校验 + 移动节点 |
+| **写入** | `adjust_numeric` | `table`, `id`, `column`, `delta`, `min_value?`, `max_value?` | 原子执行 `col = col + delta`，带上下界条件防超扣（专为仓储库存设计） |
+| **公式** | `upsert_formula_column` | `table`, `name`, `display_name`, `formula_expr` | 先做 JS 语法编译 + DAG 环检测 + 抽样行 dry-run 验证，全部通过后写入元数据 |
+
+---
+
+## 8. 分阶段实施路线与验收标准
+
+### V0.1：可用主表 + 原生 TreeGrid 原型（解决「卡」和「没树表」）
+- **交付范围**：
+  - 初始化 Cargo Workspace（`core` / `app` / `mcp` 骨架）与 `teabloom_meta` SQL 迁移。
+  - 实现 `crates/core` PostgreSQL CRUD、乐观锁、同级排序、`TreeIndex` 扁平化与防环校验。
+  - 实现 `crates/app` 基于 `gpui-kit` `DataTable` 的虚拟滚动 TreeGrid，支持展开/折叠、同级排序、筛选保留祖先上下文，以及核心列类型（文本、数字、勾选、单选、日期）的原位编辑（含中文 IME 防误提交）。
+- **验收标准**：
+  - 构造 10,000 行、4 层深度的混合 Todo/仓储测试表，冷启动加载后滚动与展开/折叠无掉帧；
+  - 双窗口同时编辑同一行可触发乐观锁冲突保护；外部 `psql` 校验数据与结构完全一致。
+
+### V0.2：QuickJS 共享公式 + 多组件联动 + MCP 闭环（替代 Grist 日常使用）
+- **交付范围**：
+  - `crates/core` 落地单线程 QuickJS Worker、依赖 DAG、后序 DFS 树汇总、内存/超时沙箱与增量缓存。
+  - `crates/app` 接入 `DockArea`、`DetailCardPanel`、`SummaryBarPanel`、`SelectionChannel` 联动与布局持久化。
+  - `crates/core` 接入 PostgreSQL `LISTEN/NOTIFY` 轻量增量刷新。
+  - `crates/mcp` 完成上述 10 个核心 MCP Tool（`stdio` + `StreamableHttpService`）。
+- **验收标准**：
+  - 在 Claude Code / Delta 中调用 `adjust_numeric` 扣减库存或更新子任务状态，桌面端树表、父节点汇总公式和右侧详情卡片在 200 ms 内自动刷新；
+  - 写入死循环公式（如 `while(true){}`）在 50 ms 内安全中止并显示 `#TIMEOUT`，不卡死 UI。
+
+### V0.3：自定义小组件与插件生态
+- **交付范围**：
+  - 基于内部 `WidgetFactory` / `CommandHandler` 接入 `gpui-shell`（QuickJS 插件宿主）。
+  - 提供官方示例插件：看板/状态分组小组件、自定义外部数据导入插件（如独立 Grist/CSV 迁移插件）。
+- **验收标准**：
+  - 无需重新编译 `teabloom` 二进制，放入插件目录即可动态加载并在 `DockArea` 中与主表联动。
+
+---
+
+## 9. 已确认的 V0.1 边界决策
+
+1. **PostgreSQL 连接配置**：单库直连模式，优先读取环境变量 `DATABASE_URL`，次选 `~/.config/teabloom/config.toml`（不内置多连接切换器）。
+2. **联调样板表**：随初始化与 seed 脚本提供两张贴近真实需求的示例表——**树状 Todo 任务表（`todos`）** 与 **树状货位/仓储库存表（`inventory`）**，并附带万行级压测数据生成能力。
+3. **跨表外键（`reference` 列）**：排入 **V0.2** 与 QuickJS `ref()` 公式及联动子表一并实现；V0.1 聚焦核心列类型（文本、数字、整数、勾选、单选、多选、日期）与原生 TreeGrid 体验。
+
+---
+
+## 10. 参考资料
+
+- [GPUI Kit — DataTable 文档](https://gpui-kit.com/docs/components/data-table.md)
+- [GPUI Kit — Dock 组件文档](https://gpui-kit.com/component/dock)
+- [GPUI Kit — Shell 插件运行时文档](https://gpui-kit.com/shell) / [Shell Elements 现状](https://gpui-kit.com/shell/elements) / [Capabilities 清单](https://gpui-kit.com/shell/capabilities)
+- [`rquickjs` on crates.io (`0.15.0`)](https://crates.io/crates/rquickjs) / [`AsyncRuntime` 资源限制与中断 API](https://docs.rs/rquickjs/latest/rquickjs/struct.AsyncRuntime.html)
+- [Official Rust MCP SDK — `rmcp` (`3.12.x`)](https://lib.rs/crates/rmcp) / [modelcontextprotocol/rust-sdk](https://github.com/modelcontextprotocol/rust-sdk)

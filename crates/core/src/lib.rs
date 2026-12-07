@@ -1,0 +1,116 @@
+pub mod cache;
+pub mod config;
+pub mod error;
+pub mod formula;
+pub mod ident;
+pub mod model;
+pub mod pg;
+pub mod realtime;
+pub mod seed;
+pub mod service;
+pub mod tree;
+
+pub use cache::{
+    CACHE_SCHEMA_VERSION, CachedManifest, CachedTableSnapshot, DiskCache,
+    cache_key_for_database_url,
+};
+pub use config::{ConfigSource, TeabloomConfig};
+pub use error::{CoreError, Result};
+pub use formula::{
+    DEFAULT_BATCH_TIMEOUT_MS, DEFAULT_CELL_TIMEOUT_MS, FormulaColPlan, FormulaDeps, FormulaEngine,
+    FormulaPlan, RefTableIndex, analyze_formula_deps,
+};
+pub use ident::{qualified_data_table, quote_ident, validate_column_name, validate_table_name};
+pub use model::{
+    CellValue, ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema, FormulaError,
+    NewColumnDef, NewTableDef, PageLayout, RowData, RowId, SelectOption, SortDirection, SortSpec,
+    TableSchema, TableSummary, WidgetLink, WidgetLinkKind,
+};
+pub use pg::PgStore;
+pub use realtime::{
+    COALESCE_WINDOW_MS, ChangeCoalescer, NOTIFY_CHANNEL, RawChangeNotification, RealtimeEvent,
+    spawn_change_listener,
+};
+pub use seed::{
+    build_sample_inventory_snapshot, build_sample_suppliers_snapshot, build_sample_todos_snapshot,
+    build_stress_test_snapshot, inventory_table_def, stress_inventory_table_def,
+    suppliers_table_def, todos_table_def,
+};
+pub use service::{
+    CommandHandler, CoreService, EvaluatedRow, LoadedSnapshotWithRefs, QueryRowsResult,
+    TreeNodeResult, UpsertFormulaResult,
+};
+pub use tree::{SortOrderPlan, TableSnapshot, TreeIndex, VisibleRow};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifier_validation_rejects_injection_and_reserved() {
+        assert!(validate_table_name("todos").is_ok());
+        assert!(validate_table_name("inventory_2026").is_ok());
+        assert!(validate_table_name("").is_err());
+        assert!(validate_table_name("1abc").is_err());
+        assert!(validate_table_name("UpperCase").is_err());
+        assert!(validate_table_name("todos; DROP TABLE users").is_err());
+        assert!(validate_table_name(&"a".repeat(64)).is_err());
+
+        assert!(validate_column_name("title").is_ok());
+        assert!(validate_column_name("id").is_err());
+        assert!(validate_column_name("parent_id").is_err());
+        assert!(validate_column_name("row_version").is_err());
+    }
+
+    #[test]
+    fn cell_value_parsing_validates_types() {
+        let opts = ColumnOptions {
+            choices: vec![
+                SelectOption::new("Todo", None),
+                SelectOption::new("Done", None),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            CellValue::parse_from_input("qty", ColType::Integer, "42", &opts).unwrap(),
+            CellValue::Integer(42)
+        );
+        assert!(CellValue::parse_from_input("qty", ColType::Integer, "3.14", &opts).is_err());
+        assert_eq!(
+            CellValue::parse_from_input("price", ColType::Number, "19.95", &opts).unwrap(),
+            CellValue::Number(19.95)
+        );
+        assert!(CellValue::parse_from_input("price", ColType::Number, "NaN", &opts).is_err());
+        assert_eq!(
+            CellValue::parse_from_input("done", ColType::Boolean, "true", &opts).unwrap(),
+            CellValue::Boolean(true)
+        );
+        assert!(
+            CellValue::parse_from_input("due", ColType::Date, "2026-12-04", &opts).is_ok()
+        );
+        assert!(
+            CellValue::parse_from_input("due", ColType::Date, "12/04/2026", &opts).is_err()
+        );
+        assert!(
+            CellValue::parse_from_input("status", ColType::SingleSelect, "Todo", &opts).is_ok()
+        );
+        assert!(
+            CellValue::parse_from_input("status", ColType::SingleSelect, "Invalid", &opts).is_err()
+        );
+    }
+
+    #[test]
+    fn stress_test_snapshot_builds_10k_four_level_tree() {
+        let snap = build_stress_test_snapshot(10_000);
+        assert_eq!(snap.total_rows(), 10_000);
+        assert_eq!(snap.visible_count(), 10_000);
+        let max_depth = snap
+            .tree
+            .visible_rows
+            .iter()
+            .map(|r| r.depth)
+            .max()
+            .unwrap_or(0);
+        assert_eq!(max_depth, 3); // 4 levels: depth 0, 1, 2, 3
+    }
+}

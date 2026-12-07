@@ -1,0 +1,1606 @@
+use std::collections::{BTreeMap, HashMap};
+
+use chrono::{DateTime, NaiveDate, Utc};
+use sqlx::postgres::{PgPoolOptions, PgRow};
+use sqlx::{PgPool, Postgres, QueryBuilder, Row};
+
+use crate::error::{CoreError, Result};
+use crate::ident::{qualified_data_table, quote_ident, validate_column_name, validate_table_name};
+use crate::model::{
+    CellValue, ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema, NewColumnDef,
+    NewTableDef, PageLayout, RowData, RowId, TableSchema, TableSummary, WidgetLink, WidgetLinkKind,
+};
+use crate::seed::{
+    SeedRowSpec, inventory_table_def, sample_inventory_rows, sample_suppliers_rows,
+    sample_todos_rows, suppliers_table_def, todos_table_def,
+};
+use crate::tree::{SORT_ORDER_STEP, TableSnapshot};
+
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
+
+#[derive(Debug, Clone)]
+pub struct PgStore {
+    pool: PgPool,
+    database_url: String,
+}
+
+impl PgStore {
+    pub async fn connect(database_url: &str) -> Result<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .connect(database_url)
+            .await?;
+        Ok(Self {
+            pool,
+            database_url: database_url.to_string(),
+        })
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    pub fn database_url(&self) -> &str {
+        &self.database_url
+    }
+
+    pub async fn run_migrations(&self) -> Result<()> {
+        MIGRATOR.run(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Create a user table in `teabloom_data` and register its metadata in `teabloom_meta`
+    /// atomically inside a single PostgreSQL transaction.
+    pub async fn create_table(&self, def: &NewTableDef) -> Result<TableSchema> {
+        validate_table_name(&def.name)?;
+        if def.columns.is_empty() {
+            return Err(CoreError::InvalidValue {
+                column: "columns".to_string(),
+                expected: "at least 1 column".to_string(),
+                detail: "cannot create a table without columns".to_string(),
+            });
+        }
+        for col in &def.columns {
+            validate_column_name(&col.name)?;
+        }
+
+        let mut tx = self.pool.begin().await?;
+
+        let table_id: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO teabloom_meta.tables (name, display_name, tree_enabled)
+            VALUES ($1, $2, $3)
+            RETURNING id
+            "#,
+        )
+        .bind(&def.name)
+        .bind(&def.display_name)
+        .bind(def.tree_enabled)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let mut primary_col_id: Option<ColId> = None;
+        let mut columns = Vec::with_capacity(def.columns.len());
+
+        for (pos, col) in def.columns.iter().enumerate() {
+            let is_formula = col.is_formula || col.col_type == ColType::Formula;
+            let options_json = serde_json::to_value(&col.options)?;
+            let col_id: ColId = sqlx::query_scalar(
+                r#"
+                INSERT INTO teabloom_meta.columns
+                    (table_id, name, display_name, col_type, is_formula, formula_expr, options_json, width_px, position)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                RETURNING id
+                "#,
+            )
+            .bind(table_id)
+            .bind(&col.name)
+            .bind(&col.display_name)
+            .bind(col.col_type.as_str())
+            .bind(is_formula)
+            .bind(&col.formula_expr)
+            .bind(options_json)
+            .bind(col.width_px)
+            .bind(pos as i32)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            if def.primary_column_name.as_deref() == Some(col.name.as_str()) {
+                primary_col_id = Some(col_id);
+            }
+
+            columns.push(ColumnSchema {
+                id: col_id,
+                table_id,
+                name: col.name.clone(),
+                display_name: col.display_name.clone(),
+                col_type: col.col_type,
+                is_formula,
+                formula_expr: col.formula_expr.clone(),
+                formula_version: 1,
+                options: col.options.clone(),
+                width_px: col.width_px,
+                position: pos as i32,
+            });
+        }
+
+        if primary_col_id.is_none() {
+            primary_col_id = columns.first().map(|c| c.id);
+        }
+
+        sqlx::query("UPDATE teabloom_meta.tables SET primary_col_id = $1 WHERE id = $2")
+            .bind(primary_col_id)
+            .bind(table_id)
+            .execute(&mut *tx)
+            .await?;
+
+        let fq_table = qualified_data_table(&def.name)?;
+        let mut ddl_cols = vec![
+            "id BIGSERIAL PRIMARY KEY".to_string(),
+            format!(
+                "parent_id BIGINT REFERENCES {fq_table}(id) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED"
+            ),
+            "sort_order DOUBLE PRECISION NOT NULL DEFAULT 0".to_string(),
+            "row_version BIGINT NOT NULL DEFAULT 1".to_string(),
+            "created_at TIMESTAMPTZ NOT NULL DEFAULT now()".to_string(),
+            "updated_at TIMESTAMPTZ NOT NULL DEFAULT now()".to_string(),
+        ];
+
+        for col in &def.columns {
+            if col.is_formula || col.col_type == ColType::Formula {
+                continue;
+            }
+            let quoted = quote_ident(&col.name)?;
+            ddl_cols.push(format!("{quoted} {}", col.col_type.pg_sql_type()));
+        }
+
+        let create_sql = format!("CREATE TABLE {fq_table} ({})", ddl_cols.join(", "));
+        sqlx::query(&create_sql).execute(&mut *tx).await?;
+
+        if def.tree_enabled {
+            let idx_name = quote_ident(&format!("idx_{}_tree_order", def.name))?;
+            let idx_sql = format!("CREATE INDEX {idx_name} ON {fq_table} (parent_id, sort_order)");
+            sqlx::query(&idx_sql).execute(&mut *tx).await?;
+        }
+
+        let trg_sql = format!(
+            "CREATE TRIGGER teabloom_notify_trg \
+             AFTER INSERT OR UPDATE OR DELETE ON {fq_table} \
+             FOR EACH ROW EXECUTE FUNCTION teabloom_meta.notify_row_change()"
+        );
+        sqlx::query(&trg_sql).execute(&mut *tx).await?;
+
+        tx.commit().await?;
+
+        Ok(TableSchema {
+            id: table_id,
+            name: def.name.clone(),
+            display_name: def.display_name.clone(),
+            tree_enabled: def.tree_enabled,
+            primary_col_id,
+            columns,
+        })
+    }
+
+    pub async fn list_tables(&self) -> Result<Vec<TableSummary>> {
+        let meta_rows = sqlx::query(
+            r#"
+            SELECT id, name, display_name, tree_enabled, primary_col_id
+            FROM teabloom_meta.tables
+            ORDER BY id ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        if meta_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Fetch row counts for all registered tables in a single SQL round-trip via UNION ALL
+        // instead of N serial `SELECT COUNT(*)` queries.
+        let mut union_parts = Vec::with_capacity(meta_rows.len());
+        let mut names = Vec::with_capacity(meta_rows.len());
+        for row in &meta_rows {
+            let name: String = row.try_get("name")?;
+            let fq_table = qualified_data_table(&name)?;
+            // `qualified_data_table` enforces strict `[a-z][a-z0-9_]{0,62}` identifier validation.
+            union_parts.push(format!(
+                "SELECT '{name}'::TEXT AS table_name, COUNT(*)::BIGINT AS row_count FROM {fq_table}"
+            ));
+            names.push(name);
+        }
+
+        let counts_sql = union_parts.join(" UNION ALL ");
+        let count_rows = sqlx::query(&counts_sql).fetch_all(&self.pool).await?;
+        let mut counts_by_name = std::collections::HashMap::with_capacity(count_rows.len());
+        for crow in count_rows {
+            let tname: String = crow.try_get("table_name")?;
+            let cnt: i64 = crow.try_get("row_count")?;
+            counts_by_name.insert(tname, cnt);
+        }
+
+        let mut summaries = Vec::with_capacity(meta_rows.len());
+        for (row, name) in meta_rows.into_iter().zip(names) {
+            let row_count = counts_by_name.get(&name).copied().unwrap_or(0);
+            summaries.push(TableSummary {
+                id: row.try_get("id")?,
+                name,
+                display_name: row.try_get("display_name")?,
+                tree_enabled: row.try_get("tree_enabled")?,
+                primary_col_id: row.try_get("primary_col_id")?,
+                row_count,
+            });
+        }
+        Ok(summaries)
+    }
+
+    pub async fn load_table_schema(&self, table_name: &str) -> Result<TableSchema> {
+        validate_table_name(table_name)?;
+
+        let table_row = sqlx::query(
+            r#"
+            SELECT id, name, display_name, tree_enabled, primary_col_id
+            FROM teabloom_meta.tables
+            WHERE name = $1
+            "#,
+        )
+        .bind(table_name)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| CoreError::UnknownTable(table_name.to_string()))?;
+
+        let table_id: i64 = table_row.try_get("id")?;
+        let col_rows = sqlx::query(
+            r#"
+            SELECT id, table_id, name, display_name, col_type, is_formula,
+                   formula_expr, formula_version, options_json, width_px, position
+            FROM teabloom_meta.columns
+            WHERE table_id = $1
+            ORDER BY position ASC, id ASC
+            "#,
+        )
+        .bind(table_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut columns = Vec::with_capacity(col_rows.len());
+        for row in col_rows {
+            let col_type_str: String = row.try_get("col_type")?;
+            let options_val: serde_json::Value = row.try_get("options_json")?;
+            let options: ColumnOptions = serde_json::from_value(options_val)?;
+            columns.push(ColumnSchema {
+                id: row.try_get("id")?,
+                table_id: row.try_get("table_id")?,
+                name: row.try_get("name")?,
+                display_name: row.try_get("display_name")?,
+                col_type: ColType::parse(&col_type_str)?,
+                is_formula: row.try_get("is_formula")?,
+                formula_expr: row.try_get("formula_expr")?,
+                formula_version: row.try_get("formula_version")?,
+                options,
+                width_px: row.try_get("width_px")?,
+                position: row.try_get("position")?,
+            });
+        }
+
+        Ok(TableSchema {
+            id: table_id,
+            name: table_row.try_get("name")?,
+            display_name: table_row.try_get("display_name")?,
+            tree_enabled: table_row.try_get("tree_enabled")?,
+            primary_col_id: table_row.try_get("primary_col_id")?,
+            columns,
+        })
+    }
+
+    pub async fn load_table_snapshot(&self, table_name: &str) -> Result<TableSnapshot> {
+        let schema = self.load_table_schema(table_name).await?;
+        let select_cols = build_select_list(&schema)?;
+        let fq_table = qualified_data_table(&schema.name)?;
+        let sql = format!("SELECT {select_cols} FROM {fq_table} ORDER BY sort_order ASC, id ASC");
+
+        let pg_rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
+        let mut rows = Vec::with_capacity(pg_rows.len());
+        for pg_row in &pg_rows {
+            rows.push(decode_row(pg_row, &schema)?);
+        }
+
+        Ok(TableSnapshot::new(schema, rows))
+    }
+
+    pub async fn create_row(
+        &self,
+        schema: &TableSchema,
+        values: &BTreeMap<String, CellValue>,
+        parent_id: Option<RowId>,
+        sort_order: f64,
+    ) -> Result<RowData> {
+        let fq_table = qualified_data_table(&schema.name)?;
+        let select_cols = build_select_list(schema)?;
+
+        let mut col_names = vec!["parent_id".to_string(), "sort_order".to_string()];
+        let mut bound_cols: Vec<(&ColumnSchema, CellValue)> = Vec::new();
+        for (name, val) in values {
+            let col = schema
+                .column_by_name(name)
+                .ok_or_else(|| CoreError::UnknownColumn {
+                    table: schema.name.clone(),
+                    column: name.clone(),
+                })?;
+            if col.is_formula {
+                continue;
+            }
+            col_names.push(quote_ident(&col.name)?);
+            bound_cols.push((col, val.clone()));
+        }
+
+        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!(
+            "INSERT INTO {fq_table} ({}) VALUES (",
+            col_names.join(", ")
+        ));
+        qb.push_bind(parent_id);
+        qb.push(", ");
+        qb.push_bind(sort_order);
+        for (col, val) in bound_cols {
+            qb.push(", ");
+            push_cell_bind(&mut qb, col, val)?;
+        }
+        qb.push(format!(") RETURNING {select_cols}"));
+
+        let pg_row = qb.build().fetch_one(&self.pool).await?;
+        decode_row(&pg_row, schema)
+    }
+
+    /// Update one or more columns on a row using strict `row_version` optimistic locking.
+    pub async fn update_row(
+        &self,
+        schema: &TableSchema,
+        row_id: RowId,
+        patch: &BTreeMap<String, CellValue>,
+        expected_row_version: i64,
+    ) -> Result<RowData> {
+        if patch.is_empty() {
+            return self
+                .fetch_row_by_id(schema, row_id)
+                .await?
+                .ok_or_else(|| CoreError::ConstraintViolation(format!("row {row_id} not found")));
+        }
+
+        let fq_table = qualified_data_table(&schema.name)?;
+        let select_cols = build_select_list(schema)?;
+
+        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!("UPDATE {fq_table} SET "));
+        let mut first = true;
+        for (name, val) in patch {
+            let col = schema
+                .column_by_name(name)
+                .ok_or_else(|| CoreError::UnknownColumn {
+                    table: schema.name.clone(),
+                    column: name.clone(),
+                })?;
+            if col.is_formula {
+                return Err(CoreError::InvalidValue {
+                    column: col.name.clone(),
+                    expected: "writable column".to_string(),
+                    detail: "formula columns are read-only".to_string(),
+                });
+            }
+            if !first {
+                qb.push(", ");
+            }
+            first = false;
+            qb.push(format!("{} = ", quote_ident(&col.name)?));
+            push_cell_bind(&mut qb, col, val.clone())?;
+        }
+
+        qb.push(", row_version = row_version + 1, updated_at = now() WHERE id = ");
+        qb.push_bind(row_id);
+        qb.push(" AND row_version = ");
+        qb.push_bind(expected_row_version);
+        qb.push(format!(" RETURNING {select_cols}"));
+
+        match qb.build().fetch_optional(&self.pool).await? {
+            Some(pg_row) => decode_row(&pg_row, schema),
+            None => {
+                let current_row = self.fetch_row_by_id(schema, row_id).await?;
+                Err(CoreError::VersionConflict {
+                    row_id,
+                    expected_version: expected_row_version,
+                    current_row: current_row.map(Box::new),
+                })
+            }
+        }
+    }
+
+    /// Atomically adjust a numeric column (`col = COALESCE(col, 0) + delta`) with optional bounds.
+    pub async fn adjust_numeric(
+        &self,
+        schema: &TableSchema,
+        row_id: RowId,
+        column_name: &str,
+        delta: f64,
+        min_value: Option<f64>,
+        max_value: Option<f64>,
+    ) -> Result<RowData> {
+        let col = schema
+            .column_by_name(column_name)
+            .ok_or_else(|| CoreError::UnknownColumn {
+                table: schema.name.clone(),
+                column: column_name.to_string(),
+            })?;
+        if !col.col_type.is_numeric() {
+            return Err(CoreError::InvalidValue {
+                column: col.name.clone(),
+                expected: "integer or number column".to_string(),
+                detail: format!("column type is `{}`", col.col_type.as_str()),
+            });
+        }
+
+        let fq_table = qualified_data_table(&schema.name)?;
+        let qcol = quote_ident(&col.name)?;
+        let select_cols = build_select_list(schema)?;
+
+        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!("UPDATE {fq_table} SET "));
+        match col.col_type {
+            ColType::Integer => {
+                if delta.fract() != 0.0 {
+                    return Err(CoreError::InvalidValue {
+                        column: col.name.clone(),
+                        expected: "integer delta".to_string(),
+                        detail: format!("delta {delta} has fractional component"),
+                    });
+                }
+                let delta_i = delta as i64;
+                qb.push(format!("{qcol} = COALESCE({qcol}, 0) + "));
+                qb.push_bind(delta_i);
+                qb.push(", row_version = row_version + 1, updated_at = now() WHERE id = ");
+                qb.push_bind(row_id);
+                if let Some(min) = min_value {
+                    qb.push(format!(" AND (COALESCE({qcol}, 0) + "));
+                    qb.push_bind(delta_i);
+                    qb.push(") >= ");
+                    qb.push_bind(min.ceil() as i64);
+                }
+                if let Some(max) = max_value {
+                    qb.push(format!(" AND (COALESCE({qcol}, 0) + "));
+                    qb.push_bind(delta_i);
+                    qb.push(") <= ");
+                    qb.push_bind(max.floor() as i64);
+                }
+            }
+            ColType::Number => {
+                qb.push(format!("{qcol} = COALESCE({qcol}, 0) + "));
+                qb.push_bind(delta);
+                qb.push(", row_version = row_version + 1, updated_at = now() WHERE id = ");
+                qb.push_bind(row_id);
+                if let Some(min) = min_value {
+                    qb.push(format!(" AND (COALESCE({qcol}, 0) + "));
+                    qb.push_bind(delta);
+                    qb.push(") >= ");
+                    qb.push_bind(min);
+                }
+                if let Some(max) = max_value {
+                    qb.push(format!(" AND (COALESCE({qcol}, 0) + "));
+                    qb.push_bind(delta);
+                    qb.push(") <= ");
+                    qb.push_bind(max);
+                }
+            }
+            _ => unreachable!(),
+        }
+        qb.push(format!(" RETURNING {select_cols}"));
+
+        match qb.build().fetch_optional(&self.pool).await? {
+            Some(pg_row) => decode_row(&pg_row, schema),
+            None => {
+                if self.fetch_row_by_id(schema, row_id).await?.is_some() {
+                    Err(CoreError::ConstraintViolation(format!(
+                        "adjust_numeric on `{}.{}` violated min/max bounds",
+                        schema.name, col.name
+                    )))
+                } else {
+                    Err(CoreError::ConstraintViolation(format!(
+                        "row {row_id} not found in `{}`",
+                        schema.name
+                    )))
+                }
+            }
+        }
+    }
+
+    /// Move a tree node to a new parent and/or sort order with an in-transaction recursive CTE
+    /// cycle check.
+    pub async fn move_node(
+        &self,
+        schema: &TableSchema,
+        row_id: RowId,
+        new_parent_id: Option<RowId>,
+        new_sort_order: f64,
+    ) -> Result<RowData> {
+        self.move_node_with_rebalance(schema, row_id, new_parent_id, new_sort_order, &[])
+            .await
+    }
+
+    /// Move a tree node with optional sibling `sort_order` rebalance updates inside the same
+    /// atomic PostgreSQL transaction.
+    pub async fn move_node_with_rebalance(
+        &self,
+        schema: &TableSchema,
+        row_id: RowId,
+        new_parent_id: Option<RowId>,
+        new_sort_order: f64,
+        sibling_rebalance: &[(RowId, f64)],
+    ) -> Result<RowData> {
+        if new_parent_id == Some(row_id) {
+            return Err(CoreError::CycleDetected {
+                row_id,
+                target_parent_id: row_id,
+            });
+        }
+
+        let fq_table = qualified_data_table(&schema.name)?;
+        let select_cols = build_select_list(schema)?;
+        let mut tx = self.pool.begin().await?;
+
+        if let Some(target_pid) = new_parent_id {
+            let cycle_sql = format!(
+                r#"
+                WITH RECURSIVE anc(id, parent_id) AS (
+                    SELECT id, parent_id FROM {fq_table} WHERE id = $1
+                    UNION ALL
+                    SELECT t.id, t.parent_id
+                    FROM {fq_table} t
+                    JOIN anc a ON t.id = a.parent_id
+                )
+                SELECT EXISTS(SELECT 1 FROM anc WHERE id = $2)
+                "#
+            );
+            let creates_cycle: bool = sqlx::query_scalar(&cycle_sql)
+                .bind(target_pid)
+                .bind(row_id)
+                .fetch_one(&mut *tx)
+                .await?;
+            if creates_cycle {
+                return Err(CoreError::CycleDetected {
+                    row_id,
+                    target_parent_id: target_pid,
+                });
+            }
+        }
+
+        if !sibling_rebalance.is_empty() {
+            let rebalance_sql = format!(
+                "UPDATE {fq_table} SET sort_order = $1, updated_at = now() WHERE id = $2"
+            );
+            for &(sib_id, sib_order) in sibling_rebalance {
+                sqlx::query(&rebalance_sql)
+                    .bind(sib_order)
+                    .bind(sib_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+
+        let update_sql = format!(
+            "UPDATE {fq_table} \
+             SET parent_id = $1, sort_order = $2, row_version = row_version + 1, updated_at = now() \
+             WHERE id = $3 \
+             RETURNING {select_cols}"
+        );
+        let pg_row = sqlx::query(&update_sql)
+            .bind(new_parent_id)
+            .bind(new_sort_order)
+            .bind(row_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        decode_row(&pg_row, schema)
+    }
+
+    /// Delete a row using an explicit policy for its children (`reject`, `reparent`, `cascade`).
+    pub async fn delete_row(
+        &self,
+        schema: &TableSchema,
+        row_id: RowId,
+        policy: ChildDeletePolicy,
+    ) -> Result<u64> {
+        let fq_table = qualified_data_table(&schema.name)?;
+        let mut tx = self.pool.begin().await?;
+
+        let deleted = match policy {
+            ChildDeletePolicy::Reject => {
+                let count_sql = format!("SELECT COUNT(*) FROM {fq_table} WHERE parent_id = $1");
+                let child_count: i64 = sqlx::query_scalar(&count_sql)
+                    .bind(row_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                if child_count > 0 {
+                    return Err(CoreError::HasChildren {
+                        row_id,
+                        child_count: child_count as usize,
+                    });
+                }
+                let del_sql = format!("DELETE FROM {fq_table} WHERE id = $1");
+                sqlx::query(&del_sql)
+                    .bind(row_id)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected()
+            }
+            ChildDeletePolicy::Reparent => {
+                let parent_sql = format!("SELECT parent_id FROM {fq_table} WHERE id = $1");
+                let grandparent: Option<Option<RowId>> = sqlx::query_scalar(&parent_sql)
+                    .bind(row_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                let Some(grandparent_id) = grandparent else {
+                    return Ok(0);
+                };
+                let reparent_sql = format!(
+                    "UPDATE {fq_table} \
+                     SET parent_id = $1, row_version = row_version + 1, updated_at = now() \
+                     WHERE parent_id = $2"
+                );
+                sqlx::query(&reparent_sql)
+                    .bind(grandparent_id)
+                    .bind(row_id)
+                    .execute(&mut *tx)
+                    .await?;
+
+                let del_sql = format!("DELETE FROM {fq_table} WHERE id = $1");
+                sqlx::query(&del_sql)
+                    .bind(row_id)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected()
+            }
+            ChildDeletePolicy::Cascade => {
+                // Works cleanly because `parent_id` FK is DEFERRABLE INITIALLY DEFERRED.
+                let del_sql = format!(
+                    r#"
+                    WITH RECURSIVE sub(id) AS (
+                        SELECT id FROM {fq_table} WHERE id = $1
+                        UNION ALL
+                        SELECT t.id FROM {fq_table} t JOIN sub s ON t.parent_id = s.id
+                    )
+                    DELETE FROM {fq_table} WHERE id IN (SELECT id FROM sub)
+                    "#
+                );
+                sqlx::query(&del_sql)
+                    .bind(row_id)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected()
+            }
+        };
+
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
+    pub async fn fetch_row_by_id(
+        &self,
+        schema: &TableSchema,
+        row_id: RowId,
+    ) -> Result<Option<RowData>> {
+        let fq_table = qualified_data_table(&schema.name)?;
+        let select_cols = build_select_list(schema)?;
+        let sql = format!("SELECT {select_cols} FROM {fq_table} WHERE id = $1");
+        let row = sqlx::query(&sql)
+            .bind(row_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(r) => Ok(Some(decode_row(&r, schema)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Batch-fetch multiple rows in one round-trip (`WHERE id = ANY($1)`) for LISTEN/NOTIFY patch sync.
+    pub async fn fetch_rows_by_ids(
+        &self,
+        schema: &TableSchema,
+        row_ids: &[RowId],
+    ) -> Result<Vec<RowData>> {
+        if row_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let fq_table = qualified_data_table(&schema.name)?;
+        let select_cols = build_select_list(schema)?;
+        let sql = format!("SELECT {select_cols} FROM {fq_table} WHERE id = ANY($1)");
+        let pg_rows = sqlx::query(&sql)
+            .bind(row_ids)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut out = Vec::with_capacity(pg_rows.len());
+        for r in &pg_rows {
+            out.push(decode_row(r, schema)?);
+        }
+        Ok(out)
+    }
+
+    /// Recursive CTE query returning `(row_id, depth)` for a subtree (or full forest when `root_id` is None).
+    pub async fn query_subtree_ids(
+        &self,
+        table_name: &str,
+        root_id: Option<RowId>,
+        max_depth: Option<u32>,
+    ) -> Result<Vec<(RowId, u32)>> {
+        let fq_table = qualified_data_table(table_name)?;
+        let max_d = max_depth.map(|d| d as i32);
+
+        let rows = if let Some(rid) = root_id {
+            let sql = format!(
+                r#"
+                WITH RECURSIVE tree AS (
+                    SELECT id, parent_id, sort_order, 0::INT AS depth, ARRAY[id] AS path
+                    FROM {fq_table}
+                    WHERE id = $1
+                    UNION ALL
+                    SELECT c.id, c.parent_id, c.sort_order, t.depth + 1, t.path || c.id
+                    FROM {fq_table} c
+                    JOIN tree t ON c.parent_id = t.id
+                    WHERE NOT (c.id = ANY(t.path))
+                      AND ($2::INT IS NULL OR t.depth < $2)
+                )
+                SELECT id, depth FROM tree ORDER BY depth ASC, sort_order ASC, id ASC
+                "#
+            );
+            sqlx::query(&sql)
+                .bind(rid)
+                .bind(max_d)
+                .fetch_all(&self.pool)
+                .await?
+        } else {
+            let sql = format!(
+                r#"
+                WITH RECURSIVE tree AS (
+                    SELECT id, parent_id, sort_order, 0::INT AS depth, ARRAY[id] AS path
+                    FROM {fq_table}
+                    WHERE parent_id IS NULL
+                    UNION ALL
+                    SELECT c.id, c.parent_id, c.sort_order, t.depth + 1, t.path || c.id
+                    FROM {fq_table} c
+                    JOIN tree t ON c.parent_id = t.id
+                    WHERE NOT (c.id = ANY(t.path))
+                      AND ($1::INT IS NULL OR t.depth < $1)
+                )
+                SELECT id, depth FROM tree ORDER BY depth ASC, sort_order ASC, id ASC
+                "#
+            );
+            sqlx::query(&sql)
+                .bind(max_d)
+                .fetch_all(&self.pool)
+                .await?
+        };
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let id: i64 = r.try_get("id")?;
+            let depth: i32 = r.try_get("depth")?;
+            out.push((id, depth.max(0) as u32));
+        }
+        Ok(out)
+    }
+
+    /// Create or update a formula column in `teabloom_meta.columns`, incrementing `formula_version`.
+    /// Callers should validate syntax, DAG acyclicity, and dry-run via `FormulaEngine` first.
+    pub async fn upsert_formula_column(
+        &self,
+        table_name: &str,
+        col_name: &str,
+        display_name: &str,
+        formula_expr: &str,
+        unit: Option<String>,
+    ) -> Result<ColumnSchema> {
+        validate_table_name(table_name)?;
+        validate_column_name(col_name)?;
+
+        let mut tx = self.pool.begin().await?;
+        let table_id: i64 =
+            sqlx::query_scalar("SELECT id FROM teabloom_meta.tables WHERE name = $1")
+                .bind(table_name)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| CoreError::UnknownTable(table_name.to_string()))?;
+
+        let existing = sqlx::query(
+            r#"
+            SELECT id, is_formula, options_json, width_px, position, formula_version
+            FROM teabloom_meta.columns
+            WHERE table_id = $1 AND name = $2
+            "#,
+        )
+        .bind(table_id)
+        .bind(col_name)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let col_schema = if let Some(row) = existing {
+            let is_formula: bool = row.try_get("is_formula")?;
+            if !is_formula {
+                return Err(CoreError::ConstraintViolation(format!(
+                    "column `{col_name}` in table `{table_name}` is a physical column and cannot be overwritten with a formula"
+                )));
+            }
+            let id: ColId = row.try_get("id")?;
+            let width_px: f32 = row.try_get("width_px")?;
+            let position: i32 = row.try_get("position")?;
+            let prev_opts_val: serde_json::Value = row.try_get("options_json")?;
+            let mut opts: ColumnOptions = serde_json::from_value(prev_opts_val)?;
+            if unit.is_some() {
+                opts.unit = unit;
+            }
+            let opts_json = serde_json::to_value(&opts)?;
+
+            let next_ver: i32 = sqlx::query_scalar(
+                r#"
+                UPDATE teabloom_meta.columns
+                SET display_name = $1,
+                    formula_expr = $2,
+                    formula_version = formula_version + 1,
+                    options_json = $3
+                WHERE id = $4
+                RETURNING formula_version
+                "#,
+            )
+            .bind(display_name)
+            .bind(formula_expr)
+            .bind(opts_json)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            ColumnSchema {
+                id,
+                table_id,
+                name: col_name.to_string(),
+                display_name: display_name.to_string(),
+                col_type: ColType::Formula,
+                is_formula: true,
+                formula_expr: Some(formula_expr.to_string()),
+                formula_version: next_ver,
+                options: opts,
+                width_px,
+                position,
+            }
+        } else {
+            let max_pos: i32 = sqlx::query_scalar(
+                "SELECT COALESCE(MAX(position), -1) FROM teabloom_meta.columns WHERE table_id = $1",
+            )
+            .bind(table_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            let next_pos = max_pos + 1;
+            let opts = ColumnOptions {
+                unit,
+                ..Default::default()
+            };
+            let opts_json = serde_json::to_value(&opts)?;
+            let id: ColId = sqlx::query_scalar(
+                r#"
+                INSERT INTO teabloom_meta.columns
+                    (table_id, name, display_name, col_type, is_formula, formula_expr, formula_version, options_json, width_px, position)
+                VALUES ($1, $2, $3, 'formula', TRUE, $4, 1, $5, 120.0, $6)
+                RETURNING id
+                "#,
+            )
+            .bind(table_id)
+            .bind(col_name)
+            .bind(display_name)
+            .bind(formula_expr)
+            .bind(opts_json)
+            .bind(next_pos)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            ColumnSchema {
+                id,
+                table_id,
+                name: col_name.to_string(),
+                display_name: display_name.to_string(),
+                col_type: ColType::Formula,
+                is_formula: true,
+                formula_expr: Some(formula_expr.to_string()),
+                formula_version: 1,
+                options: opts,
+                width_px: 120.0,
+                position: next_pos,
+            }
+        };
+
+        tx.commit().await?;
+        Ok(col_schema)
+    }
+
+    pub async fn delete_formula_column(&self, table_name: &str, col_name: &str) -> Result<bool> {
+        validate_table_name(table_name)?;
+        validate_column_name(col_name)?;
+        let affected = sqlx::query(
+            r#"
+            DELETE FROM teabloom_meta.columns c
+            USING teabloom_meta.tables t
+            WHERE c.table_id = t.id AND t.name = $1 AND c.name = $2 AND c.is_formula = TRUE
+            "#,
+        )
+        .bind(table_name)
+        .bind(col_name)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected > 0)
+    }
+
+    /// Add a physical column to an existing user table atomically across `teabloom_data` and
+    /// `teabloom_meta.columns`.
+    pub async fn add_column(&self, table_name: &str, def: &NewColumnDef) -> Result<ColumnSchema> {
+        validate_table_name(table_name)?;
+        validate_column_name(&def.name)?;
+
+        if def.is_formula || def.col_type == ColType::Formula {
+            return Err(CoreError::InvalidValue {
+                column: def.name.clone(),
+                expected: "physical column type".to_string(),
+                detail: "use upsert_formula_column to add or update formula columns".to_string(),
+            });
+        }
+
+        let mut tx = self.pool.begin().await?;
+
+        let table_id: i64 = sqlx::query_scalar("SELECT id FROM teabloom_meta.tables WHERE name = $1")
+            .bind(table_name)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| CoreError::UnknownTable(table_name.to_string()))?;
+
+        if def.col_type == ColType::Reference {
+            let ref_table = def
+                .options
+                .ref_table
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CoreError::InvalidValue {
+                    column: def.name.clone(),
+                    expected: "options.ref_table".to_string(),
+                    detail: "reference columns require a target table name".to_string(),
+                })?;
+            validate_table_name(ref_table)?;
+            let exists: Option<i64> =
+                sqlx::query_scalar("SELECT id FROM teabloom_meta.tables WHERE name = $1")
+                    .bind(ref_table)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if exists.is_none() {
+                return Err(CoreError::UnknownTable(ref_table.to_string()));
+            }
+        }
+
+        let dup: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM teabloom_meta.columns WHERE table_id = $1 AND name = $2",
+        )
+        .bind(table_id)
+        .bind(&def.name)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if dup.is_some() {
+            return Err(CoreError::ConstraintViolation(format!(
+                "column `{}` already exists in table `{table_name}`",
+                def.name
+            )));
+        }
+
+        let next_pos: i32 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM teabloom_meta.columns WHERE table_id = $1",
+        )
+        .bind(table_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let fq_table = qualified_data_table(table_name)?;
+        let qcol = quote_ident(&def.name)?;
+        let alter_sql = format!(
+            "ALTER TABLE {fq_table} ADD COLUMN {qcol} {}",
+            def.col_type.pg_sql_type()
+        );
+        sqlx::query(&alter_sql).execute(&mut *tx).await?;
+
+        let display_name = if def.display_name.trim().is_empty() {
+            def.name.clone()
+        } else {
+            def.display_name.trim().to_string()
+        };
+        let width_px = if def.width_px > 0.0 {
+            def.width_px
+        } else {
+            160.0
+        };
+        let options_json = serde_json::to_value(&def.options)?;
+
+        let col_id: ColId = sqlx::query_scalar(
+            r#"
+            INSERT INTO teabloom_meta.columns
+                (table_id, name, display_name, col_type, is_formula, formula_expr, options_json, width_px, position)
+            VALUES ($1, $2, $3, $4, FALSE, NULL, $5, $6, $7)
+            RETURNING id
+            "#,
+        )
+        .bind(table_id)
+        .bind(&def.name)
+        .bind(&display_name)
+        .bind(def.col_type.as_str())
+        .bind(options_json)
+        .bind(width_px)
+        .bind(next_pos)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        sqlx::query("UPDATE teabloom_meta.tables SET updated_at = now() WHERE id = $1")
+            .bind(table_id)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+
+        Ok(ColumnSchema {
+            id: col_id,
+            table_id,
+            name: def.name.clone(),
+            display_name,
+            col_type: def.col_type,
+            is_formula: false,
+            formula_expr: None,
+            formula_version: 1,
+            options: def.options.clone(),
+            width_px,
+            position: next_pos,
+        })
+    }
+
+    /// Drop a physical or formula column atomically across `teabloom_data` and `teabloom_meta`.
+    /// Refuses to drop the last remaining column in a table, and automatically promotes a new
+    /// `primary_col_id` if the primary column was dropped.
+    pub async fn drop_column(&self, table_name: &str, col_name: &str) -> Result<()> {
+        validate_table_name(table_name)?;
+        validate_column_name(col_name)?;
+
+        let mut tx = self.pool.begin().await?;
+
+        let tbl_row = sqlx::query(
+            "SELECT id, primary_col_id FROM teabloom_meta.tables WHERE name = $1 FOR UPDATE",
+        )
+        .bind(table_name)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| CoreError::UnknownTable(table_name.to_string()))?;
+
+        let table_id: i64 = tbl_row.try_get("id")?;
+        let primary_col_id: Option<ColId> = tbl_row.try_get("primary_col_id")?;
+
+        let cols = sqlx::query(
+            r#"
+            SELECT id, name, is_formula
+            FROM teabloom_meta.columns
+            WHERE table_id = $1
+            ORDER BY position ASC, id ASC
+            "#,
+        )
+        .bind(table_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut target: Option<(ColId, bool)> = None;
+        let mut remaining: Vec<(ColId, bool)> = Vec::with_capacity(cols.len());
+        for row in &cols {
+            let cid: ColId = row.try_get("id")?;
+            let cname: String = row.try_get("name")?;
+            let is_formula: bool = row.try_get("is_formula")?;
+            if cname == col_name {
+                target = Some((cid, is_formula));
+            } else {
+                remaining.push((cid, is_formula));
+            }
+        }
+
+        let Some((col_id, is_formula)) = target else {
+            return Err(CoreError::UnknownColumn {
+                table: table_name.to_string(),
+                column: col_name.to_string(),
+            });
+        };
+
+        if remaining.is_empty() {
+            return Err(CoreError::ConstraintViolation(format!(
+                "cannot drop the last remaining column `{col_name}` in table `{table_name}`"
+            )));
+        }
+
+        if !is_formula {
+            let fq_table = qualified_data_table(table_name)?;
+            let qcol = quote_ident(col_name)?;
+            let alter_sql = format!("ALTER TABLE {fq_table} DROP COLUMN IF EXISTS {qcol}");
+            sqlx::query(&alter_sql).execute(&mut *tx).await?;
+        }
+
+        sqlx::query("DELETE FROM teabloom_meta.columns WHERE id = $1")
+            .bind(col_id)
+            .execute(&mut *tx)
+            .await?;
+
+        if primary_col_id == Some(col_id) {
+            let next_primary = remaining
+                .iter()
+                .find(|(_, f)| !*f)
+                .or_else(|| remaining.first())
+                .map(|(id, _)| *id);
+            sqlx::query(
+                "UPDATE teabloom_meta.tables SET primary_col_id = $1, updated_at = now() WHERE id = $2",
+            )
+            .bind(next_primary)
+            .bind(table_id)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query("UPDATE teabloom_meta.tables SET updated_at = now() WHERE id = $1")
+                .bind(table_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Drop a user table atomically from `teabloom_data` and `teabloom_meta`.
+    pub async fn drop_table(&self, table_name: &str) -> Result<()> {
+        validate_table_name(table_name)?;
+        let mut tx = self.pool.begin().await?;
+
+        let table_id: i64 = sqlx::query_scalar("SELECT id FROM teabloom_meta.tables WHERE name = $1")
+            .bind(table_name)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| CoreError::UnknownTable(table_name.to_string()))?;
+
+        let fq_table = qualified_data_table(table_name)?;
+        let drop_sql = format!("DROP TABLE IF EXISTS {fq_table}");
+        sqlx::query(&drop_sql).execute(&mut *tx).await?;
+
+        sqlx::query("DELETE FROM teabloom_meta.tables WHERE id = $1")
+            .bind(table_id)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Persist a DockArea layout JSON under `name` in `teabloom_meta.pages`.
+    pub async fn save_page_layout(
+        &self,
+        name: &str,
+        dock_state_json: &serde_json::Value,
+    ) -> Result<PageLayout> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO teabloom_meta.pages (name, dock_state_json, updated_at)
+            VALUES ($1, $2, now())
+            ON CONFLICT (name) DO UPDATE
+            SET dock_state_json = EXCLUDED.dock_state_json,
+                updated_at = now()
+            RETURNING id, name, dock_state_json, updated_at
+            "#,
+        )
+        .bind(name)
+        .bind(dock_state_json)
+        .fetch_one(&self.pool)
+        .await?;
+
+        Ok(PageLayout {
+            id: row.try_get("id")?,
+            name: row.try_get("name")?,
+            dock_state_json: row.try_get("dock_state_json")?,
+            updated_at: row.try_get("updated_at")?,
+        })
+    }
+
+    pub async fn load_page_layout(&self, name: &str) -> Result<Option<PageLayout>> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, name, dock_state_json, updated_at
+            FROM teabloom_meta.pages
+            WHERE name = $1
+            "#,
+        )
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        match row {
+            Some(r) => Ok(Some(PageLayout {
+                id: r.try_get("id")?,
+                name: r.try_get("name")?,
+                dock_state_json: r.try_get("dock_state_json")?,
+                updated_at: r.try_get("updated_at")?,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn list_widget_links(&self, page_id: i64) -> Result<Vec<WidgetLink>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, page_id, source_widget_id, target_widget_id, link_kind, target_column_name
+            FROM teabloom_meta.widget_links
+            WHERE page_id = $1
+            ORDER BY id ASC
+            "#,
+        )
+        .bind(page_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let kind_str: String = r.try_get("link_kind")?;
+            out.push(WidgetLink {
+                id: r.try_get("id")?,
+                page_id: r.try_get("page_id")?,
+                source_widget_id: r.try_get("source_widget_id")?,
+                target_widget_id: r.try_get("target_widget_id")?,
+                link_kind: WidgetLinkKind::parse(&kind_str)?,
+                target_column_name: r.try_get("target_column_name")?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn replace_widget_links(
+        &self,
+        page_id: i64,
+        links: &[WidgetLink],
+    ) -> Result<Vec<WidgetLink>> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM teabloom_meta.widget_links WHERE page_id = $1")
+            .bind(page_id)
+            .execute(&mut *tx)
+            .await?;
+
+        let mut saved = Vec::with_capacity(links.len());
+        for link in links {
+            let id: i64 = sqlx::query_scalar(
+                r#"
+                INSERT INTO teabloom_meta.widget_links
+                    (page_id, source_widget_id, target_widget_id, link_kind, target_column_name)
+                VALUES ($1, $2, $3, $4, $5)
+                RETURNING id
+                "#,
+            )
+            .bind(page_id)
+            .bind(&link.source_widget_id)
+            .bind(&link.target_widget_id)
+            .bind(link.link_kind.as_str())
+            .bind(&link.target_column_name)
+            .fetch_one(&mut *tx)
+            .await?;
+            saved.push(WidgetLink {
+                id,
+                page_id,
+                source_widget_id: link.source_widget_id.clone(),
+                target_widget_id: link.target_widget_id.clone(),
+                link_kind: link.link_kind.clone(),
+                target_column_name: link.target_column_name.clone(),
+            });
+        }
+
+        tx.commit().await?;
+        Ok(saved)
+    }
+
+    /// Idempotently seed the sample `suppliers`, `todos`, and `inventory` tables.
+    /// Also upgrades existing V0.1 `todos` / `inventory` tables with default V0.2 formula columns
+    /// without altering existing user data.
+    pub async fn seed_sample_tables(&self) -> Result<Vec<String>> {
+        let existing: Vec<String> = sqlx::query_scalar("SELECT name FROM teabloom_meta.tables")
+            .fetch_all(&self.pool)
+            .await?;
+
+        let mut created = Vec::new();
+        if !existing.iter().any(|n| n == "suppliers") {
+            let schema = self.create_table(&suppliers_table_def()).await?;
+            self.insert_seed_rows(&schema, sample_suppliers_rows())
+                .await?;
+            created.push("suppliers".to_string());
+        }
+        if !existing.iter().any(|n| n == "todos") {
+            let schema = self.create_table(&todos_table_def()).await?;
+            self.insert_seed_rows(&schema, sample_todos_rows()).await?;
+            created.push("todos".to_string());
+        } else {
+            // Upgrade V0.1 todos table cleanly if `progress` formula column is missing.
+            let schema = self.load_table_schema("todos").await?;
+            if schema.column_by_name("progress").is_none()
+                && schema.column_by_name("done").is_some()
+            {
+                let _ = self
+                    .upsert_formula_column(
+                        "todos",
+                        "progress",
+                        "Progress %",
+                        "children.length === 0 ? (row.done ? 100 : 0) : Math.round(sum(children.map(c => c.progress)) / children.length)",
+                        Some("%".to_string()),
+                    )
+                    .await;
+            }
+        }
+        if !existing.iter().any(|n| n == "inventory") {
+            let schema = self.create_table(&inventory_table_def()).await?;
+            self.insert_seed_rows(&schema, sample_inventory_rows())
+                .await?;
+            created.push("inventory".to_string());
+        } else {
+            // Upgrade V0.1 inventory table cleanly with sample tree rollup formulas if missing.
+            let schema = self.load_table_schema("inventory").await?;
+            if schema.column_by_name("total_qty").is_none()
+                && schema.column_by_name("qty").is_some()
+            {
+                let _ = self
+                    .upsert_formula_column(
+                        "inventory",
+                        "total_qty",
+                        "Tree Qty",
+                        "(row.qty ?? 0) + sum(children.map(c => c.total_qty))",
+                        None,
+                    )
+                    .await;
+            }
+            if schema.column_by_name("stock_value").is_none()
+                && schema.column_by_name("qty").is_some()
+                && schema.column_by_name("unit_price").is_some()
+            {
+                let _ = self
+                    .upsert_formula_column(
+                        "inventory",
+                        "stock_value",
+                        "Stock Value",
+                        "round((row.qty ?? 0) * (row.unit_price ?? 0) + sum(children.map(c => c.stock_value)), 2)",
+                        Some("¥".to_string()),
+                    )
+                    .await;
+            }
+        }
+        Ok(created)
+    }
+
+    /// Create and populate a 4-level stress-test inventory table in PostgreSQL (e.g. 10,000 rows).
+    pub async fn seed_stress_table(&self, table_name: &str, total_rows: usize) -> Result<usize> {
+        let existing: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM teabloom_meta.tables WHERE name = $1")
+                .bind(table_name)
+                .fetch_optional(&self.pool)
+                .await?;
+        if existing.is_some() {
+            return Ok(0);
+        }
+
+        let def = crate::seed::stress_inventory_table_def(table_name, total_rows);
+        let schema = self.create_table(&def).await?;
+
+        let snap = crate::seed::build_stress_test_snapshot(total_rows);
+        let fq_table = qualified_data_table(&schema.name)?;
+        let mut tx = self.pool.begin().await?;
+
+        // Insert rows in ID order so parent IDs always exist first; preserve deterministic IDs.
+        let mut sorted_rows: Vec<&RowData> = snap.rows.values().collect();
+        sorted_rows.sort_by_key(|r| r.id);
+
+        for chunk in sorted_rows.chunks(250) {
+            let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!(
+                "INSERT INTO {fq_table} \
+                 (id, parent_id, sort_order, name, sku, node_type, status, qty, min_qty, unit_price, updated_date) "
+            ));
+            qb.push_values(chunk, |mut b, r| {
+                b.push_bind(r.id)
+                    .push_bind(r.parent_id)
+                    .push_bind(r.sort_order)
+                    .push_bind(cell_as_opt_text(r.get("name")))
+                    .push_bind(cell_as_opt_text(r.get("sku")))
+                    .push_bind(cell_as_opt_text(r.get("node_type")))
+                    .push_bind(cell_as_opt_text(r.get("status")))
+                    .push_bind(cell_as_opt_int(r.get("qty")))
+                    .push_bind(cell_as_opt_int(r.get("min_qty")))
+                    .push_bind(cell_as_opt_num(r.get("unit_price")))
+                    .push_bind(cell_as_opt_date(r.get("updated_date")));
+            });
+            qb.build().execute(&mut *tx).await?;
+        }
+
+        // Advance sequence past manually inserted IDs.
+        let seq_sql = format!(
+            "SELECT setval(pg_get_serial_sequence('{fq_table}', 'id'), COALESCE((SELECT MAX(id) FROM {fq_table}), 1), true)"
+        );
+        sqlx::query(&seq_sql).execute(&mut *tx).await?;
+
+        tx.commit().await?;
+        Ok(sorted_rows.len())
+    }
+
+    async fn insert_seed_rows(
+        &self,
+        schema: &TableSchema,
+        specs: Vec<SeedRowSpec>,
+    ) -> Result<()> {
+        let mut key_to_id: HashMap<&'static str, RowId> = HashMap::new();
+        for (idx, spec) in specs.into_iter().enumerate() {
+            let parent_id = spec.parent_key.and_then(|pk| key_to_id.get(pk).copied());
+            let row = self
+                .create_row(
+                    schema,
+                    &spec.values,
+                    parent_id,
+                    ((idx + 1) as f64) * SORT_ORDER_STEP,
+                )
+                .await?;
+            key_to_id.insert(spec.local_key, row.id);
+        }
+        Ok(())
+    }
+}
+
+fn build_select_list(schema: &TableSchema) -> Result<String> {
+    let mut cols = vec![
+        "id".to_string(),
+        "parent_id".to_string(),
+        "sort_order".to_string(),
+        "row_version".to_string(),
+        "created_at".to_string(),
+        "updated_at".to_string(),
+    ];
+    for col in &schema.columns {
+        if !col.is_formula {
+            cols.push(quote_ident(&col.name)?);
+        }
+    }
+    Ok(cols.join(", "))
+}
+
+fn push_cell_bind(
+    qb: &mut QueryBuilder<'_, Postgres>,
+    col: &ColumnSchema,
+    val: CellValue,
+) -> Result<()> {
+    match (col.col_type, val) {
+        (ColType::Text | ColType::SingleSelect, CellValue::Null) => {
+            qb.push_bind(None::<String>);
+        }
+        (ColType::Text | ColType::SingleSelect, CellValue::Text(s)) => {
+            qb.push_bind(Some(s));
+        }
+        (ColType::Number, CellValue::Null) => {
+            qb.push_bind(None::<f64>);
+        }
+        (ColType::Number, CellValue::Number(n)) => {
+            qb.push_bind(Some(n));
+        }
+        (ColType::Number, CellValue::Integer(i)) => {
+            qb.push_bind(Some(i as f64));
+        }
+        (ColType::Integer | ColType::Reference, CellValue::Null) => {
+            qb.push_bind(None::<i64>);
+        }
+        (ColType::Integer | ColType::Reference, CellValue::Integer(i)) => {
+            qb.push_bind(Some(i));
+        }
+        (ColType::Boolean, CellValue::Null) => {
+            qb.push_bind(None::<bool>);
+        }
+        (ColType::Boolean, CellValue::Boolean(b)) => {
+            qb.push_bind(Some(b));
+        }
+        (ColType::Date, CellValue::Null) => {
+            qb.push_bind(None::<NaiveDate>);
+        }
+        (ColType::Date, CellValue::Date(d)) => {
+            qb.push_bind(Some(d));
+        }
+        (ColType::MultiSelect, CellValue::Null) => {
+            qb.push_bind(None::<Vec<String>>);
+        }
+        (ColType::MultiSelect, CellValue::MultiSelect(items)) => {
+            qb.push_bind(Some(items));
+        }
+        (ColType::Formula, _) => {
+            return Err(CoreError::InvalidValue {
+                column: col.name.clone(),
+                expected: "writable column".to_string(),
+                detail: "formula columns are read-only".to_string(),
+            });
+        }
+        (_, other) => {
+            return Err(CoreError::InvalidValue {
+                column: col.name.clone(),
+                expected: col.col_type.as_str().to_string(),
+                detail: format!("incompatible value `{}`", other.display_string()),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn decode_row(pg_row: &PgRow, schema: &TableSchema) -> Result<RowData> {
+    let mut values = BTreeMap::new();
+    for col in &schema.columns {
+        if col.is_formula {
+            continue;
+        }
+        let val = match col.col_type {
+            ColType::Text | ColType::SingleSelect => pg_row
+                .try_get::<Option<String>, _>(col.name.as_str())?
+                .map(CellValue::Text)
+                .unwrap_or(CellValue::Null),
+            ColType::Number => pg_row
+                .try_get::<Option<f64>, _>(col.name.as_str())?
+                .map(CellValue::Number)
+                .unwrap_or(CellValue::Null),
+            ColType::Integer | ColType::Reference => pg_row
+                .try_get::<Option<i64>, _>(col.name.as_str())?
+                .map(CellValue::Integer)
+                .unwrap_or(CellValue::Null),
+            ColType::Boolean => pg_row
+                .try_get::<Option<bool>, _>(col.name.as_str())?
+                .map(CellValue::Boolean)
+                .unwrap_or(CellValue::Null),
+            ColType::Date => pg_row
+                .try_get::<Option<NaiveDate>, _>(col.name.as_str())?
+                .map(CellValue::Date)
+                .unwrap_or(CellValue::Null),
+            ColType::MultiSelect => pg_row
+                .try_get::<Option<Vec<String>>, _>(col.name.as_str())?
+                .map(CellValue::MultiSelect)
+                .unwrap_or(CellValue::Null),
+            ColType::Formula => CellValue::Null,
+        };
+        values.insert(col.name.clone(), val);
+    }
+
+    Ok(RowData {
+        id: pg_row.try_get("id")?,
+        parent_id: pg_row.try_get("parent_id")?,
+        sort_order: pg_row.try_get("sort_order")?,
+        row_version: pg_row.try_get("row_version")?,
+        values,
+        created_at: pg_row.try_get::<DateTime<Utc>, _>("created_at")?,
+        updated_at: pg_row.try_get::<DateTime<Utc>, _>("updated_at")?,
+    })
+}
+
+fn cell_as_opt_text(v: &CellValue) -> Option<String> {
+    match v {
+        CellValue::Text(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn cell_as_opt_int(v: &CellValue) -> Option<i64> {
+    match v {
+        CellValue::Integer(i) => Some(*i),
+        _ => None,
+    }
+}
+
+fn cell_as_opt_num(v: &CellValue) -> Option<f64> {
+    match v {
+        CellValue::Number(n) => Some(*n),
+        CellValue::Integer(i) => Some(*i as f64),
+        _ => None,
+    }
+}
+
+fn cell_as_opt_date(v: &CellValue) -> Option<NaiveDate> {
+    match v {
+        CellValue::Date(d) => Some(*d),
+        _ => None,
+    }
+}

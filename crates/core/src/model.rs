@@ -1,0 +1,700 @@
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{CoreError, Result};
+
+pub type RowId = i64;
+pub type ColId = i64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColType {
+    Text,
+    Number,
+    Integer,
+    Boolean,
+    Date,
+    SingleSelect,
+    MultiSelect,
+    Reference,
+    Formula,
+}
+
+impl ColType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Number => "number",
+            Self::Integer => "integer",
+            Self::Boolean => "boolean",
+            Self::Date => "date",
+            Self::SingleSelect => "single_select",
+            Self::MultiSelect => "multi_select",
+            Self::Reference => "reference",
+            Self::Formula => "formula",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "text" => Ok(Self::Text),
+            "number" => Ok(Self::Number),
+            "integer" => Ok(Self::Integer),
+            "boolean" => Ok(Self::Boolean),
+            "date" => Ok(Self::Date),
+            "single_select" => Ok(Self::SingleSelect),
+            "multi_select" => Ok(Self::MultiSelect),
+            "reference" => Ok(Self::Reference),
+            "formula" => Ok(Self::Formula),
+            other => Err(CoreError::InvalidValue {
+                column: "col_type".to_string(),
+                expected: "known column type".to_string(),
+                detail: format!("unsupported column type `{other}`"),
+            }),
+        }
+    }
+
+    pub fn pg_sql_type(&self) -> &'static str {
+        match self {
+            Self::Text | Self::SingleSelect | Self::Formula => "TEXT",
+            Self::Number => "DOUBLE PRECISION",
+            Self::Integer | Self::Reference => "BIGINT",
+            Self::Boolean => "BOOLEAN",
+            Self::Date => "DATE",
+            Self::MultiSelect => "TEXT[]",
+        }
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        matches!(self, Self::Number | Self::Integer)
+    }
+
+    pub fn is_formula_type(&self) -> bool {
+        matches!(self, Self::Formula)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectOption {
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
+impl SelectOption {
+    pub fn new(value: impl Into<String>, color: Option<&str>) -> Self {
+        Self {
+            value: value.into(),
+            color: color.map(ToString::to_string),
+        }
+    }
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ColumnOptions {
+    #[serde(default)]
+    pub choices: Vec<SelectOption>,
+    #[serde(default)]
+    pub precision: Option<u8>,
+    #[serde(default)]
+    pub default_value: Option<CellValue>,
+    /// Target physical table name for `ColType::Reference`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_table: Option<String>,
+    /// Optional display column in the referenced table (defaults to target table's primary column).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_display_col: Option<String>,
+    /// Optional formatting suffix for formula/numeric cells (e.g. "%", "¥").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    /// Render inline `- / +` atomic stepper buttons on numeric/integer cells.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stepper: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColumnSchema {
+    pub id: ColId,
+    pub table_id: i64,
+    pub name: String,
+    pub display_name: String,
+    pub col_type: ColType,
+    pub is_formula: bool,
+    pub formula_expr: Option<String>,
+    pub formula_version: i32,
+    pub options: ColumnOptions,
+    pub width_px: f32,
+    pub position: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableSummary {
+    pub id: i64,
+    pub name: String,
+    pub display_name: String,
+    pub tree_enabled: bool,
+    pub primary_col_id: Option<ColId>,
+    pub row_count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TableSchema {
+    pub id: i64,
+    pub name: String,
+    pub display_name: String,
+    pub tree_enabled: bool,
+    pub primary_col_id: Option<ColId>,
+    pub columns: Vec<ColumnSchema>,
+}
+
+impl TableSchema {
+    pub fn column_by_name(&self, name: &str) -> Option<&ColumnSchema> {
+        self.columns.iter().find(|c| c.name == name)
+    }
+
+    pub fn column_by_id(&self, id: ColId) -> Option<&ColumnSchema> {
+        self.columns.iter().find(|c| c.id == id)
+    }
+
+    pub fn primary_column(&self) -> Option<&ColumnSchema> {
+        self.primary_col_id
+            .and_then(|id| self.column_by_id(id))
+            .or_else(|| self.columns.first())
+    }
+
+    pub fn has_formula_columns(&self) -> bool {
+        self.columns.iter().any(|c| c.is_formula)
+    }
+
+    pub fn referenced_tables(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for col in &self.columns {
+            if col.col_type == ColType::Reference
+                && let Some(target) = col.options.ref_table.as_deref()
+                && !out.iter().any(|t| t == target)
+            {
+                out.push(target.to_string());
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "code", content = "message", rename_all = "snake_case")]
+pub enum FormulaError {
+    Timeout,
+    MemoryLimit,
+    Syntax(String),
+    Runtime(String),
+    Cycle(String),
+    ReferenceMissing(String),
+}
+
+impl FormulaError {
+    pub fn badge(&self) -> &'static str {
+        match self {
+            Self::Timeout => "#TIMEOUT",
+            Self::MemoryLimit => "#MEM",
+            Self::Cycle(_) => "#CYCLE",
+            Self::ReferenceMissing(_) => "#REF",
+            Self::Syntax(_) | Self::Runtime(_) => "#ERR",
+        }
+    }
+
+    pub fn detail(&self) -> String {
+        match self {
+            Self::Timeout => "Formula execution timed out (>50ms)".to_string(),
+            Self::MemoryLimit => "Formula exceeded 32MB sandbox memory limit".to_string(),
+            Self::Syntax(msg) => format!("Syntax error: {msg}"),
+            Self::Runtime(msg) => msg.clone(),
+            Self::Cycle(msg) => format!("Dependency cycle: {msg}"),
+            Self::ReferenceMissing(msg) => format!("Reference error: {msg}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum CellValue {
+    Null,
+    Text(String),
+    Number(f64),
+    Integer(i64),
+    Boolean(bool),
+    Date(NaiveDate),
+    MultiSelect(Vec<String>),
+    Error(FormulaError),
+}
+
+impl CellValue {
+    pub fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+
+    pub fn is_error(&self) -> bool {
+        matches!(self, Self::Error(_))
+    }
+
+    pub fn as_error(&self) -> Option<&FormulaError> {
+        match self {
+            Self::Error(err) => Some(err),
+            _ => None,
+        }
+    }
+
+    pub fn as_row_id(&self) -> Option<RowId> {
+        match self {
+            Self::Integer(i) => Some(*i),
+            Self::Number(n) if n.is_finite() && n.fract() == 0.0 => Some(*n as i64),
+            _ => None,
+        }
+    }
+
+    pub fn display_string(&self) -> String {
+        match self {
+            Self::Null => String::new(),
+            Self::Text(s) => s.clone(),
+            Self::Number(n) => {
+                if n.fract() == 0.0 && n.abs() < 1e15 {
+                    format!("{:.0}", n)
+                } else {
+                    format!("{:.2}", n)
+                }
+            }
+            Self::Integer(i) => i.to_string(),
+            Self::Boolean(b) => {
+                if *b {
+                    "true".to_string()
+                } else {
+                    "false".to_string()
+                }
+            }
+            Self::Date(d) => d.format("%Y-%m-%d").to_string(),
+            Self::MultiSelect(items) => items.join(", "),
+            Self::Error(err) => err.badge().to_string(),
+        }
+    }
+
+    pub fn to_plain_json(&self) -> serde_json::Value {
+        match self {
+            Self::Null => serde_json::Value::Null,
+            Self::Text(s) => serde_json::Value::String(s.clone()),
+            Self::Number(n) => serde_json::Number::from_f64(*n)
+                .map(serde_json::Value::Number)
+                .unwrap_or(serde_json::Value::Null),
+            Self::Integer(i) => serde_json::Value::Number((*i).into()),
+            Self::Boolean(b) => serde_json::Value::Bool(*b),
+            Self::Date(d) => serde_json::Value::String(d.format("%Y-%m-%d").to_string()),
+            Self::MultiSelect(items) => serde_json::Value::Array(
+                items
+                    .iter()
+                    .map(|s| serde_json::Value::String(s.clone()))
+                    .collect(),
+            ),
+            Self::Error(err) => serde_json::json!({
+                "__error": err.badge(),
+                "detail": err.detail(),
+            }),
+        }
+    }
+
+    pub fn from_json_for_column(col: &ColumnSchema, raw: &serde_json::Value) -> Result<Self> {
+        if raw.is_null() {
+            return Ok(Self::Null);
+        }
+        match col.col_type {
+            ColType::Text => match raw {
+                serde_json::Value::String(s) => Ok(if s.is_empty() {
+                    Self::Null
+                } else {
+                    Self::Text(s.clone())
+                }),
+                other => Ok(Self::Text(other.to_string())),
+            },
+            ColType::Number => match raw {
+                serde_json::Value::Number(n) => {
+                    let f = n.as_f64().ok_or_else(|| CoreError::InvalidValue {
+                        column: col.name.clone(),
+                        expected: "number".to_string(),
+                        detail: "cannot convert JSON number to f64".to_string(),
+                    })?;
+                    if !f.is_finite() {
+                        return Err(CoreError::InvalidValue {
+                            column: col.name.clone(),
+                            expected: "finite number".to_string(),
+                            detail: "NaN/Infinity is not allowed".to_string(),
+                        });
+                    }
+                    Ok(Self::Number(f))
+                }
+                serde_json::Value::String(s) => {
+                    Self::parse_from_input(&col.name, col.col_type, s, &col.options)
+                }
+                _ => Err(CoreError::InvalidValue {
+                    column: col.name.clone(),
+                    expected: "number".to_string(),
+                    detail: format!("unexpected JSON value `{raw}`"),
+                }),
+            },
+            ColType::Integer | ColType::Reference => match raw {
+                serde_json::Value::Number(n) => {
+                    let i = n.as_i64().ok_or_else(|| CoreError::InvalidValue {
+                        column: col.name.clone(),
+                        expected: "integer".to_string(),
+                        detail: format!("`{raw}` is not an integer"),
+                    })?;
+                    Ok(Self::Integer(i))
+                }
+                serde_json::Value::String(s) => {
+                    Self::parse_from_input(&col.name, col.col_type, s, &col.options)
+                }
+                _ => Err(CoreError::InvalidValue {
+                    column: col.name.clone(),
+                    expected: "integer".to_string(),
+                    detail: format!("unexpected JSON value `{raw}`"),
+                }),
+            },
+            ColType::Boolean => match raw {
+                serde_json::Value::Bool(b) => Ok(Self::Boolean(*b)),
+                serde_json::Value::String(s) => {
+                    Self::parse_from_input(&col.name, col.col_type, s, &col.options)
+                }
+                _ => Err(CoreError::InvalidValue {
+                    column: col.name.clone(),
+                    expected: "boolean".to_string(),
+                    detail: format!("unexpected JSON value `{raw}`"),
+                }),
+            },
+            ColType::Date => match raw {
+                serde_json::Value::String(s) => {
+                    Self::parse_from_input(&col.name, col.col_type, s, &col.options)
+                }
+                _ => Err(CoreError::InvalidValue {
+                    column: col.name.clone(),
+                    expected: "YYYY-MM-DD".to_string(),
+                    detail: format!("unexpected JSON value `{raw}`"),
+                }),
+            },
+            ColType::SingleSelect => match raw {
+                serde_json::Value::String(s) => {
+                    Self::parse_from_input(&col.name, col.col_type, s, &col.options)
+                }
+                _ => Err(CoreError::InvalidValue {
+                    column: col.name.clone(),
+                    expected: "single_select string".to_string(),
+                    detail: format!("unexpected JSON value `{raw}`"),
+                }),
+            },
+            ColType::MultiSelect => match raw {
+                serde_json::Value::Array(arr) => {
+                    let mut items = Vec::with_capacity(arr.len());
+                    for entry in arr {
+                        let s = entry.as_str().ok_or_else(|| CoreError::InvalidValue {
+                            column: col.name.clone(),
+                            expected: "array of strings".to_string(),
+                            detail: format!("non-string item `{entry}`"),
+                        })?;
+                        if !col.options.choices.is_empty()
+                            && !col.options.choices.iter().any(|c| c.value == s)
+                        {
+                            return Err(CoreError::InvalidValue {
+                                column: col.name.clone(),
+                                expected: "configured choice values".to_string(),
+                                detail: format!("`{s}` is not a configured choice"),
+                            });
+                        }
+                        items.push(s.to_string());
+                    }
+                    Ok(Self::MultiSelect(items))
+                }
+                serde_json::Value::String(s) => {
+                    Self::parse_from_input(&col.name, col.col_type, s, &col.options)
+                }
+                _ => Err(CoreError::InvalidValue {
+                    column: col.name.clone(),
+                    expected: "array of strings".to_string(),
+                    detail: format!("unexpected JSON value `{raw}`"),
+                }),
+            },
+            ColType::Formula => Err(CoreError::InvalidValue {
+                column: col.name.clone(),
+                expected: "writable column".to_string(),
+                detail: "formula columns are read-only".to_string(),
+            }),
+        }
+    }
+
+    pub fn parse_from_input(
+        column_name: &str,
+        col_type: ColType,
+        raw: &str,
+        options: &ColumnOptions,
+    ) -> Result<Self> {
+        let trimmed = raw.trim();
+        match col_type {
+            ColType::Text => {
+                if raw.is_empty() {
+                    Ok(Self::Null)
+                } else {
+                    Ok(Self::Text(raw.to_string()))
+                }
+            }
+            ColType::Number => {
+                if trimmed.is_empty() {
+                    Ok(Self::Null)
+                } else {
+                    let parsed = trimmed.parse::<f64>().map_err(|e| CoreError::InvalidValue {
+                        column: column_name.to_string(),
+                        expected: "number".to_string(),
+                        detail: e.to_string(),
+                    })?;
+                    if !parsed.is_finite() {
+                        return Err(CoreError::InvalidValue {
+                            column: column_name.to_string(),
+                            expected: "finite number".to_string(),
+                            detail: "NaN/Infinity is not allowed".to_string(),
+                        });
+                    }
+                    Ok(Self::Number(parsed))
+                }
+            }
+            ColType::Integer | ColType::Reference => {
+                if trimmed.is_empty() {
+                    Ok(Self::Null)
+                } else {
+                    let clean = trimmed.strip_prefix('#').unwrap_or(trimmed);
+                    let parsed = clean.parse::<i64>().map_err(|e| CoreError::InvalidValue {
+                        column: column_name.to_string(),
+                        expected: if col_type == ColType::Reference {
+                            "row id integer".to_string()
+                        } else {
+                            "integer".to_string()
+                        },
+                        detail: e.to_string(),
+                    })?;
+                    Ok(Self::Integer(parsed))
+                }
+            }
+            ColType::Boolean => {
+                if trimmed.is_empty() {
+                    Ok(Self::Boolean(false))
+                } else {
+                    match trimmed.to_ascii_lowercase().as_str() {
+                        "true" | "1" | "yes" | "y" | "on" => Ok(Self::Boolean(true)),
+                        "false" | "0" | "no" | "n" | "off" => Ok(Self::Boolean(false)),
+                        _ => Err(CoreError::InvalidValue {
+                            column: column_name.to_string(),
+                            expected: "boolean (true/false)".to_string(),
+                            detail: format!("cannot parse `{trimmed}`"),
+                        }),
+                    }
+                }
+            }
+            ColType::Date => {
+                if trimmed.is_empty() {
+                    Ok(Self::Null)
+                } else {
+                    let date = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").map_err(|e| {
+                        CoreError::InvalidValue {
+                            column: column_name.to_string(),
+                            expected: "YYYY-MM-DD".to_string(),
+                            detail: e.to_string(),
+                        }
+                    })?;
+                    Ok(Self::Date(date))
+                }
+            }
+            ColType::SingleSelect => {
+                if trimmed.is_empty() {
+                    Ok(Self::Null)
+                } else {
+                    if !options.choices.is_empty()
+                        && !options.choices.iter().any(|c| c.value == trimmed)
+                    {
+                        let valid = options
+                            .choices
+                            .iter()
+                            .map(|c| c.value.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(CoreError::InvalidValue {
+                            column: column_name.to_string(),
+                            expected: format!("one of [{valid}]"),
+                            detail: format!("`{trimmed}` is not a configured choice"),
+                        });
+                    }
+                    Ok(Self::Text(trimmed.to_string()))
+                }
+            }
+            ColType::MultiSelect => {
+                if trimmed.is_empty() {
+                    Ok(Self::MultiSelect(Vec::new()))
+                } else {
+                    let items: Vec<String> = trimmed
+                        .split(',')
+                        .map(|part| part.trim().to_string())
+                        .filter(|part| !part.is_empty())
+                        .collect();
+                    if !options.choices.is_empty() {
+                        for item in &items {
+                            if !options.choices.iter().any(|c| &c.value == item) {
+                                return Err(CoreError::InvalidValue {
+                                    column: column_name.to_string(),
+                                    expected: "configured choice values".to_string(),
+                                    detail: format!("`{item}` is not a configured choice"),
+                                });
+                            }
+                        }
+                    }
+                    Ok(Self::MultiSelect(items))
+                }
+            }
+            ColType::Formula => Err(CoreError::InvalidValue {
+                column: column_name.to_string(),
+                expected: "writable column".to_string(),
+                detail: "formula columns are read-only".to_string(),
+            }),
+        }
+    }
+
+    pub fn matches_query(&self, query_lower: &str) -> bool {
+        if query_lower.is_empty() {
+            return true;
+        }
+        self.display_string().to_lowercase().contains(query_lower)
+    }
+
+    pub fn cmp_value(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Null, Self::Null) => Ordering::Equal,
+            (Self::Null, _) => Ordering::Greater,
+            (_, Self::Null) => Ordering::Less,
+            (Self::Error(_), Self::Error(_)) => Ordering::Equal,
+            (Self::Error(_), _) => Ordering::Greater,
+            (_, Self::Error(_)) => Ordering::Less,
+            (Self::Text(a), Self::Text(b)) => a.to_lowercase().cmp(&b.to_lowercase()),
+            (Self::Number(a), Self::Number(b)) => a.total_cmp(b),
+            (Self::Integer(a), Self::Integer(b)) => a.cmp(b),
+            (Self::Number(a), Self::Integer(b)) => a.total_cmp(&(*b as f64)),
+            (Self::Integer(a), Self::Number(b)) => (*a as f64).total_cmp(b),
+            (Self::Boolean(a), Self::Boolean(b)) => a.cmp(b),
+            (Self::Date(a), Self::Date(b)) => a.cmp(b),
+            (Self::MultiSelect(a), Self::MultiSelect(b)) => a.cmp(b),
+            (a, b) => a.display_string().cmp(&b.display_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RowData {
+    pub id: RowId,
+    pub parent_id: Option<RowId>,
+    pub sort_order: f64,
+    pub row_version: i64,
+    pub values: BTreeMap<String, CellValue>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl RowData {
+    pub fn get(&self, col_name: &str) -> &CellValue {
+        self.values.get(col_name).unwrap_or(&CellValue::Null)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SortDirection {
+    None,
+    Ascending,
+    Descending,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SortSpec {
+    pub column_name: String,
+    pub direction: SortDirection,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildDeletePolicy {
+    Reject,
+    Reparent,
+    Cascade,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewColumnDef {
+    pub name: String,
+    pub display_name: String,
+    pub col_type: ColType,
+    #[serde(default)]
+    pub is_formula: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula_expr: Option<String>,
+    pub options: ColumnOptions,
+    pub width_px: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewTableDef {
+    pub name: String,
+    pub display_name: String,
+    pub tree_enabled: bool,
+    pub primary_column_name: Option<String>,
+    pub columns: Vec<NewColumnDef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PageLayout {
+    pub id: i64,
+    pub name: String,
+    pub dock_state_json: serde_json::Value,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WidgetLinkKind {
+    DetailOfSelected,
+    FilterByForeignKey,
+}
+
+impl WidgetLinkKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::DetailOfSelected => "detail_of_selected",
+            Self::FilterByForeignKey => "filter_by_foreign_key",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "detail_of_selected" => Ok(Self::DetailOfSelected),
+            "filter_by_foreign_key" => Ok(Self::FilterByForeignKey),
+            other => Err(CoreError::InvalidValue {
+                column: "link_kind".to_string(),
+                expected: "detail_of_selected | filter_by_foreign_key".to_string(),
+                detail: format!("unknown link kind `{other}`"),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WidgetLink {
+    pub id: i64,
+    pub page_id: i64,
+    pub source_widget_id: String,
+    pub target_widget_id: String,
+    pub link_kind: WidgetLinkKind,
+    pub target_column_name: Option<String>,
+}
