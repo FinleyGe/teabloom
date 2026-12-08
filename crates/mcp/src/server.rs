@@ -1,0 +1,770 @@
+use std::sync::Arc;
+
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{
+    CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig,
+};
+use rmcp::{ErrorData as McpError, ServerHandler, tool, tool_handler, tool_router};
+use serde::Serialize;
+use serde_json::json;
+use teabloom_core::{
+    ColType, ColumnUpdatePatch, CoreError, CoreService, GetTreeOptions, NewTableDef,
+    QueryRowsOptions, SelectOption, ViewConfig, ViewType,
+};
+
+use crate::params::{
+    AddColumnParams, AdjustNumericParams, BatchWriteRowsParams, CreateRowParams, CreateTableParams,
+    CreateViewParams, DeleteRowParams, DeleteViewParams, DescribeTableParams, DropColumnParams,
+    DropTableParams, GetTreeParams, ListRowHistoryParams, ListViewsParams, MoveNodeParams,
+    QueryRowsParams, SortParam, UpdateColumnParams, UpdateRowParams, UpdateTableMetaParams,
+    UpdateViewParams, UpsertFormulaColumnParams, parse_actor_source, parse_child_policy,
+    parse_view_type,
+};
+
+#[derive(Clone)]
+pub(crate) struct TeabloomMcpServer {
+    core: Arc<CoreService>,
+    tool_router: ToolRouter<Self>,
+}
+
+impl TeabloomMcpServer {
+    pub(crate) fn new(core: Arc<CoreService>) -> Self {
+        Self {
+            core,
+            tool_router: Self::tool_router(),
+        }
+    }
+}
+
+/// Compact JSON serialization for token-efficient AI agent consumption.
+fn json_ok<T: Serialize>(value: &T) -> Result<CallToolResult, McpError> {
+    let text = serde_json::to_string(value)
+        .map_err(|e| McpError::internal_error(format!("JSON serialization failed: {e}"), None))?;
+    Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+}
+
+pub(crate) fn map_core_error(err: CoreError) -> McpError {
+    match err {
+        CoreError::InvalidIdentifier(_)
+        | CoreError::UnknownTable(_)
+        | CoreError::UnknownColumn { .. }
+        | CoreError::InvalidValue { .. }
+        | CoreError::ConstraintViolation(_)
+        | CoreError::CycleDetected { .. }
+        | CoreError::HasChildren { .. }
+        | CoreError::FormulaCycle(_)
+        | CoreError::FormulaError { .. } => McpError::invalid_params(err.to_string(), None),
+        CoreError::VersionConflict {
+            row_id,
+            expected_version,
+            current_row,
+        } => {
+            let detail = json!({
+                "error": "version_conflict",
+                "row_id": row_id,
+                "expected_row_version": expected_version,
+                "current_row": current_row,
+            });
+            McpError::invalid_params(
+                format!(
+                    "optimistic lock conflict on row {row_id}: expected version {expected_version}; latest row included in data"
+                ),
+                Some(detail),
+            )
+        }
+        other => McpError::internal_error(other.to_string(), None),
+    }
+}
+
+#[tool_router]
+impl TeabloomMcpServer {
+    // -----------------------------------------------------------------------
+    // Schema & Table Management
+    // -----------------------------------------------------------------------
+
+    #[tool(
+        name = "list_tables",
+        description = "List all registered Teabloom tables with display names, row counts, and tree view configuration."
+    )]
+    async fn list_tables(&self) -> Result<CallToolResult, McpError> {
+        let tables = self.core.list_tables().await.map_err(map_core_error)?;
+        json_ok(&json!({ "tables": tables }))
+    }
+
+    #[tool(
+        name = "describe_table",
+        description = "Describe a table's full schema including physical columns, reference foreign keys, select choices, QuickJS formula expressions, and tree settings."
+    )]
+    async fn describe_table(
+        &self,
+        Parameters(params): Parameters<DescribeTableParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let schema = self
+            .core
+            .describe_table(&params.table)
+            .await
+            .map_err(map_core_error)?;
+        json_ok(&schema)
+    }
+
+    #[tool(
+        name = "create_table",
+        description = "Create a new Teabloom table atomically across teabloom_data and teabloom_meta with typed physical and optional formula columns."
+    )]
+    async fn create_table(
+        &self,
+        Parameters(params): Parameters<CreateTableParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let display_name = params
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&params.name)
+            .to_string();
+        let mut columns = Vec::with_capacity(params.columns.len());
+        for col in params.columns {
+            columns.push(col.into_new_column_def()?);
+        }
+        let def = NewTableDef {
+            name: params.name,
+            display_name,
+            tree_enabled: params.tree_enabled,
+            primary_column_name: params.primary_column_name,
+            columns,
+        };
+        let schema = self
+            .core
+            .create_table(&def)
+            .await
+            .map_err(map_core_error)?;
+        json_ok(&schema)
+    }
+
+    #[tool(
+        name = "update_table_meta",
+        description = "Update a table's display_name and/or tree_enabled flag without altering columns or rows."
+    )]
+    async fn update_table_meta(
+        &self,
+        Parameters(params): Parameters<UpdateTableMetaParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let schema = self
+            .core
+            .update_table_meta_partial(
+                &params.table,
+                params.display_name.as_deref(),
+                params.tree_enabled,
+            )
+            .await
+            .map_err(map_core_error)?;
+        json_ok(&schema)
+    }
+
+    #[tool(
+        name = "add_column",
+        description = "Add a new physical column (text, number, integer, boolean, date, single_select, multi_select, or reference) to an existing Teabloom table."
+    )]
+    async fn add_column(
+        &self,
+        Parameters(params): Parameters<AddColumnParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let def = params.column.into_new_column_def()?;
+        let col = self
+            .core
+            .add_column(&params.table, &def)
+            .await
+            .map_err(map_core_error)?;
+        json_ok(&col)
+    }
+
+    #[tool(
+        name = "update_column",
+        description = "Partially update an existing column's display_name, col_type, select choices, reference options, unit, stepper, or width_px."
+    )]
+    async fn update_column(
+        &self,
+        Parameters(params): Parameters<UpdateColumnParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let has_option_changes = params.choices.is_some()
+            || params.ref_table.is_some()
+            || params.ref_display_col.is_some()
+            || params.unit.is_some()
+            || params.stepper.is_some();
+
+        let merged_options = if has_option_changes {
+            let schema = self
+                .core
+                .describe_table(&params.table)
+                .await
+                .map_err(map_core_error)?;
+            let existing = schema.column_by_name(&params.column).ok_or_else(|| {
+                map_core_error(CoreError::UnknownColumn {
+                    table: params.table.clone(),
+                    column: params.column.clone(),
+                })
+            })?;
+            let mut opts = existing.options.clone();
+            if let Some(choices) = params.choices {
+                opts.choices = choices
+                    .into_iter()
+                    .map(|c| SelectOption {
+                        value: c.value,
+                        color: c.color,
+                    })
+                    .collect();
+            }
+            if let Some(ref_table) = params.ref_table {
+                let trimmed = ref_table.trim().to_string();
+                opts.ref_table = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                };
+            }
+            if let Some(ref_display_col) = params.ref_display_col {
+                let trimmed = ref_display_col.trim().to_string();
+                opts.ref_display_col = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                };
+            }
+            if let Some(unit) = params.unit {
+                let trimmed = unit.trim().to_string();
+                opts.unit = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                };
+            }
+            if let Some(stepper) = params.stepper {
+                opts.stepper = stepper;
+            }
+            Some(opts)
+        } else {
+            None
+        };
+
+        let col_type = params
+            .col_type
+            .as_deref()
+            .map(ColType::parse)
+            .transpose()
+            .map_err(map_core_error)?;
+
+        let patch = ColumnUpdatePatch {
+            display_name: params.display_name,
+            col_type,
+            options: merged_options,
+            width_px: params.width_px,
+        };
+        let col = self
+            .core
+            .update_column(&params.table, &params.column, &patch)
+            .await
+            .map_err(map_core_error)?;
+        json_ok(&col)
+    }
+
+    #[tool(
+        name = "drop_column",
+        description = "Drop a physical or formula column from an existing Teabloom table. Refuses to drop the last remaining column."
+    )]
+    async fn drop_column(
+        &self,
+        Parameters(params): Parameters<DropColumnParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.core
+            .drop_column(&params.table, &params.column)
+            .await
+            .map_err(map_core_error)?;
+        json_ok(&json!({
+            "table": params.table,
+            "dropped_column": params.column,
+        }))
+    }
+
+    #[tool(
+        name = "drop_table",
+        description = "Permanently delete a Teabloom table and its metadata. Requires `confirm: true`."
+    )]
+    async fn drop_table(
+        &self,
+        Parameters(params): Parameters<DropTableParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if !params.confirm {
+            return Err(McpError::invalid_params(
+                "drop_table requires `confirm: true` to permanently delete a table",
+                None,
+            ));
+        }
+        self.core
+            .drop_table(&params.table)
+            .await
+            .map_err(map_core_error)?;
+        json_ok(&json!({
+            "dropped_table": params.table,
+        }))
+    }
+
+    #[tool(
+        name = "upsert_formula_column",
+        description = "Create or update a QuickJS virtual formula column after verifying JS syntax, dependency DAG acyclicity, and dry-run evaluation on sample rows."
+    )]
+    async fn upsert_formula_column(
+        &self,
+        Parameters(params): Parameters<UpsertFormulaColumnParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let result = self
+            .core
+            .upsert_formula_column(
+                &params.table,
+                &params.name,
+                &params.display_name,
+                &params.formula_expr,
+                params.unit,
+            )
+            .await
+            .map_err(map_core_error)?;
+        json_ok(&result)
+    }
+
+    // -----------------------------------------------------------------------
+    // Saved Views
+    // -----------------------------------------------------------------------
+
+    #[tool(
+        name = "list_views",
+        description = "List all saved views (TreeGrid / Grid) for a table including their filter_query, default sort, hidden_columns, and column_order."
+    )]
+    async fn list_views(
+        &self,
+        Parameters(params): Parameters<ListViewsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let views = self
+            .core
+            .list_views(&params.table)
+            .await
+            .map_err(map_core_error)?;
+        json_ok(&json!({
+            "table": params.table,
+            "views": views,
+        }))
+    }
+
+    #[tool(
+        name = "create_view",
+        description = "Create a new saved view (`tree_grid` or `grid`) on a table with optional filter_query, default sort, hidden_columns, and column_order."
+    )]
+    async fn create_view(
+        &self,
+        Parameters(params): Parameters<CreateViewParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let view_type = match params.view_type.as_deref() {
+            Some(vt) => parse_view_type(vt)?,
+            None => ViewType::TreeGrid,
+        };
+        let config = match params.config {
+            Some(c) => c.into_view_config()?,
+            None => ViewConfig::default(),
+        };
+        let view = self
+            .core
+            .create_view(&params.table, &params.name, view_type, &config)
+            .await
+            .map_err(map_core_error)?;
+        json_ok(&view)
+    }
+
+    #[tool(
+        name = "update_view",
+        description = "Update a saved view's name, view_type (`tree_grid` | `grid`), or configuration (filter_query, sort, hidden_columns, column_order)."
+    )]
+    async fn update_view(
+        &self,
+        Parameters(params): Parameters<UpdateViewParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let view_type = params
+            .view_type
+            .as_deref()
+            .map(parse_view_type)
+            .transpose()?;
+        let config = params
+            .config
+            .map(|c| c.into_view_config())
+            .transpose()?;
+        let view = self
+            .core
+            .update_view(
+                params.view_id,
+                params.name.as_deref(),
+                view_type,
+                config.as_ref(),
+            )
+            .await
+            .map_err(map_core_error)?;
+        json_ok(&view)
+    }
+
+    #[tool(
+        name = "delete_view",
+        description = "Delete a saved view by ID. Refuses to delete the last remaining view on a table."
+    )]
+    async fn delete_view(
+        &self,
+        Parameters(params): Parameters<DeleteViewParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.core
+            .delete_view(params.view_id)
+            .await
+            .map_err(map_core_error)?;
+        json_ok(&json!({
+            "deleted_view_id": params.view_id,
+        }))
+    }
+
+    // -----------------------------------------------------------------------
+    // Queries & Tree Retrieval
+    // -----------------------------------------------------------------------
+
+    #[tool(
+        name = "query_rows",
+        description = "Query rows from a table with structured filters (eq/ne/contains/starts_with/gt/gte/lt/lte/in/not_in/is_null), sibling sort, column projection, omit_nulls, optional saved view_id reuse, pagination, and QuickJS formula evaluation."
+    )]
+    async fn query_rows(
+        &self,
+        Parameters(params): Parameters<QueryRowsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let sort = params.sort.map(SortParam::into_sort_spec).transpose()?;
+        let options = QueryRowsOptions {
+            filters: params.filters,
+            sort,
+            limit: params.limit.unwrap_or(100),
+            offset: params.offset.unwrap_or(0),
+            include_formulas: params.include_formulas,
+            columns: params.columns,
+            omit_nulls: params.omit_nulls,
+            view_id: params.view_id,
+        };
+        let result = self
+            .core
+            .query_rows_with_options(&params.table, &options)
+            .await
+            .map_err(map_core_error)?;
+        json_ok(&result)
+    }
+
+    #[tool(
+        name = "get_tree",
+        description = "Fetch a hierarchical subtree via PostgreSQL recursive CTE with optional column projection, omit_nulls, max_depth, and bottom-up QuickJS tree rollup formulas."
+    )]
+    async fn get_tree(
+        &self,
+        Parameters(params): Parameters<GetTreeParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let options = GetTreeOptions {
+            root_id: params.root_id,
+            max_depth: params.max_depth,
+            include_formulas: params.include_formulas,
+            columns: params.columns,
+            omit_nulls: params.omit_nulls,
+        };
+        let roots = self
+            .core
+            .get_tree_with_options(&params.table, &options)
+            .await
+            .map_err(map_core_error)?;
+        json_ok(&json!({
+            "table": params.table,
+            "root_id": params.root_id,
+            "roots": roots,
+        }))
+    }
+
+    // -----------------------------------------------------------------------
+    // Row Mutations & Transactional Batch
+    // -----------------------------------------------------------------------
+
+    #[tool(
+        name = "create_row",
+        description = "Insert a new row with schema type validation and optional tree parent_id / sort_order. Broadcasts live updates to open Teabloom windows."
+    )]
+    async fn create_row(
+        &self,
+        Parameters(params): Parameters<CreateRowParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let row = self
+            .core
+            .create_row_json(
+                &params.table,
+                &params.values,
+                params.parent_id,
+                params.sort_order,
+            )
+            .await
+            .map_err(map_core_error)?;
+        json_ok(&row)
+    }
+
+    #[tool(
+        name = "update_row",
+        description = "Partially update a row by ID. Pass expected_row_version for strict optimistic locking; on conflict, returns the latest row so you can reconcile."
+    )]
+    async fn update_row(
+        &self,
+        Parameters(params): Parameters<UpdateRowParams>,
+    ) -> Result<CallToolResult, McpError> {
+        match self
+            .core
+            .update_row_json(
+                &params.table,
+                params.id,
+                &params.patch,
+                params.expected_row_version,
+            )
+            .await
+        {
+            Ok(row) => json_ok(&row),
+            Err(CoreError::VersionConflict {
+                row_id,
+                expected_version,
+                current_row,
+            }) => {
+                let payload = json!({
+                    "conflict": true,
+                    "row_id": row_id,
+                    "expected_row_version": expected_version,
+                    "current_row": current_row,
+                });
+                let text = serde_json::to_string(&payload).unwrap_or_default();
+                Ok(CallToolResult::error(vec![ContentBlock::text(text)]))
+            }
+            Err(err) => Err(map_core_error(err)),
+        }
+    }
+
+    #[tool(
+        name = "delete_row",
+        description = "Delete a row with an explicit child_policy (`reject`, `reparent`, or `cascade`) to prevent accidental subtree deletion."
+    )]
+    async fn delete_row(
+        &self,
+        Parameters(params): Parameters<DeleteRowParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let policy = parse_child_policy(&params.child_policy)?;
+        let deleted = self
+            .core
+            .delete_row(&params.table, params.id, policy)
+            .await
+            .map_err(map_core_error)?;
+        json_ok(&json!({
+            "table": params.table,
+            "deleted_count": deleted,
+        }))
+    }
+
+    #[tool(
+        name = "move_node",
+        description = "Move a tree node to a new parent_id and/or sibling sort_order inside a PostgreSQL transaction with recursive CTE cycle protection."
+    )]
+    async fn move_node(
+        &self,
+        Parameters(params): Parameters<MoveNodeParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let row = self
+            .core
+            .move_node(
+                &params.table,
+                params.id,
+                params.new_parent_id,
+                params.new_sort_order,
+            )
+            .await
+            .map_err(map_core_error)?;
+        json_ok(&row)
+    }
+
+    #[tool(
+        name = "adjust_numeric",
+        description = "Atomically adjust an Integer or Number column (`col = col + delta`) with optional min_value / max_value bounds (ideal for inventory stock updates)."
+    )]
+    async fn adjust_numeric(
+        &self,
+        Parameters(params): Parameters<AdjustNumericParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let row = self
+            .core
+            .adjust_numeric(
+                &params.table,
+                params.id,
+                &params.column,
+                params.delta,
+                params.min_value,
+                params.max_value,
+            )
+            .await
+            .map_err(map_core_error)?;
+        json_ok(&row)
+    }
+
+    #[tool(
+        name = "batch_write_rows",
+        description = "Atomically execute 1..=200 ordered row operations (`create`, `update`, `delete`, `move_node`, `adjust_numeric`) in one PostgreSQL transaction sharing a single audit batch_id. Supports forward-only `client_ref` / `parent_ref` linking to insert multi-level trees in one call."
+    )]
+    async fn batch_write_rows(
+        &self,
+        Parameters(params): Parameters<BatchWriteRowsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let mut ops = Vec::with_capacity(params.ops.len());
+        for op in params.ops {
+            ops.push(op.into_core()?);
+        }
+        let result = self
+            .core
+            .batch_write_rows(&params.table, &ops, None)
+            .await
+            .map_err(map_core_error)?;
+        json_ok(&result)
+    }
+
+    // -----------------------------------------------------------------------
+    // Read-Only Row Change Audit History
+    // -----------------------------------------------------------------------
+
+    #[tool(
+        name = "list_row_history",
+        description = "Read-only audit history of row changes (actor_source: desktop/mcp/rollback/external, op, changed_fields, before_data, after_data, batch_id). Pass `row_id` for a single row or omit `row_id` for recent table-wide activity."
+    )]
+    async fn list_row_history(
+        &self,
+        Parameters(params): Parameters<ListRowHistoryParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let limit = params.limit.unwrap_or(50);
+        let offset = params.offset.unwrap_or(0);
+        let entries = match params.row_id {
+            Some(rid) => self
+                .core
+                .list_row_history(&params.table, rid, limit, offset)
+                .await
+                .map_err(map_core_error)?,
+            None => {
+                let actor = params
+                    .actor_source
+                    .as_deref()
+                    .map(parse_actor_source)
+                    .transpose()?;
+                self.core
+                    .list_table_recent_audit(&params.table, actor, limit, offset)
+                    .await
+                    .map_err(map_core_error)?
+            }
+        };
+        json_ok(&json!({
+            "table": params.table,
+            "row_id": params.row_id,
+            "entries": entries,
+        }))
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for TeabloomMcpServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("teabloom-mcp", env!("CARGO_PKG_VERSION")))
+            .with_instructions(
+                "Teabloom PostgreSQL TreeGrid & QuickJS formula workspace.\n\
+                 - Always call list_tables / describe_table first to inspect schemas, choices, reference columns, and formulas.\n\
+                 - Save tokens on large tables by passing `columns` and `omit_nulls: true` (or reusing a saved `view_id`) on query_rows / get_tree.\n\
+                 - Structured filters support exact `eq`/`ne`, `contains`, `starts_with`, `gt`/`gte`/`lt`/`lte` (numbers & YYYY-MM-DD dates), `in`, `not_in`, and `is_null`.\n\
+                 - Use `batch_write_rows` (with `client_ref` / `parent_ref`) for multi-row imports or multi-level trees so writes commit atomically under one audit `batch_id`.\n\
+                 - QuickJS formulas receive `(row, children, parent, ref)` with built-ins: sum, count, avg, min, max, round, clamp, daysBetween, formatDate.\n\
+                 - All mutations are audited in `teabloom_meta.row_audit_log` (inspect via `list_row_history`; rollbacks are performed only in the desktop UI).",
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_router_registers_all_twenty_two_tools_without_rollback() {
+        let router = TeabloomMcpServer::tool_router();
+        let mut names: Vec<String> = router
+            .list_all()
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        names.sort();
+
+        let mut expected = vec![
+            "list_tables",
+            "describe_table",
+            "create_table",
+            "update_table_meta",
+            "add_column",
+            "update_column",
+            "drop_column",
+            "drop_table",
+            "upsert_formula_column",
+            "list_views",
+            "create_view",
+            "update_view",
+            "delete_view",
+            "query_rows",
+            "get_tree",
+            "create_row",
+            "update_row",
+            "delete_row",
+            "move_node",
+            "adjust_numeric",
+            "batch_write_rows",
+            "list_row_history",
+        ];
+        expected.sort();
+
+        assert_eq!(names, expected);
+        assert!(!names.iter().any(|n| n.contains("rollback")));
+    }
+
+    #[test]
+    fn query_rows_params_defaults_omit_nulls_false_and_parses_projection() {
+        let p: QueryRowsParams = serde_json::from_value(json!({
+            "table": "todos",
+            "columns": ["title", "status"],
+            "view_id": 7
+        }))
+        .unwrap();
+        assert_eq!(p.table, "todos");
+        assert!(p.include_formulas);
+        assert!(!p.omit_nulls);
+        assert_eq!(
+            p.columns,
+            Some(vec!["title".to_string(), "status".to_string()])
+        );
+        assert_eq!(p.view_id, Some(7));
+    }
+
+    #[test]
+    fn batch_write_params_deserialize_all_op_variants() {
+        let p: BatchWriteRowsParams = serde_json::from_value(json!({
+            "table": "todos",
+            "ops": [
+                {"op": "create", "client_ref": "root", "values": {"title": "Epic"}},
+                {"op": "create", "client_ref": "child", "parent_ref": "root", "values": {"title": "Task"}},
+                {"op": "update", "client_ref": "child", "patch": {"status": "Doing"}},
+                {"op": "adjust_numeric", "client_ref": "child", "column": "est_hours", "delta": 2.0, "min_value": 0.0},
+                {"op": "move_node", "client_ref": "child", "new_parent_id": null},
+                {"op": "delete", "id": 99, "child_policy": "reparent"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(p.ops.len(), 6);
+        for op in p.ops {
+            assert!(op.into_core().is_ok());
+        }
+    }
+}

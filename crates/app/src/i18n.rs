@@ -1054,6 +1054,187 @@ impl Locale {
         )
     }
 
+    // --- Settings -> MCP ---
+
+    pub fn settings_nav_mcp(self) -> &'static str {
+        self.pick("MCP & AI", "MCP 与 AI")
+    }
+
+    pub fn settings_mcp_subtitle(self) -> &'static str {
+        self.pick(
+            "Connect Delta, Claude Code, or Cursor to this Teabloom workspace via MCP",
+            "通过 MCP 将 Delta、Claude Code 或 Cursor 接入当前 Teabloom 工作区",
+        )
+    }
+
+    pub fn settings_mcp_binary_heading(self) -> &'static str {
+        self.pick("MCP Server Binary", "MCP 服务程序")
+    }
+
+    pub fn settings_mcp_checking(self) -> &'static str {
+        self.pick("Checking `teabloom-mcp` binary...", "正在检测 `teabloom-mcp` 可执行文件…")
+    }
+
+    pub fn settings_mcp_found(self, version: &str) -> String {
+        match self {
+            Self::En => format!("Ready · {version}"),
+            Self::ZhCn => format!("已就绪 · {version}"),
+        }
+    }
+
+    pub fn settings_mcp_not_found(self) -> &'static str {
+        self.pick(
+            "`teabloom-mcp` not found alongside app or in PATH",
+            "未在应用同级目录或 PATH 中找到 `teabloom-mcp`",
+        )
+    }
+
+    pub fn settings_mcp_build_hint(self) -> &'static str {
+        self.pick(
+            "Build it with `cargo build --release -p teabloom-mcp` or use the bundled Teabloom.app.",
+            "请运行 `cargo build --release -p teabloom-mcp` 编译，或使用打包后的 Teabloom.app。",
+        )
+    }
+
+    pub fn settings_mcp_recheck(self) -> &'static str {
+        self.pick("Re-check", "重新检测")
+    }
+
+    pub fn settings_mcp_client_heading(self) -> &'static str {
+        self.pick("Client Configuration Snippet", "客户端配置片段")
+    }
+
+    pub fn settings_mcp_transport_stdio(self) -> &'static str {
+        self.pick("stdio (Recommended)", "stdio（推荐）")
+    }
+
+    pub fn settings_mcp_transport_http(self) -> &'static str {
+        self.pick("Streamable HTTP", "Streamable HTTP")
+    }
+
+    pub fn settings_mcp_copy(self) -> &'static str {
+        self.pick("Copy Snippet", "复制配置")
+    }
+
+    pub fn settings_mcp_copied(self) -> &'static str {
+        self.pick("Copied configuration snippet to clipboard.", "已将配置片段复制到剪贴板。")
+    }
+
+    pub fn settings_mcp_security_note(self) -> &'static str {
+        self.pick(
+            "No database passwords or tokens are embedded. In stdio mode, `teabloom-mcp` automatically loads `~/.config/teabloom/config.toml`.",
+            "配置片段不包含任何数据库密码或密钥。stdio 模式下 `teabloom-mcp` 会自动读取 `~/.config/teabloom/config.toml`。",
+        )
+    }
+
+    pub fn settings_mcp_http_cmd_label(self) -> &'static str {
+        self.pick("Start HTTP server locally:", "本地启动 HTTP 服务命令：")
+    }
+
+    pub fn settings_mcp_cli_hint_label(self) -> &'static str {
+        self.pick("Or add via Claude Code CLI:", "或通过 Claude Code CLI 一键添加：")
+    }
+
+    pub fn settings_mcp_copy_cmd(self) -> &'static str {
+        self.pick("Copy Command", "复制命令")
+    }
+
+    // --- DetailCard -> Row History & Rollback ---
+
+    pub fn detail_tab_fields(self) -> &'static str {
+        self.pick("Fields", "字段")
+    }
+
+    pub fn detail_tab_history(self) -> &'static str {
+        self.pick("History", "变更历史")
+    }
+
+    pub fn history_loading(self) -> &'static str {
+        self.pick("Loading change history...", "正在加载变更历史…")
+    }
+
+    pub fn history_requires_pg(self) -> &'static str {
+        self.pick(
+            "Row change history is recorded in PostgreSQL and is unavailable in Demo mode.",
+            "行级变更历史由 PostgreSQL 触发器记录，演示模式下不可用。",
+        )
+    }
+
+    pub fn history_empty(self) -> &'static str {
+        self.pick("No recorded changes for this row yet.", "该行暂无变更记录。")
+    }
+
+    pub fn history_rollback_btn(self) -> &'static str {
+        self.pick("Restore before this", "回滚到此变更前")
+    }
+
+    pub fn history_rollback_running(self) -> &'static str {
+        self.pick("Restoring...", "正在回滚…")
+    }
+
+    pub fn history_more_fields(self, count: usize) -> String {
+        match self {
+            Self::En => format!("+{count} more"),
+            Self::ZhCn => format!("另有 {count} 个字段"),
+        }
+    }
+
+    pub fn history_actor_label(self, source: teabloom_core::ActorSource) -> &'static str {
+        match source {
+            teabloom_core::ActorSource::Desktop => self.pick("Desktop", "桌面端"),
+            teabloom_core::ActorSource::Mcp => "MCP",
+            teabloom_core::ActorSource::Rollback => self.pick("Rollback", "回滚"),
+            teabloom_core::ActorSource::External => self.pick("External SQL", "外部 SQL"),
+        }
+    }
+
+    pub fn history_op_label(self, op: &str) -> &'static str {
+        match op {
+            "insert" => self.pick("Created", "新增"),
+            "update" => self.pick("Updated", "更新"),
+            "delete" => self.pick("Deleted", "删除"),
+            "rollback" => self.pick("Rolled back", "已回滚"),
+            _ => self.pick("Changed", "变更"),
+        }
+    }
+
+    pub fn history_rollback_success(
+        self,
+        row_id: i64,
+        skipped_count: usize,
+        parent_reset: bool,
+    ) -> String {
+        match self {
+            Self::En => {
+                let mut msg = format!("Rolled back row #{row_id}.");
+                if skipped_count > 0 {
+                    msg.push_str(&format!(" Skipped {skipped_count} removed column(s)."));
+                }
+                if parent_reset {
+                    msg.push_str(" Former parent no longer exists; moved to top level.");
+                }
+                msg
+            }
+            Self::ZhCn => {
+                let mut msg = format!("已回滚行 #{row_id}。");
+                if skipped_count > 0 {
+                    msg.push_str(&format!("已跳过 {skipped_count} 个已删除列。"));
+                }
+                if parent_reset {
+                    msg.push_str("原父节点已不存在，已自动移至顶层。");
+                }
+                msg
+            }
+        }
+    }
+
+    pub fn history_rollback_failed(self, err: &str) -> String {
+        match self {
+            Self::En => format!("Rollback failed: {err}"),
+            Self::ZhCn => format!("回滚失败：{err}"),
+        }
+    }
+
     // --- Status bar ---
 
     pub fn status_ready(self) -> &'static str {

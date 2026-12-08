@@ -762,3 +762,228 @@ pub struct ViewDef {
     pub config: ViewConfig,
     pub position: i32,
 }
+
+// ---------------------------------------------------------------------------
+// Row-Level Change Audit & Provenance
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorSource {
+    Desktop,
+    Mcp,
+    Rollback,
+    #[default]
+    External,
+}
+
+impl ActorSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Mcp => "mcp",
+            Self::Rollback => "rollback",
+            Self::External => "external",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "desktop" => Self::Desktop,
+            "mcp" => Self::Mcp,
+            "rollback" => Self::Rollback,
+            _ => Self::External,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditContext {
+    pub source: ActorSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_override: Option<String>,
+}
+
+impl AuditContext {
+    pub fn desktop() -> Self {
+        Self {
+            source: ActorSource::Desktop,
+            detail: Some("teabloom-app".to_string()),
+            batch_id: None,
+            op_override: None,
+        }
+    }
+
+    pub fn mcp() -> Self {
+        Self {
+            source: ActorSource::Mcp,
+            detail: Some("teabloom-mcp".to_string()),
+            batch_id: None,
+            op_override: None,
+        }
+    }
+
+    pub fn rollback(detail: impl Into<String>) -> Self {
+        Self {
+            source: ActorSource::Rollback,
+            detail: Some(detail.into()),
+            batch_id: None,
+            op_override: Some("rollback".to_string()),
+        }
+    }
+
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    pub fn with_batch_id(mut self, batch_id: impl Into<String>) -> Self {
+        self.batch_id = Some(batch_id.into());
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RowAuditEntry {
+    pub id: i64,
+    pub table_name: String,
+    pub row_id: RowId,
+    pub op: String,
+    pub actor_source: ActorSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_version: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_data: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_data: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default)]
+    pub changed_fields: Vec<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RollbackResult {
+    pub audit_id: i64,
+    pub table_name: String,
+    pub row_id: RowId,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_row: Option<RowData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_row_id: Option<RowId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_columns: Vec<String>,
+    #[serde(default)]
+    pub parent_reset_to_root: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Transactional Batch Row Operations & Query Options
+// ---------------------------------------------------------------------------
+
+pub const MAX_BATCH_ROW_OPS: usize = 200;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum BatchRowOp {
+    Create {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_id: Option<RowId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sort_order: Option<f64>,
+        values: serde_json::Map<String, serde_json::Value>,
+    },
+    Update {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<RowId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_row_version: Option<i64>,
+        patch: serde_json::Map<String, serde_json::Value>,
+    },
+    Delete {
+        id: RowId,
+        child_policy: ChildDeletePolicy,
+    },
+    MoveNode {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<RowId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_parent_id: Option<RowId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_parent_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_sort_order: Option<f64>,
+    },
+    AdjustNumeric {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<RowId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_ref: Option<String>,
+        column: String,
+        delta: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_value: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_value: Option<f64>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchOpResult {
+    pub op_index: usize,
+    pub op: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_id: Option<RowId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_version: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_count: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchWriteResult {
+    pub table: String,
+    pub batch_id: String,
+    pub applied_count: usize,
+    pub ref_map: BTreeMap<String, RowId>,
+    pub results: Vec<BatchOpResult>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct QueryRowsOptions {
+    pub filters: Option<serde_json::Map<String, serde_json::Value>>,
+    pub sort: Option<SortSpec>,
+    pub limit: usize,
+    pub offset: usize,
+    pub include_formulas: bool,
+    pub columns: Option<Vec<String>>,
+    pub omit_nulls: bool,
+    pub view_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GetTreeOptions {
+    pub root_id: Option<RowId>,
+    pub max_depth: Option<u32>,
+    pub include_formulas: bool,
+    pub columns: Option<Vec<String>>,
+    pub omit_nulls: bool,
+}

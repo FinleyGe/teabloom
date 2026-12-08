@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use chrono::Local;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _,
@@ -9,15 +10,17 @@ use gpui_kit::component::{
     dock::{BasePanel, BasePanelView, Panel, PanelEvent, panel_handle},
     h_flex,
     input::{Input, InputEvent, InputState},
+    spinner::Spinner,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EntityInputHandler as _, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, EntityInputHandler as _, EventEmitter,
+    FocusHandle, Focusable, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    div, px,
 };
-use teabloom_core::{CellValue, ChildDeletePolicy, ColType, RowId};
+use teabloom_core::{ActorSource, CellValue, ChildDeletePolicy, ColType, RowAuditEntry, RowId};
 
 use crate::delegate::{col_type_icon, format_formula_display};
 use crate::i18n::{Locale, current_locale};
@@ -35,6 +38,13 @@ struct CachedFieldInput {
     _sub: Subscription,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DetailTab {
+    #[default]
+    Fields,
+    History,
+}
+
 pub struct DetailCardPanel {
     host: WidgetHostContext,
     focus_handle: FocusHandle,
@@ -43,6 +53,13 @@ pub struct DetailCardPanel {
     cached_key: Option<(String, RowId, i64, String, Locale)>,
     field_inputs: BTreeMap<String, CachedFieldInput>,
     parent_picker_open: bool,
+    active_tab: DetailTab,
+    history_key: Option<(String, RowId, i64, bool)>,
+    history_loading: bool,
+    history_connected: bool,
+    history_error: Option<String>,
+    history_entries: Vec<RowAuditEntry>,
+    _history_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -67,8 +84,362 @@ impl DetailCardPanel {
             cached_key: None,
             field_inputs: BTreeMap::new(),
             parent_picker_open: false,
+            active_tab: DetailTab::Fields,
+            history_key: None,
+            history_loading: false,
+            history_connected: true,
+            history_error: None,
+            history_entries: Vec::new(),
+            _history_task: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    fn reload_history(
+        &mut self,
+        table_name: String,
+        row_id: RowId,
+        row_version: i64,
+        is_pg_connected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let expected_key = (table_name.clone(), row_id, row_version, is_pg_connected);
+        self.history_key = Some(expected_key.clone());
+        self.history_error = None;
+
+        let rx_opt = self.host.workspace.upgrade().and_then(|ws| {
+            ws.read(cx)
+                .fetch_row_history(table_name.clone(), row_id, 50)
+        });
+
+        let Some(rx) = rx_opt else {
+            self.history_connected = false;
+            self.history_loading = false;
+            self.history_entries.clear();
+            self._history_task = None;
+            return;
+        };
+
+        self.history_connected = true;
+        self.history_loading = true;
+        let task = cx.spawn_in(window, async move |weak, cx| {
+            let res = rx.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.history_key.as_ref() != Some(&expected_key) {
+                    return;
+                }
+                this.history_loading = false;
+                match res {
+                    Ok(Ok(entries)) => {
+                        this.history_entries = entries;
+                        this.history_error = None;
+                    }
+                    Ok(Err(err)) => {
+                        this.history_error = Some(err);
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        });
+        self._history_task = Some(task);
+    }
+
+    fn sync_history_if_needed(
+        &mut self,
+        table_name: &str,
+        row_id: RowId,
+        row_version: i64,
+        is_pg_connected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_tab != DetailTab::History {
+            return;
+        }
+        let target_key = (table_name.to_string(), row_id, row_version, is_pg_connected);
+        if self.history_key.as_ref() != Some(&target_key) {
+            self.reload_history(
+                table_name.to_string(),
+                row_id,
+                row_version,
+                is_pg_connected,
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn render_history_view(
+        &self,
+        table_name: String,
+        row_id: RowId,
+        is_read_only: bool,
+        locale: Locale,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let is_dark = theme.is_dark();
+        let mono_font = theme.mono_font_family.clone();
+
+        if self.history_loading {
+            return h_flex()
+                .w_full()
+                .py_6()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(Spinner::new().xsmall().color(theme.primary))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(locale.history_loading()),
+                )
+                .into_any_element();
+        }
+
+        if !self.history_connected {
+            return div()
+                .w_full()
+                .p_3()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.sidebar.opacity(0.4))
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(locale.history_requires_pg())
+                .into_any_element();
+        }
+
+        if let Some(ref err) = self.history_error {
+            return div()
+                .w_full()
+                .p_3()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(theme.danger.opacity(0.4))
+                .bg(theme.danger.opacity(0.08))
+                .text_xs()
+                .text_color(theme.danger)
+                .child(err.clone())
+                .into_any_element();
+        }
+
+        if self.history_entries.is_empty() {
+            return div()
+                .w_full()
+                .py_6()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(locale.history_empty())
+                .into_any_element();
+        }
+
+        let rolling_back_id = self
+            .host
+            .workspace
+            .upgrade()
+            .and_then(|ws| ws.read(cx).rolling_back_audit_id());
+
+        let mut list = v_flex().w_full().gap_2();
+        for entry in &self.history_entries {
+            let audit_id = entry.id;
+            let is_rolling_back_this = rolling_back_id == Some(audit_id);
+            let any_rollback_in_flight = rolling_back_id.is_some();
+            let ws_rb = self.host.workspace.clone();
+            let tbl_rb = table_name.clone();
+
+            let (badge_bg, badge_fg) = match entry.actor_source {
+                ActorSource::Mcp => {
+                    let (c, _, _) = theme::tag_colors(Some("purple"), is_dark);
+                    (c.opacity(0.16), c)
+                }
+                ActorSource::Desktop => {
+                    let c = theme::live_accent(is_dark);
+                    (c.opacity(0.14), c)
+                }
+                ActorSource::Rollback => {
+                    let c = theme::warning_color(is_dark);
+                    (c.opacity(0.16), c)
+                }
+                ActorSource::External => (theme.secondary, theme.muted_foreground),
+            };
+
+            let ts_label = entry
+                .created_at
+                .with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string();
+            let batch_tag = entry
+                .batch_id
+                .as_deref()
+                .map(|b| b.chars().take(8).collect::<String>());
+
+            let mut diffs = v_flex().w_full().gap(px(3.0));
+            for field in entry.changed_fields.iter().take(8) {
+                let before_str = format_audit_json_val(
+                    entry.before_data.as_ref().and_then(|m| m.get(field)),
+                );
+                let after_str = format_audit_json_val(
+                    entry.after_data.as_ref().and_then(|m| m.get(field)),
+                );
+                diffs = diffs.child(
+                    h_flex()
+                        .w_full()
+                        .gap_1()
+                        .items_baseline()
+                        .text_xs()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(mono_font.clone())
+                                .text_color(theme.muted_foreground)
+                                .child(format!("{field}:")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_color(theme.foreground)
+                                .child(if entry.before_data.is_some() {
+                                    format!("{before_str} → {after_str}")
+                                } else {
+                                    after_str
+                                }),
+                        ),
+                );
+            }
+            if entry.changed_fields.len() > 8 {
+                diffs = diffs.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(locale.history_more_fields(entry.changed_fields.len() - 8)),
+                );
+            }
+
+            let actor_detail = entry
+                .actor_detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+
+            list = list.child(
+                v_flex()
+                    .w_full()
+                    .p_2()
+                    .gap_2()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.sidebar.opacity(0.35))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_1()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(badge_bg)
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(badge_fg)
+                                            .child(locale.history_actor_label(entry.actor_source)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(theme.foreground)
+                                            .child(locale.history_op_label(&entry.op)),
+                                    )
+                                    .when_some(batch_tag, |el, tag| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(4.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(theme.secondary)
+                                                .font_family(mono_font.clone())
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!("#{tag}")),
+                                        )
+                                    })
+                                    .when_some(actor_detail, |el, detail| {
+                                        el.child(
+                                            div()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(detail),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .font_family(mono_font.clone())
+                                    .text_color(theme.muted_foreground)
+                                    .child(ts_label),
+                            ),
+                    )
+                    .when(!entry.changed_fields.is_empty(), |el| el.child(diffs))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .child(
+                                Button::new(("detail-rollback", audit_id as usize))
+                                    .xsmall()
+                                    .outline()
+                                    .icon(IconName::Undo2)
+                                    .disabled(is_read_only || any_rollback_in_flight)
+                                    .label(if is_rolling_back_this {
+                                        locale.history_rollback_running()
+                                    } else {
+                                        locale.history_rollback_btn()
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        let _ = ws_rb.update(cx, |ws, cx| {
+                                            ws.rollback_row_to_audit(
+                                                tbl_rb.clone(),
+                                                row_id,
+                                                audit_id,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            ),
+                    ),
+            );
+        }
+
+        list.into_any_element()
     }
 
     fn sync_inputs_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -349,6 +720,7 @@ impl Render for DetailCardPanel {
                 .collect();
 
             (
+                snap.schema.name.clone(),
                 snap.schema.tree_enabled,
                 row.row_version,
                 row.parent_id,
@@ -360,6 +732,7 @@ impl Render for DetailCardPanel {
         };
 
         let (
+            table_name,
             tree_enabled,
             row_version,
             current_parent_id,
@@ -368,12 +741,16 @@ impl Render for DetailCardPanel {
             parent_candidates,
             cols_with_data,
         ) = snapshot_info;
-        let is_read_only = self
+        let (is_read_only, is_pg_connected) = self
             .host
             .workspace
             .upgrade()
-            .map(|ws| ws.read(cx).is_read_only())
-            .unwrap_or(false);
+            .map(|ws| {
+                let ws_ref = ws.read(cx);
+                (ws_ref.is_read_only(), ws_ref.is_pg_connected())
+            })
+            .unwrap_or((false, false));
+        self.sync_history_if_needed(&table_name, row_id, row_version, is_pg_connected, window, cx);
         let ws_add_child = self.host.workspace.clone();
         let ws_del = self.host.workspace.clone();
 
@@ -950,10 +1327,157 @@ impl Render for DetailCardPanel {
                             }
                             col_el.child(list)
                         })
+                    })
+                    .child({
+                        let is_fields = self.active_tab == DetailTab::Fields;
+                        let is_history = self.active_tab == DetailTab::History;
+                        let tbl_refresh = table_name.clone();
+                        let tbl_switch = table_name.clone();
+
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .p(px(2.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.sidebar)
+                                    .child(
+                                        div()
+                                            .id("detail-tab-fields")
+                                            .px(px(10.0))
+                                            .py(px(3.0))
+                                            .rounded(px(4.0))
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .when(is_fields, |el| {
+                                                el.bg(theme.background)
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(theme.foreground)
+                                            })
+                                            .when(!is_fields, |el| {
+                                                el.text_color(theme.muted_foreground)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this.active_tab != DetailTab::Fields {
+                                                    this.active_tab = DetailTab::Fields;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(locale.detail_tab_fields()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("detail-tab-history")
+                                            .px(px(10.0))
+                                            .py(px(3.0))
+                                            .rounded(px(4.0))
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .when(is_history, |el| {
+                                                el.bg(theme.background)
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(theme.foreground)
+                                            })
+                                            .when(!is_history, |el| {
+                                                el.text_color(theme.muted_foreground)
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if this.active_tab != DetailTab::History {
+                                                    this.active_tab = DetailTab::History;
+                                                    this.sync_history_if_needed(
+                                                        &tbl_switch,
+                                                        row_id,
+                                                        row_version,
+                                                        is_pg_connected,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(locale.detail_tab_history()),
+                                    ),
+                            )
+                            .when(is_history, |el| {
+                                el.child(
+                                    Button::new("detail-history-refresh")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::RefreshCw)
+                                        .disabled(self.history_loading)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.reload_history(
+                                                tbl_refresh.clone(),
+                                                row_id,
+                                                row_version,
+                                                is_pg_connected,
+                                                window,
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                     }),
             )
-            .child(fields_col)
+            .child(if self.active_tab == DetailTab::History {
+                self.render_history_view(table_name, row_id, is_read_only, locale, cx)
+            } else {
+                fields_col.into_any_element()
+            })
             .into_any_element()
+    }
+}
+
+fn format_audit_json_val(val: Option<&serde_json::Value>) -> String {
+    match val {
+        None | Some(serde_json::Value::Null) => "∅".to_string(),
+        Some(serde_json::Value::Bool(b)) => {
+            if *b {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        Some(serde_json::Value::String(s)) => {
+            if s.chars().count() > 48 {
+                let prefix: String = s.chars().take(48).collect();
+                format!("{prefix}…")
+            } else {
+                s.clone()
+            }
+        }
+        Some(serde_json::Value::Array(arr)) => {
+            let items: Vec<String> = arr
+                .iter()
+                .map(|v| match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .collect();
+            let joined = items.join(", ");
+            if joined.chars().count() > 48 {
+                let prefix: String = joined.chars().take(48).collect();
+                format!("[{prefix}…]")
+            } else {
+                format!("[{joined}]")
+            }
+        }
+        Some(other) => {
+            let raw = other.to_string();
+            if raw.chars().count() > 48 {
+                let prefix: String = raw.chars().take(48).collect();
+                format!("{prefix}…")
+            } else {
+                raw
+            }
+        }
     }
 }
 

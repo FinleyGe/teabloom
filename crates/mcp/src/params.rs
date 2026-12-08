@@ -1,0 +1,624 @@
+use rmcp::ErrorData as McpError;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use teabloom_core::{
+    ActorSource, BatchRowOp, ChildDeletePolicy, ColType, ColumnOptions, NewColumnDef, RowId,
+    SelectOption, SortDirection, SortSpec, ViewConfig, ViewType,
+};
+
+use crate::server::map_core_error;
+
+fn default_true() -> bool {
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Table & Schema Inspection / DDL Parameters
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct DescribeTableParams {
+    /// Registered table name (e.g. `todos`, `inventory`, `suppliers`).
+    pub(crate) table: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct McpSelectChoiceParam {
+    /// Allowed choice string value.
+    pub(crate) value: String,
+    /// Optional badge color (`"slate"`, `"blue"`, `"green"`, `"amber"`, `"red"`, `"purple"`).
+    #[serde(default)]
+    pub(crate) color: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct McpColumnDefParam {
+    /// Physical column identifier (`[a-z][a-z0-9_]*`, non-reserved).
+    pub(crate) name: String,
+    /// Human-readable column title (defaults to `name` if omitted).
+    #[serde(default)]
+    pub(crate) display_name: Option<String>,
+    /// Column type: `"text"`, `"number"`, `"integer"`, `"boolean"`, `"date"`, `"single_select"`, `"multi_select"`, `"reference"`, or `"formula"`.
+    pub(crate) col_type: String,
+    /// Formula JS expression (only when `col_type` is `"formula"`).
+    #[serde(default)]
+    pub(crate) formula_expr: Option<String>,
+    /// Allowed choices for `"single_select"` or `"multi_select"` columns.
+    #[serde(default)]
+    pub(crate) choices: Vec<McpSelectChoiceParam>,
+    /// Target table name for `"reference"` columns.
+    #[serde(default)]
+    pub(crate) ref_table: Option<String>,
+    /// Optional display column in the referenced table.
+    #[serde(default)]
+    pub(crate) ref_display_col: Option<String>,
+    /// Optional display unit suffix (e.g. `"%"`, `"¥"`).
+    #[serde(default)]
+    pub(crate) unit: Option<String>,
+    /// Show inline `- / +` atomic stepper buttons on numeric/integer cells.
+    #[serde(default)]
+    pub(crate) stepper: bool,
+    /// Optional initial column width in pixels (defaults to 160).
+    #[serde(default)]
+    pub(crate) width_px: Option<f32>,
+}
+
+impl McpColumnDefParam {
+    pub(crate) fn into_new_column_def(self) -> Result<NewColumnDef, McpError> {
+        let col_type = ColType::parse(&self.col_type).map_err(map_core_error)?;
+        let is_formula = col_type == ColType::Formula;
+        let display_name = self
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.name)
+            .to_string();
+        let choices = self
+            .choices
+            .into_iter()
+            .map(|c| SelectOption {
+                value: c.value,
+                color: c.color,
+            })
+            .collect();
+        Ok(NewColumnDef {
+            name: self.name,
+            display_name,
+            col_type,
+            is_formula,
+            formula_expr: self.formula_expr,
+            options: ColumnOptions {
+                choices,
+                ref_table: self.ref_table,
+                ref_display_col: self.ref_display_col,
+                unit: self.unit,
+                stepper: self.stepper,
+                ..Default::default()
+            },
+            width_px: self.width_px.unwrap_or(160.0),
+        })
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct CreateTableParams {
+    /// Physical table identifier (`[a-z][a-z0-9_]*`).
+    pub(crate) name: String,
+    /// Human-readable display title (defaults to `name` if omitted).
+    #[serde(default)]
+    pub(crate) display_name: Option<String>,
+    /// Enable parent-child TreeGrid hierarchy (default true).
+    #[serde(default = "default_true")]
+    pub(crate) tree_enabled: bool,
+    /// Optional primary display column name (defaults to first column).
+    #[serde(default)]
+    pub(crate) primary_column_name: Option<String>,
+    /// Initial column definitions (at least one column required).
+    pub(crate) columns: Vec<McpColumnDefParam>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct AddColumnParams {
+    /// Registered table name.
+    pub(crate) table: String,
+    /// Physical column definition to add (for formulas, use `upsert_formula_column`).
+    pub(crate) column: McpColumnDefParam,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct UpdateColumnParams {
+    /// Registered table name.
+    pub(crate) table: String,
+    /// Existing column name to update.
+    pub(crate) column: String,
+    /// Optional new human-readable column title.
+    #[serde(default)]
+    pub(crate) display_name: Option<String>,
+    /// Optional new column type (for physical columns; performs safe PostgreSQL ALTER TYPE).
+    #[serde(default)]
+    pub(crate) col_type: Option<String>,
+    /// Optional replacement choices list for `single_select` / `multi_select` columns.
+    #[serde(default)]
+    pub(crate) choices: Option<Vec<McpSelectChoiceParam>>,
+    /// Optional target table name for `reference` columns.
+    #[serde(default)]
+    pub(crate) ref_table: Option<String>,
+    /// Optional display column in the referenced table.
+    #[serde(default)]
+    pub(crate) ref_display_col: Option<String>,
+    /// Optional display unit suffix (pass empty string `""` to clear).
+    #[serde(default)]
+    pub(crate) unit: Option<String>,
+    /// Optional toggle for inline `- / +` stepper buttons on numeric/integer cells.
+    #[serde(default)]
+    pub(crate) stepper: Option<bool>,
+    /// Optional column width in pixels.
+    #[serde(default)]
+    pub(crate) width_px: Option<f32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct UpdateTableMetaParams {
+    /// Registered table name.
+    pub(crate) table: String,
+    /// Optional new human-readable display name.
+    #[serde(default)]
+    pub(crate) display_name: Option<String>,
+    /// Optional toggle for TreeGrid parent-child hierarchy display.
+    #[serde(default)]
+    pub(crate) tree_enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct DropColumnParams {
+    /// Registered table name.
+    pub(crate) table: String,
+    /// Physical or formula column name to drop (cannot drop the last remaining column).
+    pub(crate) column: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct DropTableParams {
+    /// Registered table name to permanently delete.
+    pub(crate) table: String,
+    /// Safety guard: must be explicitly `true` to confirm irreversible table deletion.
+    pub(crate) confirm: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct UpsertFormulaColumnParams {
+    /// Registered table name.
+    pub(crate) table: String,
+    /// Formula column identifier (`[a-z][a-z0-9_]*`).
+    pub(crate) name: String,
+    /// Human-readable column title.
+    pub(crate) display_name: String,
+    /// JavaScript expression evaluated in QuickJS with `row`, `children`, `parent`, and `ref(col)`.
+    pub(crate) formula_expr: String,
+    /// Optional display unit suffix (e.g. `"%"`, `"¥"`).
+    #[serde(default)]
+    pub(crate) unit: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Query & Tree Parameters
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct SortParam {
+    /// Column name to sort by (physical or formula column).
+    pub(crate) column: String,
+    /// Sort direction: `"asc"` (default) or `"desc"`.
+    #[serde(default)]
+    pub(crate) direction: Option<String>,
+}
+
+impl SortParam {
+    pub(crate) fn into_sort_spec(self) -> Result<SortSpec, McpError> {
+        let direction = match self
+            .direction
+            .as_deref()
+            .unwrap_or("asc")
+            .to_lowercase()
+            .as_str()
+        {
+            "asc" | "ascending" => SortDirection::Ascending,
+            "desc" | "descending" => SortDirection::Descending,
+            other => {
+                return Err(McpError::invalid_params(
+                    format!("invalid sort direction `{other}`; expected `asc` or `desc`"),
+                    None,
+                ));
+            }
+        };
+        Ok(SortSpec {
+            column_name: self.column,
+            direction,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct QueryRowsParams {
+    /// Registered table name.
+    pub(crate) table: String,
+    /// Optional structured filters keyed by column name (or `id` / `parent_id`).
+    /// Supports exact values, plain string case-insensitive substring match, or operator objects:
+    /// `eq`, `ne`, `contains`, `starts_with`, `gt`, `gte`, `lt`, `lte` (numeric & YYYY-MM-DD dates),
+    /// `in`, `not_in`, `is_null`. Unknown column names return an error.
+    #[serde(default)]
+    pub(crate) filters: Option<Map<String, Value>>,
+    /// Optional sibling sort specification (overrides `view_id` sort when both are set).
+    #[serde(default)]
+    pub(crate) sort: Option<SortParam>,
+    /// Maximum rows to return (default 100, capped at 500).
+    #[serde(default)]
+    pub(crate) limit: Option<usize>,
+    /// Pagination offset (default 0).
+    #[serde(default)]
+    pub(crate) offset: Option<usize>,
+    /// Include QuickJS computed formula columns (default true; skipped automatically when `columns` excludes all formulas).
+    #[serde(default = "default_true")]
+    pub(crate) include_formulas: bool,
+    /// Optional column whitelist to return in `row.values` (saves tokens and skips QuickJS if no formula column is requested).
+    #[serde(default)]
+    pub(crate) columns: Option<Vec<String>>,
+    /// When true, omit null keys from each row's `values` map (default false for backwards compatibility).
+    #[serde(default)]
+    pub(crate) omit_nulls: bool,
+    /// Optional saved view ID on this table; reuses its `filter_query`, default `sort`, and `hidden_columns`.
+    #[serde(default)]
+    pub(crate) view_id: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct GetTreeParams {
+    /// Registered table name.
+    pub(crate) table: String,
+    /// Optional root row ID; omit to return all top-level trees.
+    #[serde(default)]
+    pub(crate) root_id: Option<RowId>,
+    /// Optional maximum depth relative to the requested root(s) (0 = roots only).
+    #[serde(default)]
+    pub(crate) max_depth: Option<u32>,
+    /// Include bottom-up QuickJS tree rollup formula columns (default true).
+    #[serde(default = "default_true")]
+    pub(crate) include_formulas: bool,
+    /// Optional column whitelist to return in each node's `values` map.
+    #[serde(default)]
+    pub(crate) columns: Option<Vec<String>>,
+    /// When true, omit null keys from each node's `values` map (default false).
+    #[serde(default)]
+    pub(crate) omit_nulls: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Row Mutation & Batch Parameters
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct CreateRowParams {
+    /// Registered table name.
+    pub(crate) table: String,
+    /// Column name -> JSON value map (formula columns are rejected).
+    pub(crate) values: Map<String, Value>,
+    /// Optional parent row ID for tree nesting.
+    #[serde(default)]
+    pub(crate) parent_id: Option<RowId>,
+    /// Optional explicit sibling sort order.
+    #[serde(default)]
+    pub(crate) sort_order: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct UpdateRowParams {
+    /// Registered table name.
+    pub(crate) table: String,
+    /// Row ID to update.
+    pub(crate) id: RowId,
+    /// Partial column name -> JSON value patch.
+    pub(crate) patch: Map<String, Value>,
+    /// Optional optimistic locking version; if mismatched, returns conflict details with the latest row.
+    #[serde(default)]
+    pub(crate) expected_row_version: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct DeleteRowParams {
+    /// Registered table name.
+    pub(crate) table: String,
+    /// Row ID to delete.
+    pub(crate) id: RowId,
+    /// Explicit policy for child rows: `"reject"` | `"reparent"` | `"cascade"`.
+    pub(crate) child_policy: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct MoveNodeParams {
+    /// Registered table name.
+    pub(crate) table: String,
+    /// Row ID to move.
+    pub(crate) id: RowId,
+    /// New parent row ID (`null` / omitted moves the node to top-level).
+    #[serde(default)]
+    pub(crate) new_parent_id: Option<RowId>,
+    /// Optional explicit sibling sort order at the destination.
+    #[serde(default)]
+    pub(crate) new_sort_order: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct AdjustNumericParams {
+    /// Registered table name.
+    pub(crate) table: String,
+    /// Row ID to adjust.
+    pub(crate) id: RowId,
+    /// Integer or Number column name.
+    pub(crate) column: String,
+    /// Signed delta to add atomically (`col = col + delta`).
+    pub(crate) delta: f64,
+    /// Optional lower bound check (e.g. `0` to prevent negative inventory).
+    #[serde(default)]
+    pub(crate) min_value: Option<f64>,
+    /// Optional upper bound check.
+    #[serde(default)]
+    pub(crate) max_value: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub(crate) enum McpBatchRowOpParam {
+    /// Insert a new row; optional `client_ref` can be referenced by later `parent_ref` or `client_ref` ops in the same batch.
+    Create {
+        #[serde(default)]
+        client_ref: Option<String>,
+        #[serde(default)]
+        parent_id: Option<RowId>,
+        #[serde(default)]
+        parent_ref: Option<String>,
+        #[serde(default)]
+        sort_order: Option<f64>,
+        values: Map<String, Value>,
+    },
+    /// Partially update an existing row (`id`) or a row created earlier in this batch (`client_ref`).
+    Update {
+        #[serde(default)]
+        id: Option<RowId>,
+        #[serde(default)]
+        client_ref: Option<String>,
+        #[serde(default)]
+        expected_row_version: Option<i64>,
+        patch: Map<String, Value>,
+    },
+    /// Delete a row by ID with explicit `child_policy` (`"reject"` | `"reparent"` | `"cascade"`).
+    Delete { id: RowId, child_policy: String },
+    /// Move a node to a new parent (`new_parent_id` or `new_parent_ref`, or omit both for root).
+    MoveNode {
+        #[serde(default)]
+        id: Option<RowId>,
+        #[serde(default)]
+        client_ref: Option<String>,
+        #[serde(default)]
+        new_parent_id: Option<RowId>,
+        #[serde(default)]
+        new_parent_ref: Option<String>,
+        #[serde(default)]
+        new_sort_order: Option<f64>,
+    },
+    /// Atomically adjust a numeric/integer column (`col = col + delta`) with optional bounds.
+    AdjustNumeric {
+        #[serde(default)]
+        id: Option<RowId>,
+        #[serde(default)]
+        client_ref: Option<String>,
+        column: String,
+        delta: f64,
+        #[serde(default)]
+        min_value: Option<f64>,
+        #[serde(default)]
+        max_value: Option<f64>,
+    },
+}
+
+impl McpBatchRowOpParam {
+    pub(crate) fn into_core(self) -> Result<BatchRowOp, McpError> {
+        Ok(match self {
+            Self::Create {
+                client_ref,
+                parent_id,
+                parent_ref,
+                sort_order,
+                values,
+            } => BatchRowOp::Create {
+                client_ref,
+                parent_id,
+                parent_ref,
+                sort_order,
+                values,
+            },
+            Self::Update {
+                id,
+                client_ref,
+                expected_row_version,
+                patch,
+            } => BatchRowOp::Update {
+                id,
+                client_ref,
+                expected_row_version,
+                patch,
+            },
+            Self::Delete { id, child_policy } => BatchRowOp::Delete {
+                id,
+                child_policy: parse_child_policy(&child_policy)?,
+            },
+            Self::MoveNode {
+                id,
+                client_ref,
+                new_parent_id,
+                new_parent_ref,
+                new_sort_order,
+            } => BatchRowOp::MoveNode {
+                id,
+                client_ref,
+                new_parent_id,
+                new_parent_ref,
+                new_sort_order,
+            },
+            Self::AdjustNumeric {
+                id,
+                client_ref,
+                column,
+                delta,
+                min_value,
+                max_value,
+            } => BatchRowOp::AdjustNumeric {
+                id,
+                client_ref,
+                column,
+                delta,
+                min_value,
+                max_value,
+            },
+        })
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct BatchWriteRowsParams {
+    /// Registered table name.
+    pub(crate) table: String,
+    /// Ordered list of 1..=200 row mutations executed atomically in one PostgreSQL transaction sharing one `batch_id`.
+    pub(crate) ops: Vec<McpBatchRowOpParam>,
+}
+
+// ---------------------------------------------------------------------------
+// Saved View Parameters
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct McpViewConfigParam {
+    /// Optional search / filter query string applied to the view.
+    #[serde(default)]
+    pub(crate) filter_query: String,
+    /// Optional default sort column and direction.
+    #[serde(default)]
+    pub(crate) sort: Option<SortParam>,
+    /// Optional list of hidden column names.
+    #[serde(default)]
+    pub(crate) hidden_columns: Vec<String>,
+    /// Optional custom column display order.
+    #[serde(default)]
+    pub(crate) column_order: Vec<String>,
+}
+
+impl McpViewConfigParam {
+    pub(crate) fn into_view_config(self) -> Result<ViewConfig, McpError> {
+        let sort = self.sort.map(SortParam::into_sort_spec).transpose()?;
+        Ok(ViewConfig {
+            filter_query: self.filter_query,
+            sort,
+            hidden_columns: self.hidden_columns,
+            column_order: self.column_order,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct ListViewsParams {
+    /// Registered table name.
+    pub(crate) table: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct CreateViewParams {
+    /// Registered table name.
+    pub(crate) table: String,
+    /// Display name of the new saved view.
+    pub(crate) name: String,
+    /// View layout type: `"tree_grid"` (default) or `"grid"`.
+    #[serde(default)]
+    pub(crate) view_type: Option<String>,
+    /// Optional initial view configuration (filter_query, sort, hidden_columns, column_order).
+    #[serde(default)]
+    pub(crate) config: Option<McpViewConfigParam>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct UpdateViewParams {
+    /// Saved view ID to update (from `list_views`).
+    pub(crate) view_id: i64,
+    /// Optional new view name.
+    #[serde(default)]
+    pub(crate) name: Option<String>,
+    /// Optional new view type: `"tree_grid"` or `"grid"`.
+    #[serde(default)]
+    pub(crate) view_type: Option<String>,
+    /// Optional replacement view configuration.
+    #[serde(default)]
+    pub(crate) config: Option<McpViewConfigParam>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct DeleteViewParams {
+    /// Saved view ID to delete (cannot delete the last remaining view on a table).
+    pub(crate) view_id: i64,
+}
+
+// ---------------------------------------------------------------------------
+// Audit History Parameters (Read-Only for MCP)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct ListRowHistoryParams {
+    /// Registered table name.
+    pub(crate) table: String,
+    /// Optional row ID; omit to list recent audit entries across the entire table.
+    #[serde(default)]
+    pub(crate) row_id: Option<RowId>,
+    /// Optional actor source filter when querying table-wide history: `"desktop"` | `"mcp"` | `"rollback"` | `"external"`.
+    #[serde(default)]
+    pub(crate) actor_source: Option<String>,
+    /// Maximum entries to return (default 50, capped at 200).
+    #[serde(default)]
+    pub(crate) limit: Option<usize>,
+    /// Pagination offset (default 0).
+    #[serde(default)]
+    pub(crate) offset: Option<usize>,
+}
+
+// ---------------------------------------------------------------------------
+// Parsing Helpers
+// ---------------------------------------------------------------------------
+
+pub(crate) fn parse_child_policy(raw: &str) -> Result<ChildDeletePolicy, McpError> {
+    match raw.trim().to_lowercase().as_str() {
+        "reject" => Ok(ChildDeletePolicy::Reject),
+        "reparent" => Ok(ChildDeletePolicy::Reparent),
+        "cascade" => Ok(ChildDeletePolicy::Cascade),
+        other => Err(McpError::invalid_params(
+            format!("invalid child_policy `{other}`; expected `reject`, `reparent`, or `cascade`"),
+            None,
+        )),
+    }
+}
+
+pub(crate) fn parse_view_type(raw: &str) -> Result<ViewType, McpError> {
+    ViewType::parse(raw.trim()).map_err(map_core_error)
+}
+
+pub(crate) fn parse_actor_source(raw: &str) -> Result<ActorSource, McpError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "desktop" => Ok(ActorSource::Desktop),
+        "mcp" => Ok(ActorSource::Mcp),
+        "rollback" => Ok(ActorSource::Rollback),
+        "external" => Ok(ActorSource::External),
+        other => Err(McpError::invalid_params(
+            format!(
+                "invalid actor_source `{other}`; expected `desktop`, `mcp`, `rollback`, or `external`"
+            ),
+            None,
+        )),
+    }
+}

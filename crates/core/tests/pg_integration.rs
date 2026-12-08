@@ -8,8 +8,9 @@ use serde_json::{Map, json};
 use sqlx::postgres::PgPoolOptions;
 
 use teabloom_core::{
-    CachedManifest, CellValue, ChildDeletePolicy, ColType, ColumnOptions, CoreError, CoreService,
-    DiskCache, FormulaEngine, NewColumnDef, NewTableDef, PgStore, RealtimeEvent, WidgetLink,
+    ActorSource, AuditContext, BatchRowOp, CachedManifest, CellValue, ChildDeletePolicy, ColType,
+    ColumnOptions, CoreError, CoreService, DiskCache, FormulaEngine, GetTreeOptions, NewColumnDef,
+    NewTableDef, PgStore, QueryRowsOptions, RealtimeEvent, ViewConfig, ViewType, WidgetLink,
     WidgetLinkKind, cache_key_for_database_url, quote_ident, spawn_change_listener,
     validate_table_name,
 };
@@ -1110,6 +1111,324 @@ async fn pg_schema_ddl_and_move_rebalance() {
         core.drop_table("projects").await.expect("drop projects");
         let remaining = core.list_tables().await.expect("list_tables");
         assert!(remaining.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "Requires TEABLOOM_TEST_ADMIN_URL"]
+async fn pg_row_audit_provenance_and_schema_drift_rollback() {
+    with_temp_db("audit_rb", |db_url| async move {
+        let desktop_store = PgStore::connect(&db_url)
+            .await
+            .expect("connect desktop")
+            .with_audit_context(AuditContext::desktop());
+        desktop_store.run_migrations().await.expect("migrations");
+        desktop_store.seed_sample_tables().await.expect("seed");
+        let desktop_core = CoreService::new(desktop_store.clone(), FormulaEngine::new());
+
+        let mcp_store = PgStore::connect(&db_url)
+            .await
+            .expect("connect mcp")
+            .with_audit_context(AuditContext::mcp());
+        let mcp_core = CoreService::new(mcp_store, FormulaEngine::new());
+
+        // 1. Desktop creates parent & child row in `todos`.
+        let mut parent_vals = Map::new();
+        parent_vals.insert("title".into(), json!("Audit Parent"));
+        parent_vals.insert("status".into(), json!("Todo"));
+        parent_vals.insert("est_hours".into(), json!(4.0));
+        let parent = desktop_core
+            .create_row_json("todos", &parent_vals, None, None)
+            .await
+            .expect("create parent");
+
+        let mut child_vals = Map::new();
+        child_vals.insert("title".into(), json!("Audit Child"));
+        child_vals.insert("status".into(), json!("Todo"));
+        child_vals.insert("est_hours".into(), json!(2.0));
+        let child = desktop_core
+            .create_row_json("todos", &child_vals, Some(parent.id), None)
+            .await
+            .expect("create child");
+
+        // 2. MCP updates child row + adjusts numeric est_hours.
+        let mut patch = Map::new();
+        patch.insert("status".into(), json!("Doing"));
+        mcp_core
+            .update_row_json("todos", child.id, &patch, None)
+            .await
+            .expect("mcp update");
+        mcp_core
+            .adjust_numeric("todos", child.id, "est_hours", 3.5, Some(0.0), None)
+            .await
+            .expect("mcp adjust_numeric");
+
+        // 3. Direct external SQL update (no teabloom.actor_source set -> 'external').
+        sqlx::query("UPDATE teabloom_data.todos SET title = 'External Edit' WHERE id = $1")
+            .bind(child.id)
+            .execute(desktop_store.pool())
+            .await
+            .expect("external sql update");
+
+        let history = desktop_core
+            .list_row_history("todos", child.id, 20, 0)
+            .await
+            .expect("list_row_history");
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[0].actor_source, ActorSource::External);
+        assert_eq!(history[0].changed_fields, vec!["title".to_string()]);
+        assert_eq!(history[1].actor_source, ActorSource::Mcp);
+        assert_eq!(history[1].changed_fields, vec!["est_hours".to_string()]);
+        assert_eq!(history[2].actor_source, ActorSource::Mcp);
+        assert_eq!(history[2].changed_fields, vec!["status".to_string()]);
+        assert_eq!(history[3].actor_source, ActorSource::Desktop);
+        assert_eq!(history[3].op, "insert");
+
+        // 4. Schema drift: drop `notes` column (present in audit snapshot) then roll back external edit.
+        desktop_core
+            .drop_column("todos", "notes")
+            .await
+            .expect("drop notes column");
+        let rb_ext = desktop_core
+            .rollback_row_to_audit(history[0].id, Some("test-rollback"))
+            .await
+            .expect("rollback external edit");
+        assert_eq!(rb_ext.action, "restored_values");
+        assert!(rb_ext.skipped_columns.contains(&"notes".to_string()));
+        let restored = rb_ext.restored_row.expect("restored row");
+        assert_eq!(restored.get("title"), &CellValue::Text("Audit Child".into()));
+
+        // Verify rollback itself wrote an op = 'rollback' audit entry.
+        let history_after_rb = desktop_core
+            .list_row_history("todos", child.id, 5, 0)
+            .await
+            .expect("history after rollback");
+        assert_eq!(history_after_rb[0].op, "rollback");
+        assert_eq!(history_after_rb[0].actor_source, ActorSource::Rollback);
+
+        // 5. Cascade delete parent -> removes parent + child; then roll back child's delete.
+        // Since parent is still gone, child must be recreated at root (`parent_reset_to_root == true`).
+        desktop_core
+            .delete_row("todos", parent.id, ChildDeletePolicy::Cascade)
+            .await
+            .expect("cascade delete");
+        let child_after_del = desktop_core
+            .list_row_history("todos", child.id, 5, 0)
+            .await
+            .expect("history after cascade");
+        assert_eq!(child_after_del[0].op, "delete");
+
+        let rb_del = desktop_core
+            .rollback_row_to_audit(child_after_del[0].id, None)
+            .await
+            .expect("rollback deleted child");
+        assert_eq!(rb_del.action, "recreated_row");
+        assert!(rb_del.parent_reset_to_root);
+        assert_eq!(rb_del.restored_row.expect("recreated").parent_id, None);
+
+        // 6. Rollback of an insert deletes the row.
+        let insert_entry = history.last().expect("insert entry");
+        let rb_ins = desktop_core
+            .rollback_row_to_audit(insert_entry.id, None)
+            .await
+            .expect("rollback insert");
+        assert_eq!(rb_ins.action, "deleted_inserted_row");
+        assert_eq!(rb_ins.deleted_row_id, Some(child.id));
+
+        // 7. Dropping table cleans up audit log entries for that table.
+        desktop_core.drop_table("todos").await.expect("drop todos");
+        let remaining_audit = desktop_core
+            .list_table_recent_audit("todos", None, 10, 0)
+            .await
+            .expect("audit after drop");
+        assert!(remaining_audit.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "Requires TEABLOOM_TEST_ADMIN_URL"]
+async fn pg_batch_write_rows_and_enhanced_queries() {
+    with_temp_db("batch_qry", |db_url| async move {
+        let store = PgStore::connect(&db_url)
+            .await
+            .expect("connect")
+            .with_audit_context(AuditContext::mcp());
+        store.run_migrations().await.expect("migrations");
+        store.seed_sample_tables().await.expect("seed");
+        let core = CoreService::new(store, FormulaEngine::new());
+
+        // 1. Atomic 3-level tree insert + update + adjust_numeric via client_ref / parent_ref.
+        let ops = vec![
+            BatchRowOp::Create {
+                client_ref: Some("epic".into()),
+                parent_id: None,
+                parent_ref: None,
+                sort_order: None,
+                values: json!({"title": "Q4 Launch", "status": "Doing", "est_hours": 10.0})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            },
+            BatchRowOp::Create {
+                client_ref: Some("task".into()),
+                parent_id: None,
+                parent_ref: Some("epic".into()),
+                sort_order: None,
+                values: json!({"title": "Ship MCP", "status": "Todo", "est_hours": 4.0})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            },
+            BatchRowOp::Create {
+                client_ref: Some("subtask".into()),
+                parent_id: None,
+                parent_ref: Some("task".into()),
+                sort_order: None,
+                values: json!({"title": "Write tests", "status": "Done", "est_hours": 2.0})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            },
+            BatchRowOp::AdjustNumeric {
+                id: None,
+                client_ref: Some("subtask".into()),
+                column: "est_hours".into(),
+                delta: 1.5,
+                min_value: Some(0.0),
+                max_value: None,
+            },
+        ];
+
+        let batch = core
+            .batch_write_rows("todos", &ops, None)
+            .await
+            .expect("batch_write_rows");
+        assert_eq!(batch.applied_count, 4);
+        assert_eq!(batch.ref_map.len(), 3);
+        let epic_id = batch.ref_map["epic"];
+        let subtask_id = batch.ref_map["subtask"];
+
+        // Every audit entry in this batch shares the same `batch_id`.
+        let sub_hist = core
+            .list_row_history("todos", subtask_id, 10, 0)
+            .await
+            .expect("subtask history");
+        assert_eq!(sub_hist.len(), 2);
+        assert_eq!(sub_hist[0].batch_id.as_deref(), Some(batch.batch_id.as_str()));
+        assert_eq!(sub_hist[1].batch_id.as_deref(), Some(batch.batch_id.as_str()));
+
+        // 2. Atomic rollback when a mid-batch op fails (unknown column in op #1).
+        let before_count = core
+            .query_rows("todos", None, None, 500, 0, false)
+            .await
+            .expect("count before")
+            .total_matched;
+        let bad_ops = vec![
+            BatchRowOp::Create {
+                client_ref: Some("rollback_me".into()),
+                parent_id: None,
+                parent_ref: None,
+                sort_order: None,
+                values: json!({"title": "Should Not Persist"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            },
+            BatchRowOp::Create {
+                client_ref: None,
+                parent_id: None,
+                parent_ref: None,
+                sort_order: None,
+                values: json!({"nonexistent_col": "boom"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            },
+        ];
+        assert!(core.batch_write_rows("todos", &bad_ops, None).await.is_err());
+        let after_count = core
+            .query_rows("todos", None, None, 500, 0, false)
+            .await
+            .expect("count after")
+            .total_matched;
+        assert_eq!(before_count, after_count, "failed batch must roll back atomically");
+
+        // 3. Enhanced query_rows_with_options: exact eq, projection, omit_nulls, view_id, unknown col error.
+        let view = core
+            .create_view(
+                "todos",
+                "Doing View",
+                ViewType::Grid,
+                &ViewConfig {
+                    filter_query: "Q4 Launch".into(),
+                    sort: None,
+                    hidden_columns: vec!["notes".into()],
+                    column_order: Vec::new(),
+                },
+            )
+            .await
+            .expect("create view");
+
+        let projected_res = core
+            .query_rows_with_options(
+                "todos",
+                &QueryRowsOptions {
+                    filters: Some(
+                        json!({"status": {"eq": "Done"}})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    ),
+                    sort: None,
+                    limit: 50,
+                    offset: 0,
+                    include_formulas: true,
+                    columns: Some(vec!["title".into(), "status".into(), "notes".into()]),
+                    omit_nulls: true,
+                    view_id: Some(view.id),
+                },
+            )
+            .await
+            .expect("query_rows_with_options");
+        assert_eq!(projected_res.total_matched, 1);
+        assert_eq!(projected_res.rows[0].id, subtask_id);
+        assert!(projected_res.rows[0].values.contains_key("title"));
+        assert!(!projected_res.rows[0].values.contains_key("notes")); // omitted because null
+
+        // Unknown filter column must error.
+        let bad_filter = core
+            .query_rows_with_options(
+                "todos",
+                &QueryRowsOptions {
+                    filters: Some(json!({"does_not_exist": "x"}).as_object().unwrap().clone()),
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(bad_filter, Err(CoreError::UnknownColumn { .. })));
+
+        // 4. get_tree_with_options with columns projection & omit_nulls.
+        let tree = core
+            .get_tree_with_options(
+                "todos",
+                &GetTreeOptions {
+                    root_id: Some(epic_id),
+                    max_depth: Some(2),
+                    include_formulas: false,
+                    columns: Some(vec!["title".into(), "notes".into()]),
+                    omit_nulls: true,
+                },
+            )
+            .await
+            .expect("get_tree_with_options");
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].children.len(), 1);
+        assert_eq!(tree[0].children[0].children.len(), 1);
+        assert!(tree[0].values.contains_key("title"));
+        assert!(!tree[0].values.contains_key("notes"));
     })
     .await;
 }

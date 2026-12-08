@@ -9,14 +9,15 @@ if [[ ! -f "assets/AppIcon.icns" || ! -f "assets/icon.png" ]]; then
     swift scripts/generate-icon.swift
 fi
 
-echo "Building release binary..."
-cargo build --release -p teabloom-app
+echo "Building release binaries (teabloom + teabloom-mcp)..."
+cargo build --release -p teabloom-app -p teabloom-mcp
 
 APP_DIR="target/release/Teabloom.app"
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 cp "target/release/teabloom" "$APP_DIR/Contents/MacOS/teabloom"
+cp "target/release/teabloom-mcp" "$APP_DIR/Contents/MacOS/teabloom-mcp"
 cp "assets/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 
 VERSION="$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"

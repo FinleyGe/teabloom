@@ -6,25 +6,9 @@
 
 ---
 
-## Now / P0 — MCP & Skills（当前优先级）
+## Now / P0 — MCP & Skills（已完成，详见下方 Done）
 
-目标是让 Teabloom 成为真正 AI-Agent 优先的结构化数据工作台，支撑个人 Todo、仓储及日常工作流由 Agent 高效读写。
-
-- [ ] **MCP 工具补齐与 Token 友好化**（`crates/mcp`, `crates/core`）
-  - 暴露多视图 CRUD 工具（对齐 `migrations/0003_views.sql`：`list_views` / `create_view` / `update_view` / `delete_view`）。
-  - 补齐列更新（`update_column`：重命名、类型转换、选项/Stepper 更新）与表元数据更新（`update_table_meta`）。
-  - 支持批量/事务性行写入（batch upsert / multi-row ops），减少高频操作往返。
-  - 优化 `query_rows`：支持指定返回列（projection）与结构化条件筛选，降低 Agent 上下文 Token 消耗。
-- [ ] **设置页内置 MCP 配置助手**（`crates/app`）
-  - 在设置页新增 MCP 分栏，展示 `teabloom-mcp` 可执行文件路径与连通/配置说明。
-  - 提供面向 Delta / Claude Code / Cursor 的一键复制配置片段（覆盖 `stdio` 与 `--http` 模式）。
-- [ ] **官方 Teabloom Skills 套件**
-  - 沉淀高频可复用 Skill：自然语言建表与 Schema 建模、QuickJS 公式编写与排错、CSV/Markdown/Grist 数据迁移导入、杂乱文本拆解为父子 Todo 树入库、周期性复盘与低库存预警汇总。
-- [ ] **AI 与人工行级变更审计与回滚**（`migrations/`, `crates/core`, `crates/app`）
-  - 在 PostgreSQL 记录行级变更历史并区分来源（桌面端手动编辑 vs MCP Agent 写入）。
-  - 在右侧「详情」面板查看行级修改记录并支持一键回滚，降低放手让 Agent 改数据的心理成本。
-
-> 实施计划：启动 P0 时按需创建 `docs/plans/mcp-and-skills.md`。
+P0 全部 4 项已完成并合入主线，详见实施记录 [docs/plans/mcp-and-skills.md](plans/mcp-and-skills.md)；后续新任务按需从 P1 拉取。
 
 ---
 
@@ -65,6 +49,11 @@
 
 ## Done — 近期已交付里程碑
 
+- [x] **P0 — MCP & Skills 全栈闭环（行级审计回滚、22 工具 MCP、设置助手、官方 Skills）**（详见 [docs/plans/mcp-and-skills.md](plans/mcp-and-skills.md)）
+  - **行级变更审计与回滚**：新增 `migrations/0004_row_audit.sql`（`teabloom_meta.row_audit_log` + 通用触发器 + 事务局部 `set_config` 归因区分 `desktop` / `mcp` / `rollback` / `external`）；`crates/core` 实现 Schema 漂移安全的单行回滚（`rollback_row_to_audit`）；`DetailCardPanel` 新增「字段 / 历史」双页签与一键回滚（仅桌面端开放回滚，MCP 侧仅只读 `list_row_history`）。
+  - **MCP 工具补齐与 Token 友好化**：`crates/mcp` 模块化为 `main.rs` / `http.rs` / `params.rs` / `server.rs`，工具由 14 个扩展至 22 个（新增 `update_table_meta`、`update_column`、`list_views` / `create_view` / `update_view` / `delete_view`、`batch_write_rows` 单事务 1..=200 操作含 `client_ref` / `parent_ref` 建树、`list_row_history`）；`query_rows` / `get_tree` 支持 `columns` 投影（自动跳过无关 QuickJS 求值）、`omit_nulls`（默认 `false`）、`view_id` 复用、紧凑 JSON 与增强结构化筛选（精确 `eq`/`ne`、`in`/`not_in`、`is_null`、`contains`/`starts_with`、数值与 `YYYY-MM-DD` 日期范围、未知列报错）。
+  - **设置页 MCP 配置助手与 macOS 打包**：`SettingsSection::Mcp` 自动探测 `teabloom-mcp` 路径并后台检测 `--version`，一键复制 Delta / Claude Code / Cursor 的 `stdio` 与 `--http` 配置片段（绝不写入明文密码/Token）；`scripts/bundle-macos.sh` 同步打入 `teabloom-mcp`。
+  - **官方 Teabloom Skills 套件**：新增 `skills/` 下 5 个便携 Skill（`teabloom-schema-modeling`、`teabloom-formula-authoring`、`teabloom-data-migration`、`teabloom-todo-tree-capture`、`teabloom-ops-digest`）与 `scripts/install-skills.sh` 一键安装脚本。
 - [x] **工作区 UX 打磨、多视图、设置页、i18n 与 Zed 风格底栏开关**（`1247405`）
   - 自定义 macOS 图标资源、运行时 Dock 图标注册与 `scripts/bundle-macos.sh` 打包脚本。
   - 每表有界 Undo/Redo、多视图支持（`migrations/0003_views.sql`：TreeGrid / Flat Grid、列显隐与筛选排序持久化）、侧边栏表重命名与删除。

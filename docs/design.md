@@ -216,6 +216,12 @@ $$ LANGUAGE plpgsql;
 - 运行时拼接动态 SQL 前，所有标识符均从已加载的 `teabloom_meta` 缓存查验存在性，并使用双引号安全转义（禁止直接将用户输入拼入 SQL 片段）。
 - 建表、加列、改类型、删列等操作将 `teabloom_data` DDL 与 `teabloom_meta` 写入包裹在**单个 PostgreSQL 事务**中，确保元数据与物理表永远不会出现半成功漂移。
 
+### 3.7 行级变更审计与 Schema 漂移安全回滚（`migrations/0004_row_audit.sql`）
+
+- **`teabloom_meta.row_audit_log`**：追加写审计表，记录 `table_name`、`row_id`、`op`（`insert` / `update` / `delete` / `rollback`）、`actor_source`（`desktop` / `mcp` / `rollback` / `external`）、`actor_detail`、`batch_id`、`changed_fields`、`before_data`、`after_data`、`created_at`。
+- **触发器自动捕获与事务局部归因**：所有业务表挂载 `teabloom_meta.audit_row_change()` `AFTER INSERT OR UPDATE OR DELETE` 触发器，通过 `current_setting('teabloom.*', true)` 读取事务局部 `set_config(..., true)` 上下文；`PgStore` 持有 `default_audit: AuditContext`（桌面端为 `Desktop`，MCP 端为 `Mcp`，外部直连 `psql` 自动落为 `External`）。表被 `drop_table` 删除时清理对应审计记录，不做自动定时裁剪。
+- **单行回滚（`rollback_row_to_audit`）**：仅由桌面端 `DetailCardPanel` 调用（MCP 侧仅只读 `list_row_history`）。回滚在单事务内与当前 `TableSchema` 取交集，跳过已删除/不兼容列并上报 `skipped_columns`，对旧 `parent_id` 缺失或成环自动重置到根节点（`parent_reset_to_root`），支持恢复已更新行、按原 ID 重建已删除行（并推进序列）以及清理误插入行（`ChildDeletePolicy::Reparent`），自身再落一条 `op = 'rollback'` 审计记录。
+
 ---
 
 ## 4. TreeGrid 内存数据结构与 GPUI 渲染（`crates/app`）
@@ -426,20 +432,26 @@ V0.3 引入 `gpui-shell` 时，只需新增一个 `ShellWidgetFactory` 实现上
 - **`StreamableHttpService` 模式（可选 `--http`）**：默认仅绑定 `127.0.0.1:<port>`，强制支持通过环境变量配置 Bearer Token 校验，避免局域网未授权写库。
 - 所有写操作均走 `crates/core` 同一套白名单校验、事务提交与 `LISTEN/NOTIFY` 广播——AI Agent 修改数据后，开着的 Teabloom 桌面端自动实时刷新。
 
-### 7.2 MCP Tool 清单（精简高复用）
+### 7.2 MCP Tool 清单（22 个工具 + 官方 Skills）
+
+`crates/mcp` 模块化为 `main.rs`（CLI）、`http.rs`（Streamable HTTP + Bearer 鉴权）、`params.rs`（参数 Schema 与校验）与 `server.rs`（22 个工具实现，默认紧凑 JSON 输出以节省 Agent Token）：
 
 | 分类 | Tool 名称 | 关键入参 | 行为与安全保障 |
 | :--- | :--- | :--- | :--- |
 | **发现** | `list_tables` | — | 返回所有注册表名、显示名、行数、是否开启树视图 |
 | **发现** | `describe_table` | `table` | 返回列定义（类型、枚举、外键、公式表达式）、树配置、视图列表 |
-| **查询** | `query_rows` | `table`, `filters?`, `sort?`, `limit?`, `offset?`, `include_formulas?` | 返回匹配行；默认经 `crates/core` QuickJS 引擎附带计算列结果 |
-| **查询** | `get_tree` | `table`, `root_id?`, `max_depth?`, `include_formulas?` | 通过 PG 递归 CTE 拉取子树并附带自底向上树汇总公式结果 |
-| **写入** | `create_row` | `table`, `values`, `parent_id?`, `sort_order?` | 校验列类型与 `parent_id` 存在性后插入并返回新行（含 `row_version`） |
-| **写入** | `update_row` | `table`, `id`, `patch`, `expected_row_version?` | 传 `expected_row_version` 时启用严格乐观锁，冲突返回最新行供 Agent 决策 |
-| **写入** | `delete_row` | `table`, `id`, `child_policy` (`reject`\|`reparent`\|`cascade`) | 显式声明子节点处理策略，防止 AI 误删整棵子树 |
-| **写入** | `move_node` | `table`, `id`, `new_parent_id?`, `new_sort_order?` | 事务内递归 CTE 防环校验 + 移动节点 |
-| **写入** | `adjust_numeric` | `table`, `id`, `column`, `delta`, `min_value?`, `max_value?` | 原子执行 `col = col + delta`，带上下界条件防超扣（专为仓储库存设计） |
-| **公式** | `upsert_formula_column` | `table`, `name`, `display_name`, `formula_expr` | 先做 JS 语法编译 + DAG 环检测 + 抽样行 dry-run 验证，全部通过后写入元数据 |
+| **Schema** | `create_table` / `update_table_meta` / `drop_table` | `name` / `table`, `confirm` | 事务性建表、改显示名/树开关；删表需显式 `confirm: true` |
+| **Schema** | `add_column` / `update_column` / `drop_column` | `table`, `column` | 事务性增/改/删物理列（含安全类型转换、枚举选项、单位与 Stepper 配置） |
+| **视图** | `list_views` / `create_view` / `update_view` / `delete_view` | `table` / `view_id`, `config?` | 读写 `teabloom_meta.views`，禁止删除表的最后一个视图 |
+| **查询** | `query_rows` | `table`, `filters?`, `sort?`, `limit?`, `offset?`, `include_formulas?`, `columns?`, `omit_nulls?`, `view_id?` | 列投影（不含公式列时自动跳过 QuickJS）、`omit_nulls`（默认 `false`）、结构化筛选（精确 `eq`/`ne`、`in`/`not_in`、`is_null`、`contains`/`starts_with`、数值与 `YYYY-MM-DD` 范围、未知列报错） |
+| **查询** | `get_tree` | `table`, `root_id?`, `max_depth?`, `include_formulas?`, `columns?`, `omit_nulls?` | 拉取子树并附带自底向上树汇总公式结果，支持列投影与空值省略 |
+| **写入** | `create_row` / `update_row` / `delete_row` | `table`, `id`, `values`/`patch`, `child_policy` | 严格类型校验、可选 `expected_row_version` 乐观锁、显式子节点删除策略（`reject`\|`reparent`\|`cascade`） |
+| **写入** | `move_node` / `adjust_numeric` | `table`, `id`, `new_parent_id?` / `delta`, `min_value?` | 事务内递归 CTE 防环校验移动；原子增量更新防超扣 |
+| **批量** | `batch_write_rows` | `table`, `ops` (`1..=200`) | 单 PostgreSQL 事务原子执行多行 `create`/`update`/`delete`/`move_node`/`adjust_numeric`，支持 `client_ref`/`parent_ref` 单次原子建树并共享 `batch_id` |
+| **公式** | `upsert_formula_column` | `table`, `name`, `display_name`, `formula_expr`, `unit?` | 先做 JS 语法编译 + DAG 环检测 + 抽样行 dry-run 验证，全部通过后写入元数据 |
+| **审计** | `list_row_history` | `table`, `row_id?`, `actor_source?`, `limit?`, `offset?` | 只读查询行级或表级审计日志（单行回滚仅在桌面端 UI 触发） |
+
+官方可复用 Skills 位于仓库根目录 `skills/`（5 个 `SKILL.md`），可通过 `scripts/install-skills.sh` 软链安装至 `~/.claude/skills/` 或 `~/.agents/skills/`。
 
 ---
 

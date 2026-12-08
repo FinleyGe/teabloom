@@ -9,9 +9,10 @@ Teabloom is a 3-crate Rust workspace (`edition = "2024"`, `resolver = "3"`):
 
 - `crates/core` (`teabloom-core`): Domain models (`model.rs`), SQL identifier whitelist (`ident.rs`), PostgreSQL store & migrations (`pg.rs`), in-memory snapshot & `TreeIndex` (`tree.rs`), sandboxed QuickJS formula engine (`formula.rs`), `LISTEN/NOTIFY` realtime coalescer (`realtime.rs`), credential-safe local disk SWR cache (`cache.rs`), config (`config.rs`), seed data (`seed.rs`), and shared `CoreService` (`service.rs`).
 - `crates/app` (`teabloom-app`, binary `teabloom`): Native GPUI (`gpui-kit`) desktop client — TreeGrid delegate (`delegate/`: `mod.rs`, `column_popovers.rs`), Dock panels (`panels/`: `mod.rs`, `tree_grid.rs`, `detail_card.rs`, `summary_bar.rs`), workspace & settings (`workspace/`: `mod.rs`, `dock.rs`, `cache.rs`, `views.rs`, `connection.rs`, `tables.rs`, `editing.rs`, `rows.rs`, `schema_ops.rs`, `undo_ops.rs`, `settings.rs`, `modals.rs`, `chrome.rs`), popovers/sheets (`sheets.rs`), per-table Undo/Redo (`undo.rs`), theme (`theme.rs`), EN/`zh-CN` localization (`i18n.rs`), Tokio bridge (`runtime.rs`), and macOS icon helper (`macos_icon.rs`).
-- `crates/mcp` (`teabloom-mcp`, binary `teabloom-mcp`): Official Rust MCP SDK (`rmcp`) server exposing Teabloom over `stdio` and Streamable HTTP (`--http`).
-- `migrations/`: Embedded SQLx PostgreSQL migrations (`0001_init.sql`, `0002_v02.sql`, `0003_views.sql`).
-- `scripts/`: Asset and macOS `.app` bundle scripts (`generate-icon.swift`, `bundle-macos.sh`).
+- `crates/mcp` (`teabloom-mcp`, binary `teabloom-mcp`): Official Rust MCP SDK (`rmcp`) server exposing 22 Teabloom tools over `stdio` and Streamable HTTP (`--http`), modularized into `main.rs`, `http.rs`, `params.rs`, and `server.rs`.
+- `migrations/`: Embedded SQLx PostgreSQL migrations (`0001_init.sql`, `0002_v02.sql`, `0003_views.sql`, `0004_row_audit.sql`).
+- `skills/`: Official portable Agent Skills (`SKILL.md`) for schema modeling, formula authoring, data migration, todo-tree capture, and ops digests.
+- `scripts/`: Asset, macOS `.app` bundle, and skills installer scripts (`generate-icon.swift`, `bundle-macos.sh`, `install-skills.sh`).
 
 ## 2. Architecture & Runtime Invariants
 

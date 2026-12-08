@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use chrono::Utc;
 use gpui_kit::{App, Context, Window};
 use teabloom_core::{
-    CellValue, ChildDeletePolicy, ColType, CoreError, RowData, RowId, SortOrderPlan,
+    CellValue, ChildDeletePolicy, ColType, CoreError, RowAuditEntry, RowData, RowId, SortOrderPlan,
 };
 
 use crate::undo::UndoEntry;
@@ -683,5 +683,122 @@ impl WorkspaceView {
             });
             self.sync_selection_from_row_ix(Some(ix), cx);
         }
+    }
+
+    /// Returns `true` when connected to a live PostgreSQL database (not Demo or Connecting).
+    pub fn is_pg_connected(&self) -> bool {
+        matches!(self.db, DbBackend::Connected { .. })
+    }
+
+    /// Returns the audit entry ID currently being rolled back, if any.
+    pub fn rolling_back_audit_id(&self) -> Option<i64> {
+        self.rolling_back_audit_id
+    }
+
+    /// Asynchronously load row-level audit history via `TokioBridge` (never blocks GPUI UI thread).
+    /// Returns `None` when not connected to PostgreSQL (e.g. Demo mode).
+    pub fn fetch_row_history(
+        &self,
+        table_name: String,
+        row_id: RowId,
+        limit: usize,
+    ) -> Option<tokio::sync::oneshot::Receiver<Result<Vec<RowAuditEntry>, String>>> {
+        let DbBackend::Connected { core, .. } = &self.db else {
+            return None;
+        };
+        let core = core.clone();
+        Some(self.tokio.spawn(async move {
+            core.list_row_history(&table_name, row_id, limit, 0)
+                .await
+                .map_err(|e| e.to_string())
+        }))
+    }
+
+    /// Roll back a single row to the state immediately before `audit_id` and refresh the active table.
+    pub fn rollback_row_to_audit(
+        &mut self,
+        table_name: String,
+        row_id: RowId,
+        audit_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_writable(cx) || self.rolling_back_audit_id.is_some() {
+            return;
+        }
+        let DbBackend::Connected { core, .. } = &self.db else {
+            return;
+        };
+        self.rolling_back_audit_id = Some(audit_id);
+        cx.notify();
+        let core = core.clone();
+        let preserved = self.capture_view_state(cx);
+        let load_seq = self.table_load_seq;
+        let target_table = table_name.clone();
+
+        let rx = self.tokio.spawn(async move {
+            let rb = core
+                .rollback_row_to_audit(audit_id, Some("desktop-detail-card"))
+                .await?;
+            let empty_refs = HashMap::new();
+            let (tables_res, loaded_res) = tokio::join!(
+                core.list_tables(),
+                core.load_evaluated_snapshot_with_cache(&target_table, &empty_refs)
+            );
+            Ok::<_, CoreError>((rb, tables_res?, loaded_res?))
+        });
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = rx.await;
+            let _ = weak.update_in(cx, |this, _window, cx| {
+                this.rolling_back_audit_id = None;
+                let locale = crate::i18n::current_locale(cx);
+                match res {
+                    Ok(Ok((rb, tables, loaded))) => {
+                        this.tables = tables;
+                        this.prune_removed_tables_from_cache();
+                        let is_current = this.table_load_seq == load_seq
+                            && this.active_table_name == table_name;
+                        this.record_loaded_into_cache(&loaded, is_current, cx);
+                        if is_current {
+                            this.apply_loaded_snapshot(
+                                loaded.snapshot,
+                                loaded.ref_index,
+                                loaded.ref_schemas,
+                                Some(preserved),
+                                cx,
+                            );
+                            if rb.restored_row.is_some() {
+                                this.select_row_by_id(row_id, cx);
+                            } else {
+                                this.selection.update(cx, |sel, cx| {
+                                    sel.set_selection(this.active_table_name.clone(), None, cx);
+                                });
+                            }
+                            this.selection.update(cx, |sel, cx| {
+                                sel.notify_data_updated(cx);
+                            });
+                        }
+                        this.banner = Some(BannerMessage {
+                            kind: BannerKind::Info,
+                            text: locale.history_rollback_success(
+                                rb.row_id,
+                                rb.skipped_columns.len(),
+                                rb.parent_reset_to_root,
+                            ),
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        this.banner = Some(BannerMessage {
+                            kind: BannerKind::Error,
+                            text: locale.history_rollback_failed(&err.to_string()),
+                        });
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }

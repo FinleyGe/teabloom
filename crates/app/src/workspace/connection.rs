@@ -120,7 +120,9 @@ impl WorkspaceView {
 
         let formula = self.formula.clone();
         let rx = self.tokio.spawn(async move {
-            let store = PgStore::connect(&cfg.database_url).await?;
+            let store = PgStore::connect(&cfg.database_url)
+                .await?
+                .with_audit_context(teabloom_core::AuditContext::desktop());
             store.run_migrations().await?;
             let core = Arc::new(CoreService::new(store, formula));
             let mut tables = core.list_tables().await?;

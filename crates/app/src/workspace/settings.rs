@@ -16,7 +16,11 @@ use teabloom_core::{CoreError, PgStore, TeabloomConfig};
 
 use crate::build_app_menus;
 use crate::i18n::{I18n, Locale, LocalePreference, current_locale, current_preference};
-use crate::sheets::{SettingsForm, SettingsSection};
+use crate::sheets::{
+    McpBinaryStatus, McpClientTarget, McpTransportPreset, SettingsForm, SettingsSection,
+    build_claude_code_cli_command, build_mcp_config_snippet, build_mcp_http_launch_command,
+    resolve_teabloom_mcp_binary,
+};
 use crate::theme;
 
 use super::{CloseSettings, DbBackend, LoadingPhase, OpenSettings, WorkspaceView};
@@ -46,8 +50,56 @@ impl WorkspaceView {
             window,
             cx,
         ));
+        self.check_mcp_binary_status(window, cx);
         self.focus_handle.focus(window, cx);
         cx.notify();
+    }
+
+    pub(super) fn check_mcp_binary_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(settings) = &mut self.settings_page {
+            settings.mcp.status = McpBinaryStatus::Checking;
+        }
+        cx.notify();
+
+        let rx = self.tokio.spawn(async move {
+            let Some(path) = resolve_teabloom_mcp_binary() else {
+                return McpBinaryStatus::NotFound;
+            };
+            let path_str = path.to_string_lossy().to_string();
+            let output = tokio::task::spawn_blocking(move || {
+                std::process::Command::new(&path).arg("--version").output()
+            })
+            .await
+            .ok()
+            .and_then(|res| res.ok());
+            let version = match output {
+                Some(out) if out.status.success() => {
+                    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if text.is_empty() {
+                        "teabloom-mcp".to_string()
+                    } else {
+                        text
+                    }
+                }
+                _ => "teabloom-mcp".to_string(),
+            };
+            McpBinaryStatus::Found {
+                path: path_str,
+                version,
+            }
+        });
+
+        cx.spawn_in(window, async move |weak, cx| {
+            if let Ok(status) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(settings) = &mut this.settings_page {
+                        settings.mcp.status = status;
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn toggle_settings_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -250,7 +302,7 @@ impl WorkspaceView {
             theme.muted_foreground.opacity(0.45)
         };
 
-        let nav_items: [(SettingsSection, IconName, &str); 4] = [
+        let nav_items: [(SettingsSection, IconName, &str); 5] = [
             (
                 SettingsSection::General,
                 IconName::SlidersHorizontal,
@@ -260,6 +312,11 @@ impl WorkspaceView {
                 SettingsSection::Database,
                 IconName::Database,
                 locale.settings_nav_database(),
+            ),
+            (
+                SettingsSection::Mcp,
+                IconName::Settings2,
+                locale.settings_nav_mcp(),
             ),
             (
                 SettingsSection::Workspace,
@@ -287,6 +344,7 @@ impl WorkspaceView {
                 locale.settings_nav_database(),
                 locale.settings_database_subtitle(),
             ),
+            SettingsSection::Mcp => (locale.settings_nav_mcp(), locale.settings_mcp_subtitle()),
             SettingsSection::Workspace => (
                 locale.settings_nav_workspace(),
                 locale.settings_workspace_subtitle(),
@@ -302,6 +360,7 @@ impl WorkspaceView {
             SettingsSection::Database => {
                 self.render_settings_database(settings, db_dot_color, locale, cx)
             }
+            SettingsSection::Mcp => self.render_settings_mcp(settings, locale, cx),
             SettingsSection::Workspace => self.render_settings_workspace(settings, locale, cx),
             SettingsSection::Developer => self.render_settings_developer(settings, locale, cx),
         };
@@ -1232,6 +1291,436 @@ impl WorkspaceView {
                             .child(div().text_xs().text_color(muted).child(msg)),
                     )
                 },
+            )
+            .when_some(notice, |el, msg| {
+                el.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(border_color)
+                        .bg(theme.secondary.opacity(0.6))
+                        .text_xs()
+                        .text_color(fg)
+                        .child(msg),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_settings_mcp(
+        &self,
+        settings: &SettingsForm,
+        locale: Locale,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let is_dark = theme.is_dark();
+        let border_color = theme.border;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let mono_font = theme.mono_font_family.clone();
+        let live_color = theme::live_accent(is_dark);
+        let warn_color = theme::warning_color(is_dark);
+
+        let client = settings.mcp.client;
+        let transport = settings.mcp.transport;
+        let status = settings.mcp.status.clone();
+        let notice = settings.notice.clone();
+
+        let resolved_bin = match &status {
+            McpBinaryStatus::Found { path, .. } => path.clone(),
+            _ => "teabloom-mcp".to_string(),
+        };
+
+        let snippet = build_mcp_config_snippet(client, transport, &resolved_bin);
+        let snippet_for_copy = snippet.clone();
+        let cli_cmd = (client == McpClientTarget::ClaudeCode
+            && transport == McpTransportPreset::Stdio)
+            .then(|| build_claude_code_cli_command(&resolved_bin));
+        let http_cmd = (transport == McpTransportPreset::Http)
+            .then(|| build_mcp_http_launch_command(&resolved_bin));
+
+        let is_checking = matches!(status, McpBinaryStatus::Checking);
+
+        v_flex()
+            .w_full()
+            .gap_5()
+            // Card 1: MCP Server Binary Status
+            .child(
+                v_flex()
+                    .w_full()
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(border_color)
+                    .bg(theme.sidebar.opacity(0.4))
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_3()
+                            .gap_4()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(4.0))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(fg)
+                                                    .child(locale.settings_mcp_binary_heading()),
+                                            )
+                                            .child(match &status {
+                                                McpBinaryStatus::Checking => h_flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(
+                                                        Spinner::new()
+                                                            .xsmall()
+                                                            .color(theme.primary),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(muted)
+                                                            .child(locale.settings_mcp_checking()),
+                                                    )
+                                                    .into_any_element(),
+                                                McpBinaryStatus::Found { version, .. } => h_flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .px_2()
+                                                    .py(px(1.0))
+                                                    .rounded(px(99.0))
+                                                    .bg(live_color.opacity(0.14))
+                                                    .child(
+                                                        div()
+                                                            .size(px(6.0))
+                                                            .rounded(px(3.0))
+                                                            .bg(live_color),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(live_color)
+                                                            .child(
+                                                                locale.settings_mcp_found(version),
+                                                            ),
+                                                    )
+                                                    .into_any_element(),
+                                                McpBinaryStatus::NotFound => h_flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .px_2()
+                                                    .py(px(1.0))
+                                                    .rounded(px(99.0))
+                                                    .bg(warn_color.opacity(0.14))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(warn_color)
+                                                            .child(locale.settings_mcp_not_found()),
+                                                    )
+                                                    .into_any_element(),
+                                            }),
+                                    )
+                                    .child(match &status {
+                                        McpBinaryStatus::Found { path, .. } => div()
+                                            .text_xs()
+                                            .font_family(mono_font.clone())
+                                            .text_color(muted)
+                                            .child(path.clone()),
+                                        McpBinaryStatus::NotFound => div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(locale.settings_mcp_build_hint()),
+                                        McpBinaryStatus::Checking => div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(locale.settings_mcp_checking()),
+                                    }),
+                            )
+                            .child(
+                                Button::new("btn-settings-mcp-recheck")
+                                    .small()
+                                    .outline()
+                                    .icon(IconName::RefreshCw)
+                                    .disabled(is_checking)
+                                    .label(locale.settings_mcp_recheck())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.check_mcp_binary_status(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            // Card 2: Client Configuration Snippet
+            .child(
+                v_flex()
+                    .w_full()
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(border_color)
+                    .bg(theme.sidebar.opacity(0.4))
+                    .overflow_hidden()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .p_4()
+                            .gap_3()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(fg)
+                                            .child(locale.settings_mcp_client_heading()),
+                                    )
+                                    .child(
+                                        Button::new("btn-settings-mcp-copy")
+                                            .small()
+                                            .primary()
+                                            .label(locale.settings_mcp_copy())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(
+                                                    gpui_kit::ClipboardItem::new_string(
+                                                        snippet_for_copy.clone(),
+                                                    ),
+                                                );
+                                                let loc = current_locale(cx);
+                                                if let Some(s) = &mut this.settings_page {
+                                                    s.notice =
+                                                        Some(loc.settings_mcp_copied().to_string());
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            // Client + Transport selectors
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        h_flex().gap_1().children(
+                                            [
+                                                McpClientTarget::Delta,
+                                                McpClientTarget::ClaudeCode,
+                                                McpClientTarget::Cursor,
+                                            ]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(i, target)| {
+                                                let active = client == target;
+                                                let mut btn = Button::new(("mcp-client", i))
+                                                    .xsmall()
+                                                    .label(target.label());
+                                                btn = if active {
+                                                    btn.primary()
+                                                } else {
+                                                    btn.outline()
+                                                };
+                                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(s) = &mut this.settings_page {
+                                                        s.mcp.client = target;
+                                                        s.notice = None;
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        h_flex().gap_1().children(
+                                            [
+                                                (
+                                                    McpTransportPreset::Stdio,
+                                                    locale.settings_mcp_transport_stdio(),
+                                                ),
+                                                (
+                                                    McpTransportPreset::Http,
+                                                    locale.settings_mcp_transport_http(),
+                                                ),
+                                            ]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(i, (preset, label))| {
+                                                let active = transport == preset;
+                                                let mut btn = Button::new(("mcp-transport", i))
+                                                    .xsmall()
+                                                    .label(label);
+                                                btn = if active {
+                                                    btn.primary()
+                                                } else {
+                                                    btn.outline()
+                                                };
+                                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(s) = &mut this.settings_page {
+                                                        s.mcp.transport = preset;
+                                                        s.notice = None;
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            // JSON Code Preview
+                            .child(
+                                div()
+                                    .w_full()
+                                    .p_3()
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(border_color)
+                                    .bg(theme.background)
+                                    .font_family(mono_font.clone())
+                                    .text_xs()
+                                    .text_color(fg)
+                                    .child(snippet),
+                            )
+                            // Optional Claude Code CLI command
+                            .when_some(cli_cmd, |el, cmd| {
+                                let cmd_copy = cmd.clone();
+                                el.child(
+                                    v_flex()
+                                        .w_full()
+                                        .gap_1()
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(muted)
+                                                        .child(locale.settings_mcp_cli_hint_label()),
+                                                )
+                                                .child(
+                                                    Button::new("btn-settings-mcp-copy-cli")
+                                                        .xsmall()
+                                                        .outline()
+                                                        .label(locale.settings_mcp_copy_cmd())
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    gpui_kit::ClipboardItem::new_string(
+                                                                        cmd_copy.clone(),
+                                                                    ),
+                                                                );
+                                                                let loc = current_locale(cx);
+                                                                if let Some(s) =
+                                                                    &mut this.settings_page
+                                                                {
+                                                                    s.notice = Some(
+                                                                        loc.settings_mcp_copied()
+                                                                            .to_string(),
+                                                                    );
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .px_3()
+                                                .py_2()
+                                                .rounded(px(6.0))
+                                                .border_1()
+                                                .border_color(border_color)
+                                                .bg(theme.background)
+                                                .font_family(mono_font.clone())
+                                                .text_xs()
+                                                .text_color(fg)
+                                                .child(cmd),
+                                        ),
+                                )
+                            })
+                            // Optional HTTP server launch command
+                            .when_some(http_cmd, |el, cmd| {
+                                let cmd_copy = cmd.clone();
+                                el.child(
+                                    v_flex()
+                                        .w_full()
+                                        .gap_1()
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(muted)
+                                                        .child(locale.settings_mcp_http_cmd_label()),
+                                                )
+                                                .child(
+                                                    Button::new("btn-settings-mcp-copy-http")
+                                                        .xsmall()
+                                                        .outline()
+                                                        .label(locale.settings_mcp_copy_cmd())
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    gpui_kit::ClipboardItem::new_string(
+                                                                        cmd_copy.clone(),
+                                                                    ),
+                                                                );
+                                                                let loc = current_locale(cx);
+                                                                if let Some(s) =
+                                                                    &mut this.settings_page
+                                                                {
+                                                                    s.notice = Some(
+                                                                        loc.settings_mcp_copied()
+                                                                            .to_string(),
+                                                                    );
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .px_3()
+                                                .py_2()
+                                                .rounded(px(6.0))
+                                                .border_1()
+                                                .border_color(border_color)
+                                                .bg(theme.background)
+                                                .font_family(mono_font.clone())
+                                                .text_xs()
+                                                .text_color(fg)
+                                                .child(cmd),
+                                        ),
+                                )
+                            })
+                            // Security invariant note
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(locale.settings_mcp_security_note()),
+                            ),
+                    ),
             )
             .when_some(notice, |el, msg| {
                 el.child(

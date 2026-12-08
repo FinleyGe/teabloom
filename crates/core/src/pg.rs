@@ -7,9 +7,11 @@ use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 use crate::error::{CoreError, Result};
 use crate::ident::{qualified_data_table, quote_ident, validate_column_name, validate_table_name};
 use crate::model::{
-    CellValue, ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch,
-    NewColumnDef, NewTableDef, PageLayout, RowData, RowId, TableSchema, TableSummary, ViewConfig,
-    ViewDef, ViewType, WidgetLink, WidgetLinkKind,
+    ActorSource, AuditContext, BatchOpResult, BatchRowOp, BatchWriteResult, CellValue,
+    ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch,
+    MAX_BATCH_ROW_OPS, NewColumnDef, NewTableDef, PageLayout, RollbackResult, RowAuditEntry,
+    RowData, RowId, TableSchema, TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink,
+    WidgetLinkKind,
 };
 use crate::seed::{
     SeedRowSpec, inventory_table_def, sample_inventory_rows, sample_suppliers_rows,
@@ -23,6 +25,7 @@ static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
 pub struct PgStore {
     pool: PgPool,
     database_url: String,
+    default_audit: AuditContext,
 }
 
 impl PgStore {
@@ -34,7 +37,43 @@ impl PgStore {
         Ok(Self {
             pool,
             database_url: database_url.to_string(),
+            default_audit: AuditContext::default(),
         })
+    }
+
+    pub fn with_audit_context(mut self, ctx: AuditContext) -> Self {
+        self.default_audit = ctx;
+        self
+    }
+
+    pub fn audit_context(&self) -> &AuditContext {
+        &self.default_audit
+    }
+
+    async fn begin_audited_tx(
+        &self,
+        ctx: &AuditContext,
+    ) -> Result<sqlx::Transaction<'_, Postgres>> {
+        let mut tx = self.pool.begin().await?;
+        apply_audit_context_in_tx(&mut tx, ctx).await?;
+        Ok(tx)
+    }
+
+    async fn begin_audited_batch_tx(
+        &self,
+        base: &AuditContext,
+    ) -> Result<(sqlx::Transaction<'_, Postgres>, String)> {
+        let mut tx = self.pool.begin().await?;
+        let batch_id = match &base.batch_id {
+            Some(existing) if !existing.trim().is_empty() => existing.clone(),
+            _ => sqlx::query_scalar::<_, String>("SELECT gen_random_uuid()::text")
+                .fetch_one(&mut *tx)
+                .await?,
+        };
+        let mut ctx = base.clone();
+        ctx.batch_id = Some(batch_id.clone());
+        apply_audit_context_in_tx(&mut tx, &ctx).await?;
+        Ok((tx, batch_id))
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -170,6 +209,13 @@ impl PgStore {
              FOR EACH ROW EXECUTE FUNCTION teabloom_meta.notify_row_change()"
         );
         sqlx::query(&trg_sql).execute(&mut *tx).await?;
+
+        let audit_trg_sql = format!(
+            "CREATE TRIGGER teabloom_row_audit_trg \
+             AFTER INSERT OR UPDATE OR DELETE ON {fq_table} \
+             FOR EACH ROW EXECUTE FUNCTION teabloom_meta.audit_row_change()"
+        );
+        sqlx::query(&audit_trg_sql).execute(&mut *tx).await?;
 
         let default_view_type = if def.tree_enabled {
             ViewType::TreeGrid.as_str()
@@ -334,40 +380,10 @@ impl PgStore {
         parent_id: Option<RowId>,
         sort_order: f64,
     ) -> Result<RowData> {
-        let fq_table = qualified_data_table(&schema.name)?;
-        let select_cols = build_select_list(schema)?;
-
-        let mut col_names = vec!["parent_id".to_string(), "sort_order".to_string()];
-        let mut bound_cols: Vec<(&ColumnSchema, CellValue)> = Vec::new();
-        for (name, val) in values {
-            let col = schema
-                .column_by_name(name)
-                .ok_or_else(|| CoreError::UnknownColumn {
-                    table: schema.name.clone(),
-                    column: name.clone(),
-                })?;
-            if col.is_formula {
-                continue;
-            }
-            col_names.push(quote_ident(&col.name)?);
-            bound_cols.push((col, val.clone()));
-        }
-
-        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!(
-            "INSERT INTO {fq_table} ({}) VALUES (",
-            col_names.join(", ")
-        ));
-        qb.push_bind(parent_id);
-        qb.push(", ");
-        qb.push_bind(sort_order);
-        for (col, val) in bound_cols {
-            qb.push(", ");
-            push_cell_bind(&mut qb, col, val)?;
-        }
-        qb.push(format!(") RETURNING {select_cols}"));
-
-        let pg_row = qb.build().fetch_one(&self.pool).await?;
-        decode_row(&pg_row, schema)
+        let mut tx = self.begin_audited_tx(&self.default_audit).await?;
+        let row = create_row_in_tx(&mut tx, schema, values, parent_id, sort_order).await?;
+        tx.commit().await?;
+        Ok(row)
     }
 
     /// Update one or more columns on a row using strict `row_version` optimistic locking.
@@ -385,50 +401,10 @@ impl PgStore {
                 .ok_or_else(|| CoreError::ConstraintViolation(format!("row {row_id} not found")));
         }
 
-        let fq_table = qualified_data_table(&schema.name)?;
-        let select_cols = build_select_list(schema)?;
-
-        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!("UPDATE {fq_table} SET "));
-        let mut first = true;
-        for (name, val) in patch {
-            let col = schema
-                .column_by_name(name)
-                .ok_or_else(|| CoreError::UnknownColumn {
-                    table: schema.name.clone(),
-                    column: name.clone(),
-                })?;
-            if col.is_formula {
-                return Err(CoreError::InvalidValue {
-                    column: col.name.clone(),
-                    expected: "writable column".to_string(),
-                    detail: "formula columns are read-only".to_string(),
-                });
-            }
-            if !first {
-                qb.push(", ");
-            }
-            first = false;
-            qb.push(format!("{} = ", quote_ident(&col.name)?));
-            push_cell_bind(&mut qb, col, val.clone())?;
-        }
-
-        qb.push(", row_version = row_version + 1, updated_at = now() WHERE id = ");
-        qb.push_bind(row_id);
-        qb.push(" AND row_version = ");
-        qb.push_bind(expected_row_version);
-        qb.push(format!(" RETURNING {select_cols}"));
-
-        match qb.build().fetch_optional(&self.pool).await? {
-            Some(pg_row) => decode_row(&pg_row, schema),
-            None => {
-                let current_row = self.fetch_row_by_id(schema, row_id).await?;
-                Err(CoreError::VersionConflict {
-                    row_id,
-                    expected_version: expected_row_version,
-                    current_row: current_row.map(Box::new),
-                })
-            }
-        }
+        let mut tx = self.begin_audited_tx(&self.default_audit).await?;
+        let row = update_row_in_tx(&mut tx, schema, row_id, patch, expected_row_version).await?;
+        tx.commit().await?;
+        Ok(row)
     }
 
     /// Atomically adjust a numeric column (`col = COALESCE(col, 0) + delta`) with optional bounds.
@@ -441,90 +417,19 @@ impl PgStore {
         min_value: Option<f64>,
         max_value: Option<f64>,
     ) -> Result<RowData> {
-        let col = schema
-            .column_by_name(column_name)
-            .ok_or_else(|| CoreError::UnknownColumn {
-                table: schema.name.clone(),
-                column: column_name.to_string(),
-            })?;
-        if !col.col_type.is_numeric() {
-            return Err(CoreError::InvalidValue {
-                column: col.name.clone(),
-                expected: "integer or number column".to_string(),
-                detail: format!("column type is `{}`", col.col_type.as_str()),
-            });
-        }
-
-        let fq_table = qualified_data_table(&schema.name)?;
-        let qcol = quote_ident(&col.name)?;
-        let select_cols = build_select_list(schema)?;
-
-        let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!("UPDATE {fq_table} SET "));
-        match col.col_type {
-            ColType::Integer => {
-                if delta.fract() != 0.0 {
-                    return Err(CoreError::InvalidValue {
-                        column: col.name.clone(),
-                        expected: "integer delta".to_string(),
-                        detail: format!("delta {delta} has fractional component"),
-                    });
-                }
-                let delta_i = delta as i64;
-                qb.push(format!("{qcol} = COALESCE({qcol}, 0) + "));
-                qb.push_bind(delta_i);
-                qb.push(", row_version = row_version + 1, updated_at = now() WHERE id = ");
-                qb.push_bind(row_id);
-                if let Some(min) = min_value {
-                    qb.push(format!(" AND (COALESCE({qcol}, 0) + "));
-                    qb.push_bind(delta_i);
-                    qb.push(") >= ");
-                    qb.push_bind(min.ceil() as i64);
-                }
-                if let Some(max) = max_value {
-                    qb.push(format!(" AND (COALESCE({qcol}, 0) + "));
-                    qb.push_bind(delta_i);
-                    qb.push(") <= ");
-                    qb.push_bind(max.floor() as i64);
-                }
-            }
-            ColType::Number => {
-                qb.push(format!("{qcol} = COALESCE({qcol}, 0) + "));
-                qb.push_bind(delta);
-                qb.push(", row_version = row_version + 1, updated_at = now() WHERE id = ");
-                qb.push_bind(row_id);
-                if let Some(min) = min_value {
-                    qb.push(format!(" AND (COALESCE({qcol}, 0) + "));
-                    qb.push_bind(delta);
-                    qb.push(") >= ");
-                    qb.push_bind(min);
-                }
-                if let Some(max) = max_value {
-                    qb.push(format!(" AND (COALESCE({qcol}, 0) + "));
-                    qb.push_bind(delta);
-                    qb.push(") <= ");
-                    qb.push_bind(max);
-                }
-            }
-            _ => unreachable!(),
-        }
-        qb.push(format!(" RETURNING {select_cols}"));
-
-        match qb.build().fetch_optional(&self.pool).await? {
-            Some(pg_row) => decode_row(&pg_row, schema),
-            None => {
-                if self.fetch_row_by_id(schema, row_id).await?.is_some() {
-                    Err(CoreError::ConstraintViolation(format!(
-                        "adjust_numeric on `{}.{}` violated min/max bounds",
-                        schema.name, col.name
-                    )))
-                } else {
-                    Err(CoreError::ConstraintViolation(format!(
-                        "row {row_id} not found in `{}`",
-                        schema.name
-                    )))
-                }
-            }
-        }
+        let mut tx = self.begin_audited_tx(&self.default_audit).await?;
+        let row = adjust_numeric_in_tx(
+            &mut tx,
+            schema,
+            row_id,
+            column_name,
+            delta,
+            min_value,
+            max_value,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(row)
     }
 
     /// Move a tree node to a new parent and/or sort order with an in-transaction recursive CTE
@@ -550,71 +455,22 @@ impl PgStore {
         new_sort_order: f64,
         sibling_rebalance: &[(RowId, f64)],
     ) -> Result<RowData> {
-        if new_parent_id == Some(row_id) {
-            return Err(CoreError::CycleDetected {
-                row_id,
-                target_parent_id: row_id,
-            });
-        }
-
-        let fq_table = qualified_data_table(&schema.name)?;
-        let select_cols = build_select_list(schema)?;
-        let mut tx = self.pool.begin().await?;
-
-        if let Some(target_pid) = new_parent_id {
-            let cycle_sql = format!(
-                r#"
-                WITH RECURSIVE anc(id, parent_id) AS (
-                    SELECT id, parent_id FROM {fq_table} WHERE id = $1
-                    UNION ALL
-                    SELECT t.id, t.parent_id
-                    FROM {fq_table} t
-                    JOIN anc a ON t.id = a.parent_id
-                )
-                SELECT EXISTS(SELECT 1 FROM anc WHERE id = $2)
-                "#
-            );
-            let creates_cycle: bool = sqlx::query_scalar(&cycle_sql)
-                .bind(target_pid)
-                .bind(row_id)
-                .fetch_one(&mut *tx)
-                .await?;
-            if creates_cycle {
-                return Err(CoreError::CycleDetected {
-                    row_id,
-                    target_parent_id: target_pid,
-                });
-            }
-        }
-
-        if !sibling_rebalance.is_empty() {
-            let rebalance_sql = format!(
-                "UPDATE {fq_table} SET sort_order = $1, updated_at = now() WHERE id = $2"
-            );
-            for &(sib_id, sib_order) in sibling_rebalance {
-                sqlx::query(&rebalance_sql)
-                    .bind(sib_order)
-                    .bind(sib_id)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-        }
-
-        let update_sql = format!(
-            "UPDATE {fq_table} \
-             SET parent_id = $1, sort_order = $2, row_version = row_version + 1, updated_at = now() \
-             WHERE id = $3 \
-             RETURNING {select_cols}"
-        );
-        let pg_row = sqlx::query(&update_sql)
-            .bind(new_parent_id)
-            .bind(new_sort_order)
-            .bind(row_id)
-            .fetch_one(&mut *tx)
-            .await?;
-
+        let mut tx = if sibling_rebalance.is_empty() {
+            self.begin_audited_tx(&self.default_audit).await?
+        } else {
+            self.begin_audited_batch_tx(&self.default_audit).await?.0
+        };
+        let row = move_node_in_tx(
+            &mut tx,
+            schema,
+            row_id,
+            new_parent_id,
+            new_sort_order,
+            sibling_rebalance,
+        )
+        .await?;
         tx.commit().await?;
-        decode_row(&pg_row, schema)
+        Ok(row)
     }
 
     /// Delete a row using an explicit policy for its children (`reject`, `reparent`, `cascade`).
@@ -624,76 +480,13 @@ impl PgStore {
         row_id: RowId,
         policy: ChildDeletePolicy,
     ) -> Result<u64> {
-        let fq_table = qualified_data_table(&schema.name)?;
-        let mut tx = self.pool.begin().await?;
-
-        let deleted = match policy {
-            ChildDeletePolicy::Reject => {
-                let count_sql = format!("SELECT COUNT(*) FROM {fq_table} WHERE parent_id = $1");
-                let child_count: i64 = sqlx::query_scalar(&count_sql)
-                    .bind(row_id)
-                    .fetch_one(&mut *tx)
-                    .await?;
-                if child_count > 0 {
-                    return Err(CoreError::HasChildren {
-                        row_id,
-                        child_count: child_count as usize,
-                    });
-                }
-                let del_sql = format!("DELETE FROM {fq_table} WHERE id = $1");
-                sqlx::query(&del_sql)
-                    .bind(row_id)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected()
-            }
-            ChildDeletePolicy::Reparent => {
-                let parent_sql = format!("SELECT parent_id FROM {fq_table} WHERE id = $1");
-                let grandparent: Option<Option<RowId>> = sqlx::query_scalar(&parent_sql)
-                    .bind(row_id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-                let Some(grandparent_id) = grandparent else {
-                    return Ok(0);
-                };
-                let reparent_sql = format!(
-                    "UPDATE {fq_table} \
-                     SET parent_id = $1, row_version = row_version + 1, updated_at = now() \
-                     WHERE parent_id = $2"
-                );
-                sqlx::query(&reparent_sql)
-                    .bind(grandparent_id)
-                    .bind(row_id)
-                    .execute(&mut *tx)
-                    .await?;
-
-                let del_sql = format!("DELETE FROM {fq_table} WHERE id = $1");
-                sqlx::query(&del_sql)
-                    .bind(row_id)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected()
-            }
-            ChildDeletePolicy::Cascade => {
-                // Works cleanly because `parent_id` FK is DEFERRABLE INITIALLY DEFERRED.
-                let del_sql = format!(
-                    r#"
-                    WITH RECURSIVE sub(id) AS (
-                        SELECT id FROM {fq_table} WHERE id = $1
-                        UNION ALL
-                        SELECT t.id FROM {fq_table} t JOIN sub s ON t.parent_id = s.id
-                    )
-                    DELETE FROM {fq_table} WHERE id IN (SELECT id FROM sub)
-                    "#
-                );
-                sqlx::query(&del_sql)
-                    .bind(row_id)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected()
+        let mut tx = match policy {
+            ChildDeletePolicy::Reject => self.begin_audited_tx(&self.default_audit).await?,
+            ChildDeletePolicy::Reparent | ChildDeletePolicy::Cascade => {
+                self.begin_audited_batch_tx(&self.default_audit).await?.0
             }
         };
-
+        let deleted = delete_row_in_tx(&mut tx, schema, row_id, policy).await?;
         tx.commit().await?;
         Ok(deleted)
     }
@@ -1186,6 +979,11 @@ impl PgStore {
         let drop_sql = format!("DROP TABLE IF EXISTS {fq_table}");
         sqlx::query(&drop_sql).execute(&mut *tx).await?;
 
+        sqlx::query("DELETE FROM teabloom_meta.row_audit_log WHERE table_name = $1")
+            .bind(table_name)
+            .execute(&mut *tx)
+            .await?;
+
         sqlx::query("DELETE FROM teabloom_meta.tables WHERE id = $1")
             .bind(table_id)
             .execute(&mut *tx)
@@ -1407,7 +1205,7 @@ impl PgStore {
     ) -> Result<Vec<RowData>> {
         let fq_table = qualified_data_table(&schema.name)?;
         let select_cols = build_select_list(schema)?;
-        let mut tx = self.pool.begin().await?;
+        let (mut tx, _) = self.begin_audited_batch_tx(&self.default_audit).await?;
         let mut restored = Vec::with_capacity(rows.len());
 
         for row in rows {
@@ -1887,6 +1685,9 @@ impl PgStore {
         let snap = crate::seed::build_stress_test_snapshot(total_rows);
         let fq_table = qualified_data_table(&schema.name)?;
         let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT set_config('teabloom.audit_skip', 'on', true)")
+            .execute(&mut *tx)
+            .await?;
 
         // Insert rows in ID order so parent IDs always exist first; preserve deterministic IDs.
         let mut sorted_rows: Vec<&RowData> = snap.rows.values().collect();
@@ -1923,6 +1724,500 @@ impl PgStore {
         Ok(sorted_rows.len())
     }
 
+    /// Execute up to [`MAX_BATCH_ROW_OPS`] ordered row operations inside a single atomic
+    /// PostgreSQL transaction sharing one `batch_id` in `teabloom_meta.row_audit_log`.
+    pub async fn batch_write_rows(
+        &self,
+        table_name: &str,
+        ops: &[BatchRowOp],
+        audit_override: Option<&AuditContext>,
+    ) -> Result<BatchWriteResult> {
+        validate_batch_ops_structure(ops)?;
+        let schema = self.load_table_schema(table_name).await?;
+        let fq_table = qualified_data_table(&schema.name)?;
+
+        let mut base_audit = audit_override.cloned().unwrap_or_else(|| self.default_audit.clone());
+        if base_audit.detail.is_none() {
+            base_audit.detail = Some("batch_write_rows".to_string());
+        }
+        let (mut tx, batch_id) = self.begin_audited_batch_tx(&base_audit).await?;
+
+        let mut ref_map: BTreeMap<String, RowId> = BTreeMap::new();
+        let mut next_order_cache: HashMap<Option<RowId>, f64> = HashMap::new();
+        let mut results = Vec::with_capacity(ops.len());
+
+        for (op_index, op) in ops.iter().enumerate() {
+            match op {
+                BatchRowOp::Create {
+                    client_ref,
+                    parent_id,
+                    parent_ref,
+                    sort_order,
+                    values,
+                } => {
+                    let resolved_parent = match (parent_id, parent_ref) {
+                        (Some(pid), None) => {
+                            if fetch_row_by_id_in_tx(&mut tx, &schema, *pid)
+                                .await?
+                                .is_none()
+                            {
+                                return Err(CoreError::ConstraintViolation(format!(
+                                    "batch op #{op_index}: parent_id {pid} does not exist in table `{table_name}`"
+                                )));
+                            }
+                            Some(*pid)
+                        }
+                        (None, Some(pref)) => {
+                            let pid = *ref_map.get(pref.trim()).ok_or_else(|| {
+                                CoreError::ConstraintViolation(format!(
+                                    "batch op #{op_index}: unknown parent_ref `{pref}`"
+                                ))
+                            })?;
+                            Some(pid)
+                        }
+                        (None, None) => None,
+                        (Some(_), Some(_)) => unreachable!("validated by validate_batch_ops_structure"),
+                    };
+
+                    let typed = parse_json_values_strict(&schema, values)
+                        .map_err(|e| prefix_batch_err(op_index, e))?;
+                    let order = match sort_order {
+                        Some(o) => *o,
+                        None => {
+                            next_sort_order_in_tx(
+                                &mut tx,
+                                &fq_table,
+                                resolved_parent,
+                                &mut next_order_cache,
+                            )
+                            .await?
+                        }
+                    };
+                    let row =
+                        create_row_in_tx(&mut tx, &schema, &typed, resolved_parent, order)
+                            .await
+                            .map_err(|e| prefix_batch_err(op_index, e))?;
+
+                    let trimmed_ref = client_ref.as_deref().map(|r| r.trim().to_string());
+                    if let Some(ref key) = trimmed_ref {
+                        ref_map.insert(key.clone(), row.id);
+                    }
+                    results.push(BatchOpResult {
+                        op_index,
+                        op: "create".to_string(),
+                        client_ref: trimmed_ref,
+                        row_id: Some(row.id),
+                        row_version: Some(row.row_version),
+                        deleted_count: None,
+                    });
+                }
+                BatchRowOp::Update {
+                    id,
+                    client_ref,
+                    expected_row_version,
+                    patch,
+                } => {
+                    let row_id = resolve_batch_target_id(op_index, *id, client_ref.as_deref(), &ref_map)?;
+                    let typed = parse_json_values_strict(&schema, patch)
+                        .map_err(|e| prefix_batch_err(op_index, e))?;
+                    let version = match expected_row_version {
+                        Some(v) => *v,
+                        None => fetch_row_by_id_in_tx(&mut tx, &schema, row_id)
+                            .await?
+                            .ok_or_else(|| {
+                                CoreError::ConstraintViolation(format!(
+                                    "batch op #{op_index}: row {row_id} not found in table `{table_name}`"
+                                ))
+                            })?
+                            .row_version,
+                    };
+                    let row = if typed.is_empty() {
+                        fetch_row_by_id_in_tx(&mut tx, &schema, row_id)
+                            .await?
+                            .ok_or_else(|| {
+                                CoreError::ConstraintViolation(format!(
+                                    "batch op #{op_index}: row {row_id} not found"
+                                ))
+                            })?
+                    } else {
+                        update_row_in_tx(&mut tx, &schema, row_id, &typed, version)
+                            .await
+                            .map_err(|e| prefix_batch_err(op_index, e))?
+                    };
+                    results.push(BatchOpResult {
+                        op_index,
+                        op: "update".to_string(),
+                        client_ref: client_ref.as_deref().map(|r| r.trim().to_string()),
+                        row_id: Some(row.id),
+                        row_version: Some(row.row_version),
+                        deleted_count: None,
+                    });
+                }
+                BatchRowOp::Delete { id, child_policy } => {
+                    let deleted = delete_row_in_tx(&mut tx, &schema, *id, *child_policy)
+                        .await
+                        .map_err(|e| prefix_batch_err(op_index, e))?;
+                    results.push(BatchOpResult {
+                        op_index,
+                        op: "delete".to_string(),
+                        client_ref: None,
+                        row_id: Some(*id),
+                        row_version: None,
+                        deleted_count: Some(deleted),
+                    });
+                }
+                BatchRowOp::MoveNode {
+                    id,
+                    client_ref,
+                    new_parent_id,
+                    new_parent_ref,
+                    new_sort_order,
+                } => {
+                    let row_id = resolve_batch_target_id(op_index, *id, client_ref.as_deref(), &ref_map)?;
+                    let resolved_parent = match (new_parent_id, new_parent_ref) {
+                        (Some(pid), None) => {
+                            if fetch_row_by_id_in_tx(&mut tx, &schema, *pid)
+                                .await?
+                                .is_none()
+                            {
+                                return Err(CoreError::ConstraintViolation(format!(
+                                    "batch op #{op_index}: new_parent_id {pid} does not exist in table `{table_name}`"
+                                )));
+                            }
+                            Some(*pid)
+                        }
+                        (None, Some(pref)) => {
+                            let pid = *ref_map.get(pref.trim()).ok_or_else(|| {
+                                CoreError::ConstraintViolation(format!(
+                                    "batch op #{op_index}: unknown new_parent_ref `{pref}`"
+                                ))
+                            })?;
+                            Some(pid)
+                        }
+                        (None, None) => None,
+                        (Some(_), Some(_)) => unreachable!("validated by validate_batch_ops_structure"),
+                    };
+                    let order = match new_sort_order {
+                        Some(o) => *o,
+                        None => {
+                            next_sort_order_in_tx(
+                                &mut tx,
+                                &fq_table,
+                                resolved_parent,
+                                &mut next_order_cache,
+                            )
+                            .await?
+                        }
+                    };
+                    let row = move_node_in_tx(&mut tx, &schema, row_id, resolved_parent, order, &[])
+                        .await
+                        .map_err(|e| prefix_batch_err(op_index, e))?;
+                    results.push(BatchOpResult {
+                        op_index,
+                        op: "move_node".to_string(),
+                        client_ref: client_ref.as_deref().map(|r| r.trim().to_string()),
+                        row_id: Some(row.id),
+                        row_version: Some(row.row_version),
+                        deleted_count: None,
+                    });
+                }
+                BatchRowOp::AdjustNumeric {
+                    id,
+                    client_ref,
+                    column,
+                    delta,
+                    min_value,
+                    max_value,
+                } => {
+                    let row_id = resolve_batch_target_id(op_index, *id, client_ref.as_deref(), &ref_map)?;
+                    let row = adjust_numeric_in_tx(
+                        &mut tx, &schema, row_id, column, *delta, *min_value, *max_value,
+                    )
+                    .await
+                    .map_err(|e| prefix_batch_err(op_index, e))?;
+                    results.push(BatchOpResult {
+                        op_index,
+                        op: "adjust_numeric".to_string(),
+                        client_ref: client_ref.as_deref().map(|r| r.trim().to_string()),
+                        row_id: Some(row.id),
+                        row_version: Some(row.row_version),
+                        deleted_count: None,
+                    });
+                }
+            }
+        }
+
+        tx.commit().await?;
+
+        Ok(BatchWriteResult {
+            table: table_name.to_string(),
+            batch_id,
+            applied_count: results.len(),
+            ref_map,
+            results,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Row-Level Audit Log Queries & Schema-Drift-Safe Rollback
+    // -----------------------------------------------------------------------
+
+    pub async fn list_row_history(
+        &self,
+        table_name: &str,
+        row_id: RowId,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<RowAuditEntry>> {
+        validate_table_name(table_name)?;
+        let capped_limit = limit.clamp(1, 200) as i64;
+        let rows = sqlx::query(
+            r#"
+            SELECT id, table_name, row_id, op, actor_source, actor_detail, batch_id,
+                   row_version, before_data, after_data, changed_fields, created_at
+            FROM teabloom_meta.row_audit_log
+            WHERE table_name = $1 AND row_id = $2
+            ORDER BY id DESC
+            LIMIT $3 OFFSET $4
+            "#,
+        )
+        .bind(table_name)
+        .bind(row_id)
+        .bind(capped_limit)
+        .bind(offset as i64)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter().map(decode_audit_entry).collect()
+    }
+
+    pub async fn list_table_recent_audit(
+        &self,
+        table_name: &str,
+        actor_filter: Option<ActorSource>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<RowAuditEntry>> {
+        validate_table_name(table_name)?;
+        let capped_limit = limit.clamp(1, 200) as i64;
+        let rows = match actor_filter {
+            Some(actor) => {
+                sqlx::query(
+                    r#"
+                    SELECT id, table_name, row_id, op, actor_source, actor_detail, batch_id,
+                           row_version, before_data, after_data, changed_fields, created_at
+                    FROM teabloom_meta.row_audit_log
+                    WHERE table_name = $1 AND actor_source = $2
+                    ORDER BY id DESC
+                    LIMIT $3 OFFSET $4
+                    "#,
+                )
+                .bind(table_name)
+                .bind(actor.as_str())
+                .bind(capped_limit)
+                .bind(offset as i64)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    r#"
+                    SELECT id, table_name, row_id, op, actor_source, actor_detail, batch_id,
+                           row_version, before_data, after_data, changed_fields, created_at
+                    FROM teabloom_meta.row_audit_log
+                    WHERE table_name = $1
+                    ORDER BY id DESC
+                    LIMIT $2 OFFSET $3
+                    "#,
+                )
+                .bind(table_name)
+                .bind(capped_limit)
+                .bind(offset as i64)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+
+        rows.iter().map(decode_audit_entry).collect()
+    }
+
+    pub async fn get_audit_entry(&self, audit_id: i64) -> Result<Option<RowAuditEntry>> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, table_name, row_id, op, actor_source, actor_detail, batch_id,
+                   row_version, before_data, after_data, changed_fields, created_at
+            FROM teabloom_meta.row_audit_log
+            WHERE id = $1
+            "#,
+        )
+        .bind(audit_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.as_ref().map(decode_audit_entry).transpose()
+    }
+
+    /// Roll back a single row to the state immediately *before* the given `audit_id` entry.
+    ///
+    /// Handles schema drift gracefully: dropped or type-incompatible columns are skipped and
+    /// reported in `skipped_columns`, and missing/cyclic former parents safely fall back to root.
+    pub async fn rollback_row_to_audit(
+        &self,
+        audit_id: i64,
+        detail: Option<&str>,
+    ) -> Result<RollbackResult> {
+        let entry = self.get_audit_entry(audit_id).await?.ok_or_else(|| {
+            CoreError::ConstraintViolation(format!("audit entry {audit_id} not found"))
+        })?;
+        let schema = self.load_table_schema(&entry.table_name).await?;
+        let fq_table = qualified_data_table(&schema.name)?;
+        let select_cols = build_select_list(&schema)?;
+
+        let audit_ctx = AuditContext::rollback(
+            detail
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("rollback:audit#{audit_id}")),
+        );
+        let (mut tx, _) = self.begin_audited_batch_tx(&audit_ctx).await?;
+
+        // Case A: Reverting an insertion (no `before_data` snapshot).
+        let Some(before_map) = entry.before_data.as_ref() else {
+            let exists = fetch_row_by_id_in_tx(&mut tx, &schema, entry.row_id)
+                .await?
+                .is_some();
+            if !exists {
+                tx.commit().await?;
+                return Ok(RollbackResult {
+                    audit_id,
+                    table_name: entry.table_name,
+                    row_id: entry.row_id,
+                    action: "noop_already_deleted".to_string(),
+                    restored_row: None,
+                    deleted_row_id: None,
+                    skipped_columns: Vec::new(),
+                    parent_reset_to_root: false,
+                });
+            }
+            let _ =
+                delete_row_in_tx(&mut tx, &schema, entry.row_id, ChildDeletePolicy::Reparent)
+                    .await?;
+            tx.commit().await?;
+            return Ok(RollbackResult {
+                audit_id,
+                table_name: entry.table_name,
+                row_id: entry.row_id,
+                action: "deleted_inserted_row".to_string(),
+                restored_row: None,
+                deleted_row_id: Some(entry.row_id),
+                skipped_columns: Vec::new(),
+                parent_reset_to_root: false,
+            });
+        };
+
+        // Case B: Reverting an update, delete, or prior rollback using `before_data`.
+        let (mut parent_id, sort_order, typed_values, skipped_columns) =
+            extract_audit_row_values(&schema, before_map);
+
+        let existing_row = fetch_row_by_id_in_tx(&mut tx, &schema, entry.row_id).await?;
+        let mut parent_reset_to_root = false;
+
+        if let Some(pid) = parent_id {
+            let parent_exists = fetch_row_by_id_in_tx(&mut tx, &schema, pid)
+                .await?
+                .is_some();
+            let would_cycle = if !parent_exists {
+                false
+            } else if existing_row.is_some() {
+                check_parent_cycle_in_tx(&mut tx, &fq_table, entry.row_id, pid).await?
+            } else {
+                pid == entry.row_id
+            };
+            if !parent_exists || would_cycle {
+                parent_id = None;
+                parent_reset_to_root = true;
+            }
+        }
+
+        let (restored_row, action) = if existing_row.is_some() {
+            let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!(
+                "UPDATE {fq_table} SET parent_id = "
+            ));
+            qb.push_bind(parent_id);
+            qb.push(", sort_order = ");
+            qb.push_bind(sort_order);
+            for (col_name, val) in typed_values {
+                if let Some(col) = schema.column_by_name(&col_name)
+                    && !col.is_formula
+                {
+                    qb.push(format!(", {} = ", quote_ident(&col.name)?));
+                    push_cell_bind(&mut qb, col, val)?;
+                }
+            }
+            qb.push(", row_version = row_version + 1, updated_at = now() WHERE id = ");
+            qb.push_bind(entry.row_id);
+            qb.push(format!(" RETURNING {select_cols}"));
+            let pg_row = qb.build().fetch_one(&mut *tx).await?;
+            (decode_row(&pg_row, &schema)?, "restored_values".to_string())
+        } else {
+            let mut col_names = vec![
+                "id".to_string(),
+                "parent_id".to_string(),
+                "sort_order".to_string(),
+            ];
+            let mut bound_cols: Vec<(&ColumnSchema, CellValue)> = Vec::new();
+            for col in &schema.columns {
+                if col.is_formula {
+                    continue;
+                }
+                if let Some(val) = typed_values.get(&col.name) {
+                    col_names.push(quote_ident(&col.name)?);
+                    bound_cols.push((col, val.clone()));
+                }
+            }
+
+            let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!(
+                "INSERT INTO {fq_table} ({}) VALUES (",
+                col_names.join(", ")
+            ));
+            qb.push_bind(entry.row_id);
+            qb.push(", ");
+            qb.push_bind(parent_id);
+            qb.push(", ");
+            qb.push_bind(sort_order);
+            for (col, val) in bound_cols {
+                qb.push(", ");
+                push_cell_bind(&mut qb, col, val)?;
+            }
+            qb.push(format!(") RETURNING {select_cols}"));
+
+            let pg_row = qb.build().fetch_one(&mut *tx).await?;
+
+            let seq_sql = format!(
+                "SELECT setval(pg_get_serial_sequence($1, 'id'), \
+                 COALESCE((SELECT MAX(id) FROM {fq_table}), 1), true)"
+            );
+            let _ = sqlx::query_scalar::<_, Option<i64>>(&seq_sql)
+                .bind(&fq_table)
+                .fetch_one(&mut *tx)
+                .await?;
+
+            (decode_row(&pg_row, &schema)?, "recreated_row".to_string())
+        };
+
+        tx.commit().await?;
+
+        Ok(RollbackResult {
+            audit_id,
+            table_name: entry.table_name,
+            row_id: entry.row_id,
+            action,
+            restored_row: Some(restored_row),
+            deleted_row_id: None,
+            skipped_columns,
+            parent_reset_to_root,
+        })
+    }
+
     async fn insert_seed_rows(
         &self,
         schema: &TableSchema,
@@ -1943,6 +2238,678 @@ impl PgStore {
         }
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// In-Transaction Row Mutation & Audit Helpers
+// ---------------------------------------------------------------------------
+
+async fn apply_audit_context_in_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    ctx: &AuditContext,
+) -> Result<()> {
+    sqlx::query(
+        r#"
+        SELECT
+            set_config('teabloom.actor_source', $1, true),
+            set_config('teabloom.actor_detail', $2, true),
+            set_config('teabloom.batch_id', $3, true),
+            set_config('teabloom.audit_op_override', $4, true)
+        "#,
+    )
+    .bind(ctx.source.as_str())
+    .bind(ctx.detail.as_deref().unwrap_or(""))
+    .bind(ctx.batch_id.as_deref().unwrap_or(""))
+    .bind(ctx.op_override.as_deref().unwrap_or(""))
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn fetch_row_by_id_in_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    schema: &TableSchema,
+    row_id: RowId,
+) -> Result<Option<RowData>> {
+    let fq_table = qualified_data_table(&schema.name)?;
+    let select_cols = build_select_list(schema)?;
+    let sql = format!("SELECT {select_cols} FROM {fq_table} WHERE id = $1");
+    let row = sqlx::query(&sql)
+        .bind(row_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    match row {
+        Some(r) => Ok(Some(decode_row(&r, schema)?)),
+        None => Ok(None),
+    }
+}
+
+async fn create_row_in_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    schema: &TableSchema,
+    values: &BTreeMap<String, CellValue>,
+    parent_id: Option<RowId>,
+    sort_order: f64,
+) -> Result<RowData> {
+    let fq_table = qualified_data_table(&schema.name)?;
+    let select_cols = build_select_list(schema)?;
+
+    let mut col_names = vec!["parent_id".to_string(), "sort_order".to_string()];
+    let mut bound_cols: Vec<(&ColumnSchema, CellValue)> = Vec::new();
+    for (name, val) in values {
+        let col = schema
+            .column_by_name(name)
+            .ok_or_else(|| CoreError::UnknownColumn {
+                table: schema.name.clone(),
+                column: name.clone(),
+            })?;
+        if col.is_formula {
+            continue;
+        }
+        col_names.push(quote_ident(&col.name)?);
+        bound_cols.push((col, val.clone()));
+    }
+
+    let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!(
+        "INSERT INTO {fq_table} ({}) VALUES (",
+        col_names.join(", ")
+    ));
+    qb.push_bind(parent_id);
+    qb.push(", ");
+    qb.push_bind(sort_order);
+    for (col, val) in bound_cols {
+        qb.push(", ");
+        push_cell_bind(&mut qb, col, val)?;
+    }
+    qb.push(format!(") RETURNING {select_cols}"));
+
+    let pg_row = qb.build().fetch_one(&mut **tx).await?;
+    decode_row(&pg_row, schema)
+}
+
+async fn update_row_in_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    schema: &TableSchema,
+    row_id: RowId,
+    patch: &BTreeMap<String, CellValue>,
+    expected_row_version: i64,
+) -> Result<RowData> {
+    let fq_table = qualified_data_table(&schema.name)?;
+    let select_cols = build_select_list(schema)?;
+
+    let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!("UPDATE {fq_table} SET "));
+    let mut first = true;
+    for (name, val) in patch {
+        let col = schema
+            .column_by_name(name)
+            .ok_or_else(|| CoreError::UnknownColumn {
+                table: schema.name.clone(),
+                column: name.clone(),
+            })?;
+        if col.is_formula {
+            return Err(CoreError::InvalidValue {
+                column: col.name.clone(),
+                expected: "writable column".to_string(),
+                detail: "formula columns are read-only".to_string(),
+            });
+        }
+        if !first {
+            qb.push(", ");
+        }
+        first = false;
+        qb.push(format!("{} = ", quote_ident(&col.name)?));
+        push_cell_bind(&mut qb, col, val.clone())?;
+    }
+
+    qb.push(", row_version = row_version + 1, updated_at = now() WHERE id = ");
+    qb.push_bind(row_id);
+    qb.push(" AND row_version = ");
+    qb.push_bind(expected_row_version);
+    qb.push(format!(" RETURNING {select_cols}"));
+
+    match qb.build().fetch_optional(&mut **tx).await? {
+        Some(pg_row) => decode_row(&pg_row, schema),
+        None => {
+            let current_row = fetch_row_by_id_in_tx(tx, schema, row_id).await?;
+            Err(CoreError::VersionConflict {
+                row_id,
+                expected_version: expected_row_version,
+                current_row: current_row.map(Box::new),
+            })
+        }
+    }
+}
+
+async fn adjust_numeric_in_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    schema: &TableSchema,
+    row_id: RowId,
+    column_name: &str,
+    delta: f64,
+    min_value: Option<f64>,
+    max_value: Option<f64>,
+) -> Result<RowData> {
+    let col = schema
+        .column_by_name(column_name)
+        .ok_or_else(|| CoreError::UnknownColumn {
+            table: schema.name.clone(),
+            column: column_name.to_string(),
+        })?;
+    if !col.col_type.is_numeric() {
+        return Err(CoreError::InvalidValue {
+            column: col.name.clone(),
+            expected: "integer or number column".to_string(),
+            detail: format!("column type is `{}`", col.col_type.as_str()),
+        });
+    }
+
+    let fq_table = qualified_data_table(&schema.name)?;
+    let qcol = quote_ident(&col.name)?;
+    let select_cols = build_select_list(schema)?;
+
+    let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!("UPDATE {fq_table} SET "));
+    match col.col_type {
+        ColType::Integer => {
+            if delta.fract() != 0.0 {
+                return Err(CoreError::InvalidValue {
+                    column: col.name.clone(),
+                    expected: "integer delta".to_string(),
+                    detail: format!("delta {delta} has fractional component"),
+                });
+            }
+            let delta_i = delta as i64;
+            qb.push(format!("{qcol} = COALESCE({qcol}, 0) + "));
+            qb.push_bind(delta_i);
+            qb.push(", row_version = row_version + 1, updated_at = now() WHERE id = ");
+            qb.push_bind(row_id);
+            if let Some(min) = min_value {
+                qb.push(format!(" AND (COALESCE({qcol}, 0) + "));
+                qb.push_bind(delta_i);
+                qb.push(") >= ");
+                qb.push_bind(min.ceil() as i64);
+            }
+            if let Some(max) = max_value {
+                qb.push(format!(" AND (COALESCE({qcol}, 0) + "));
+                qb.push_bind(delta_i);
+                qb.push(") <= ");
+                qb.push_bind(max.floor() as i64);
+            }
+        }
+        ColType::Number => {
+            qb.push(format!("{qcol} = COALESCE({qcol}, 0) + "));
+            qb.push_bind(delta);
+            qb.push(", row_version = row_version + 1, updated_at = now() WHERE id = ");
+            qb.push_bind(row_id);
+            if let Some(min) = min_value {
+                qb.push(format!(" AND (COALESCE({qcol}, 0) + "));
+                qb.push_bind(delta);
+                qb.push(") >= ");
+                qb.push_bind(min);
+            }
+            if let Some(max) = max_value {
+                qb.push(format!(" AND (COALESCE({qcol}, 0) + "));
+                qb.push_bind(delta);
+                qb.push(") <= ");
+                qb.push_bind(max);
+            }
+        }
+        _ => unreachable!(),
+    }
+    qb.push(format!(" RETURNING {select_cols}"));
+
+    match qb.build().fetch_optional(&mut **tx).await? {
+        Some(pg_row) => decode_row(&pg_row, schema),
+        None => {
+            if fetch_row_by_id_in_tx(tx, schema, row_id).await?.is_some() {
+                Err(CoreError::ConstraintViolation(format!(
+                    "adjust_numeric on `{}.{}` violated min/max bounds",
+                    schema.name, col.name
+                )))
+            } else {
+                Err(CoreError::ConstraintViolation(format!(
+                    "row {row_id} not found in `{}`",
+                    schema.name
+                )))
+            }
+        }
+    }
+}
+
+async fn check_parent_cycle_in_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    fq_table: &str,
+    row_id: RowId,
+    target_parent_id: RowId,
+) -> Result<bool> {
+    if target_parent_id == row_id {
+        return Ok(true);
+    }
+    let cycle_sql = format!(
+        r#"
+        WITH RECURSIVE anc(id, parent_id) AS (
+            SELECT id, parent_id FROM {fq_table} WHERE id = $1
+            UNION ALL
+            SELECT t.id, t.parent_id
+            FROM {fq_table} t
+            JOIN anc a ON t.id = a.parent_id
+        )
+        SELECT EXISTS(SELECT 1 FROM anc WHERE id = $2)
+        "#
+    );
+    let creates_cycle: bool = sqlx::query_scalar(&cycle_sql)
+        .bind(target_parent_id)
+        .bind(row_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(creates_cycle)
+}
+
+async fn move_node_in_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    schema: &TableSchema,
+    row_id: RowId,
+    new_parent_id: Option<RowId>,
+    new_sort_order: f64,
+    sibling_rebalance: &[(RowId, f64)],
+) -> Result<RowData> {
+    if new_parent_id == Some(row_id) {
+        return Err(CoreError::CycleDetected {
+            row_id,
+            target_parent_id: row_id,
+        });
+    }
+
+    let fq_table = qualified_data_table(&schema.name)?;
+    let select_cols = build_select_list(schema)?;
+
+    if let Some(target_pid) = new_parent_id
+        && check_parent_cycle_in_tx(tx, &fq_table, row_id, target_pid).await?
+    {
+        return Err(CoreError::CycleDetected {
+            row_id,
+            target_parent_id: target_pid,
+        });
+    }
+
+    if !sibling_rebalance.is_empty() {
+        let rebalance_sql =
+            format!("UPDATE {fq_table} SET sort_order = $1, updated_at = now() WHERE id = $2");
+        for &(sib_id, sib_order) in sibling_rebalance {
+            sqlx::query(&rebalance_sql)
+                .bind(sib_order)
+                .bind(sib_id)
+                .execute(&mut **tx)
+                .await?;
+        }
+    }
+
+    let update_sql = format!(
+        "UPDATE {fq_table} \
+         SET parent_id = $1, sort_order = $2, row_version = row_version + 1, updated_at = now() \
+         WHERE id = $3 \
+         RETURNING {select_cols}"
+    );
+    let pg_row = sqlx::query(&update_sql)
+        .bind(new_parent_id)
+        .bind(new_sort_order)
+        .bind(row_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| {
+            CoreError::ConstraintViolation(format!("row {row_id} not found in `{}`", schema.name))
+        })?;
+
+    decode_row(&pg_row, schema)
+}
+
+async fn delete_row_in_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    schema: &TableSchema,
+    row_id: RowId,
+    policy: ChildDeletePolicy,
+) -> Result<u64> {
+    let fq_table = qualified_data_table(&schema.name)?;
+    let deleted = match policy {
+        ChildDeletePolicy::Reject => {
+            let count_sql = format!("SELECT COUNT(*) FROM {fq_table} WHERE parent_id = $1");
+            let child_count: i64 = sqlx::query_scalar(&count_sql)
+                .bind(row_id)
+                .fetch_one(&mut **tx)
+                .await?;
+            if child_count > 0 {
+                return Err(CoreError::HasChildren {
+                    row_id,
+                    child_count: child_count as usize,
+                });
+            }
+            let del_sql = format!("DELETE FROM {fq_table} WHERE id = $1");
+            sqlx::query(&del_sql)
+                .bind(row_id)
+                .execute(&mut **tx)
+                .await?
+                .rows_affected()
+        }
+        ChildDeletePolicy::Reparent => {
+            let parent_sql = format!("SELECT parent_id FROM {fq_table} WHERE id = $1");
+            let grandparent: Option<Option<RowId>> = sqlx::query_scalar(&parent_sql)
+                .bind(row_id)
+                .fetch_optional(&mut **tx)
+                .await?;
+            let Some(grandparent_id) = grandparent else {
+                return Ok(0);
+            };
+            let reparent_sql = format!(
+                "UPDATE {fq_table} \
+                 SET parent_id = $1, row_version = row_version + 1, updated_at = now() \
+                 WHERE parent_id = $2"
+            );
+            sqlx::query(&reparent_sql)
+                .bind(grandparent_id)
+                .bind(row_id)
+                .execute(&mut **tx)
+                .await?;
+
+            let del_sql = format!("DELETE FROM {fq_table} WHERE id = $1");
+            sqlx::query(&del_sql)
+                .bind(row_id)
+                .execute(&mut **tx)
+                .await?
+                .rows_affected()
+        }
+        ChildDeletePolicy::Cascade => {
+            let del_sql = format!(
+                r#"
+                WITH RECURSIVE sub(id) AS (
+                    SELECT id FROM {fq_table} WHERE id = $1
+                    UNION ALL
+                    SELECT t.id FROM {fq_table} t JOIN sub s ON t.parent_id = s.id
+                )
+                DELETE FROM {fq_table} WHERE id IN (SELECT id FROM sub)
+                "#
+            );
+            sqlx::query(&del_sql)
+                .bind(row_id)
+                .execute(&mut **tx)
+                .await?
+                .rows_affected()
+        }
+    };
+
+    Ok(deleted)
+}
+
+async fn next_sort_order_in_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    fq_table: &str,
+    parent_id: Option<RowId>,
+    cache: &mut HashMap<Option<RowId>, f64>,
+) -> Result<f64> {
+    if let Some(last) = cache.get_mut(&parent_id) {
+        *last += SORT_ORDER_STEP;
+        return Ok(*last);
+    }
+    let sql = format!(
+        "SELECT COALESCE(MAX(sort_order), 0.0)::DOUBLE PRECISION \
+         FROM {fq_table} WHERE parent_id IS NOT DISTINCT FROM $1"
+    );
+    let max_order: f64 = sqlx::query_scalar(&sql)
+        .bind(parent_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    let next = max_order + SORT_ORDER_STEP;
+    cache.insert(parent_id, next);
+    Ok(next)
+}
+
+/// Pure structural validation of a `batch_write_rows` operation list (size bounds, `client_ref`
+/// uniqueness & ordering, and mutually exclusive ID/ref selectors).
+pub fn validate_batch_ops_structure(ops: &[BatchRowOp]) -> Result<()> {
+    if ops.is_empty() {
+        return Err(CoreError::InvalidValue {
+            column: "ops".to_string(),
+            expected: format!("1..={MAX_BATCH_ROW_OPS} operations"),
+            detail: "batch ops cannot be empty".to_string(),
+        });
+    }
+    if ops.len() > MAX_BATCH_ROW_OPS {
+        return Err(CoreError::InvalidValue {
+            column: "ops".to_string(),
+            expected: format!("at most {MAX_BATCH_ROW_OPS} operations"),
+            detail: format!("received {} operations", ops.len()),
+        });
+    }
+
+    let mut seen_refs = std::collections::HashSet::new();
+    for (idx, op) in ops.iter().enumerate() {
+        match op {
+            BatchRowOp::Create {
+                client_ref,
+                parent_id,
+                parent_ref,
+                ..
+            } => {
+                if parent_id.is_some() && parent_ref.is_some() {
+                    return Err(CoreError::ConstraintViolation(format!(
+                        "batch op #{idx}: cannot specify both `parent_id` and `parent_ref`"
+                    )));
+                }
+                if let Some(pref) = parent_ref {
+                    let trimmed = pref.trim();
+                    if trimmed.is_empty() || !seen_refs.contains(trimmed) {
+                        return Err(CoreError::ConstraintViolation(format!(
+                            "batch op #{idx}: `parent_ref` `{pref}` must reference an earlier `create` op's `client_ref`"
+                        )));
+                    }
+                }
+                if let Some(cref) = client_ref {
+                    let trimmed = cref.trim();
+                    if trimmed.is_empty() {
+                        return Err(CoreError::InvalidValue {
+                            column: "client_ref".to_string(),
+                            expected: "non-empty string".to_string(),
+                            detail: format!("batch op #{idx}: client_ref cannot be empty"),
+                        });
+                    }
+                    if !seen_refs.insert(trimmed.to_string()) {
+                        return Err(CoreError::ConstraintViolation(format!(
+                            "batch op #{idx}: duplicate `client_ref` `{trimmed}`"
+                        )));
+                    }
+                }
+            }
+            BatchRowOp::Update { id, client_ref, .. }
+            | BatchRowOp::AdjustNumeric { id, client_ref, .. } => {
+                validate_target_selector(idx, *id, client_ref.as_deref(), &seen_refs)?;
+            }
+            BatchRowOp::MoveNode {
+                id,
+                client_ref,
+                new_parent_id,
+                new_parent_ref,
+                ..
+            } => {
+                validate_target_selector(idx, *id, client_ref.as_deref(), &seen_refs)?;
+                if new_parent_id.is_some() && new_parent_ref.is_some() {
+                    return Err(CoreError::ConstraintViolation(format!(
+                        "batch op #{idx}: cannot specify both `new_parent_id` and `new_parent_ref`"
+                    )));
+                }
+                if let Some(pref) = new_parent_ref {
+                    let trimmed = pref.trim();
+                    if trimmed.is_empty() || !seen_refs.contains(trimmed) {
+                        return Err(CoreError::ConstraintViolation(format!(
+                            "batch op #{idx}: `new_parent_ref` `{pref}` must reference an earlier `create` op's `client_ref`"
+                        )));
+                    }
+                }
+            }
+            BatchRowOp::Delete { .. } => {}
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_target_selector(
+    idx: usize,
+    id: Option<RowId>,
+    client_ref: Option<&str>,
+    seen_refs: &std::collections::HashSet<String>,
+) -> Result<()> {
+    match (id, client_ref) {
+        (Some(_), Some(_)) => Err(CoreError::ConstraintViolation(format!(
+            "batch op #{idx}: cannot specify both `id` and `client_ref`"
+        ))),
+        (None, None) => Err(CoreError::ConstraintViolation(format!(
+            "batch op #{idx}: must specify either `id` or `client_ref`"
+        ))),
+        (None, Some(cref)) => {
+            let trimmed = cref.trim();
+            if trimmed.is_empty() || !seen_refs.contains(trimmed) {
+                return Err(CoreError::ConstraintViolation(format!(
+                    "batch op #{idx}: `client_ref` `{cref}` must reference an earlier `create` op"
+                )));
+            }
+            Ok(())
+        }
+        (Some(_), None) => Ok(()),
+    }
+}
+
+fn resolve_batch_target_id(
+    op_index: usize,
+    id: Option<RowId>,
+    client_ref: Option<&str>,
+    ref_map: &BTreeMap<String, RowId>,
+) -> Result<RowId> {
+    match (id, client_ref) {
+        (Some(rid), None) => Ok(rid),
+        (None, Some(cref)) => ref_map.get(cref.trim()).copied().ok_or_else(|| {
+            CoreError::ConstraintViolation(format!(
+                "batch op #{op_index}: unknown client_ref `{cref}`"
+            ))
+        }),
+        _ => Err(CoreError::ConstraintViolation(format!(
+            "batch op #{op_index}: expected exactly one of `id` or `client_ref`"
+        ))),
+    }
+}
+
+fn parse_json_values_strict(
+    schema: &TableSchema,
+    raw: &serde_json::Map<String, serde_json::Value>,
+) -> Result<BTreeMap<String, CellValue>> {
+    let mut typed = BTreeMap::new();
+    for (col_name, val) in raw {
+        let col = schema
+            .column_by_name(col_name)
+            .ok_or_else(|| CoreError::UnknownColumn {
+                table: schema.name.clone(),
+                column: col_name.clone(),
+            })?;
+        let parsed = CellValue::from_json_for_column(col, val)?;
+        typed.insert(col.name.clone(), parsed);
+    }
+    Ok(typed)
+}
+
+fn prefix_batch_err(op_index: usize, err: CoreError) -> CoreError {
+    match err {
+        CoreError::ConstraintViolation(msg) => {
+            CoreError::ConstraintViolation(format!("batch op #{op_index}: {msg}"))
+        }
+        CoreError::InvalidValue {
+            column,
+            expected,
+            detail,
+        } => CoreError::InvalidValue {
+            column,
+            expected,
+            detail: format!("batch op #{op_index}: {detail}"),
+        },
+        other => other,
+    }
+}
+
+fn decode_audit_entry(row: &PgRow) -> Result<RowAuditEntry> {
+    let actor_str: String = row.try_get("actor_source")?;
+    let before_val: Option<serde_json::Value> = row.try_get("before_data")?;
+    let after_val: Option<serde_json::Value> = row.try_get("after_data")?;
+    let changed_val: serde_json::Value = row.try_get("changed_fields")?;
+
+    let before_data = before_val.and_then(|v| v.as_object().cloned());
+    let after_data = after_val.and_then(|v| v.as_object().cloned());
+    let changed_fields = changed_val
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(RowAuditEntry {
+        id: row.try_get("id")?,
+        table_name: row.try_get("table_name")?,
+        row_id: row.try_get("row_id")?,
+        op: row.try_get("op")?,
+        actor_source: ActorSource::parse(&actor_str),
+        actor_detail: row.try_get("actor_detail")?,
+        batch_id: row.try_get("batch_id")?,
+        row_version: row.try_get("row_version")?,
+        before_data,
+        after_data,
+        changed_fields,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+/// Extract `(parent_id, sort_order, typed_values, skipped_columns)` from a recorded audit snapshot
+/// against the table's *current* schema, tolerating dropped or type-changed columns.
+fn extract_audit_row_values(
+    schema: &TableSchema,
+    snapshot_map: &serde_json::Map<String, serde_json::Value>,
+) -> (Option<RowId>, f64, BTreeMap<String, CellValue>, Vec<String>) {
+    let parent_id = snapshot_map.get("parent_id").and_then(|v| v.as_i64());
+    let sort_order = snapshot_map
+        .get("sort_order")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+
+    let mut typed = BTreeMap::new();
+    let mut skipped = Vec::new();
+
+    for (key, raw_val) in snapshot_map {
+        if matches!(
+            key.as_str(),
+            "id" | "parent_id" | "sort_order" | "row_version" | "created_at" | "updated_at"
+        ) {
+            continue;
+        }
+        let Some(col) = schema.column_by_name(key) else {
+            skipped.push(key.clone());
+            continue;
+        };
+        if col.is_formula {
+            continue;
+        }
+        // Allow historical SingleSelect / MultiSelect values even if a choice option was later removed.
+        let mut lenient_col = col.clone();
+        if matches!(col.col_type, ColType::SingleSelect | ColType::MultiSelect) {
+            lenient_col.options.choices.clear();
+        }
+        match CellValue::from_json_for_column(&lenient_col, raw_val) {
+            Ok(cell) => {
+                typed.insert(col.name.clone(), cell);
+            }
+            Err(_) => {
+                skipped.push(key.clone());
+            }
+        }
+    }
+
+    skipped.sort();
+    (parent_id, sort_order, typed, skipped)
 }
 
 fn build_select_list(schema: &TableSchema) -> Result<String> {

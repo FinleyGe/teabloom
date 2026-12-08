@@ -229,6 +229,7 @@ pub struct WorkspaceView {
     view_save_seq: u64,
     _view_save_task: Option<Task<()>>,
     url_override: Option<String>,
+    rolling_back_audit_id: Option<i64>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -608,6 +609,7 @@ impl WorkspaceView {
             view_save_seq: 0,
             _view_save_task: None,
             url_override: None,
+            rolling_back_audit_id: None,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
         };

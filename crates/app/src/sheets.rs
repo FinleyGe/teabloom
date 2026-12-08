@@ -91,8 +91,170 @@ pub enum SettingsSection {
     #[default]
     General,
     Database,
+    Mcp,
     Workspace,
     Developer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpClientTarget {
+    #[default]
+    Delta,
+    ClaudeCode,
+    Cursor,
+}
+
+impl McpClientTarget {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Delta => "Delta",
+            Self::ClaudeCode => "Claude Code",
+            Self::Cursor => "Cursor",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpTransportPreset {
+    #[default]
+    Stdio,
+    Http,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum McpBinaryStatus {
+    #[default]
+    Checking,
+    Found {
+        path: String,
+        version: String,
+    },
+    NotFound,
+}
+
+pub struct McpSettingsState {
+    pub client: McpClientTarget,
+    pub transport: McpTransportPreset,
+    pub status: McpBinaryStatus,
+}
+
+impl Default for McpSettingsState {
+    fn default() -> Self {
+        Self {
+            client: McpClientTarget::Delta,
+            transport: McpTransportPreset::Stdio,
+            status: McpBinaryStatus::Checking,
+        }
+    }
+}
+
+/// Resolve the `teabloom-mcp` binary path: first alongside the current executable
+/// (covers `Teabloom.app/Contents/MacOS/teabloom-mcp` and `target/{debug,release}/teabloom-mcp`),
+/// then on `PATH`.
+pub fn resolve_teabloom_mcp_binary() -> Option<std::path::PathBuf> {
+    let bin_name = if cfg!(windows) {
+        "teabloom-mcp.exe"
+    } else {
+        "teabloom-mcp"
+    };
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(bin_name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+/// Generate a credential-free MCP client configuration snippet.
+///
+/// Never embeds raw `DATABASE_URL` passwords or real `TEABLOOM_MCP_TOKEN` secrets.
+pub fn build_mcp_config_snippet(
+    client: McpClientTarget,
+    transport: McpTransportPreset,
+    binary_path: &str,
+) -> String {
+    let cmd = if binary_path.trim().is_empty() {
+        "teabloom-mcp"
+    } else {
+        binary_path.trim()
+    };
+
+    match transport {
+        McpTransportPreset::Stdio => match client {
+            McpClientTarget::Delta | McpClientTarget::ClaudeCode | McpClientTarget::Cursor => {
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "mcpServers": {
+                        "teabloom": {
+                            "command": cmd,
+                            "args": []
+                        }
+                    }
+                }))
+                .unwrap_or_default()
+            }
+        },
+        McpTransportPreset::Http => match client {
+            McpClientTarget::Delta | McpClientTarget::ClaudeCode => {
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "mcpServers": {
+                        "teabloom": {
+                            "type": "http",
+                            "url": "http://127.0.0.1:8787/mcp",
+                            "headers": {
+                                "Authorization": "Bearer <YOUR_TEABLOOM_MCP_TOKEN>"
+                            }
+                        }
+                    }
+                }))
+                .unwrap_or_default()
+            }
+            McpClientTarget::Cursor => {
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "mcpServers": {
+                        "teabloom": {
+                            "url": "http://127.0.0.1:8787/mcp",
+                            "headers": {
+                                "Authorization": "Bearer <YOUR_TEABLOOM_MCP_TOKEN>"
+                            }
+                        }
+                    }
+                }))
+                .unwrap_or_default()
+            }
+        },
+    }
+}
+
+pub fn build_mcp_http_launch_command(binary_path: &str) -> String {
+    let cmd = if binary_path.trim().is_empty() {
+        "teabloom-mcp"
+    } else {
+        binary_path.trim()
+    };
+    format!("TEABLOOM_MCP_TOKEN=\"<YOUR_TEABLOOM_MCP_TOKEN>\" \"{cmd}\" --http 127.0.0.1:8787")
+}
+
+pub fn build_claude_code_cli_command(binary_path: &str) -> String {
+    let cmd = if binary_path.trim().is_empty() {
+        "teabloom-mcp"
+    } else {
+        binary_path.trim()
+    };
+    format!("claude mcp add teabloom -- \"{cmd}\"")
 }
 
 pub struct DraftColumnInput {
@@ -629,6 +791,7 @@ impl ViewForm {
 pub struct SettingsForm {
     pub section: SettingsSection,
     pub connection: ConnectionForm,
+    pub mcp: McpSettingsState,
     pub notice: Option<String>,
 }
 
@@ -642,6 +805,7 @@ impl SettingsForm {
         Self {
             section,
             connection: ConnectionForm::new(initial_url, window, cx),
+            mcp: McpSettingsState::default(),
             notice: None,
         }
     }
@@ -711,5 +875,27 @@ mod tests {
         assert!(deduped.len() <= 60);
         assert!(deduped.ends_with("_2"));
         assert!(validate_column_name(&deduped).is_ok());
+    }
+
+    #[test]
+    fn mcp_config_snippets_are_valid_json_and_credential_free() {
+        for client in [
+            McpClientTarget::Delta,
+            McpClientTarget::ClaudeCode,
+            McpClientTarget::Cursor,
+        ] {
+            for transport in [McpTransportPreset::Stdio, McpTransportPreset::Http] {
+                let snippet = build_mcp_config_snippet(
+                    client,
+                    transport,
+                    "/Applications/Teabloom.app/Contents/MacOS/teabloom-mcp",
+                );
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&snippet).expect("snippet must be valid JSON");
+                assert!(parsed.get("mcpServers").is_some());
+                assert!(!snippet.contains("postgres://"));
+                assert!(!snippet.contains("DATABASE_URL"));
+            }
+        }
     }
 }

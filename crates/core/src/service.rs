@@ -1,15 +1,17 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
 use crate::formula::{FormulaEngine, RefTableIndex};
 use crate::model::{
-    CellValue, ChildDeletePolicy, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch,
-    NewColumnDef, NewTableDef, RowData, RowId, SortSpec, TableSchema, TableSummary, ViewConfig,
-    ViewDef, ViewType,
+    ActorSource, AuditContext, BatchRowOp, BatchWriteResult, CellValue, ChildDeletePolicy, ColType,
+    ColumnOptions, ColumnSchema, ColumnUpdatePatch, GetTreeOptions, NewColumnDef, NewTableDef,
+    QueryRowsOptions, RollbackResult, RowAuditEntry, RowData, RowId, SortSpec, TableSchema,
+    TableSummary, ViewConfig, ViewDef, ViewType,
 };
 use crate::pg::PgStore;
 use crate::tree::{SortOrderPlan, TableSnapshot};
@@ -143,6 +145,67 @@ impl CoreService {
             .await
     }
 
+    pub async fn update_table_meta_partial(
+        &self,
+        table: &str,
+        display_name: Option<&str>,
+        tree_enabled: Option<bool>,
+    ) -> Result<TableSchema> {
+        let current = self.store.load_table_schema(table).await?;
+        let next_display = display_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&current.display_name);
+        let next_tree = tree_enabled.unwrap_or(current.tree_enabled);
+        self.store
+            .update_table_meta(table, next_display, next_tree)
+            .await?;
+        self.store.load_table_schema(table).await
+    }
+
+    pub async fn batch_write_rows(
+        &self,
+        table: &str,
+        ops: &[BatchRowOp],
+        audit_override: Option<&AuditContext>,
+    ) -> Result<BatchWriteResult> {
+        self.store
+            .batch_write_rows(table, ops, audit_override)
+            .await
+    }
+
+    pub async fn list_row_history(
+        &self,
+        table: &str,
+        row_id: RowId,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<RowAuditEntry>> {
+        self.store
+            .list_row_history(table, row_id, limit, offset)
+            .await
+    }
+
+    pub async fn list_table_recent_audit(
+        &self,
+        table: &str,
+        actor_filter: Option<ActorSource>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<RowAuditEntry>> {
+        self.store
+            .list_table_recent_audit(table, actor_filter, limit, offset)
+            .await
+    }
+
+    pub async fn rollback_row_to_audit(
+        &self,
+        audit_id: i64,
+        detail: Option<&str>,
+    ) -> Result<RollbackResult> {
+        self.store.rollback_row_to_audit(audit_id, detail).await
+    }
+
     pub async fn drop_table(&self, table: &str) -> Result<()> {
         self.store.drop_table(table).await
     }
@@ -265,21 +328,80 @@ impl CoreService {
         offset: usize,
         include_formulas: bool,
     ) -> Result<QueryRowsResult> {
-        let (mut snapshot, _, _) = if include_formulas {
+        let options = QueryRowsOptions {
+            filters: filters.cloned(),
+            sort,
+            limit,
+            offset,
+            include_formulas,
+            columns: None,
+            omit_nulls: false,
+            view_id: None,
+        };
+        self.query_rows_with_options(table, &options).await
+    }
+
+    pub async fn query_rows_with_options(
+        &self,
+        table: &str,
+        options: &QueryRowsOptions,
+    ) -> Result<QueryRowsResult> {
+        let schema = self.store.load_table_schema(table).await?;
+
+        let view = match options.view_id {
+            Some(vid) => {
+                let views = self.store.list_views(table).await?;
+                let found = views.into_iter().find(|v| v.id == vid).ok_or_else(|| {
+                    CoreError::ConstraintViolation(format!(
+                        "view {vid} not found on table `{table}`"
+                    ))
+                })?;
+                Some(found)
+            }
+            None => None,
+        };
+
+        if let Some(ref filter_map) = options.filters {
+            validate_structured_filters(&schema, filter_map)?;
+        }
+
+        let effective_sort = options
+            .sort
+            .clone()
+            .or_else(|| view.as_ref().and_then(|v| v.config.sort.clone()));
+
+        let projected_columns =
+            resolve_projected_columns(&schema, options.columns.as_deref(), view.as_ref())?;
+
+        let need_formulas = should_evaluate_formulas(
+            &schema,
+            options.include_formulas,
+            projected_columns.as_ref(),
+            options.filters.as_ref(),
+            effective_sort.as_ref(),
+            view.as_ref().map(|v| v.config.filter_query.as_str()),
+        );
+
+        let (mut snapshot, _, _) = if need_formulas {
             self.load_evaluated_snapshot(table).await?
         } else {
             let snap = self.store.load_table_snapshot(table).await?;
             (snap, RefTableIndex::default(), HashMap::new())
         };
 
-        if sort.is_some() {
-            snapshot.set_sort(sort);
+        if let Some(ref v) = view
+            && !v.config.filter_query.trim().is_empty()
+        {
+            snapshot.set_filter(&v.config.filter_query);
+        }
+        if effective_sort.is_some() {
+            snapshot.set_sort(effective_sort);
         }
         snapshot.expand_all();
 
         let mut matched_ids: Vec<RowId> = Vec::new();
         for vr in &snapshot.tree.visible_rows {
-            if let Some(filter_map) = filters
+            if let Some(ref filter_map) = options.filters
                 && !row_matches_structured_filters(&snapshot, vr.row_id, filter_map)
             {
                 continue;
@@ -288,18 +410,26 @@ impl CoreService {
         }
 
         let total_matched = matched_ids.len();
-        let capped_limit = limit.clamp(1, 500);
+        let capped_limit = options.limit.clamp(1, 500);
         let slice = matched_ids
             .into_iter()
-            .skip(offset)
+            .skip(options.offset)
             .take(capped_limit)
-            .filter_map(|rid| build_evaluated_row(&snapshot, rid, include_formulas))
+            .filter_map(|rid| {
+                build_evaluated_row(
+                    &snapshot,
+                    rid,
+                    need_formulas,
+                    projected_columns.as_ref(),
+                    options.omit_nulls,
+                )
+            })
             .collect();
 
         Ok(QueryRowsResult {
             table: table.to_string(),
             total_matched,
-            offset,
+            offset: options.offset,
             limit: capped_limit,
             rows: slice,
         })
@@ -312,15 +442,42 @@ impl CoreService {
         max_depth: Option<u32>,
         include_formulas: bool,
     ) -> Result<Vec<TreeNodeResult>> {
+        let options = GetTreeOptions {
+            root_id,
+            max_depth,
+            include_formulas,
+            columns: None,
+            omit_nulls: false,
+        };
+        self.get_tree_with_options(table, &options).await
+    }
+
+    pub async fn get_tree_with_options(
+        &self,
+        table: &str,
+        options: &GetTreeOptions,
+    ) -> Result<Vec<TreeNodeResult>> {
+        let schema = self.store.load_table_schema(table).await?;
+        let projected_columns =
+            resolve_projected_columns(&schema, options.columns.as_deref(), None)?;
+        let need_formulas = should_evaluate_formulas(
+            &schema,
+            options.include_formulas,
+            projected_columns.as_ref(),
+            None,
+            None,
+            None,
+        );
+
         // Use PostgreSQL recursive CTE to determine the exact subtree scope, then combine with
         // full bottom-up QuickJS evaluation so parent rollups include deeper descendants too.
         let subtree_pairs = self
             .store
-            .query_subtree_ids(table, root_id, max_depth)
+            .query_subtree_ids(table, options.root_id, options.max_depth)
             .await?;
         let allowed_depth: HashMap<RowId, u32> = subtree_pairs.into_iter().collect();
 
-        let (snapshot, _, _) = if include_formulas {
+        let (snapshot, _, _) = if need_formulas {
             self.load_evaluated_snapshot(table).await?
         } else {
             let snap = self.store.load_table_snapshot(table).await?;
@@ -333,14 +490,29 @@ impl CoreService {
             depth: u32,
             allowed_depth: &HashMap<RowId, u32>,
             include_formulas: bool,
+            projected_columns: Option<&HashSet<String>>,
+            omit_nulls: bool,
         ) -> Option<TreeNodeResult> {
-            let eval = build_evaluated_row(snap, row_id, include_formulas)?;
+            let eval = build_evaluated_row(
+                snap,
+                row_id,
+                include_formulas,
+                projected_columns,
+                omit_nulls,
+            )?;
             let mut children = Vec::new();
             if let Some(child_ids) = snap.tree.children_by_parent.get(&Some(row_id)) {
                 for &cid in child_ids {
                     if let Some(&cdepth) = allowed_depth.get(&cid)
-                        && let Some(node) =
-                            build_node(snap, cid, cdepth, allowed_depth, include_formulas)
+                        && let Some(node) = build_node(
+                            snap,
+                            cid,
+                            cdepth,
+                            allowed_depth,
+                            include_formulas,
+                            projected_columns,
+                            omit_nulls,
+                        )
                     {
                         children.push(node);
                     }
@@ -358,17 +530,32 @@ impl CoreService {
         }
 
         let mut roots = Vec::new();
-        if let Some(rid) = root_id {
+        if let Some(rid) = options.root_id {
             if let Some(&d) = allowed_depth.get(&rid)
-                && let Some(node) = build_node(&snapshot, rid, d, &allowed_depth, include_formulas)
+                && let Some(node) = build_node(
+                    &snapshot,
+                    rid,
+                    d,
+                    &allowed_depth,
+                    need_formulas,
+                    projected_columns.as_ref(),
+                    options.omit_nulls,
+                )
             {
                 roots.push(node);
             }
         } else if let Some(top_ids) = snapshot.tree.children_by_parent.get(&None) {
             for &rid in top_ids {
                 if let Some(&d) = allowed_depth.get(&rid)
-                    && let Some(node) =
-                        build_node(&snapshot, rid, d, &allowed_depth, include_formulas)
+                    && let Some(node) = build_node(
+                        &snapshot,
+                        rid,
+                        d,
+                        &allowed_depth,
+                        need_formulas,
+                        projected_columns.as_ref(),
+                        options.omit_nulls,
+                    )
                 {
                     roots.push(node);
                 }
@@ -578,10 +765,125 @@ fn parse_json_values(
     Ok(typed)
 }
 
+fn resolve_projected_columns(
+    schema: &TableSchema,
+    explicit_columns: Option<&[String]>,
+    view: Option<&ViewDef>,
+) -> Result<Option<HashSet<String>>> {
+    if let Some(cols) = explicit_columns {
+        let mut set = HashSet::with_capacity(cols.len());
+        for name in cols {
+            if schema.column_by_name(name).is_none() {
+                return Err(CoreError::UnknownColumn {
+                    table: schema.name.clone(),
+                    column: name.clone(),
+                });
+            }
+            set.insert(name.clone());
+        }
+        return Ok(Some(set));
+    }
+
+    if let Some(v) = view
+        && !v.config.hidden_columns.is_empty()
+    {
+        let hidden: HashSet<&str> = v.config.hidden_columns.iter().map(String::as_str).collect();
+        let visible: HashSet<String> = schema
+            .columns
+            .iter()
+            .filter(|c| !hidden.contains(c.name.as_str()))
+            .map(|c| c.name.clone())
+            .collect();
+        return Ok(Some(visible));
+    }
+
+    Ok(None)
+}
+
+fn should_evaluate_formulas(
+    schema: &TableSchema,
+    include_formulas: bool,
+    projected_columns: Option<&HashSet<String>>,
+    filters: Option<&serde_json::Map<String, serde_json::Value>>,
+    sort: Option<&SortSpec>,
+    view_filter_query: Option<&str>,
+) -> bool {
+    let formula_cols: HashSet<&str> = schema
+        .columns
+        .iter()
+        .filter(|c| c.is_formula)
+        .map(|c| c.name.as_str())
+        .collect();
+    if formula_cols.is_empty() {
+        return false;
+    }
+    if view_filter_query.is_some_and(|q| !q.trim().is_empty()) {
+        return true;
+    }
+    if let Some(s) = sort
+        && formula_cols.contains(s.column_name.as_str())
+    {
+        return true;
+    }
+    if let Some(fmap) = filters
+        && fmap.keys().any(|k| formula_cols.contains(k.as_str()))
+    {
+        return true;
+    }
+    if !include_formulas {
+        return false;
+    }
+    match projected_columns {
+        Some(cols) => cols.iter().any(|c| formula_cols.contains(c.as_str())),
+        None => true,
+    }
+}
+
+fn validate_structured_filters(
+    schema: &TableSchema,
+    filters: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    for (col_name, expected) in filters {
+        if col_name != "parent_id" && col_name != "id" && schema.column_by_name(col_name).is_none()
+        {
+            return Err(CoreError::UnknownColumn {
+                table: schema.name.clone(),
+                column: col_name.clone(),
+            });
+        }
+        if let serde_json::Value::Object(ops) = expected {
+            for op in ops.keys() {
+                if !matches!(
+                    op.as_str(),
+                    "eq" | "ne"
+                        | "contains"
+                        | "starts_with"
+                        | "gt"
+                        | "gte"
+                        | "lt"
+                        | "lte"
+                        | "in"
+                        | "not_in"
+                        | "is_null"
+                ) {
+                    return Err(CoreError::InvalidValue {
+                        column: col_name.clone(),
+                        expected: "one of eq, ne, contains, starts_with, gt, gte, lt, lte, in, not_in, is_null".to_string(),
+                        detail: format!("unsupported filter operator `{op}`"),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn build_evaluated_row(
     snapshot: &TableSnapshot,
     row_id: RowId,
     include_formulas: bool,
+    projected_columns: Option<&HashSet<String>>,
+    omit_nulls: bool,
 ) -> Option<EvaluatedRow> {
     let row = snapshot.row(row_id)?;
     let mut values = BTreeMap::new();
@@ -589,7 +891,15 @@ fn build_evaluated_row(
         if col.is_formula && !include_formulas {
             continue;
         }
+        if let Some(cols) = projected_columns
+            && !cols.contains(&col.name)
+        {
+            continue;
+        }
         let val = snapshot.cell_value(row_id, col);
+        if omit_nulls && val.is_null() {
+            continue;
+        }
         values.insert(col.name.clone(), val.to_plain_json());
     }
     Some(EvaluatedRow {
@@ -609,18 +919,16 @@ fn row_matches_structured_filters(
     for (col_name, expected) in filters {
         if col_name == "parent_id" {
             let pid = snapshot.row(row_id).and_then(|r| r.parent_id);
-            match expected {
-                serde_json::Value::Null => {
-                    if pid.is_some() {
-                        return false;
-                    }
-                }
-                serde_json::Value::Number(n) => {
-                    if pid != n.as_i64() {
-                        return false;
-                    }
-                }
-                _ => return false,
+            let synth = pid.map(CellValue::Integer).unwrap_or(CellValue::Null);
+            if !cell_matches_filter_json(&synth, expected) {
+                return false;
+            }
+            continue;
+        }
+        if col_name == "id" {
+            let synth = CellValue::Integer(row_id);
+            if !cell_matches_filter_json(&synth, expected) {
+                return false;
             }
             continue;
         }
@@ -632,7 +940,7 @@ fn row_matches_structured_filters(
     true
 }
 
-fn cell_matches_filter_json(actual: &CellValue, expected: &serde_json::Value) -> bool {
+fn cell_equals_json(actual: &CellValue, expected: &serde_json::Value) -> bool {
     match expected {
         serde_json::Value::Null => actual.is_null(),
         serde_json::Value::Bool(b) => matches!(actual, CellValue::Boolean(v) if v == b),
@@ -641,6 +949,68 @@ fn cell_matches_filter_json(actual: &CellValue, expected: &serde_json::Value) ->
             CellValue::Number(f) => n.as_f64().is_some_and(|e| (*f - e).abs() < 1e-9),
             _ => false,
         },
+        serde_json::Value::String(s) => match actual {
+            CellValue::Text(t) => t == s,
+            CellValue::Date(d) => d.format("%Y-%m-%d").to_string() == *s,
+            CellValue::MultiSelect(items) => items.iter().any(|item| item == s),
+            _ => false,
+        },
+        serde_json::Value::Array(arr) => match actual {
+            CellValue::MultiSelect(items) => {
+                let expected_items: Option<Vec<&str>> =
+                    arr.iter().map(|v| v.as_str()).collect();
+                match expected_items {
+                    Some(exp) => {
+                        exp.len() == items.len()
+                            && exp.iter().all(|e| items.iter().any(|i| i == e))
+                    }
+                    None => false,
+                }
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn compare_ordered_cell(actual: &CellValue, expected: &serde_json::Value, op: &str) -> bool {
+    match actual {
+        CellValue::Integer(i) => expected.as_f64().is_some_and(|e| {
+            let a = *i as f64;
+            match op {
+                "gt" => a > e,
+                "gte" => a >= e,
+                "lt" => a < e,
+                "lte" => a <= e,
+                _ => false,
+            }
+        }),
+        CellValue::Number(f) => expected.as_f64().is_some_and(|e| match op {
+            "gt" => *f > e,
+            "gte" => *f >= e,
+            "lt" => *f < e,
+            "lte" => *f <= e,
+            _ => false,
+        }),
+        CellValue::Date(d) => expected
+            .as_str()
+            .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
+            .is_some_and(|e| match op {
+                "gt" => *d > e,
+                "gte" => *d >= e,
+                "lt" => *d < e,
+                "lte" => *d <= e,
+                _ => false,
+            }),
+        _ => false,
+    }
+}
+
+fn cell_matches_filter_json(actual: &CellValue, expected: &serde_json::Value) -> bool {
+    match expected {
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_) => cell_equals_json(actual, expected),
         serde_json::Value::String(s) => {
             let needle = s.to_lowercase();
             match actual {
@@ -653,35 +1023,35 @@ fn cell_matches_filter_json(actual: &CellValue, expected: &serde_json::Value) ->
             }
         }
         serde_json::Value::Object(ops) => {
-            // Supports operator objects like {"eq": 10, "gt": 5, "gte": 0, "lt": 100, "contains": "foo"}
+            // Supports operator objects: eq, ne, contains, starts_with, gt, gte, lt, lte, in, not_in, is_null.
             for (op, val) in ops {
                 let ok = match op.as_str() {
-                    "eq" => cell_matches_filter_json(actual, val),
-                    "ne" => !cell_matches_filter_json(actual, val),
+                    "eq" => cell_equals_json(actual, val),
+                    "ne" => !cell_equals_json(actual, val),
                     "contains" => val.as_str().is_some_and(|s| {
-                        actual
-                            .display_string()
-                            .to_lowercase()
-                            .contains(&s.to_lowercase())
+                        !actual.is_null()
+                            && actual
+                                .display_string()
+                                .to_lowercase()
+                                .contains(&s.to_lowercase())
                     }),
-                    "gt" | "gte" | "lt" | "lte" => {
-                        let a_num = match actual {
-                            CellValue::Integer(i) => Some(*i as f64),
-                            CellValue::Number(f) => Some(*f),
-                            _ => None,
-                        };
-                        let e_num = val.as_f64();
-                        match (a_num, e_num) {
-                            (Some(a), Some(e)) => match op.as_str() {
-                                "gt" => a > e,
-                                "gte" => a >= e,
-                                "lt" => a < e,
-                                "lte" => a <= e,
-                                _ => false,
-                            },
-                            _ => false,
-                        }
-                    }
+                    "starts_with" => val.as_str().is_some_and(|s| {
+                        !actual.is_null()
+                            && actual
+                                .display_string()
+                                .to_lowercase()
+                                .starts_with(&s.to_lowercase())
+                    }),
+                    "in" => val
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().any(|item| cell_equals_json(actual, item))),
+                    "not_in" => val
+                        .as_array()
+                        .is_some_and(|arr| !arr.iter().any(|item| cell_equals_json(actual, item))),
+                    "is_null" => val
+                        .as_bool()
+                        .is_some_and(|want_null| actual.is_null() == want_null),
+                    "gt" | "gte" | "lt" | "lte" => compare_ordered_cell(actual, val, op.as_str()),
                     _ => false,
                 };
                 if !ok {
@@ -691,5 +1061,190 @@ fn cell_matches_filter_json(actual: &CellValue, expected: &serde_json::Value) ->
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::seed::build_sample_todos_snapshot;
+    use serde_json::json;
+
+    #[test]
+    fn structured_filter_eq_ne_exact_and_new_operators() {
+        // Exact equality must distinguish "Done" from "Not Done".
+        assert!(cell_matches_filter_json(
+            &CellValue::Text("Done".into()),
+            &json!({"eq": "Done"})
+        ));
+        assert!(!cell_matches_filter_json(
+            &CellValue::Text("Not Done".into()),
+            &json!({"eq": "Done"})
+        ));
+        assert!(cell_matches_filter_json(
+            &CellValue::Text("Not Done".into()),
+            &json!({"ne": "Done"})
+        ));
+
+        // Plain string still supports case-insensitive substring matching for compatibility.
+        assert!(cell_matches_filter_json(
+            &CellValue::Text("Not Done".into()),
+            &json!("done")
+        ));
+
+        // starts_with, in, not_in, is_null
+        assert!(cell_matches_filter_json(
+            &CellValue::Text("Teabloom MCP".into()),
+            &json!({"starts_with": "teabloom"})
+        ));
+        assert!(!cell_matches_filter_json(
+            &CellValue::Text("Hello Teabloom".into()),
+            &json!({"starts_with": "teabloom"})
+        ));
+        assert!(cell_matches_filter_json(
+            &CellValue::Text("Doing".into()),
+            &json!({"in": ["Todo", "Doing"]})
+        ));
+        assert!(cell_matches_filter_json(
+            &CellValue::Text("Blocked".into()),
+            &json!({"not_in": ["Todo", "Doing"]})
+        ));
+        assert!(cell_matches_filter_json(
+            &CellValue::Null,
+            &json!({"is_null": true})
+        ));
+        assert!(!cell_matches_filter_json(
+            &CellValue::Text("x".into()),
+            &json!({"is_null": true})
+        ));
+
+        // Date range comparisons
+        let d = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        assert!(cell_matches_filter_json(
+            &CellValue::Date(d),
+            &json!({"gte": "2026-12-01", "lt": "2026-12-15"})
+        ));
+        assert!(!cell_matches_filter_json(
+            &CellValue::Date(d),
+            &json!({"gt": "2026-12-10"})
+        ));
+    }
+
+    #[test]
+    fn validate_filters_rejects_unknown_column_and_unknown_operator() {
+        let snap = build_sample_todos_snapshot();
+
+        let bad_col = json!({"nonexistent_col": {"eq": "x"}})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(matches!(
+            validate_structured_filters(&snap.schema, &bad_col),
+            Err(CoreError::UnknownColumn { .. })
+        ));
+
+        let bad_op = json!({"status": {"regex": ".*"}})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(matches!(
+            validate_structured_filters(&snap.schema, &bad_op),
+            Err(CoreError::InvalidValue { .. })
+        ));
+
+        let valid = json!({
+            "parent_id": {"is_null": true},
+            "status": {"in": ["Todo", "Doing"]}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(validate_structured_filters(&snap.schema, &valid).is_ok());
+    }
+
+    #[test]
+    fn projection_and_omit_nulls_and_formula_skip() {
+        let snap = build_sample_todos_snapshot();
+        let cols = vec!["title".to_string(), "status".to_string()];
+        let projected = resolve_projected_columns(&snap.schema, Some(&cols), None).unwrap();
+        // Neither title nor status is a formula column, so formula evaluation can be skipped.
+        assert!(!should_evaluate_formulas(
+            &snap.schema,
+            true,
+            projected.as_ref(),
+            None,
+            None,
+            None
+        ));
+
+        let first_id = snap.tree.visible_rows[0].row_id;
+        let row = build_evaluated_row(&snap, first_id, false, projected.as_ref(), true).unwrap();
+        assert!(row.values.contains_key("title"));
+        assert!(!row.values.contains_key("est_hours"));
+        assert!(row.values.values().all(|v| !v.is_null()));
+    }
+
+    #[test]
+    fn batch_ops_structural_validation_checks_refs_and_bounds() {
+        use crate::model::{BatchRowOp, MAX_BATCH_ROW_OPS};
+        use crate::pg::validate_batch_ops_structure;
+
+        assert!(validate_batch_ops_structure(&[]).is_err());
+
+        // Forward ref (parent_ref referencing a client_ref declared later) must fail.
+        let forward_ref = vec![
+            BatchRowOp::Create {
+                client_ref: Some("child".into()),
+                parent_id: None,
+                parent_ref: Some("parent".into()),
+                sort_order: None,
+                values: serde_json::Map::new(),
+            },
+            BatchRowOp::Create {
+                client_ref: Some("parent".into()),
+                parent_id: None,
+                parent_ref: None,
+                sort_order: None,
+                values: serde_json::Map::new(),
+            },
+        ];
+        assert!(validate_batch_ops_structure(&forward_ref).is_err());
+
+        // Valid parent -> child chain + update by ref.
+        let valid_chain = vec![
+            BatchRowOp::Create {
+                client_ref: Some("p".into()),
+                parent_id: None,
+                parent_ref: None,
+                sort_order: None,
+                values: serde_json::Map::new(),
+            },
+            BatchRowOp::Create {
+                client_ref: Some("c".into()),
+                parent_id: None,
+                parent_ref: Some("p".into()),
+                sort_order: None,
+                values: serde_json::Map::new(),
+            },
+            BatchRowOp::Update {
+                id: None,
+                client_ref: Some("c".into()),
+                expected_row_version: None,
+                patch: serde_json::Map::new(),
+            },
+        ];
+        assert!(validate_batch_ops_structure(&valid_chain).is_ok());
+
+        // Too many ops rejected.
+        let too_many: Vec<BatchRowOp> = (0..=MAX_BATCH_ROW_OPS)
+            .map(|_| BatchRowOp::Create {
+                client_ref: None,
+                parent_id: None,
+                parent_ref: None,
+                sort_order: None,
+                values: serde_json::Map::new(),
+            })
+            .collect();
+        assert!(validate_batch_ops_structure(&too_many).is_err());
     }
 }
