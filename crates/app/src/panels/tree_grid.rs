@@ -1,0 +1,338 @@
+use std::sync::Arc;
+
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _,
+    dock::{BasePanel, BasePanelView, Panel, PanelEvent, panel_handle},
+    h_flex,
+    skeleton::Skeleton,
+    spinner::Spinner,
+    table::DataTable,
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    App, AppContext as _, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div,
+    px,
+};
+
+use crate::i18n::current_locale;
+use crate::widgets::{WidgetFactory, WidgetHostContext};
+use crate::workspace::{
+    AddChildRow, AddSiblingRow, CancelEditCell, DeleteSelectedRow, IndentRow, LoadingPhase,
+    MoveRowDown, MoveRowUp, OutdentRow, StartEditCell, ToggleExpandSelected,
+};
+
+use super::PANEL_TREE_GRID;
+
+// ---------------------------------------------------------------------------
+// 1. TreeGridPanel — primary virtual-scrolled TreeGrid inside DockArea
+// ---------------------------------------------------------------------------
+
+pub struct TreeGridPanel {
+    host: WidgetHostContext,
+    focus_handle: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl TreeGridPanel {
+    pub fn new(host: WidgetHostContext, cx: &mut Context<Self>) -> Self {
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.observe(&host.table_state, |_, _, cx| {
+            cx.notify();
+        }));
+        if let Some(ws) = host.workspace.upgrade() {
+            subscriptions.push(cx.observe(&ws, |_, _, cx| {
+                cx.notify();
+            }));
+        }
+        Self {
+            host,
+            focus_handle: cx.focus_handle(),
+            _subscriptions: subscriptions,
+        }
+    }
+}
+
+impl EventEmitter<PanelEvent> for TreeGridPanel {}
+
+impl Focusable for TreeGridPanel {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl BasePanel for TreeGridPanel {
+    fn panel_name(&self) -> &'static str {
+        PANEL_TREE_GRID
+    }
+
+    fn closable(&self, _cx: &App) -> bool {
+        false
+    }
+}
+
+impl Panel for TreeGridPanel {
+    fn title(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = current_locale(cx);
+        let active_view = self
+            .host
+            .workspace
+            .upgrade()
+            .and_then(|ws| ws.read(cx).active_view().map(|v| v.name.clone()));
+        match active_view {
+            Some(name) if name != "Default" => name,
+            _ => locale.panel_grid_tab().to_string(),
+        }
+    }
+
+    fn tab_name(&self, cx: &App) -> Option<SharedString> {
+        Some(current_locale(cx).panel_grid_tab().into())
+    }
+
+    fn inner_padding(&self, _cx: &App) -> bool {
+        false
+    }
+
+    fn title_bar(&self, _cx: &App) -> bool {
+        false
+    }
+}
+
+impl Render for TreeGridPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let locale = current_locale(cx);
+        let (loading_phase, is_read_only) = self
+            .host
+            .workspace
+            .upgrade()
+            .map(|ws| {
+                let ws = ws.read(cx);
+                (ws.loading_phase().clone(), ws.is_read_only())
+            })
+            .unwrap_or((LoadingPhase::Idle, false));
+
+        if loading_phase.is_blocking_grid() {
+            let status_msg = loading_phase
+                .status_text(locale)
+                .unwrap_or_else(|| locale.loading_table_fallback().to_string());
+            return render_grid_skeleton(&status_msg, &theme).into_any_element();
+        }
+
+        let ws_start = self.host.workspace.clone();
+        let ws_cancel = self.host.workspace.clone();
+        let ws_escape = self.host.workspace.clone();
+        let ws_toggle = self.host.workspace.clone();
+        let ws_add = self.host.workspace.clone();
+        let ws_child = self.host.workspace.clone();
+        let ws_del = self.host.workspace.clone();
+        let ws_up = self.host.workspace.clone();
+        let ws_down = self.host.workspace.clone();
+        let ws_indent = self.host.workspace.clone();
+        let ws_outdent = self.host.workspace.clone();
+
+        v_flex()
+            .key_context("TeabloomGrid")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .on_action(move |_: &StartEditCell, window, cx| {
+                let _ = ws_start.update(cx, |ws, cx| ws.handle_start_edit_cell(window, cx));
+            })
+            .on_action(move |_: &CancelEditCell, window, cx| {
+                let _ = ws_cancel.update(cx, |ws, cx| ws.cancel_active_edit(window, cx));
+            })
+            .on_action(move |_: &gpui_kit::component::input::Escape, window, cx| {
+                let _ = ws_escape.update(cx, |ws, cx| {
+                    if ws.is_grid_editing(cx) {
+                        ws.cancel_active_edit(window, cx);
+                    }
+                });
+            })
+            .on_action(move |_: &ToggleExpandSelected, window, cx| {
+                let _ = ws_toggle.update(cx, |ws, cx| ws.handle_toggle_expand_selected(window, cx));
+            })
+            .on_action(move |_: &AddSiblingRow, window, cx| {
+                let _ = ws_add.update(cx, |ws, cx| ws.add_row(false, window, cx));
+            })
+            .on_action(move |_: &AddChildRow, window, cx| {
+                let _ = ws_child.update(cx, |ws, cx| ws.add_row(true, window, cx));
+            })
+            .on_action(move |_: &DeleteSelectedRow, window, cx| {
+                let _ = ws_del.update(cx, |ws, cx| ws.handle_delete_selected_row(window, cx));
+            })
+            .on_action(move |_: &MoveRowUp, window, cx| {
+                let _ = ws_up.update(cx, |ws, cx| ws.move_selected_row_vertical(-1, window, cx));
+            })
+            .on_action(move |_: &MoveRowDown, window, cx| {
+                let _ = ws_down.update(cx, |ws, cx| ws.move_selected_row_vertical(1, window, cx));
+            })
+            .on_action(move |_: &IndentRow, window, cx| {
+                let _ = ws_indent.update(cx, |ws, cx| ws.indent_selected_row(window, cx));
+            })
+            .on_action(move |_: &OutdentRow, window, cx| {
+                let _ = ws_outdent.update(cx, |ws, cx| ws.outdent_selected_row(window, cx));
+            })
+            .when(loading_phase.is_busy(), |el| {
+                let status_msg = loading_phase
+                    .status_text(locale)
+                    .unwrap_or_else(|| locale.status_syncing().to_string());
+                el.child(
+                    h_flex()
+                        .w_full()
+                        .h(px(28.0))
+                        .px_3()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .bg(theme.muted)
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(Spinner::new().xsmall().color(theme.primary))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.foreground)
+                                        .child(status_msg),
+                                ),
+                        )
+                        .when(is_read_only, |strip| {
+                            strip.child(div().text_xs().text_color(theme.muted_foreground).child(
+                                locale.pick(
+                                    "Cached preview · read-only until connected",
+                                    "缓存预览 · 连接就绪前只读",
+                                ),
+                            ))
+                        }),
+                )
+            })
+            .child(
+                div().flex_1().min_h(px(0.0)).w_full().child(
+                    DataTable::new(&self.host.table_state)
+                        .small()
+                        .stripe(true)
+                        .bordered(true),
+                ),
+            )
+            .into_any_element()
+    }
+}
+
+fn render_grid_skeleton(
+    status_msg: &str,
+    theme: &gpui_kit::component::theme::Theme,
+) -> impl IntoElement {
+    let header_widths = [px(72.0), px(220.0), px(120.0), px(112.0), px(128.0)];
+    let row_patterns: [[f32; 5]; 10] = [
+        [48.0, 192.0, 88.0, 72.0, 96.0],
+        [48.0, 152.0, 96.0, 64.0, 112.0],
+        [48.0, 208.0, 80.0, 84.0, 84.0],
+        [48.0, 164.0, 92.0, 72.0, 104.0],
+        [48.0, 200.0, 84.0, 68.0, 92.0],
+        [48.0, 144.0, 104.0, 80.0, 88.0],
+        [48.0, 184.0, 88.0, 68.0, 112.0],
+        [48.0, 160.0, 96.0, 72.0, 88.0],
+        [48.0, 204.0, 80.0, 64.0, 96.0],
+        [48.0, 156.0, 92.0, 76.0, 92.0],
+    ];
+
+    let mut rows_col = v_flex().size_full().bg(theme.background).child(
+        h_flex()
+            .w_full()
+            .h(px(32.0))
+            .px_3()
+            .gap_4()
+            .items_center()
+            .bg(theme.muted)
+            .border_b_1()
+            .border_color(theme.border)
+            .children(
+                header_widths
+                    .iter()
+                    .map(|&w| Skeleton::new().w(w).h(px(12.0)).rounded(px(4.0))),
+            ),
+    );
+
+    for (idx, widths) in row_patterns.iter().enumerate() {
+        let mut row = h_flex()
+            .w_full()
+            .h(px(32.0))
+            .px_3()
+            .gap_4()
+            .items_center()
+            .border_b_1()
+            .border_color(theme.border.opacity(0.6));
+        if idx % 2 == 1 {
+            row = row.bg(theme.muted.opacity(0.45));
+        }
+        for &w in widths {
+            row = row.child(
+                Skeleton::new()
+                    .secondary()
+                    .w(px(w))
+                    .h(px(12.0))
+                    .rounded(px(4.0)),
+            );
+        }
+        rows_col = rows_col.child(row);
+    }
+
+    div()
+        .relative()
+        .size_full()
+        .overflow_hidden()
+        .child(rows_col)
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(theme.background.opacity(0.45))
+                .child(
+                    h_flex()
+                        .px_4()
+                        .py_2()
+                        .gap_3()
+                        .items_center()
+                        .rounded(px(8.0))
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border)
+                        .shadow_sm()
+                        .child(Spinner::new().small().color(theme.primary))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
+                                .child(status_msg.to_string()),
+                        ),
+                ),
+        )
+}
+
+pub struct TreeGridWidgetFactory;
+
+impl WidgetFactory for TreeGridWidgetFactory {
+    fn kind(&self) -> &'static str {
+        PANEL_TREE_GRID
+    }
+
+    fn create_panel(
+        &self,
+        _widget_id: String,
+        _config: serde_json::Value,
+        ctx: WidgetHostContext,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Arc<dyn BasePanelView> {
+        let panel = cx.new(|cx| TreeGridPanel::new(ctx, cx));
+        panel_handle(panel)
+    }
+}

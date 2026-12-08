@@ -1,0 +1,637 @@
+use std::time::Duration;
+
+use gpui_kit::{Context, Window};
+use teabloom_core::{CoreError, SortSpec, ViewConfig, ViewDef, ViewType};
+
+use crate::sheets::{ActiveSheet, ViewForm, ViewFormMode};
+
+use super::*;
+
+impl WorkspaceView {
+    // -----------------------------------------------------------------------
+    // Multi-View Management (TreeGrid / Flat Grid, Filter, Sort, Hidden Cols)
+    // -----------------------------------------------------------------------
+
+    pub(super) fn ensure_table_has_default_view(
+        &mut self,
+        table_name: &str,
+        table_id: i64,
+        tree_enabled: bool,
+    ) {
+        let views = self
+            .views_by_table
+            .entry(table_name.to_string())
+            .or_default();
+        if views.is_empty() {
+            let id = self.next_demo_view_id;
+            self.next_demo_view_id += 1;
+            views.push(ViewDef {
+                id,
+                table_id,
+                name: "Default".to_string(),
+                view_type: if tree_enabled {
+                    ViewType::TreeGrid
+                } else {
+                    ViewType::Grid
+                },
+                config: ViewConfig::default(),
+                position: 0,
+            });
+        }
+        let current = self.active_view_id_by_table.get(table_name).copied();
+        let valid = current.is_some_and(|cid| views.iter().any(|v| v.id == cid));
+        if !valid && let Some(first) = views.first() {
+            self.active_view_id_by_table
+                .insert(table_name.to_string(), first.id);
+        }
+    }
+
+    pub fn views_for_active_table(&self) -> &[ViewDef] {
+        self.views_by_table
+            .get(&self.active_table_name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn active_view_for(&self, table_name: &str) -> Option<&ViewDef> {
+        let views = self.views_by_table.get(table_name)?;
+        if let Some(&vid) = self.active_view_id_by_table.get(table_name)
+            && let Some(v) = views.iter().find(|v| v.id == vid)
+        {
+            return Some(v);
+        }
+        views.first()
+    }
+
+    pub fn active_view(&self) -> Option<&ViewDef> {
+        self.active_view_for(&self.active_table_name)
+    }
+
+    pub(super) fn active_view_mut(&mut self) -> Option<&mut ViewDef> {
+        let active_table = self.active_table_name.clone();
+        let active_id = self.active_view_id_by_table.get(&active_table).copied();
+        let views = self.views_by_table.get_mut(&active_table)?;
+        if let Some(vid) = active_id
+            && let Some(pos) = views.iter().position(|v| v.id == vid)
+        {
+            return views.get_mut(pos);
+        }
+        views.first_mut()
+    }
+
+    pub(super) fn sync_filter_input_from_active_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let q = self
+            .active_view()
+            .map(|v| v.config.filter_query.clone())
+            .unwrap_or_default();
+        self.suppress_filter_sync = true;
+        self.filter_input.update(cx, |input, cx| {
+            input.set_value(&q, window, cx);
+        });
+        self.suppress_filter_sync = false;
+    }
+
+    pub(super) fn apply_active_view_to_grid(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.active_view().cloned() else {
+            return;
+        };
+        let flat = view.view_type == ViewType::Grid;
+        let is_read_only = self.is_read_only();
+        self.table_state.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            delegate.snapshot.set_flat_mode(flat);
+            delegate.snapshot.set_filter(view.config.filter_query);
+            delegate.snapshot.set_sort(view.config.sort);
+            delegate.set_view_projection(
+                &view.config.hidden_columns,
+                &view.config.column_order,
+                is_read_only,
+            );
+            table.refresh(cx);
+        });
+    }
+
+    pub(super) fn schedule_active_view_save(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let DbBackend::Connected { core, .. } = &self.db else {
+            return;
+        };
+        let Some(view) = self.active_view().cloned() else {
+            return;
+        };
+        let core = core.clone();
+        self.view_save_seq = self.view_save_seq.wrapping_add(1);
+        let seq = self.view_save_seq;
+        let task = cx.spawn_in(window, async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(VIEW_SAVE_DEBOUNCE_MS))
+                .await;
+            let should_run = weak
+                .read_with(cx, |this, _| this.view_save_seq == seq)
+                .unwrap_or(false);
+            if !should_run {
+                return;
+            }
+            let _ = weak.update(cx, |this, _| {
+                let core = core.clone();
+                let name = view.name.clone();
+                let vtype = view.view_type;
+                let cfg = view.config.clone();
+                let vid = view.id;
+                drop(this.tokio.spawn(async move {
+                    let _ = core
+                        .update_view(vid, Some(&name), Some(vtype), Some(&cfg))
+                        .await;
+                }));
+            });
+        });
+        self._view_save_task = Some(task);
+    }
+
+    pub(super) fn load_views_for_table(
+        &mut self,
+        table_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let DbBackend::Connected { core, .. } = &self.db else {
+            return;
+        };
+        if table_name.is_empty() {
+            return;
+        }
+        let core = core.clone();
+        let target = table_name.clone();
+        let rx = self
+            .tokio
+            .spawn(async move { core.list_views(&target).await });
+        cx.spawn_in(window, async move |weak, cx| {
+            if let Ok(Ok(views)) = rx.await {
+                let _ = weak.update_in(cx, |this, window, cx| {
+                    if views.is_empty() {
+                        return;
+                    }
+                    let prev_id = this.active_view_id_by_table.get(&table_name).copied();
+                    let next_id = prev_id
+                        .filter(|id| views.iter().any(|v| v.id == *id))
+                        .unwrap_or_else(|| views[0].id);
+                    this.views_by_table.insert(table_name.clone(), views);
+                    this.active_view_id_by_table
+                        .insert(table_name.clone(), next_id);
+                    if this.active_table_name == table_name {
+                        this.sync_filter_input_from_active_view(window, cx);
+                        this.apply_active_view_to_grid(cx);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn select_view(&mut self, view_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_name.is_empty() {
+            return;
+        }
+        self.cancel_active_edit(window, cx);
+        self.active_view_id_by_table
+            .insert(self.active_table_name.clone(), view_id);
+        self.sync_filter_input_from_active_view(window, cx);
+        self.apply_active_view_to_grid(cx);
+        cx.notify();
+    }
+
+    pub fn open_create_view_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) || self.active_table_name.is_empty() {
+            return;
+        }
+        self.close_column_popovers(cx);
+        let tree_enabled = self
+            .table_state
+            .read(cx)
+            .delegate()
+            .snapshot
+            .schema
+            .tree_enabled;
+        let default_type = if tree_enabled {
+            ViewType::TreeGrid
+        } else {
+            ViewType::Grid
+        };
+        self.active_sheet = Some(ActiveSheet::ViewForm(ViewForm::new_create(
+            default_type,
+            window,
+            cx,
+        )));
+        cx.notify();
+    }
+
+    pub fn open_rename_view_sheet(
+        &mut self,
+        view_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_writable(cx) || self.active_table_name.is_empty() {
+            return;
+        }
+        self.close_column_popovers(cx);
+        let Some(view) = self
+            .views_for_active_table()
+            .iter()
+            .find(|v| v.id == view_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.active_sheet = Some(ActiveSheet::ViewForm(ViewForm::new_rename(
+            view.id,
+            &view.name,
+            view.view_type,
+            window,
+            cx,
+        )));
+        cx.notify();
+    }
+
+    pub fn toggle_view_type(&mut self, view_id: i64, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) || self.active_table_name.is_empty() {
+            return;
+        }
+        let tree_enabled = self
+            .table_state
+            .read(cx)
+            .delegate()
+            .snapshot
+            .schema
+            .tree_enabled;
+        if !tree_enabled {
+            return;
+        }
+        let active_table = self.active_table_name.clone();
+        let next_view = if let Some(views) = self.views_by_table.get_mut(&active_table)
+            && let Some(v) = views.iter_mut().find(|v| v.id == view_id)
+        {
+            v.view_type = match v.view_type {
+                ViewType::TreeGrid => ViewType::Grid,
+                ViewType::Grid => ViewType::TreeGrid,
+            };
+            Some(v.clone())
+        } else {
+            None
+        };
+        let Some(updated) = next_view else {
+            return;
+        };
+        if self.active_view().is_some_and(|v| v.id == view_id) {
+            self.apply_active_view_to_grid(cx);
+        }
+        if let DbBackend::Connected { core, .. } = &self.db {
+            let core = core.clone();
+            drop(self.tokio.spawn(async move {
+                let _ = core
+                    .update_view(
+                        updated.id,
+                        Some(&updated.name),
+                        Some(updated.view_type),
+                        Some(&updated.config),
+                    )
+                    .await;
+            }));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn submit_view_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        let (mode, name, view_type) = match &self.active_sheet {
+            Some(ActiveSheet::ViewForm(form)) => (
+                form.mode,
+                form.name_input.read(cx).value().trim().to_string(),
+                form.view_type,
+            ),
+            _ => return,
+        };
+        if name.is_empty() {
+            if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
+                form.error = Some("Enter a view name.".to_string());
+            }
+            cx.notify();
+            return;
+        }
+
+        let active_table = self.active_table_name.clone();
+        let table_id = self.table_state.read(cx).delegate().snapshot.schema.id;
+
+        match mode {
+            ViewFormMode::Create => match &self.db {
+                DbBackend::Connecting { .. } => {}
+                DbBackend::DemoInMemory { .. } => {
+                    let exists = self
+                        .views_by_table
+                        .get(&active_table)
+                        .is_some_and(|vs| vs.iter().any(|v| v.name.eq_ignore_ascii_case(&name)));
+                    if exists {
+                        if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
+                            form.error = Some(format!("A view named `{name}` already exists."));
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    let id = self.next_demo_view_id;
+                    self.next_demo_view_id += 1;
+                    let position = self
+                        .views_by_table
+                        .get(&active_table)
+                        .map_or(0, |v| v.len() as i32);
+                    let new_view = ViewDef {
+                        id,
+                        table_id,
+                        name,
+                        view_type,
+                        config: ViewConfig::default(),
+                        position,
+                    };
+                    self.views_by_table
+                        .entry(active_table.clone())
+                        .or_default()
+                        .push(new_view);
+                    self.active_sheet = None;
+                    self.select_view(id, window, cx);
+                }
+                DbBackend::Connected { core, .. } => {
+                    if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
+                        form.submitting = true;
+                        form.error = None;
+                    }
+                    cx.notify();
+                    let core = core.clone();
+                    let target = active_table.clone();
+                    let name_c = name.clone();
+                    let rx = self.tokio.spawn(async move {
+                        let created = core
+                            .create_view(&target, &name_c, view_type, &ViewConfig::default())
+                            .await?;
+                        let all = core.list_views(&target).await?;
+                        Ok::<_, CoreError>((created, all))
+                    });
+                    cx.spawn_in(window, async move |weak, cx| {
+                        let res = rx.await;
+                        let _ = weak.update_in(cx, |this, window, cx| {
+                            match res {
+                                Ok(Ok((created, all))) => {
+                                    this.views_by_table.insert(active_table.clone(), all);
+                                    this.active_sheet = None;
+                                    if this.active_table_name == active_table {
+                                        this.select_view(created.id, window, cx);
+                                    }
+                                }
+                                Ok(Err(err)) => {
+                                    if let Some(ActiveSheet::ViewForm(form)) =
+                                        &mut this.active_sheet
+                                    {
+                                        form.submitting = false;
+                                        form.error = Some(err.to_string());
+                                    }
+                                }
+                                Err(_) => {
+                                    if let Some(ActiveSheet::ViewForm(form)) =
+                                        &mut this.active_sheet
+                                    {
+                                        form.submitting = false;
+                                        form.error = Some("Background task stopped.".to_string());
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            },
+            ViewFormMode::Rename { view_id } => match &self.db {
+                DbBackend::Connecting { .. } => {}
+                DbBackend::DemoInMemory { .. } => {
+                    if let Some(views) = self.views_by_table.get_mut(&active_table)
+                        && let Some(v) = views.iter_mut().find(|v| v.id == view_id)
+                    {
+                        v.name = name;
+                        v.view_type = view_type;
+                    }
+                    self.active_sheet = None;
+                    if self.active_view().is_some_and(|v| v.id == view_id) {
+                        self.apply_active_view_to_grid(cx);
+                    }
+                    cx.notify();
+                }
+                DbBackend::Connected { core, .. } => {
+                    if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
+                        form.submitting = true;
+                        form.error = None;
+                    }
+                    cx.notify();
+                    let core = core.clone();
+                    let target = active_table.clone();
+                    let name_c = name.clone();
+                    let rx = self.tokio.spawn(async move {
+                        let _ = core
+                            .update_view(view_id, Some(&name_c), Some(view_type), None)
+                            .await?;
+                        core.list_views(&target).await
+                    });
+                    cx.spawn_in(window, async move |weak, cx| {
+                        let res = rx.await;
+                        let _ = weak.update_in(cx, |this, window, cx| {
+                            match res {
+                                Ok(Ok(all)) => {
+                                    this.views_by_table.insert(active_table.clone(), all);
+                                    this.active_sheet = None;
+                                    if this.active_table_name == active_table {
+                                        this.sync_filter_input_from_active_view(window, cx);
+                                        this.apply_active_view_to_grid(cx);
+                                    }
+                                }
+                                Ok(Err(err)) => {
+                                    if let Some(ActiveSheet::ViewForm(form)) =
+                                        &mut this.active_sheet
+                                    {
+                                        form.submitting = false;
+                                        form.error = Some(err.to_string());
+                                    }
+                                }
+                                Err(_) => {
+                                    if let Some(ActiveSheet::ViewForm(form)) =
+                                        &mut this.active_sheet
+                                    {
+                                        form.submitting = false;
+                                        form.error = Some("Background task stopped.".to_string());
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            },
+        }
+    }
+
+    pub fn delete_view(&mut self, view_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) || self.active_table_name.is_empty() {
+            return;
+        }
+        let active_table = self.active_table_name.clone();
+        if self.views_for_active_table().len() <= 1 {
+            self.set_warning_banner("A table must keep at least one view.".to_string(), cx);
+            return;
+        }
+        match &self.db {
+            DbBackend::Connecting { .. } => {}
+            DbBackend::DemoInMemory { .. } => {
+                if let Some(views) = self.views_by_table.get_mut(&active_table) {
+                    views.retain(|v| v.id != view_id);
+                    if let Some(first) = views.first() {
+                        let next_id = first.id;
+                        if self.active_view_id_by_table.get(&active_table).copied() == Some(view_id)
+                        {
+                            self.active_view_id_by_table
+                                .insert(active_table.clone(), next_id);
+                        }
+                    }
+                }
+                self.sync_filter_input_from_active_view(window, cx);
+                self.apply_active_view_to_grid(cx);
+                cx.notify();
+            }
+            DbBackend::Connected { core, .. } => {
+                let core = core.clone();
+                let target = active_table.clone();
+                let rx = self.tokio.spawn(async move {
+                    core.delete_view(view_id).await?;
+                    core.list_views(&target).await
+                });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let res = rx.await;
+                    let _ = weak.update_in(cx, |this, window, cx| {
+                        match res {
+                            Ok(Ok(views)) => {
+                                if !views.is_empty() {
+                                    let next_id = this
+                                        .active_view_id_by_table
+                                        .get(&active_table)
+                                        .copied()
+                                        .filter(|id| views.iter().any(|v| v.id == *id))
+                                        .unwrap_or_else(|| views[0].id);
+                                    this.views_by_table.insert(active_table.clone(), views);
+                                    this.active_view_id_by_table
+                                        .insert(active_table.clone(), next_id);
+                                    if this.active_table_name == active_table {
+                                        this.sync_filter_input_from_active_view(window, cx);
+                                        this.apply_active_view_to_grid(cx);
+                                    }
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Error,
+                                    text: format!("Failed to delete view: {err}"),
+                                });
+                            }
+                            Err(_) => {}
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    pub fn set_view_sort(
+        &mut self,
+        spec: Option<SortSpec>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.table_state.update(cx, |table, cx| {
+            table.delegate_mut().snapshot.set_sort(spec.clone());
+            table.refresh(cx);
+        });
+        if let Some(view) = self.active_view_mut() {
+            view.config.sort = spec;
+        }
+        self.schedule_active_view_save(window, cx);
+        cx.notify();
+    }
+
+    pub fn on_grid_sort_changed(
+        &mut self,
+        spec: Option<SortSpec>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.active_view_mut() {
+            view.config.sort = spec;
+        }
+        self.schedule_active_view_save(window, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_column_visibility(
+        &mut self,
+        col_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let total_cols = self
+            .table_state
+            .read(cx)
+            .delegate()
+            .snapshot
+            .schema
+            .columns
+            .len();
+        let Some(view) = self.active_view_mut() else {
+            return;
+        };
+        if let Some(pos) = view
+            .config
+            .hidden_columns
+            .iter()
+            .position(|n| n == &col_name)
+        {
+            view.config.hidden_columns.remove(pos);
+        } else {
+            if view.config.hidden_columns.len() + 1 >= total_cols {
+                self.set_warning_banner(
+                    "At least one column must remain visible in this view.".to_string(),
+                    cx,
+                );
+                return;
+            }
+            view.config.hidden_columns.push(col_name);
+        }
+        self.apply_active_view_to_grid(cx);
+        self.schedule_active_view_save(window, cx);
+        cx.notify();
+    }
+
+    pub fn show_all_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.active_view_mut() {
+            view.config.hidden_columns.clear();
+        }
+        self.apply_active_view_to_grid(cx);
+        self.schedule_active_view_save(window, cx);
+        cx.notify();
+    }
+}

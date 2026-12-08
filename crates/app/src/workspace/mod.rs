@@ -1,0 +1,762 @@
+mod cache;
+mod chrome;
+mod connection;
+mod dock;
+mod editing;
+mod modals;
+mod rows;
+mod schema_ops;
+mod settings;
+mod tables;
+mod undo_ops;
+mod views;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui_kit::component::{
+    ActiveTheme as _,
+    dock::{DockArea, DockEvent, DockPlacement, DockSkin, DockToggleEvent},
+    h_flex,
+    input::{InputEvent, InputState},
+    table::{TableEvent, TableState},
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Render, Styled as _, Subscription, Task, Window, div,
+    px,
+};
+use teabloom_core::{
+    CoreService, DiskCache, FormulaEngine, RefTableIndex, RowId, SortSpec, TableSchema,
+    TableSnapshot, TableSummary, TeabloomConfig, ViewConfig, ViewDef, ViewType,
+    cache_key_for_database_url,
+};
+
+use crate::delegate::TreeGridDelegate;
+use crate::i18n::{Locale, current_locale};
+use crate::runtime::TokioBridge;
+use crate::sheets::{ActiveSheet, EditColumnForm, QuickAddColumnForm, SettingsForm};
+use crate::undo::UndoManager;
+use crate::widgets::{DockHostRegistry, SelectionChannel, WidgetHostContext, dock_area_entity_id};
+
+use self::cache::{
+    build_demo_refs_for, build_demo_tables, config_source_label, empty_placeholder_snapshot,
+    hydrate_refs_from_disk_cache, summarize_demo_tables,
+};
+use self::dock::right_dock_contains_focus;
+
+gpui_kit::actions!(
+    teabloom,
+    [
+        QuitApp,
+        OpenSettings,
+        CloseSettings,
+        ToggleLeftSidebar,
+        ToggleRightDock,
+        UndoAction,
+        RedoAction,
+        StartEditCell,
+        CancelEditCell,
+        ToggleExpandSelected,
+        AddSiblingRow,
+        AddChildRow,
+        DeleteSelectedRow,
+        MoveRowUp,
+        MoveRowDown,
+        IndentRow,
+        OutdentRow
+    ]
+);
+
+const DEFAULT_LAYOUT_NAME: &str = "default";
+const DOCK_LAYOUT_VERSION: usize = 2;
+const DEFAULT_RIGHT_DOCK_WIDTH: f32 = 370.0;
+const DEFAULT_SUMMARY_HEIGHT: f32 = 340.0;
+const LAYOUT_SAVE_DEBOUNCE_MS: u64 = 400;
+const DISK_CACHE_DEBOUNCE_MS: u64 = 500;
+const VIEW_SAVE_DEBOUNCE_MS: u64 = 350;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadingPhase {
+    Idle,
+    /// First-time connection to PostgreSQL with no warm disk cache yet (blocking skeleton).
+    ConnectingInitial {
+        source_label: String,
+    },
+    /// UI already hydrated from local disk cache; connecting & revalidating PG in background.
+    RevalidatingCache {
+        source_label: String,
+    },
+    /// Switched to a table not yet present in memory or disk cache (blocking grid skeleton).
+    LoadingTable {
+        table_name: String,
+    },
+    /// Non-blocking refresh/revalidation of the currently displayed table.
+    RefreshingTable {
+        table_name: String,
+    },
+    /// Seeding sample or 10k stress-test tables into PostgreSQL.
+    Seeding {
+        message: String,
+    },
+}
+
+impl LoadingPhase {
+    pub fn is_busy(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    pub fn is_blocking_grid(&self) -> bool {
+        matches!(
+            self,
+            Self::ConnectingInitial { .. } | Self::LoadingTable { .. }
+        )
+    }
+
+    pub fn short_label(&self, locale: Locale) -> Option<String> {
+        match self {
+            Self::Idle => None,
+            Self::ConnectingInitial { .. } => Some(locale.phase_connecting().to_string()),
+            Self::RevalidatingCache { .. } => Some(locale.phase_syncing().to_string()),
+            Self::LoadingTable { .. } => Some(locale.phase_loading_short().to_string()),
+            Self::RefreshingTable { .. } => Some(locale.phase_refreshing_short().to_string()),
+            Self::Seeding { .. } => Some(locale.phase_seeding().to_string()),
+        }
+    }
+
+    pub fn status_text(&self, locale: Locale) -> Option<String> {
+        match self {
+            Self::Idle => None,
+            Self::ConnectingInitial { .. } => Some(locale.phase_connecting().to_string()),
+            Self::RevalidatingCache { .. } => Some(locale.phase_syncing().to_string()),
+            Self::LoadingTable { table_name } => Some(locale.phase_loading_table(table_name)),
+            Self::RefreshingTable { table_name } => Some(locale.phase_refreshing_table(table_name)),
+            Self::Seeding { message } => Some(message.clone()),
+        }
+    }
+}
+
+struct CachedTable {
+    snapshot: TableSnapshot,
+    dirty: bool,
+}
+
+enum DbBackend {
+    /// PostgreSQL is configured; either actively connecting/revalidating or offline with cached data.
+    Connecting {
+        cache_key: String,
+        hydrated_from_cache: bool,
+        offline_error: Option<String>,
+    },
+    Connected {
+        core: Arc<CoreService>,
+        cache_key: String,
+    },
+    DemoInMemory {
+        reason: String,
+        tables: BTreeMap<String, TableSnapshot>,
+        next_demo_id: RowId,
+    },
+}
+
+#[derive(Clone)]
+enum BannerKind {
+    Info,
+    Warning,
+    Error,
+    OfflineCached,
+    ConfirmDeleteChildren { row_id: RowId },
+    ConfirmDeleteTable { table_name: String },
+    VersionConflict,
+}
+
+#[derive(Clone)]
+struct BannerMessage {
+    kind: BannerKind,
+    text: String,
+}
+
+#[derive(Clone)]
+struct PreservedViewState {
+    filter_query: String,
+    sort: Option<SortSpec>,
+    expanded_ids: HashSet<RowId>,
+}
+
+pub struct WorkspaceView {
+    tokio: TokioBridge,
+    formula: FormulaEngine,
+    db: DbBackend,
+    tables: Vec<TableSummary>,
+    active_table_name: String,
+    table_state: Entity<TableState<TreeGridDelegate>>,
+    selection: Entity<SelectionChannel>,
+    dock_area: Entity<DockArea>,
+    _dock_skin: Rc<DockSkin>,
+    sidebar_open: bool,
+    last_right_dock_width: Pixels,
+    layout_needs_save: bool,
+    filter_input: Entity<InputState>,
+    banner: Option<BannerMessage>,
+    loading_phase: LoadingPhase,
+    live_sync_active: bool,
+    suppress_layout_save: bool,
+    layout_save_seq: u64,
+    table_load_seq: u64,
+    connect_seq: u64,
+    demo_saved_layout: Option<serde_json::Value>,
+    disk_cache: Option<DiskCache>,
+    table_cache: HashMap<String, CachedTable>,
+    cached_layout: Option<serde_json::Value>,
+    disk_flush_seq: u64,
+    pending_disk_tables: HashSet<String>,
+    pending_disk_manifest: bool,
+    _disk_flush_task: Option<Task<()>>,
+    _layout_save_task: Option<Task<()>>,
+    _realtime_task: Option<Task<()>>,
+    active_sheet: Option<ActiveSheet>,
+    quick_add_col_popover: Option<QuickAddColumnForm>,
+    edit_col_popover: Option<EditColumnForm>,
+    settings_page: Option<SettingsForm>,
+    undo: UndoManager,
+    views_by_table: HashMap<String, Vec<ViewDef>>,
+    active_view_id_by_table: HashMap<String, i64>,
+    next_demo_view_id: i64,
+    suppress_filter_sync: bool,
+    view_save_seq: u64,
+    _view_save_task: Option<Task<()>>,
+    url_override: Option<String>,
+    focus_handle: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+struct ColdStartState {
+    db: DbBackend,
+    summaries: Vec<TableSummary>,
+    active_name: String,
+    snapshot: TableSnapshot,
+    refs: RefTableIndex,
+    ref_schemas: HashMap<String, TableSchema>,
+    saved_layout: Option<serde_json::Value>,
+    loading_phase: LoadingPhase,
+    banner: Option<BannerMessage>,
+    should_connect_pg: bool,
+}
+
+fn hydrate_cold_start(
+    formula: &FormulaEngine,
+    disk_cache: Option<&DiskCache>,
+    table_cache: &mut HashMap<String, CachedTable>,
+    locale: Locale,
+) -> ColdStartState {
+    match TeabloomConfig::load() {
+        Ok((cfg, source)) => {
+            let source_label = config_source_label(&source);
+            let cache_key = cache_key_for_database_url(&cfg.database_url);
+            let manifest = disk_cache.and_then(|c| c.load_manifest(&cache_key));
+            let saved_layout = manifest.as_ref().and_then(|m| m.saved_layout.clone());
+            let cached_tables_list = manifest
+                .as_ref()
+                .map(|m| m.tables.clone())
+                .unwrap_or_default();
+
+            // Pick preferred table from manifest: last_active_table if present, else first summary.
+            let preferred_name = manifest.as_ref().and_then(|m| {
+                m.last_active_table
+                    .as_ref()
+                    .filter(|name| m.tables.iter().any(|t| &t.name == *name))
+                    .cloned()
+                    .or_else(|| m.tables.first().map(|t| t.name.clone()))
+            });
+
+            let hydrated_cached = preferred_name.as_deref().and_then(|target| {
+                disk_cache
+                    .and_then(|c| c.load_table(&cache_key, target))
+                    .map(|raw| (target.to_string(), raw.into_snapshot()))
+            });
+
+            if let Some((active_name, mut snap)) = hydrated_cached {
+                let (ref_index, ref_schemas) =
+                    hydrate_refs_from_disk_cache(&snap.schema, disk_cache, &cache_key, table_cache);
+                if snap.schema.has_formula_columns() {
+                    let _ = formula.evaluate_snapshot(&mut snap, &ref_index);
+                }
+                table_cache.insert(
+                    active_name.clone(),
+                    CachedTable {
+                        snapshot: snap.clone(),
+                        dirty: true,
+                    },
+                );
+                ColdStartState {
+                    db: DbBackend::Connecting {
+                        cache_key,
+                        hydrated_from_cache: true,
+                        offline_error: None,
+                    },
+                    summaries: cached_tables_list,
+                    active_name,
+                    snapshot: snap,
+                    refs: ref_index,
+                    ref_schemas,
+                    saved_layout,
+                    loading_phase: LoadingPhase::RevalidatingCache { source_label },
+                    banner: None,
+                    should_connect_pg: true,
+                }
+            } else {
+                let placeholder =
+                    empty_placeholder_snapshot("", locale.connecting_placeholder_title());
+                ColdStartState {
+                    db: DbBackend::Connecting {
+                        cache_key,
+                        hydrated_from_cache: false,
+                        offline_error: None,
+                    },
+                    summaries: cached_tables_list,
+                    active_name: String::new(),
+                    snapshot: placeholder,
+                    refs: RefTableIndex::default(),
+                    ref_schemas: HashMap::new(),
+                    saved_layout,
+                    loading_phase: LoadingPhase::ConnectingInitial { source_label },
+                    banner: None,
+                    should_connect_pg: true,
+                }
+            }
+        }
+        Err(err) => {
+            let demo_tables = build_demo_tables(formula);
+            let snap = demo_tables
+                .get("todos")
+                .cloned()
+                .expect("demo todos table exists");
+            let (refs, ref_schemas) = build_demo_refs_for(&snap.schema, &demo_tables);
+            let summaries = summarize_demo_tables(&demo_tables);
+            let next_demo_id = demo_tables
+                .values()
+                .flat_map(|s| s.rows.keys().copied())
+                .max()
+                .unwrap_or(100)
+                + 1;
+            ColdStartState {
+                db: DbBackend::DemoInMemory {
+                    reason: err.to_string(),
+                    tables: demo_tables,
+                    next_demo_id,
+                },
+                summaries,
+                active_name: "todos".to_string(),
+                snapshot: snap,
+                refs,
+                ref_schemas,
+                saved_layout: None,
+                loading_phase: LoadingPhase::Idle,
+                banner: Some(BannerMessage {
+                    kind: BannerKind::Info,
+                    text: locale.banner_demo_mode(&err.to_string()),
+                }),
+                should_connect_pg: false,
+            }
+        }
+    }
+}
+
+fn build_initial_views(
+    summaries: &[TableSummary],
+) -> (HashMap<String, Vec<ViewDef>>, HashMap<String, i64>, i64) {
+    let mut views_by_table = HashMap::new();
+    let mut active_view_id_by_table = HashMap::new();
+    let mut next_demo_view_id: i64 = 1;
+    for summary in summaries {
+        let vid = next_demo_view_id;
+        next_demo_view_id += 1;
+        let vtype = if summary.tree_enabled {
+            ViewType::TreeGrid
+        } else {
+            ViewType::Grid
+        };
+        views_by_table.insert(
+            summary.name.clone(),
+            vec![ViewDef {
+                id: vid,
+                table_id: summary.id,
+                name: "Default".to_string(),
+                view_type: vtype,
+                config: ViewConfig::default(),
+                position: 0,
+            }],
+        );
+        active_view_id_by_table.insert(summary.name.clone(), vid);
+    }
+    (views_by_table, active_view_id_by_table, next_demo_view_id)
+}
+
+impl WorkspaceView {
+    pub fn new(tokio: TokioBridge, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let formula = FormulaEngine::new();
+        let disk_cache = DiskCache::default_location();
+        let mut table_cache: HashMap<String, CachedTable> = HashMap::new();
+
+        // Decide cold-start hydration synchronously without flashing Demo data when PG is configured.
+        let ColdStartState {
+            db,
+            summaries: initial_summaries,
+            active_name: initial_active_name,
+            snapshot: initial_snapshot,
+            refs: initial_refs,
+            ref_schemas: initial_ref_schemas,
+            saved_layout: initial_layout,
+            loading_phase: initial_loading_phase,
+            banner: initial_banner,
+            should_connect_pg,
+        } = hydrate_cold_start(
+            &formula,
+            disk_cache.as_ref(),
+            &mut table_cache,
+            current_locale(cx),
+        );
+
+        let initial_selected = initial_snapshot.visible_row(0).map(|v| v.row_id);
+
+        let weak_self = cx.entity().downgrade();
+        let table_state = cx.new(|cx| {
+            TableState::new(
+                TreeGridDelegate::new(
+                    initial_snapshot,
+                    initial_refs,
+                    initial_ref_schemas,
+                    weak_self.clone(),
+                ),
+                window,
+                cx,
+            )
+            .cell_selectable(true)
+            .row_selectable(true)
+            .col_resizable(true)
+            .sortable(true)
+        });
+
+        let selection = cx.new(|cx| {
+            let mut ch = SelectionChannel::new(&initial_active_name);
+            ch.set_selection(initial_active_name.clone(), initial_selected, cx);
+            ch
+        });
+
+        let (dock_area, dock_skin) =
+            DockSkin::dock_area("teabloom-main-dock", Some(DOCK_LAYOUT_VERSION), window, cx);
+        dock_skin.set_toggle_button_visible(false, cx);
+        let dock_area_id = dock_area_entity_id(&dock_area);
+        let host_ctx = WidgetHostContext {
+            workspace: weak_self,
+            table_state: table_state.clone(),
+            selection: selection.clone(),
+        };
+        DockHostRegistry::register_host(dock_area_id, host_ctx.clone(), cx);
+
+        let filter_placeholder = current_locale(cx).filter_placeholder();
+        let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder(filter_placeholder));
+
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.on_release(move |_, cx| {
+            DockHostRegistry::unregister_host(dock_area_id, cx);
+        }));
+
+        // Filter input live updates
+        subscriptions.push(cx.subscribe_in(
+            &filter_input,
+            window,
+            |this, state, event, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    if this.suppress_filter_sync {
+                        return;
+                    }
+                    let q = state.read(cx).value().to_string();
+                    this.table_state.update(cx, |table, cx| {
+                        table.delegate_mut().snapshot.set_filter(q.clone());
+                        table.refresh(cx);
+                    });
+                    if let Some(view) = this.active_view_mut() {
+                        view.config.filter_query = q;
+                    }
+                    this.schedule_active_view_save(window, cx);
+                    cx.notify();
+                }
+            },
+        ));
+
+        // DataTable events -> inline edit & SelectionChannel updates
+        subscriptions.push(cx.subscribe_in(
+            &table_state,
+            window,
+            |this, _table, event, window, cx| match event {
+                TableEvent::DoubleClickedCell(row_ix, col_ix) => {
+                    this.sync_selection_from_row_ix(Some(*row_ix), cx);
+                    this.begin_edit_at(*row_ix, *col_ix, window, cx);
+                }
+                TableEvent::SelectCell(row_ix, _) | TableEvent::SelectRow(row_ix) => {
+                    this.close_picker_if_open(window, cx);
+                    this.sync_selection_from_row_ix(Some(*row_ix), cx);
+                    cx.notify();
+                }
+                TableEvent::ClearSelection => {
+                    this.close_picker_if_open(window, cx);
+                    this.sync_selection_from_row_ix(None, cx);
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
+
+        // Persist DockArea layout changes with debounce and keep bottom bar toggles in sync
+        subscriptions.push(cx.subscribe_in(
+            &dock_area,
+            window,
+            |this, _area, event, window, cx| {
+                if matches!(event, DockEvent::LayoutChanged) {
+                    let (right_empty, right_size) = {
+                        let area = this.dock_area.read(cx);
+                        (
+                            area.has_dock(DockPlacement::Right)
+                                && area.is_empty(DockPlacement::Right, cx),
+                            area.dock_size(DockPlacement::Right),
+                        )
+                    };
+                    if let Some(size) = right_size.filter(|s| *s > px(100.0)) {
+                        this.last_right_dock_width = size;
+                    }
+                    if right_empty {
+                        this.dock_area.update(cx, |area, cx| {
+                            area.remove_dock(DockPlacement::Right, window, cx);
+                        });
+                        if window.focused(cx).is_none() {
+                            this.focus_grid(window, cx);
+                        }
+                    }
+                    if !this.suppress_layout_save {
+                        this.schedule_layout_save(window, cx);
+                    }
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &dock_area,
+            window,
+            |this, _area, event: &DockToggleEvent, window, cx| {
+                if event.placement() == DockPlacement::Right
+                    && !event.is_open()
+                    && (right_dock_contains_focus(this.dock_area.read(cx), window, cx)
+                        || window.focused(cx).is_none())
+                {
+                    this.focus_grid(window, cx);
+                }
+                cx.notify();
+            },
+        ));
+
+        let (views_by_table, active_view_id_by_table, next_demo_view_id) =
+            build_initial_views(&initial_summaries);
+
+        table_state.update(cx, |table, _| {
+            table.delegate_mut().set_read_only(should_connect_pg);
+        });
+
+        let mut view = Self {
+            tokio,
+            formula,
+            db,
+            tables: initial_summaries,
+            active_table_name: initial_active_name,
+            table_state,
+            selection,
+            dock_area,
+            _dock_skin: dock_skin,
+            sidebar_open: true,
+            last_right_dock_width: px(DEFAULT_RIGHT_DOCK_WIDTH),
+            layout_needs_save: false,
+            filter_input,
+            banner: initial_banner,
+            loading_phase: initial_loading_phase,
+            live_sync_active: false,
+            suppress_layout_save: should_connect_pg,
+            layout_save_seq: 0,
+            table_load_seq: 0,
+            connect_seq: 0,
+            demo_saved_layout: None,
+            disk_cache,
+            table_cache,
+            cached_layout: initial_layout.clone(),
+            disk_flush_seq: 0,
+            pending_disk_tables: HashSet::new(),
+            pending_disk_manifest: false,
+            _disk_flush_task: None,
+            _layout_save_task: None,
+            _realtime_task: None,
+            active_sheet: None,
+            quick_add_col_popover: None,
+            edit_col_popover: None,
+            settings_page: None,
+            undo: UndoManager::new(),
+            views_by_table,
+            active_view_id_by_table,
+            next_demo_view_id,
+            suppress_filter_sync: false,
+            view_save_seq: 0,
+            _view_save_task: None,
+            url_override: None,
+            focus_handle: cx.focus_handle(),
+            _subscriptions: subscriptions,
+        };
+
+        view.install_default_layout(window, cx);
+        if let Some(layout_json) = initial_layout {
+            view.restore_saved_layout(layout_json, window, cx);
+        }
+        // Keep layout saves suppressed until live PG connects (or immediately enabled in Demo mode).
+        view.suppress_layout_save = should_connect_pg;
+        if !should_connect_pg && view.layout_needs_save {
+            view.layout_needs_save = false;
+            view.schedule_layout_save(window, cx);
+        }
+
+        if should_connect_pg {
+            cx.spawn_in(window, async move |weak, cx| {
+                let _ = weak.update_in(cx, |this, window, cx| {
+                    this.connect_postgres(window, cx);
+                });
+            })
+            .detach();
+        }
+
+        view
+    }
+
+    pub fn loading_phase(&self) -> &LoadingPhase {
+        &self.loading_phase
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        matches!(self.db, DbBackend::Connecting { .. })
+    }
+
+    fn cache_key(&self) -> Option<&str> {
+        match &self.db {
+            DbBackend::Connecting { cache_key, .. } | DbBackend::Connected { cache_key, .. } => {
+                Some(cache_key.as_str())
+            }
+            DbBackend::DemoInMemory { .. } => None,
+        }
+    }
+
+    fn guard_writable(&mut self, cx: &mut Context<Self>) -> bool {
+        if let DbBackend::Connecting { offline_error, .. } = &self.db {
+            let locale = current_locale(cx);
+            let msg = if offline_error.is_some() {
+                locale.banner_offline_read_only_edit().to_string()
+            } else {
+                locale.banner_syncing_read_only_edit().to_string()
+            };
+            self.banner = Some(BannerMessage {
+                kind: if offline_error.is_some() {
+                    BannerKind::OfflineCached
+                } else {
+                    BannerKind::Warning
+                },
+                text: msg,
+            });
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
+    fn widget_host_context(&self, cx: &Context<Self>) -> WidgetHostContext {
+        WidgetHostContext {
+            workspace: cx.entity().downgrade(),
+            table_state: self.table_state.clone(),
+            selection: self.selection.clone(),
+        }
+    }
+
+    pub fn set_warning_banner(&mut self, text: String, cx: &mut Context<Self>) {
+        self.banner = Some(BannerMessage {
+            kind: BannerKind::Warning,
+            text,
+        });
+        cx.notify();
+    }
+
+    pub fn is_grid_editing(&self, cx: &App) -> bool {
+        self.table_state.read(cx).delegate().is_editing()
+    }
+}
+
+impl Focusable for WorkspaceView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for WorkspaceView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(settings) = &self.settings_page {
+            return self.render_settings_page(settings, cx).into_any_element();
+        }
+
+        let theme = cx.theme();
+
+        v_flex()
+            .key_context("TeabloomWorkspace")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.toggle_settings_page(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleLeftSidebar, window, cx| {
+                this.toggle_left_sidebar(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleRightDock, window, cx| {
+                this.toggle_right_dock(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &UndoAction, window, cx| {
+                this.perform_undo(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RedoAction, window, cx| {
+                this.perform_redo(window, cx);
+            }))
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .when(self.sidebar_open, |el| el.child(self.render_sidebar(cx)))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .child(self.render_toolbar(cx))
+                            .children(self.render_view_bar(cx))
+                            .children(self.render_banner(cx))
+                            .children(self.render_active_sheet(cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .child(self.dock_area.clone()),
+                            ),
+                    ),
+            )
+            .child(self.render_status_bar(cx))
+            .into_any_element()
+    }
+}

@@ -1,0 +1,687 @@
+use std::collections::BTreeMap;
+
+use chrono::Utc;
+use gpui_kit::{App, Context, Window};
+use teabloom_core::{
+    CellValue, ChildDeletePolicy, ColType, CoreError, RowData, RowId, SortOrderPlan,
+};
+
+use crate::undo::UndoEntry;
+
+use super::*;
+
+use super::cache::{recompute_table_formulas, summarize_demo_tables};
+use super::undo_ops::capture_delete_undo;
+
+impl WorkspaceView {
+    pub fn selected_row_id(&self, cx: &App) -> Option<RowId> {
+        let table = self.table_state.read(cx);
+        let row_ix = table
+            .selected_cell()
+            .map(|(r, _)| r)
+            .or_else(|| table.selected_row());
+        row_ix
+            .and_then(|ix| table.delegate().snapshot.visible_row(ix).map(|v| v.row_id))
+            .or_else(|| self.selection.read(cx).active_row_id())
+    }
+
+    pub fn add_row(
+        &mut self,
+        as_child_of_selected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        let (schema, parent_id, sort_order) = {
+            let table = self.table_state.read(cx);
+            let snap = &table.delegate().snapshot;
+            if snap.schema.name.is_empty() {
+                return;
+            }
+            let parent_id = if snap.is_tree_view() && as_child_of_selected {
+                self.selected_row_id(cx)
+            } else if snap.is_tree_view() {
+                self.selected_row_id(cx)
+                    .and_then(|id| snap.row(id))
+                    .and_then(|r| r.parent_id)
+            } else {
+                None
+            };
+            let sort_order = snap.next_sort_order_for_parent(parent_id);
+            (snap.schema.clone(), parent_id, sort_order)
+        };
+
+        let mut values = BTreeMap::new();
+        if let Some(primary) = schema.primary_column() {
+            let label = if parent_id.is_some() {
+                "New Child Item"
+            } else {
+                "New Item"
+            };
+            values.insert(primary.name.clone(), CellValue::Text(label.to_string()));
+        }
+        for col in &schema.columns {
+            if values.contains_key(&col.name) || col.is_formula {
+                continue;
+            }
+            match col.col_type {
+                ColType::Boolean => {
+                    values.insert(col.name.clone(), CellValue::Boolean(false));
+                }
+                ColType::SingleSelect => {
+                    if let Some(first) = col.options.choices.first() {
+                        values.insert(col.name.clone(), CellValue::Text(first.value.clone()));
+                    }
+                }
+                ColType::Integer => {
+                    values.insert(col.name.clone(), CellValue::Integer(0));
+                }
+                _ => {}
+            }
+        }
+
+        match &mut self.db {
+            DbBackend::Connecting { .. } => {}
+            DbBackend::DemoInMemory {
+                tables,
+                next_demo_id,
+                ..
+            } => {
+                let id = *next_demo_id;
+                *next_demo_id += 1;
+                let now = Utc::now();
+                let row = RowData {
+                    id,
+                    parent_id,
+                    sort_order,
+                    row_version: 1,
+                    values,
+                    created_at: now,
+                    updated_at: now,
+                };
+                let row_for_undo = row.clone();
+                self.table_state.update(cx, |table, _| {
+                    table.delegate_mut().snapshot.upsert_row(row);
+                });
+                recompute_table_formulas(
+                    &self.formula,
+                    &self.table_state,
+                    &self.selection,
+                    &[id],
+                    cx,
+                );
+                let snap = self.table_state.read(cx).delegate().snapshot.clone();
+                tables.insert(self.active_table_name.clone(), snap);
+                self.tables = summarize_demo_tables(tables);
+                self.undo
+                    .record(&schema.name, UndoEntry::RowCreated { row: row_for_undo });
+                self.selection.update(cx, |ch, cx| {
+                    ch.set_selection(self.active_table_name.clone(), Some(id), cx);
+                });
+                self.banner = None;
+                cx.notify();
+            }
+            DbBackend::Connected { core, .. } => {
+                let store = core.store().clone();
+                let target_table = schema.name.clone();
+                let rx = self.tokio.spawn(async move {
+                    store
+                        .create_row(&schema, &values, parent_id, sort_order)
+                        .await
+                });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let res = rx.await;
+                    let _ = weak.update_in(cx, |this, _window, cx| {
+                        match res {
+                            Ok(Ok(row)) => {
+                                let rid = row.id;
+                                this.undo.record(
+                                    &target_table,
+                                    UndoEntry::RowCreated { row: row.clone() },
+                                );
+                                if let Some(sum) =
+                                    this.tables.iter_mut().find(|t| t.name == target_table)
+                                {
+                                    sum.row_count += 1;
+                                }
+                                if this.active_table_name == target_table {
+                                    this.table_state.update(cx, |table, _| {
+                                        table.delegate_mut().snapshot.upsert_row(row);
+                                    });
+                                    this.recompute_active_formulas_for(&[rid], cx);
+                                    this.selection.update(cx, |ch, cx| {
+                                        ch.set_selection(
+                                            this.active_table_name.clone(),
+                                            Some(rid),
+                                            cx,
+                                        );
+                                    });
+                                    this.mirror_active_snapshot_to_cache(true, cx);
+                                } else if let Some(entry) = this.table_cache.get_mut(&target_table)
+                                {
+                                    entry.dirty = true;
+                                }
+                                this.banner = None;
+                            }
+                            Ok(Err(err)) => {
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Error,
+                                    text: format!("Add row failed: {err}"),
+                                });
+                            }
+                            Err(_) => {}
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    pub fn delete_row_with_policy(
+        &mut self,
+        row_id: RowId,
+        policy: ChildDeletePolicy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        let (schema, parent_before_delete, undo_entry) = {
+            let snap = &self.table_state.read(cx).delegate().snapshot;
+            (
+                snap.schema.clone(),
+                snap.row(row_id).and_then(|r| r.parent_id),
+                capture_delete_undo(snap, row_id, policy),
+            )
+        };
+
+        match &mut self.db {
+            DbBackend::Connecting { .. } => {}
+            DbBackend::DemoInMemory { tables, .. } => {
+                let res = self.table_state.update(cx, |table, cx| {
+                    let r = table
+                        .delegate_mut()
+                        .snapshot
+                        .remove_row_local(row_id, policy);
+                    if r.is_ok() {
+                        table.refresh(cx);
+                    }
+                    r
+                });
+                match res {
+                    Ok(_) => {
+                        if let Some(entry) = undo_entry {
+                            self.undo.record(&schema.name, entry);
+                        }
+                        if let Some(pid) = parent_before_delete {
+                            recompute_table_formulas(
+                                &self.formula,
+                                &self.table_state,
+                                &self.selection,
+                                &[pid],
+                                cx,
+                            );
+                        }
+                        let snap = self.table_state.read(cx).delegate().snapshot.clone();
+                        let next_sel = snap.visible_row(0).map(|v| v.row_id);
+                        tables.insert(self.active_table_name.clone(), snap);
+                        self.tables = summarize_demo_tables(tables);
+                        self.selection.update(cx, |ch, cx| {
+                            ch.set_selection(self.active_table_name.clone(), next_sel, cx);
+                        });
+                        self.banner = None;
+                    }
+                    Err(CoreError::HasChildren {
+                        row_id,
+                        child_count,
+                    }) => {
+                        self.banner = Some(BannerMessage {
+                            kind: BannerKind::ConfirmDeleteChildren { row_id },
+                            text: format!(
+                                "Row #{row_id} has {child_count} child row(s). Choose how to delete:"
+                            ),
+                        });
+                    }
+                    Err(err) => {
+                        self.banner = Some(BannerMessage {
+                            kind: BannerKind::Error,
+                            text: err.to_string(),
+                        });
+                    }
+                }
+                cx.notify();
+            }
+            DbBackend::Connected { core, .. } => {
+                let store = core.store().clone();
+                let target_table = schema.name.clone();
+                let rx = self
+                    .tokio
+                    .spawn(async move { store.delete_row(&schema, row_id, policy).await });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let res = rx.await;
+                    let _ = weak.update_in(cx, |this, _window, cx| {
+                        match res {
+                            Ok(Ok(deleted)) => {
+                                if let Some(entry) = undo_entry {
+                                    this.undo.record(&target_table, entry);
+                                }
+                                if let Some(sum) = this
+                                    .tables
+                                    .iter_mut()
+                                    .find(|t| t.name == target_table)
+                                {
+                                    sum.row_count = (sum.row_count - deleted as i64).max(0);
+                                }
+                                if this.active_table_name == target_table {
+                                    this.table_state.update(cx, |table, cx| {
+                                        let _ = table
+                                            .delegate_mut()
+                                            .snapshot
+                                            .remove_row_local(row_id, policy);
+                                        table.refresh(cx);
+                                    });
+                                    if let Some(pid) = parent_before_delete {
+                                        this.recompute_active_formulas_for(&[pid], cx);
+                                    }
+                                    let next_sel = this
+                                        .table_state
+                                        .read(cx)
+                                        .delegate()
+                                        .snapshot
+                                        .visible_row(0)
+                                        .map(|v| v.row_id);
+                                    this.selection.update(cx, |ch, cx| {
+                                        ch.set_selection(
+                                            this.active_table_name.clone(),
+                                            next_sel,
+                                            cx,
+                                        );
+                                    });
+                                    this.mirror_active_snapshot_to_cache(true, cx);
+                                } else if let Some(entry) = this.table_cache.get_mut(&target_table)
+                                {
+                                    entry.dirty = true;
+                                }
+                                this.banner = None;
+                            }
+                            Ok(Err(CoreError::HasChildren {
+                                row_id,
+                                child_count,
+                            })) => {
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::ConfirmDeleteChildren { row_id },
+                                    text: format!(
+                                        "Row #{row_id} has {child_count} child row(s). Choose how to delete:"
+                                    ),
+                                });
+                            }
+                            Ok(Err(err)) => {
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Error,
+                                    text: format!("Delete failed: {err}"),
+                                });
+                            }
+                            Err(_) => {}
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Grid Action Dispatch (invoked from TreeGridPanel)
+    // -----------------------------------------------------------------------
+
+    pub fn handle_start_edit_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.table_state.read(cx).delegate().is_editing() {
+            return;
+        }
+        if let Some((row_ix, col_ix)) = self.table_state.read(cx).selected_cell() {
+            self.begin_edit_at(row_ix, col_ix, window, cx);
+        }
+    }
+
+    pub fn handle_toggle_expand_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.table_state.read(cx).delegate().is_editing() {
+            return;
+        }
+        let selected = self.table_state.read(cx).selected_cell();
+        if let Some((row_ix, col_ix)) = selected {
+            let cell_info = {
+                let table = self.table_state.read(cx);
+                let delegate = table.delegate();
+                let snap = &delegate.snapshot;
+                let vis = snap.visible_row(row_ix).cloned();
+                let col = delegate.visible_column(col_ix).cloned();
+                let is_tree = snap.is_tree_view();
+                vis.zip(col).map(|(v, c)| {
+                    let val = snap.cell_value(v.row_id, &c).clone();
+                    (v, c, val, is_tree)
+                })
+            };
+            if let Some((vis, col, val, is_tree)) = cell_info {
+                if col.col_type == ColType::Boolean && !col.is_formula {
+                    let next = !matches!(val, CellValue::Boolean(true));
+                    self.commit_cell_value(
+                        vis.row_id,
+                        col.name,
+                        CellValue::Boolean(next),
+                        window,
+                        cx,
+                    );
+                } else if vis.has_children && is_tree {
+                    self.table_state.update(cx, |table, cx| {
+                        table.delegate_mut().snapshot.toggle_expand(vis.row_id);
+                        table.refresh(cx);
+                    });
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    pub fn handle_delete_selected_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(row_id) = self.selected_row_id(cx) {
+            self.delete_row_with_policy(row_id, ChildDeletePolicy::Reject, window, cx);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Tree Node Movement & Reordering (Up / Down / Indent / Outdent / Reparent)
+    // -----------------------------------------------------------------------
+
+    pub fn move_selected_row_vertical(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        let Some(row_id) = self.selected_row_id(cx) else {
+            return;
+        };
+
+        let move_info = {
+            let snap = &self.table_state.read(cx).delegate().snapshot;
+            if !snap.is_tree_view() {
+                return;
+            }
+            let Some(row) = snap.row(row_id) else {
+                return;
+            };
+            let parent_id = row.parent_id;
+            let siblings = snap.siblings_of(parent_id);
+            let Some(pos) = siblings.iter().position(|&id| id == row_id) else {
+                return;
+            };
+            let target_pos =
+                (pos as isize + delta).clamp(0, siblings.len().saturating_sub(1) as isize) as usize;
+            if target_pos == pos {
+                return;
+            }
+            let without_self: Vec<RowId> =
+                siblings.into_iter().filter(|&id| id != row_id).collect();
+            let after_sibling = if target_pos == 0 {
+                None
+            } else {
+                without_self.get(target_pos - 1).copied()
+            };
+            let had_col_sort = snap.sort.is_some();
+            (parent_id, after_sibling, had_col_sort)
+        };
+
+        let (parent_id, after_sibling, had_col_sort) = move_info;
+        if had_col_sort {
+            self.table_state.update(cx, |table, cx| {
+                table.delegate_mut().snapshot.set_sort(None);
+                table.refresh(cx);
+            });
+        }
+        self.execute_move_row(row_id, parent_id, after_sibling, window, cx);
+    }
+
+    pub fn indent_selected_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        let Some(row_id) = self.selected_row_id(cx) else {
+            return;
+        };
+        let target = {
+            let snap = &self.table_state.read(cx).delegate().snapshot;
+            if !snap.is_tree_view() {
+                return;
+            }
+            let Some(row) = snap.row(row_id) else {
+                return;
+            };
+            let siblings = snap.siblings_of(row.parent_id);
+            let Some(pos) = siblings.iter().position(|&id| id == row_id) else {
+                return;
+            };
+            if pos == 0 {
+                None
+            } else {
+                let new_parent = siblings[pos - 1];
+                let last_child = snap.siblings_of(Some(new_parent)).last().copied();
+                Some((Some(new_parent), last_child))
+            }
+        };
+        match target {
+            Some((new_parent, after_sibling)) => {
+                self.execute_move_row(row_id, new_parent, after_sibling, window, cx);
+            }
+            None => {
+                self.banner = Some(BannerMessage {
+                    kind: BannerKind::Info,
+                    text: "Cannot indent: row is already the first sibling at this level."
+                        .to_string(),
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn outdent_selected_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        let Some(row_id) = self.selected_row_id(cx) else {
+            return;
+        };
+        let target = {
+            let snap = &self.table_state.read(cx).delegate().snapshot;
+            if !snap.is_tree_view() {
+                return;
+            }
+            let Some(row) = snap.row(row_id) else {
+                return;
+            };
+            let Some(parent_id) = row.parent_id else {
+                return;
+            };
+            let grandparent_id = snap.row(parent_id).and_then(|p| p.parent_id);
+            (grandparent_id, Some(parent_id))
+        };
+        self.execute_move_row(row_id, target.0, target.1, window, cx);
+    }
+
+    pub fn reparent_row(
+        &mut self,
+        row_id: RowId,
+        new_parent_id: Option<RowId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        let after_sibling = {
+            let snap = &self.table_state.read(cx).delegate().snapshot;
+            if !snap.schema.tree_enabled {
+                return;
+            }
+            if snap.row(row_id).map(|r| r.parent_id) == Some(new_parent_id) {
+                return;
+            }
+            snap.siblings_of(new_parent_id)
+                .into_iter()
+                .rfind(|&id| id != row_id)
+        };
+        self.execute_move_row(row_id, new_parent_id, after_sibling, window, cx);
+    }
+
+    pub(super) fn execute_move_row(
+        &mut self,
+        row_id: RowId,
+        new_parent_id: Option<RowId>,
+        after_sibling: Option<RowId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let plan_res = {
+            let snap = &self.table_state.read(cx).delegate().snapshot;
+            let old_parent_id = snap.row(row_id).and_then(|r| r.parent_id);
+            let old_sort_order = snap.row(row_id).map(|r| r.sort_order).unwrap_or(0.0);
+            snap.plan_move_row(row_id, new_parent_id, after_sibling)
+                .map(|plan| (old_parent_id, old_sort_order, plan))
+        };
+
+        let (old_parent_id, old_sort_order, plan) = match plan_res {
+            Ok(triple) => triple,
+            Err(err) => {
+                self.banner = Some(BannerMessage {
+                    kind: BannerKind::Error,
+                    text: format!("Cannot move row #{row_id}: {err}"),
+                });
+                cx.notify();
+                return;
+            }
+        };
+
+        let mut recompute_ids = vec![row_id];
+        if let Some(old_pid) = old_parent_id {
+            recompute_ids.push(old_pid);
+        }
+        if let Some(new_pid) = new_parent_id {
+            recompute_ids.push(new_pid);
+        }
+
+        let active_table = self.active_table_name.clone();
+        let new_sort_order = match &plan {
+            SortOrderPlan::Single(order) => *order,
+            SortOrderPlan::Rebalance { new_order, .. } => *new_order,
+        };
+        let move_undo = UndoEntry::RowMoved {
+            row_id,
+            old_parent_id,
+            old_sort_order,
+            new_parent_id,
+            new_sort_order,
+        };
+
+        match &mut self.db {
+            DbBackend::Connecting { .. } => {}
+            DbBackend::DemoInMemory { tables, .. } => {
+                let apply_res = self.table_state.update(cx, |table, cx| {
+                    let res = table.delegate_mut().snapshot.apply_move_local(
+                        row_id,
+                        new_parent_id,
+                        &plan,
+                    );
+                    if res.is_ok() {
+                        table.refresh(cx);
+                    }
+                    res
+                });
+                if let Err(err) = apply_res {
+                    self.banner = Some(BannerMessage {
+                        kind: BannerKind::Error,
+                        text: format!("Cannot move row #{row_id}: {err}"),
+                    });
+                    cx.notify();
+                    return;
+                }
+                self.undo.record(&active_table, move_undo);
+                recompute_table_formulas(
+                    &self.formula,
+                    &self.table_state,
+                    &self.selection,
+                    &recompute_ids,
+                    cx,
+                );
+                let snap = self.table_state.read(cx).delegate().snapshot.clone();
+                tables.insert(active_table, snap);
+                self.select_row_by_id(row_id, cx);
+                cx.notify();
+            }
+            DbBackend::Connected { core, .. } => {
+                let core = core.clone();
+                let plan_clone = plan.clone();
+                let table_name = active_table.clone();
+                let rx = self.tokio.spawn(async move {
+                    core.move_node_with_rebalance(&table_name, row_id, new_parent_id, &plan_clone)
+                        .await
+                });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let res = rx.await;
+                    let _ = weak.update(cx, |this, cx| {
+                        match res {
+                            Ok(Ok(updated_row)) => {
+                                this.undo.record(&active_table, move_undo);
+                                if this.active_table_name == active_table {
+                                    this.table_state.update(cx, |table, cx| {
+                                        let snap = &mut table.delegate_mut().snapshot;
+                                        let _ = snap.apply_move_local(row_id, new_parent_id, &plan);
+                                        snap.upsert_row(updated_row);
+                                        table.refresh(cx);
+                                    });
+                                    this.recompute_active_formulas_for(&recompute_ids, cx);
+                                    this.mirror_active_snapshot_to_cache(false, cx);
+                                    this.select_row_by_id(row_id, cx);
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Error,
+                                    text: format!("Failed to move row #{row_id}: {err}"),
+                                });
+                            }
+                            Err(_) => {}
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    pub(super) fn select_row_by_id(&mut self, row_id: RowId, cx: &mut Context<Self>) {
+        let vis_ix = self
+            .table_state
+            .read(cx)
+            .delegate()
+            .snapshot
+            .tree
+            .visible_rows
+            .iter()
+            .position(|vr| vr.row_id == row_id);
+        if let Some(ix) = vis_ix {
+            self.table_state.update(cx, |table, cx| {
+                table.set_selected_row(ix, cx);
+            });
+            self.sync_selection_from_row_ix(Some(ix), cx);
+        }
+    }
+}

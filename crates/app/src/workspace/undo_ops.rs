@@ -1,0 +1,605 @@
+use std::collections::BTreeMap;
+
+use chrono::Utc;
+use gpui_kit::{Context, Window};
+use teabloom_core::{CellValue, ChildDeletePolicy, RowData, RowId, TableSchema, TableSnapshot};
+
+use crate::undo::UndoEntry;
+
+use super::cache::{recompute_table_formulas, summarize_demo_tables};
+use super::{BannerKind, BannerMessage, DbBackend, WorkspaceView};
+
+impl WorkspaceView {
+    // -----------------------------------------------------------------------
+    // Per-Table Undo / Redo Execution
+    // -----------------------------------------------------------------------
+
+    pub fn perform_undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) || self.is_grid_editing(cx) || self.active_table_name.is_empty()
+        {
+            return;
+        }
+        let table = self.active_table_name.clone();
+        let Some(entry) = self.undo.pop_undo(&table) else {
+            return;
+        };
+        self.undo.push_redo(&table, entry.clone());
+        self.apply_undo_or_redo(table, entry, true, window, cx);
+    }
+
+    pub fn perform_redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) || self.is_grid_editing(cx) || self.active_table_name.is_empty()
+        {
+            return;
+        }
+        let table = self.active_table_name.clone();
+        let Some(entry) = self.undo.pop_redo(&table) else {
+            return;
+        };
+        self.undo.push_undo_only(&table, entry.clone());
+        self.apply_undo_or_redo(table, entry, false, window, cx);
+    }
+
+    pub(super) fn apply_undo_or_redo(
+        &mut self,
+        target_table: String,
+        entry: UndoEntry,
+        is_undo: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let verb = if is_undo { "Undid" } else { "Redid" };
+        let label = entry.label();
+        let schema = self.table_state.read(cx).delegate().snapshot.schema.clone();
+
+        match entry {
+            UndoEntry::CellEdit {
+                row_id,
+                col_name,
+                old_value,
+                new_value,
+            } => {
+                let target_val = if is_undo { old_value } else { new_value };
+                self.apply_undo_cell_edit(
+                    target_table,
+                    schema,
+                    row_id,
+                    col_name,
+                    target_val,
+                    verb,
+                    label,
+                    window,
+                    cx,
+                );
+            }
+            UndoEntry::RowCreated { row } => {
+                if is_undo {
+                    self.apply_delete_row_for_undo(
+                        target_table,
+                        schema,
+                        row.id,
+                        row.parent_id,
+                        ChildDeletePolicy::Cascade,
+                        verb,
+                        label,
+                        window,
+                        cx,
+                    );
+                } else {
+                    self.apply_restore_rows_for_undo(
+                        target_table,
+                        vec![row],
+                        Vec::new(),
+                        verb,
+                        label,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            UndoEntry::RowsDeleted {
+                policy,
+                deleted_rows,
+                reparented_children,
+            } => {
+                if is_undo {
+                    self.apply_restore_rows_for_undo(
+                        target_table,
+                        deleted_rows,
+                        reparented_children,
+                        verb,
+                        label,
+                        window,
+                        cx,
+                    );
+                } else if let Some(root) = deleted_rows.first() {
+                    self.apply_delete_row_for_undo(
+                        target_table,
+                        schema,
+                        root.id,
+                        root.parent_id,
+                        policy,
+                        verb,
+                        label,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            UndoEntry::RowMoved {
+                row_id,
+                old_parent_id,
+                old_sort_order,
+                new_parent_id,
+                new_sort_order,
+            } => {
+                let (dest_parent, dest_sort) = if is_undo {
+                    (old_parent_id, old_sort_order)
+                } else {
+                    (new_parent_id, new_sort_order)
+                };
+                let mut recompute_ids = vec![row_id];
+                if let Some(pid) = old_parent_id {
+                    recompute_ids.push(pid);
+                }
+                if let Some(pid) = new_parent_id {
+                    recompute_ids.push(pid);
+                }
+                self.apply_undo_row_moved(
+                    target_table,
+                    schema,
+                    row_id,
+                    dest_parent,
+                    dest_sort,
+                    recompute_ids,
+                    verb,
+                    label,
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_undo_cell_edit(
+        &mut self,
+        target_table: String,
+        schema: TableSchema,
+        row_id: RowId,
+        col_name: String,
+        target_val: CellValue,
+        verb: &'static str,
+        label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match &mut self.db {
+            DbBackend::Connecting { .. } => {}
+            DbBackend::DemoInMemory { tables, .. } => {
+                let updated = self.table_state.update(cx, |table, cx| {
+                    let snap = &mut table.delegate_mut().snapshot;
+                    let Some(mut row) = snap.row(row_id).cloned() else {
+                        return false;
+                    };
+                    row.values.insert(col_name.clone(), target_val.clone());
+                    row.row_version += 1;
+                    row.updated_at = Utc::now();
+                    snap.upsert_row(row);
+                    table.refresh(cx);
+                    true
+                });
+                if updated {
+                    recompute_table_formulas(
+                        &self.formula,
+                        &self.table_state,
+                        &self.selection,
+                        &[row_id],
+                        cx,
+                    );
+                    let snap = self.table_state.read(cx).delegate().snapshot.clone();
+                    tables.insert(target_table, snap);
+                    self.banner = Some(BannerMessage {
+                        kind: BannerKind::Info,
+                        text: format!("{verb} {label}."),
+                    });
+                }
+                cx.notify();
+            }
+            DbBackend::Connected { core, .. } => {
+                let expected_version = self
+                    .table_state
+                    .read(cx)
+                    .delegate()
+                    .snapshot
+                    .row(row_id)
+                    .map(|r| r.row_version)
+                    .unwrap_or(1);
+                let store = core.store().clone();
+                let mut patch = BTreeMap::new();
+                patch.insert(col_name, target_val);
+                let rx = self.tokio.spawn(async move {
+                    store
+                        .update_row(&schema, row_id, &patch, expected_version)
+                        .await
+                });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let res = rx.await;
+                    let _ = weak.update(cx, |this, cx| {
+                        match res {
+                            Ok(Ok(committed_row)) => {
+                                let rid = committed_row.id;
+                                if this.active_table_name == target_table {
+                                    this.table_state.update(cx, |table, cx| {
+                                        table.delegate_mut().snapshot.upsert_row(committed_row);
+                                        table.refresh(cx);
+                                    });
+                                    this.recompute_active_formulas_for(&[rid], cx);
+                                    this.mirror_active_snapshot_to_cache(false, cx);
+                                }
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Info,
+                                    text: format!("{verb} {label}."),
+                                });
+                            }
+                            Ok(Err(err)) => {
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Warning,
+                                    text: format!("{verb} {label} failed: {err}"),
+                                });
+                            }
+                            Err(_) => {}
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_delete_row_for_undo(
+        &mut self,
+        target_table: String,
+        schema: TableSchema,
+        row_id: RowId,
+        parent_id: Option<RowId>,
+        policy: ChildDeletePolicy,
+        verb: &'static str,
+        label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match &mut self.db {
+            DbBackend::Connecting { .. } => {}
+            DbBackend::DemoInMemory { tables, .. } => {
+                let _ = self.table_state.update(cx, |table, cx| {
+                    let r = table
+                        .delegate_mut()
+                        .snapshot
+                        .remove_row_local(row_id, policy);
+                    table.refresh(cx);
+                    r
+                });
+                if let Some(pid) = parent_id {
+                    recompute_table_formulas(
+                        &self.formula,
+                        &self.table_state,
+                        &self.selection,
+                        &[pid],
+                        cx,
+                    );
+                }
+                let snap = self.table_state.read(cx).delegate().snapshot.clone();
+                let next_sel = snap.visible_row(0).map(|v| v.row_id);
+                tables.insert(target_table.clone(), snap);
+                self.tables = summarize_demo_tables(tables);
+                self.selection.update(cx, |ch, cx| {
+                    ch.set_selection(target_table, next_sel, cx);
+                });
+                self.banner = Some(BannerMessage {
+                    kind: BannerKind::Info,
+                    text: format!("{verb} {label}."),
+                });
+                cx.notify();
+            }
+            DbBackend::Connected { core, .. } => {
+                let store = core.store().clone();
+                let rx = self
+                    .tokio
+                    .spawn(async move { store.delete_row(&schema, row_id, policy).await });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let res = rx.await;
+                    let _ = weak.update(cx, |this, cx| {
+                        match res {
+                            Ok(Ok(deleted)) => {
+                                if let Some(sum) =
+                                    this.tables.iter_mut().find(|t| t.name == target_table)
+                                {
+                                    sum.row_count = (sum.row_count - deleted as i64).max(0);
+                                }
+                                if this.active_table_name == target_table {
+                                    this.table_state.update(cx, |table, cx| {
+                                        let _ = table
+                                            .delegate_mut()
+                                            .snapshot
+                                            .remove_row_local(row_id, policy);
+                                        table.refresh(cx);
+                                    });
+                                    if let Some(pid) = parent_id {
+                                        this.recompute_active_formulas_for(&[pid], cx);
+                                    }
+                                    this.mirror_active_snapshot_to_cache(true, cx);
+                                }
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Info,
+                                    text: format!("{verb} {label}."),
+                                });
+                            }
+                            Ok(Err(err)) => {
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Warning,
+                                    text: format!("{verb} {label} failed: {err}"),
+                                });
+                            }
+                            Err(_) => {}
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_undo_row_moved(
+        &mut self,
+        target_table: String,
+        schema: TableSchema,
+        row_id: RowId,
+        dest_parent: Option<RowId>,
+        dest_sort: f64,
+        recompute_ids: Vec<RowId>,
+        verb: &'static str,
+        label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match &mut self.db {
+            DbBackend::Connecting { .. } => {}
+            DbBackend::DemoInMemory { tables, .. } => {
+                self.table_state.update(cx, |table, cx| {
+                    let snap = &mut table.delegate_mut().snapshot;
+                    if let Some(row) = snap.rows.get_mut(&row_id) {
+                        row.parent_id = dest_parent;
+                        row.sort_order = dest_sort;
+                        row.row_version += 1;
+                        row.updated_at = Utc::now();
+                    }
+                    if let Some(pid) = dest_parent {
+                        snap.tree.expanded.insert(pid);
+                    }
+                    snap.rebuild_index();
+                    table.refresh(cx);
+                });
+                recompute_table_formulas(
+                    &self.formula,
+                    &self.table_state,
+                    &self.selection,
+                    &recompute_ids,
+                    cx,
+                );
+                let snap = self.table_state.read(cx).delegate().snapshot.clone();
+                tables.insert(target_table, snap);
+                self.select_row_by_id(row_id, cx);
+                self.banner = Some(BannerMessage {
+                    kind: BannerKind::Info,
+                    text: format!("{verb} {label}."),
+                });
+                cx.notify();
+            }
+            DbBackend::Connected { core, .. } => {
+                let store = core.store().clone();
+                let rx = self.tokio.spawn(async move {
+                    store
+                        .move_node(&schema, row_id, dest_parent, dest_sort)
+                        .await
+                });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let res = rx.await;
+                    let _ = weak.update(cx, |this, cx| {
+                        match res {
+                            Ok(Ok(updated_row)) => {
+                                if this.active_table_name == target_table {
+                                    this.table_state.update(cx, |table, cx| {
+                                        let snap = &mut table.delegate_mut().snapshot;
+                                        if let Some(pid) = dest_parent {
+                                            snap.tree.expanded.insert(pid);
+                                        }
+                                        snap.upsert_row(updated_row);
+                                        table.refresh(cx);
+                                    });
+                                    this.recompute_active_formulas_for(&recompute_ids, cx);
+                                    this.mirror_active_snapshot_to_cache(false, cx);
+                                    this.select_row_by_id(row_id, cx);
+                                }
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Info,
+                                    text: format!("{verb} {label}."),
+                                });
+                            }
+                            Ok(Err(err)) => {
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Warning,
+                                    text: format!("{verb} {label} failed: {err}"),
+                                });
+                            }
+                            Err(_) => {}
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_restore_rows_for_undo(
+        &mut self,
+        target_table: String,
+        rows: Vec<RowData>,
+        reparented_children: Vec<(RowId, Option<RowId>, Option<RowId>)>,
+        verb: &'static str,
+        label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        let first_id = rows[0].id;
+        let mut recompute_ids: Vec<RowId> = rows.iter().map(|r| r.id).collect();
+        if let Some(pid) = rows[0].parent_id {
+            recompute_ids.push(pid);
+        }
+        match &mut self.db {
+            DbBackend::Connecting { .. } => {}
+            DbBackend::DemoInMemory { tables, .. } => {
+                self.table_state.update(cx, |table, cx| {
+                    table
+                        .delegate_mut()
+                        .snapshot
+                        .restore_rows_local(&rows, &reparented_children);
+                    table.refresh(cx);
+                });
+                recompute_table_formulas(
+                    &self.formula,
+                    &self.table_state,
+                    &self.selection,
+                    &recompute_ids,
+                    cx,
+                );
+                let snap = self.table_state.read(cx).delegate().snapshot.clone();
+                tables.insert(target_table, snap);
+                self.tables = summarize_demo_tables(tables);
+                self.select_row_by_id(first_id, cx);
+                self.banner = Some(BannerMessage {
+                    kind: BannerKind::Info,
+                    text: format!("{verb} {label}."),
+                });
+                cx.notify();
+            }
+            DbBackend::Connected { core, .. } => {
+                let core = core.clone();
+                let target_c = target_table.clone();
+                let rows_c = rows.clone();
+                let reparent_c = reparented_children.clone();
+                let rx = self
+                    .tokio
+                    .spawn(async move { core.restore_rows(&target_c, &rows_c, &reparent_c).await });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let res = rx.await;
+                    let _ = weak.update(cx, |this, cx| {
+                        match res {
+                            Ok(Ok(restored)) => {
+                                let count = restored.len() as i64;
+                                if let Some(sum) =
+                                    this.tables.iter_mut().find(|t| t.name == target_table)
+                                {
+                                    sum.row_count += count;
+                                }
+                                if this.active_table_name == target_table {
+                                    this.table_state.update(cx, |table, cx| {
+                                        table
+                                            .delegate_mut()
+                                            .snapshot
+                                            .restore_rows_local(&restored, &reparented_children);
+                                        table.refresh(cx);
+                                    });
+                                    this.recompute_active_formulas_for(&recompute_ids, cx);
+                                    this.mirror_active_snapshot_to_cache(true, cx);
+                                    this.select_row_by_id(first_id, cx);
+                                }
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Info,
+                                    text: format!("{verb} {label}."),
+                                });
+                            }
+                            Ok(Err(err)) => {
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Warning,
+                                    text: format!("{verb} {label} failed: {err}"),
+                                });
+                            }
+                            Err(_) => {}
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+}
+
+/// Capture a reversible [`UndoEntry::RowsDeleted`] snapshot BEFORE deleting `row_id`.
+pub(super) fn capture_delete_undo(
+    snap: &TableSnapshot,
+    row_id: RowId,
+    policy: ChildDeletePolicy,
+) -> Option<UndoEntry> {
+    let target = snap.row(row_id)?.clone();
+    match policy {
+        ChildDeletePolicy::Reject => Some(UndoEntry::RowsDeleted {
+            policy,
+            deleted_rows: vec![target],
+            reparented_children: Vec::new(),
+        }),
+        ChildDeletePolicy::Reparent => {
+            let grandparent = target.parent_id;
+            let reparented_children: Vec<(RowId, Option<RowId>, Option<RowId>)> = snap
+                .rows
+                .values()
+                .filter(|r| r.parent_id == Some(row_id))
+                .map(|child| (child.id, Some(row_id), grandparent))
+                .collect();
+            Some(UndoEntry::RowsDeleted {
+                policy,
+                deleted_rows: vec![target],
+                reparented_children,
+            })
+        }
+        ChildDeletePolicy::Cascade => {
+            // BFS guarantees parent-before-child ordering so restore never violates parent FK.
+            let mut deleted_rows = Vec::new();
+            let mut queue = std::collections::VecDeque::new();
+            queue.push_back(row_id);
+            while let Some(cur) = queue.pop_front() {
+                if let Some(row) = snap.row(cur) {
+                    deleted_rows.push(row.clone());
+                }
+                let mut children: Vec<&RowData> = snap
+                    .rows
+                    .values()
+                    .filter(|r| r.parent_id == Some(cur))
+                    .collect();
+                children.sort_by(|a, b| {
+                    a.sort_order
+                        .total_cmp(&b.sort_order)
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                for ch in children {
+                    queue.push_back(ch.id);
+                }
+            }
+            Some(UndoEntry::RowsDeleted {
+                policy,
+                deleted_rows,
+                reparented_children: Vec::new(),
+            })
+        }
+    }
+}

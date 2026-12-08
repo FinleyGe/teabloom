@@ -1,0 +1,978 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
+    dock::{BasePanel, BasePanelView, Panel, PanelEvent, panel_handle},
+    h_flex,
+    input::{Input, InputEvent, InputState},
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, EntityInputHandler as _, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+};
+use teabloom_core::{CellValue, ChildDeletePolicy, ColType, RowId};
+
+use crate::delegate::{col_type_icon, format_formula_display};
+use crate::i18n::{Locale, current_locale};
+use crate::theme;
+use crate::widgets::{WidgetFactory, WidgetHostContext};
+
+use super::PANEL_DETAIL_CARD;
+
+// ---------------------------------------------------------------------------
+// 2. DetailCardPanel — linked detail inspector & inline editor for selected row
+// ---------------------------------------------------------------------------
+
+struct CachedFieldInput {
+    input: Entity<InputState>,
+    _sub: Subscription,
+}
+
+pub struct DetailCardPanel {
+    host: WidgetHostContext,
+    focus_handle: FocusHandle,
+    /// Cache key: `(table_name, row_id, row_version, col_names_sig, locale)` so `InputState`
+    /// entities are never recreated during render, while schema DDL or language changes refresh.
+    cached_key: Option<(String, RowId, i64, String, Locale)>,
+    field_inputs: BTreeMap<String, CachedFieldInput>,
+    parent_picker_open: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl DetailCardPanel {
+    pub fn new(host: WidgetHostContext, cx: &mut Context<Self>) -> Self {
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe(&host.selection, |_, _, _, cx| {
+            cx.notify();
+        }));
+        subscriptions.push(cx.observe(&host.table_state, |_, _, cx| {
+            cx.notify();
+        }));
+        if let Some(ws) = host.workspace.upgrade() {
+            subscriptions.push(cx.observe(&ws, |_, _, cx| {
+                cx.notify();
+            }));
+        }
+
+        Self {
+            host,
+            focus_handle: cx.focus_handle(),
+            cached_key: None,
+            field_inputs: BTreeMap::new(),
+            parent_picker_open: false,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn sync_inputs_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = current_locale(cx);
+        let selected_row_id = self.host.selection.read(cx).active_row_id();
+        let next_key = {
+            let table = self.host.table_state.read(cx);
+            let snap = &table.delegate().snapshot;
+            let col_sig = snap
+                .schema
+                .columns
+                .iter()
+                .map(|c| format!("{}:{}", c.name, c.col_type.as_str()))
+                .collect::<Vec<_>>()
+                .join(",");
+            selected_row_id.and_then(|rid| {
+                snap.row(rid).map(|row| {
+                    (
+                        snap.schema.name.clone(),
+                        rid,
+                        row.row_version,
+                        col_sig,
+                        locale,
+                    )
+                })
+            })
+        };
+
+        if self.cached_key == next_key {
+            return;
+        }
+        let row_changed =
+            self.cached_key.as_ref().map(|k| (&k.0, k.1)) != next_key.as_ref().map(|k| (&k.0, k.1));
+        if row_changed {
+            self.parent_picker_open = false;
+        }
+        self.cached_key = next_key.clone();
+        self.field_inputs.clear();
+
+        let Some((_, row_id, _, _, _)) = next_key else {
+            return;
+        };
+
+        let columns_and_vals: Vec<(String, ColType, CellValue)> = {
+            let table = self.host.table_state.read(cx);
+            let snap = &table.delegate().snapshot;
+            let Some(row) = snap.row(row_id) else {
+                return;
+            };
+            snap.schema
+                .columns
+                .iter()
+                .filter(|c| {
+                    !c.is_formula
+                        && !matches!(
+                            c.col_type,
+                            ColType::Boolean
+                                | ColType::SingleSelect
+                                | ColType::Reference
+                                | ColType::Formula
+                        )
+                })
+                .map(|c| (c.name.clone(), c.col_type, row.get(&c.name).clone()))
+                .collect()
+        };
+
+        for (col_name, col_type, initial_val) in columns_and_vals {
+            let initial_text = initial_val.display_string();
+            let placeholder = match col_type {
+                ColType::Date => "YYYY-MM-DD",
+                ColType::MultiSelect => locale.pick("tag1, tag2", "标签1, 标签2"),
+                ColType::Integer => locale.col_type_label(ColType::Integer),
+                ColType::Number => locale.col_type_label(ColType::Number),
+                _ => locale.empty_value(),
+            };
+
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(initial_text)
+                    .placeholder(placeholder)
+            });
+
+            let ws = self.host.workspace.clone();
+            let table_state = self.host.table_state.clone();
+            let col_for_cb = col_name.clone();
+            let sub = cx.subscribe_in(&input, window, move |_this, state, event, window, cx| {
+                let should_commit = match event {
+                    InputEvent::PressEnter { .. } => {
+                        let is_composing =
+                            state.update(cx, |s, cx| s.marked_text_range(window, cx).is_some());
+                        !is_composing
+                    }
+                    InputEvent::Blur => true,
+                    _ => false,
+                };
+                if !should_commit {
+                    return;
+                }
+                if ws
+                    .upgrade()
+                    .map(|w| w.read(cx).is_read_only())
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+
+                let raw = state.read(cx).value().to_string();
+                let parse_info = {
+                    let table = table_state.read(cx);
+                    let snap = &table.delegate().snapshot;
+                    let col = snap.schema.column_by_name(&col_for_cb).cloned();
+                    let orig = snap.row(row_id).map(|r| r.get(&col_for_cb).clone());
+                    col.zip(orig)
+                };
+                let Some((col, orig)) = parse_info else {
+                    return;
+                };
+
+                match CellValue::parse_from_input(&col.name, col.col_type, &raw, &col.options) {
+                    Ok(parsed) => {
+                        if parsed != orig {
+                            let _ = ws.update(cx, |ws, cx| {
+                                ws.commit_cell_value(
+                                    row_id,
+                                    col_for_cb.clone(),
+                                    parsed,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        let _ = ws.update(cx, |ws, cx| {
+                            ws.set_warning_banner(err.to_string(), cx);
+                        });
+                    }
+                }
+            });
+
+            self.field_inputs
+                .insert(col_name, CachedFieldInput { input, _sub: sub });
+        }
+    }
+}
+
+impl EventEmitter<PanelEvent> for DetailCardPanel {}
+
+impl Focusable for DetailCardPanel {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl BasePanel for DetailCardPanel {
+    fn panel_name(&self) -> &'static str {
+        PANEL_DETAIL_CARD
+    }
+}
+
+impl Panel for DetailCardPanel {
+    fn title(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = current_locale(cx);
+        locale.panel_detail_title(self.host.selection.read(cx).active_row_id())
+    }
+
+    fn tab_name(&self, cx: &App) -> Option<SharedString> {
+        Some(current_locale(cx).panel_detail_tab().into())
+    }
+
+    fn inner_padding(&self, _cx: &App) -> bool {
+        false
+    }
+}
+
+impl Render for DetailCardPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_inputs_if_needed(window, cx);
+
+        let theme = cx.theme().clone();
+        let is_dark = theme.is_dark();
+        let locale = current_locale(cx);
+        let selected_row_id = self.host.selection.read(cx).active_row_id();
+
+        let Some(row_id) = selected_row_id else {
+            return v_flex()
+                .size_full()
+                .p_4()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .bg(theme.background)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(theme.muted_foreground)
+                        .child(locale.no_row_selected()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground.opacity(0.75))
+                        .child(locale.no_row_selected_hint()),
+                )
+                .into_any_element();
+        };
+
+        let snapshot_info = {
+            let table = self.host.table_state.read(cx);
+            let delegate = table.delegate();
+            let snap = &delegate.snapshot;
+            let Some(row) = snap.row(row_id).cloned() else {
+                return div()
+                    .size_full()
+                    .p_4()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(locale.row_removed())
+                    .into_any_element();
+            };
+
+            let primary_name = snap
+                .schema
+                .primary_column()
+                .map(|c| c.name.as_str())
+                .unwrap_or("title");
+            let parent_label = row.parent_id.map(|pid| {
+                let text = snap
+                    .row(pid)
+                    .map(|p| p.get(primary_name).display_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("#{pid}"));
+                format!("#{pid} {text}")
+            });
+            let child_count = snap
+                .tree
+                .children_by_parent
+                .get(&Some(row_id))
+                .map(|c| c.len())
+                .unwrap_or(0);
+
+            let parent_candidates: Vec<(RowId, String, u16)> =
+                if snap.schema.tree_enabled && self.parent_picker_open {
+                    snap.tree
+                        .visible_rows
+                        .iter()
+                        .filter(|vr| {
+                            vr.row_id != row_id && !snap.would_create_cycle(row_id, Some(vr.row_id))
+                        })
+                        .take(30)
+                        .map(|vr| {
+                            let label = snap
+                                .row(vr.row_id)
+                                .map(|r| r.get(primary_name).display_string())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| format!("#{}", vr.row_id));
+                            (vr.row_id, label, vr.depth)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
+            let cols_with_data: Vec<_> = snap
+                .schema
+                .columns
+                .iter()
+                .map(|col| {
+                    let val = snap.cell_value(row_id, col).clone();
+                    let ref_choices = if col.col_type == ColType::Reference {
+                        delegate.reference_choices(col)
+                    } else {
+                        Vec::new()
+                    };
+                    (col.clone(), val, ref_choices)
+                })
+                .collect();
+
+            (
+                snap.schema.tree_enabled,
+                row.row_version,
+                row.parent_id,
+                parent_label,
+                child_count,
+                parent_candidates,
+                cols_with_data,
+            )
+        };
+
+        let (
+            tree_enabled,
+            row_version,
+            current_parent_id,
+            parent_label,
+            child_count,
+            parent_candidates,
+            cols_with_data,
+        ) = snapshot_info;
+        let is_read_only = self
+            .host
+            .workspace
+            .upgrade()
+            .map(|ws| ws.read(cx).is_read_only())
+            .unwrap_or(false);
+        let ws_add_child = self.host.workspace.clone();
+        let ws_del = self.host.workspace.clone();
+
+        let mut fields_col = v_flex().w_full().gap_3();
+
+        for (col, val, ref_choices) in cols_with_data {
+            let col_name = col.name.clone();
+            let is_formula = col.is_formula || col.col_type == ColType::Formula;
+            let label_row = h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(Icon::new(col_type_icon(&col)).size(px(12.0)).text_color(
+                            if is_formula {
+                                theme::live_accent(is_dark)
+                            } else {
+                                theme.muted_foreground
+                            },
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(theme.muted_foreground)
+                                .child(col.display_name.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground.opacity(0.65))
+                        .child(locale.col_type_label(if is_formula {
+                            ColType::Formula
+                        } else {
+                            col.col_type
+                        })),
+                );
+
+            let editor_el = if is_formula {
+                match &val {
+                    CellValue::Error(err) => {
+                        let err_fg = theme::error_color(is_dark);
+                        v_flex()
+                            .w_full()
+                            .p_2()
+                            .gap_1()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(err_fg.opacity(0.35))
+                            .bg(err_fg.opacity(0.08))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(err_fg)
+                                    .child(err.badge().to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .child(err.detail().to_string()),
+                            )
+                            .into_any_element()
+                    }
+                    _ => {
+                        let formatted = format_formula_display(&val, col.options.unit.as_deref());
+                        v_flex()
+                            .w_full()
+                            .px_2()
+                            .py(px(6.0))
+                            .gap_1()
+                            .rounded(px(6.0))
+                            .bg(theme.muted)
+                            .border_1()
+                            .border_color(theme.border)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(theme::live_accent(is_dark))
+                                    .child(if formatted.is_empty() {
+                                        "—".to_string()
+                                    } else {
+                                        formatted
+                                    }),
+                            )
+                            .when_some(col.formula_expr.clone(), |el, expr| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("= {expr}")),
+                                )
+                            })
+                            .into_any_element()
+                    }
+                }
+            } else {
+                match col.col_type {
+                    ColType::Boolean => {
+                        let checked = matches!(val, CellValue::Boolean(true));
+                        let ws = self.host.workspace.clone();
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Checkbox::new((
+                                    "detail-chk",
+                                    (row_id as usize) * 97 + col.id as usize,
+                                ))
+                                .checked(checked)
+                                .disabled(is_read_only)
+                                .on_click(
+                                    move |next_checked, window, cx| {
+                                        let _ = ws.update(cx, |ws, cx| {
+                                            ws.commit_cell_value(
+                                                row_id,
+                                                col_name.clone(),
+                                                CellValue::Boolean(*next_checked),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .child(if checked {
+                                        locale.checkbox_checked()
+                                    } else {
+                                        locale.checkbox_unchecked()
+                                    }),
+                            )
+                            .into_any_element()
+                    }
+                    ColType::SingleSelect => {
+                        let current = val.display_string();
+                        let mut pills = h_flex().flex_wrap().gap_1();
+                        for (idx, opt) in col.options.choices.iter().enumerate() {
+                            let val_str = opt.value.clone();
+                            let is_curr = val_str == current;
+                            let (dot, bg, fg) = theme::tag_colors(opt.color.as_deref(), is_dark);
+                            let ws = self.host.workspace.clone();
+                            let col_c = col_name.clone();
+                            pills = pills.child(
+                                h_flex()
+                                    .id(("detail-opt", (col.id as usize) * 31 + idx))
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(if is_curr { theme.ring } else { theme.border })
+                                    .bg(bg)
+                                    .text_color(fg)
+                                    .text_xs()
+                                    .when(is_read_only, |el| el.opacity(0.65))
+                                    .when(!is_read_only, |el| {
+                                        el.cursor_pointer().on_mouse_down(
+                                            MouseButton::Left,
+                                            move |_, window, cx| {
+                                                let _ = ws.update(cx, |ws, cx| {
+                                                    ws.commit_cell_value(
+                                                        row_id,
+                                                        col_c.clone(),
+                                                        CellValue::Text(val_str.clone()),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            },
+                                        )
+                                    })
+                                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot))
+                                    .child(opt.value.clone()),
+                            );
+                        }
+                        pills.into_any_element()
+                    }
+                    ColType::Reference => {
+                        let current_id = val.as_row_id();
+                        let mut pills = h_flex().flex_wrap().gap_1();
+                        if ref_choices.is_empty() {
+                            pills = pills.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(locale.no_target_rows()),
+                            );
+                        } else {
+                            for (idx, (target_id, label)) in ref_choices.into_iter().enumerate() {
+                                let is_curr = current_id == Some(target_id);
+                                let ws = self.host.workspace.clone();
+                                let col_c = col_name.clone();
+                                pills = pills.child(
+                                    h_flex()
+                                        .id(("detail-ref", (col.id as usize) * 41 + idx))
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(if is_curr {
+                                            theme.ring
+                                        } else {
+                                            theme.border
+                                        })
+                                        .bg(theme.secondary)
+                                        .text_color(theme.foreground)
+                                        .text_xs()
+                                        .when(is_read_only, |el| el.opacity(0.65))
+                                        .when(!is_read_only, |el| {
+                                            el.cursor_pointer().on_mouse_down(
+                                                MouseButton::Left,
+                                                move |_, window, cx| {
+                                                    let _ = ws.update(cx, |ws, cx| {
+                                                        ws.commit_cell_value(
+                                                            row_id,
+                                                            col_c.clone(),
+                                                            CellValue::Integer(target_id),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                },
+                                            )
+                                        })
+                                        .child(
+                                            Icon::new(IconName::ArrowUpRight)
+                                                .size(px(11.0))
+                                                .text_color(theme.muted_foreground),
+                                        )
+                                        .child(label),
+                                );
+                            }
+                            let ws_clear = self.host.workspace.clone();
+                            let col_clear = col_name.clone();
+                            pills = pills.child(
+                                div()
+                                    .id(("detail-ref-clear", col.id as usize))
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .when(is_read_only, |el| el.opacity(0.5))
+                                    .when(!is_read_only, |el| {
+                                        el.cursor_pointer().on_mouse_down(
+                                            MouseButton::Left,
+                                            move |_, window, cx| {
+                                                let _ = ws_clear.update(cx, |ws, cx| {
+                                                    ws.commit_cell_value(
+                                                        row_id,
+                                                        col_clear.clone(),
+                                                        CellValue::Null,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            },
+                                        )
+                                    })
+                                    .child(locale.btn_clear()),
+                            );
+                        }
+                        pills.into_any_element()
+                    }
+                    _ => {
+                        if let Some(cached) = self.field_inputs.get(&col.name) {
+                            Input::new(&cached.input)
+                                .small()
+                                .w_full()
+                                .disabled(is_read_only)
+                                .into_any_element()
+                        } else {
+                            div()
+                                .text_sm()
+                                .text_color(theme.foreground)
+                                .child(val.display_string())
+                                .into_any_element()
+                        }
+                    }
+                }
+            };
+
+            fields_col =
+                fields_col.child(v_flex().w_full().gap_1().child(label_row).child(editor_el));
+        }
+
+        v_flex()
+            .id("detail-card-scroll")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .overflow_y_scroll()
+            .p_3()
+            .gap_3()
+            .bg(theme.background)
+            .child(
+                // Header metadata + quick row actions
+                v_flex()
+                    .w_full()
+                    .pb_2()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child(locale.status_row_selected(row_id)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("v{row_version}")),
+                                    )
+                                    .when(is_read_only, |el| {
+                                        let warn = theme::warning_color(is_dark);
+                                        el.child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(warn.opacity(0.12))
+                                                .text_xs()
+                                                .text_color(warn)
+                                                .child(locale.read_only_badge()),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .when(tree_enabled, |el| {
+                                        el.child(
+                                            Button::new("detail-add-child")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::CornerDownRight)
+                                                .label(locale.btn_add_child())
+                                                .disabled(is_read_only)
+                                                .on_click(move |_, window, cx| {
+                                                    let _ = ws_add_child.update(cx, |ws, cx| {
+                                                        ws.add_row(true, window, cx);
+                                                    });
+                                                }),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("detail-del-row")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Trash)
+                                            .tooltip(locale.btn_delete())
+                                            .disabled(is_read_only)
+                                            .on_click(move |_, window, cx| {
+                                                let _ = ws_del.update(cx, |ws, cx| {
+                                                    ws.delete_row_with_policy(
+                                                        row_id,
+                                                        ChildDeletePolicy::Reject,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .when(tree_enabled, |el| {
+                        let ws_up = self.host.workspace.clone();
+                        let ws_down = self.host.workspace.clone();
+                        let ws_indent = self.host.workspace.clone();
+                        let ws_outdent = self.host.workspace.clone();
+                        let ws_reparent_root = self.host.workspace.clone();
+                        let picker_open = self.parent_picker_open;
+
+                        el.child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_3()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .child(
+                                                    locale.detail_parent_label(
+                                                        parent_label.as_deref(),
+                                                    ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .child(locale.detail_children_label(child_count)),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("detail-toggle-parent-picker")
+                                        .xsmall()
+                                        .ghost()
+                                        .disabled(is_read_only)
+                                        .label(if picker_open {
+                                            locale.btn_close()
+                                        } else {
+                                            locale.move_parent()
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.parent_picker_open = !this.parent_picker_open;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("detail-move-up")
+                                        .xsmall()
+                                        .outline()
+                                        .icon(IconName::ArrowUp)
+                                        .tooltip(locale.pick("Move up (Opt+Up)", "上移 (Opt+↑)"))
+                                        .disabled(is_read_only)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = ws_up.update(cx, |ws, cx| {
+                                                ws.move_selected_row_vertical(-1, window, cx);
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("detail-move-down")
+                                        .xsmall()
+                                        .outline()
+                                        .icon(IconName::ArrowDown)
+                                        .tooltip(
+                                            locale.pick("Move down (Opt+Down)", "下移 (Opt+↓)"),
+                                        )
+                                        .disabled(is_read_only)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = ws_down.update(cx, |ws, cx| {
+                                                ws.move_selected_row_vertical(1, window, cx);
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("detail-indent")
+                                        .xsmall()
+                                        .outline()
+                                        .icon(IconName::ListIndentIncrease)
+                                        .tooltip(locale.pick("Indent (Cmd+])", "增加缩进 (Cmd+])"))
+                                        .disabled(is_read_only)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = ws_indent.update(cx, |ws, cx| {
+                                                ws.indent_selected_row(window, cx);
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("detail-outdent")
+                                        .xsmall()
+                                        .outline()
+                                        .icon(IconName::ListIndentDecrease)
+                                        .tooltip(locale.pick("Outdent (Cmd+[)", "减少缩进 (Cmd+[)"))
+                                        .disabled(is_read_only)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = ws_outdent.update(cx, |ws, cx| {
+                                                ws.outdent_selected_row(window, cx);
+                                            });
+                                        }),
+                                ),
+                        )
+                        .when(picker_open && !is_read_only, |col_el| {
+                            let mut list = v_flex()
+                                .w_full()
+                                .p_2()
+                                .gap_1()
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.muted)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(theme.muted_foreground)
+                                        .child(locale.select_new_parent()),
+                                )
+                                .child(
+                                    div()
+                                        .id("detail-parent-opt-root")
+                                        .px_2()
+                                        .py(px(4.0))
+                                        .rounded(px(4.0))
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .bg(if current_parent_id.is_none() {
+                                            theme.primary.opacity(0.14)
+                                        } else {
+                                            gpui_kit::transparent_black()
+                                        })
+                                        .hover(|s| s.bg(theme.secondary))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.parent_picker_open = false;
+                                            let _ = ws_reparent_root.update(cx, |ws, cx| {
+                                                ws.reparent_row(row_id, None, window, cx);
+                                            });
+                                            cx.notify();
+                                        }))
+                                        .child(locale.root_top_level()),
+                                );
+
+                            for (cand_id, cand_label, depth) in parent_candidates {
+                                let ws_rep = self.host.workspace.clone();
+                                let is_curr = current_parent_id == Some(cand_id);
+                                let indent_prefix = "  ".repeat(depth as usize);
+                                list = list.child(
+                                    div()
+                                        .id(("detail-parent-opt", cand_id as usize))
+                                        .px_2()
+                                        .py(px(3.0))
+                                        .rounded(px(4.0))
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .bg(if is_curr {
+                                            theme.primary.opacity(0.15)
+                                        } else {
+                                            gpui_kit::transparent_black()
+                                        })
+                                        .hover(|s| s.bg(theme.secondary))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.parent_picker_open = false;
+                                            let _ = ws_rep.update(cx, |ws, cx| {
+                                                ws.reparent_row(row_id, Some(cand_id), window, cx);
+                                            });
+                                            cx.notify();
+                                        }))
+                                        .child(format!("{indent_prefix}#{cand_id} {cand_label}")),
+                                );
+                            }
+                            col_el.child(list)
+                        })
+                    }),
+            )
+            .child(fields_col)
+            .into_any_element()
+    }
+}
+
+pub struct DetailCardWidgetFactory;
+
+impl WidgetFactory for DetailCardWidgetFactory {
+    fn kind(&self) -> &'static str {
+        PANEL_DETAIL_CARD
+    }
+
+    fn create_panel(
+        &self,
+        _widget_id: String,
+        _config: serde_json::Value,
+        ctx: WidgetHostContext,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Arc<dyn BasePanelView> {
+        let panel = cx.new(|cx| DetailCardPanel::new(ctx, cx));
+        panel_handle(panel)
+    }
+}
