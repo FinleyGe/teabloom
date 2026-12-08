@@ -29,6 +29,9 @@ pub enum RealtimeEvent {
     SchemaChanged {
         table: String,
     },
+    ViewsChanged {
+        table: String,
+    },
     TablesChanged,
     Reconnected,
 }
@@ -39,6 +42,7 @@ struct PendingTableBatch {
     deleted: BTreeSet<RowId>,
     versions: HashMap<RowId, i64>,
     schema_changed: bool,
+    views_changed: bool,
 }
 
 #[derive(Default)]
@@ -70,6 +74,10 @@ impl ChangeCoalescer {
                 let entry = self.by_table.entry(msg.table).or_default();
                 entry.schema_changed = true;
             }
+            "V" => {
+                let entry = self.by_table.entry(msg.table).or_default();
+                entry.views_changed = true;
+            }
             "T" => {
                 self.tables_changed = true;
             }
@@ -93,6 +101,11 @@ impl ChangeCoalescer {
             if let Some(batch) = self.by_table.remove(&table) {
                 if batch.schema_changed {
                     events.push(RealtimeEvent::SchemaChanged {
+                        table: table.clone(),
+                    });
+                }
+                if batch.views_changed {
+                    events.push(RealtimeEvent::ViewsChanged {
                         table: table.clone(),
                     });
                 }
@@ -279,5 +292,29 @@ mod tests {
             other => panic!("unexpected event {other:?}"),
         }
         assert!(c.is_empty());
+    }
+
+    #[test]
+    fn coalescer_emits_views_changed_event() {
+        let mut c = ChangeCoalescer::default();
+        c.push(RawChangeNotification {
+            table: "todos".into(),
+            op: "V".into(),
+            id: 42,
+            ver: 1,
+        });
+        c.push(RawChangeNotification {
+            table: "todos".into(),
+            op: "V".into(),
+            id: 43,
+            ver: 1,
+        });
+        let events = c.drain_events();
+        assert_eq!(
+            events,
+            vec![RealtimeEvent::ViewsChanged {
+                table: "todos".into()
+            }]
+        );
     }
 }

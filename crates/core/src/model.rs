@@ -698,3 +698,67 @@ pub struct WidgetLink {
     pub link_kind: WidgetLinkKind,
     pub target_column_name: Option<String>,
 }
+
+/// Partial update patch for editing a column's metadata and/or physical SQL type in place.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ColumnUpdatePatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col_type: Option<ColType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<ColumnOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_px: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewType {
+    #[default]
+    TreeGrid,
+    Grid,
+}
+
+impl ViewType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::TreeGrid => "tree_grid",
+            Self::Grid => "grid",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "tree_grid" => Ok(Self::TreeGrid),
+            "grid" => Ok(Self::Grid),
+            other => Err(CoreError::InvalidValue {
+                column: "view_type".to_string(),
+                expected: "tree_grid | grid".to_string(),
+                detail: format!("unknown view type `{other}`"),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewConfig {
+    #[serde(default)]
+    pub filter_query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<SortSpec>,
+    #[serde(default)]
+    pub hidden_columns: Vec<String>,
+    #[serde(default)]
+    pub column_order: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewDef {
+    pub id: i64,
+    pub table_id: i64,
+    pub name: String,
+    pub view_type: ViewType,
+    pub config: ViewConfig,
+    pub position: i32,
+}

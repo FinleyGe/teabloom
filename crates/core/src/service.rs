@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{CoreError, Result};
 use crate::formula::{FormulaEngine, RefTableIndex};
 use crate::model::{
-    CellValue, ChildDeletePolicy, ColType, ColumnOptions, ColumnSchema, NewColumnDef, NewTableDef,
-    RowData, RowId, SortSpec, TableSchema, TableSummary,
+    CellValue, ChildDeletePolicy, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch,
+    NewColumnDef, NewTableDef, RowData, RowId, SortSpec, TableSchema, TableSummary, ViewConfig,
+    ViewDef, ViewType,
 };
 use crate::pg::PgStore;
 use crate::tree::{SortOrderPlan, TableSnapshot};
@@ -118,12 +119,74 @@ impl CoreService {
         self.store.add_column(table, def).await
     }
 
+    pub async fn update_column(
+        &self,
+        table: &str,
+        column: &str,
+        patch: &ColumnUpdatePatch,
+    ) -> Result<ColumnSchema> {
+        self.store.update_column(table, column, patch).await
+    }
+
     pub async fn drop_column(&self, table: &str, column: &str) -> Result<()> {
         self.store.drop_column(table, column).await
     }
 
+    pub async fn update_table_meta(
+        &self,
+        table: &str,
+        display_name: &str,
+        tree_enabled: bool,
+    ) -> Result<()> {
+        self.store
+            .update_table_meta(table, display_name, tree_enabled)
+            .await
+    }
+
     pub async fn drop_table(&self, table: &str) -> Result<()> {
         self.store.drop_table(table).await
+    }
+
+    pub async fn restore_rows(
+        &self,
+        table: &str,
+        rows: &[RowData],
+        reparented_children: &[(RowId, Option<RowId>, Option<RowId>)],
+    ) -> Result<Vec<RowData>> {
+        let schema = self.store.load_table_schema(table).await?;
+        self.store
+            .restore_rows(&schema, rows, reparented_children)
+            .await
+    }
+
+    pub async fn list_views(&self, table: &str) -> Result<Vec<ViewDef>> {
+        self.store.list_views(table).await
+    }
+
+    pub async fn create_view(
+        &self,
+        table: &str,
+        name: &str,
+        view_type: ViewType,
+        config: &ViewConfig,
+    ) -> Result<ViewDef> {
+        self.store.create_view(table, name, view_type, config).await
+    }
+
+    pub async fn update_view(
+        &self,
+        view_id: i64,
+        name: Option<&str>,
+        view_type: Option<ViewType>,
+        config: Option<&ViewConfig>,
+    ) -> Result<ViewDef> {
+        self.store
+            .update_view(view_id, name, view_type, config)
+            .await
+    }
+
+    pub async fn delete_view(&self, view_id: i64) -> Result<()> {
+        self.store.delete_view(view_id).await
     }
 
     /// Load `table` plus any tables referenced by its `ColType::Reference` columns,

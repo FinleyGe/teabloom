@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::error::{CoreError, Result};
 use crate::model::{
-    CellValue, ChildDeletePolicy, ColId, ColumnSchema, RowData, RowId, SortDirection, SortSpec,
-    TableSchema,
+    CellValue, ChildDeletePolicy, ColId, ColType, ColumnSchema, ColumnUpdatePatch, RowData, RowId,
+    SortDirection, SortSpec, TableSchema,
 };
 
 pub const SORT_ORDER_STEP: f64 = 1000.0;
@@ -46,6 +46,8 @@ pub struct TableSnapshot {
     pub sort: Option<SortSpec>,
     pub filter_query: String,
     pub foreign_key_filter: Option<(String, RowId)>,
+    /// When true, flatten tree tables into a flat list view without mutating `schema.tree_enabled`.
+    pub flat_mode: bool,
 }
 
 impl TableSnapshot {
@@ -92,6 +94,7 @@ impl TableSnapshot {
             sort: None,
             filter_query: String::new(),
             foreign_key_filter: None,
+            flat_mode: false,
         };
         snapshot.rebuild_index();
         snapshot
@@ -200,8 +203,20 @@ impl TableSnapshot {
         self.rows.len()
     }
 
+    /// True when the active view should render as a tree hierarchy.
+    pub fn is_tree_view(&self) -> bool {
+        self.schema.tree_enabled && !self.flat_mode
+    }
+
+    pub fn set_flat_mode(&mut self, flat: bool) {
+        if self.flat_mode != flat {
+            self.flat_mode = flat;
+            self.rebuild_index();
+        }
+    }
+
     pub fn toggle_expand(&mut self, row_id: RowId) {
-        if !self.schema.tree_enabled {
+        if !self.is_tree_view() {
             return;
         }
         if !self.tree.expanded.remove(&row_id) {
@@ -211,7 +226,7 @@ impl TableSnapshot {
     }
 
     pub fn set_expanded(&mut self, row_id: RowId, expanded: bool) {
-        if !self.schema.tree_enabled {
+        if !self.is_tree_view() {
             return;
         }
         if expanded {
@@ -223,7 +238,7 @@ impl TableSnapshot {
     }
 
     pub fn expand_all(&mut self) {
-        if !self.schema.tree_enabled {
+        if !self.is_tree_view() {
             return;
         }
         for (&parent_opt, children) in &self.tree.children_by_parent {
@@ -363,7 +378,7 @@ impl TableSnapshot {
             .rows
             .values()
             .filter(|r| {
-                let effective_parent = if self.schema.tree_enabled {
+                let effective_parent = if self.is_tree_view() {
                     r.parent_id
                         .filter(|pid| *pid != r.id && self.rows.contains_key(pid))
                 } else {
@@ -506,6 +521,97 @@ impl TableSnapshot {
         self.rebuild_index();
     }
 
+    /// Update a column's metadata and/or type in the in-memory snapshot (Demo Mode / optimistic sync).
+    pub fn update_column_local(
+        &mut self,
+        col_name: &str,
+        patch: &ColumnUpdatePatch,
+    ) -> Result<ColumnSchema> {
+        let Some(pos) = self
+            .schema
+            .columns
+            .iter()
+            .position(|c| c.name == col_name)
+        else {
+            return Err(CoreError::UnknownColumn {
+                table: self.schema.name.clone(),
+                column: col_name.to_string(),
+            });
+        };
+
+        let is_formula = self.schema.columns[pos].is_formula;
+        let old_type = self.schema.columns[pos].col_type;
+
+        if let Some(ref dn) = patch.display_name {
+            let trimmed = dn.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::InvalidValue {
+                    column: "display_name".to_string(),
+                    expected: "non-empty string".to_string(),
+                    detail: "column display name cannot be empty".to_string(),
+                });
+            }
+            self.schema.columns[pos].display_name = trimmed.to_string();
+        }
+
+        if let Some(next_ty) = patch.col_type
+            && next_ty != old_type
+        {
+            if is_formula || next_ty == ColType::Formula {
+                return Err(CoreError::ConstraintViolation(
+                    "cannot convert between physical and formula column types".to_string(),
+                ));
+            }
+            self.schema.columns[pos].col_type = next_ty;
+            let opts = patch
+                .options
+                .clone()
+                .unwrap_or_else(|| self.schema.columns[pos].options.clone());
+            for row in self.rows.values_mut() {
+                if let Some(val) = row.values.get(col_name) {
+                    let raw = val.display_string();
+                    let converted = CellValue::parse_from_input(col_name, next_ty, &raw, &opts)
+                        .unwrap_or(CellValue::Null);
+                    row.values.insert(col_name.to_string(), converted);
+                }
+            }
+        }
+
+        if let Some(ref opts) = patch.options {
+            self.schema.columns[pos].options = opts.clone();
+        }
+        if let Some(width) = patch.width_px {
+            self.schema.columns[pos].width_px = width.clamp(60.0, 1200.0);
+        }
+
+        let updated = self.schema.columns[pos].clone();
+        self.rebuild_index();
+        Ok(updated)
+    }
+
+    /// Restore previously deleted rows (preserving IDs and reparented children) in memory for Undo.
+    pub fn restore_rows_local(
+        &mut self,
+        rows: &[RowData],
+        reparented_children: &[(RowId, Option<RowId>, Option<RowId>)],
+    ) {
+        for row in rows {
+            if let Some(pid) = row.parent_id {
+                self.tree.expanded.insert(pid);
+            }
+            self.rows.insert(row.id, row.clone());
+        }
+        for &(child_id, old_parent_id, _) in reparented_children {
+            if let Some(child) = self.rows.get_mut(&child_id) {
+                child.parent_id = old_parent_id;
+            }
+            if let Some(pid) = old_parent_id {
+                self.tree.expanded.insert(pid);
+            }
+        }
+        self.rebuild_index();
+    }
+
     /// Remove a column (physical or formula) from the in-memory schema and cached cell values.
     pub fn drop_column_local(&mut self, col_name: &str) -> Result<()> {
         if self.schema.columns.len() <= 1 {
@@ -622,8 +728,9 @@ impl TableSnapshot {
 
     pub fn rebuild_index(&mut self) {
         let mut children_by_parent: HashMap<Option<RowId>, Vec<RowId>> = HashMap::new();
+        let tree_view = self.is_tree_view();
         for (&id, row) in &self.rows {
-            let effective_parent = if self.schema.tree_enabled {
+            let effective_parent = if tree_view {
                 row.parent_id
                     .filter(|pid| *pid != id && self.rows.contains_key(pid))
             } else {
@@ -710,7 +817,7 @@ impl TableSnapshot {
                 }
             }
             let mut included = matched.clone();
-            if self.schema.tree_enabled {
+            if self.is_tree_view() {
                 for &id in &matched {
                     let mut curr = self.rows.get(&id).and_then(|r| r.parent_id);
                     let mut guard = HashSet::new();
@@ -773,7 +880,7 @@ impl TableSnapshot {
             };
 
             let is_context_ancestor = filter_active && !matched.contains(&row_id);
-            let is_expanded = if !self.schema.tree_enabled || !has_visible_children {
+            let is_expanded = if !self.is_tree_view() || !has_visible_children {
                 false
             } else if filter_active {
                 // Auto-expand ancestor paths when filtering so matched descendants are revealed.
@@ -1054,5 +1161,51 @@ mod tests {
                 target_parent_id: 2
             })
         ));
+    }
+
+    #[test]
+    fn flat_mode_update_column_and_restore_rows_local() {
+        let rows = vec![
+            make_row(1, None, 1000.0, "Root", 10),
+            make_row(2, Some(1), 1000.0, "Child", 20),
+            make_row(3, Some(2), 1000.0, "Grandchild", 30),
+        ];
+        let mut snap = TableSnapshot::new(test_schema(true), rows.clone());
+        assert!(snap.is_tree_view());
+        assert_eq!(snap.tree.visible_rows[2].depth, 2);
+
+        // Flat mode renders all rows at depth 0 without mutating schema.tree_enabled.
+        snap.set_flat_mode(true);
+        assert!(!snap.is_tree_view());
+        assert!(snap.schema.tree_enabled);
+        assert!(snap.tree.visible_rows.iter().all(|v| v.depth == 0));
+
+        // Update column display name and type in memory.
+        let updated = snap
+            .update_column_local(
+                "priority",
+                &ColumnUpdatePatch {
+                    display_name: Some("Score".to_string()),
+                    col_type: Some(ColType::Number),
+                    options: None,
+                    width_px: Some(140.0),
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.display_name, "Score");
+        assert_eq!(updated.col_type, ColType::Number);
+        assert_eq!(snap.row(1).unwrap().get("priority"), &CellValue::Number(10.0));
+
+        // Delete with Cascade and restore with original IDs.
+        snap.set_flat_mode(false);
+        let saved: Vec<RowData> = vec![
+            snap.row(2).unwrap().clone(),
+            snap.row(3).unwrap().clone(),
+        ];
+        snap.remove_row_local(2, ChildDeletePolicy::Cascade).unwrap();
+        assert_eq!(snap.total_rows(), 1);
+        snap.restore_rows_local(&saved, &[]);
+        assert_eq!(snap.total_rows(), 3);
+        assert_eq!(snap.row(3).unwrap().parent_id, Some(2));
     }
 }

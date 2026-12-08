@@ -22,9 +22,10 @@ pub use formula::{
 };
 pub use ident::{qualified_data_table, quote_ident, validate_column_name, validate_table_name};
 pub use model::{
-    CellValue, ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema, FormulaError,
-    NewColumnDef, NewTableDef, PageLayout, RowData, RowId, SelectOption, SortDirection, SortSpec,
-    TableSchema, TableSummary, WidgetLink, WidgetLinkKind,
+    CellValue, ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch,
+    FormulaError, NewColumnDef, NewTableDef, PageLayout, RowData, RowId, SelectOption,
+    SortDirection, SortSpec, TableSchema, TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink,
+    WidgetLinkKind,
 };
 pub use pg::PgStore;
 pub use realtime::{

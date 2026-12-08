@@ -4,13 +4,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, Placement, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
-    dock::{DockArea, DockAreaState, DockEvent, DockLayout, DockSkin},
+    dock::{
+        DockArea, DockAreaState, DockEvent, DockLayout, DockPlacement, DockSkin, DockToggleEvent,
+        InsertTarget, NodeId, PaneNode, PaneRef, PanelId,
+    },
     h_flex,
     input::{Input, InputEvent, InputState},
+    menu::{DropdownMenu as _, PopupMenuItem},
     skeleton::Skeleton,
     spinner::Spinner,
     table::{TableEvent, TableState},
@@ -19,28 +24,36 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EntityInputHandler as _, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, hsla, px,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
 use teabloom_core::{
     CachedManifest, CellValue, ChildDeletePolicy, ColType, ColumnOptions, ColumnSchema,
-    ConfigSource, CoreError, CoreService, DiskCache, FormulaEngine, LoadedSnapshotWithRefs,
-    NewColumnDef, NewTableDef, PgStore, RealtimeEvent, RefTableIndex, RowData, RowId, SortSpec,
-    TableSchema, TableSnapshot, TableSummary, TeabloomConfig, build_sample_inventory_snapshot,
+    ColumnUpdatePatch, ConfigSource, CoreError, CoreService, DiskCache, FormulaEngine,
+    LoadedSnapshotWithRefs, NewColumnDef, NewTableDef, PgStore, RealtimeEvent, RefTableIndex,
+    RowData, RowId, SortOrderPlan, SortSpec, TableSchema, TableSnapshot, TableSummary,
+    TeabloomConfig, ViewConfig, ViewDef, ViewType, build_sample_inventory_snapshot,
     build_sample_suppliers_snapshot, build_sample_todos_snapshot, build_stress_test_snapshot,
     cache_key_for_database_url, validate_column_name,
 };
 
-use crate::delegate::{ActiveEdit, TreeGridDelegate};
+use crate::build_app_menus;
+use crate::delegate::{ActiveEdit, ActiveHeaderEdit, TreeGridDelegate};
+use crate::i18n::{
+    I18n, Locale, LocalePreference, current_locale, current_preference, format_i64,
+};
 use crate::panels::{
-    DetailCardWidgetFactory, PANEL_DETAIL_CARD, PANEL_SUMMARY_BAR, PANEL_TREE_GRID,
-    SummaryBarWidgetFactory, TreeGridWidgetFactory,
+    DetailCardPanel, DetailCardWidgetFactory, PANEL_DETAIL_CARD, PANEL_SUMMARY_BAR,
+    PANEL_TREE_GRID, SummaryBarPanel, SummaryBarWidgetFactory, TreeGridWidgetFactory,
 };
 use crate::runtime::TokioBridge;
 use crate::sheets::{
-    ActiveSheet, ConnectionForm, CreateTableForm, DraftColumnInput, ManageColumnsForm,
-    PHYSICAL_COL_TYPES, col_type_label,
+    ActiveSheet, CreateTableForm, DraftColumnInput, EditColumnForm, PHYSICAL_COL_TYPES,
+    QuickAddColumnForm, RenameTableForm, SettingsForm, SettingsSection, ViewForm, ViewFormMode,
+    col_type_label, deduplicate_column_name,
 };
+use crate::theme;
+use crate::undo::{UndoEntry, UndoManager};
 use crate::widgets::{
     DockHostRegistry, SelectionChannel, WidgetFactory, WidgetHostContext, dock_area_entity_id,
 };
@@ -49,6 +62,12 @@ gpui_kit::actions!(
     teabloom,
     [
         QuitApp,
+        OpenSettings,
+        CloseSettings,
+        ToggleLeftSidebar,
+        ToggleRightDock,
+        UndoAction,
+        RedoAction,
         StartEditCell,
         CancelEditCell,
         ToggleExpandSelected,
@@ -63,8 +82,12 @@ gpui_kit::actions!(
 );
 
 const DEFAULT_LAYOUT_NAME: &str = "default";
+const DOCK_LAYOUT_VERSION: usize = 2;
+const DEFAULT_RIGHT_DOCK_WIDTH: f32 = 370.0;
+const DEFAULT_SUMMARY_HEIGHT: f32 = 340.0;
 const LAYOUT_SAVE_DEBOUNCE_MS: u64 = 400;
 const DISK_CACHE_DEBOUNCE_MS: u64 = 500;
+const VIEW_SAVE_DEBOUNCE_MS: u64 = 350;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadingPhase {
@@ -93,32 +116,24 @@ impl LoadingPhase {
         )
     }
 
-    pub fn short_label(&self) -> Option<String> {
+    pub fn short_label(&self, locale: Locale) -> Option<String> {
         match self {
             Self::Idle => None,
-            Self::ConnectingInitial { .. } => Some("Connecting...".to_string()),
-            Self::RevalidatingCache { .. } => Some("Syncing PG...".to_string()),
-            Self::LoadingTable { table_name } => Some(format!("Loading `{table_name}`...")),
-            Self::RefreshingTable { table_name } => Some(format!("Refreshing `{table_name}`...")),
-            Self::Seeding { .. } => Some("Seeding...".to_string()),
+            Self::ConnectingInitial { .. } => Some(locale.phase_connecting().to_string()),
+            Self::RevalidatingCache { .. } => Some(locale.phase_syncing().to_string()),
+            Self::LoadingTable { .. } => Some(locale.phase_loading_short().to_string()),
+            Self::RefreshingTable { .. } => Some(locale.phase_refreshing_short().to_string()),
+            Self::Seeding { .. } => Some(locale.phase_seeding().to_string()),
         }
     }
 
-    pub fn status_text(&self) -> Option<String> {
+    pub fn status_text(&self, locale: Locale) -> Option<String> {
         match self {
             Self::Idle => None,
-            Self::ConnectingInitial { source_label } => {
-                Some(format!("Connecting to PostgreSQL ({source_label})..."))
-            }
-            Self::RevalidatingCache { source_label } => Some(format!(
-                "Revalidating cached snapshot with PostgreSQL ({source_label})..."
-            )),
-            Self::LoadingTable { table_name } => {
-                Some(format!("Loading `{table_name}` from PostgreSQL..."))
-            }
-            Self::RefreshingTable { table_name } => {
-                Some(format!("Syncing `{table_name}` with PostgreSQL..."))
-            }
+            Self::ConnectingInitial { .. } => Some(locale.phase_connecting().to_string()),
+            Self::RevalidatingCache { .. } => Some(locale.phase_syncing().to_string()),
+            Self::LoadingTable { table_name } => Some(locale.phase_loading_table(table_name)),
+            Self::RefreshingTable { table_name } => Some(locale.phase_refreshing_table(table_name)),
             Self::Seeding { message } => Some(message.clone()),
         }
     }
@@ -132,14 +147,12 @@ struct CachedTable {
 enum DbBackend {
     /// PostgreSQL is configured; either actively connecting/revalidating or offline with cached data.
     Connecting {
-        source_label: String,
         cache_key: String,
         hydrated_from_cache: bool,
         offline_error: Option<String>,
     },
     Connected {
         core: Arc<CoreService>,
-        source_label: String,
         cache_key: String,
     },
     DemoInMemory {
@@ -183,6 +196,9 @@ pub struct WorkspaceView {
     selection: Entity<SelectionChannel>,
     dock_area: Entity<DockArea>,
     _dock_skin: Rc<DockSkin>,
+    sidebar_open: bool,
+    last_right_dock_width: Pixels,
+    layout_needs_save: bool,
     filter_input: Entity<InputState>,
     banner: Option<BannerMessage>,
     loading_phase: LoadingPhase,
@@ -202,7 +218,16 @@ pub struct WorkspaceView {
     _layout_save_task: Option<Task<()>>,
     _realtime_task: Option<Task<()>>,
     active_sheet: Option<ActiveSheet>,
-    dev_tools_open: bool,
+    quick_add_col_popover: Option<QuickAddColumnForm>,
+    edit_col_popover: Option<EditColumnForm>,
+    settings_page: Option<SettingsForm>,
+    undo: UndoManager,
+    views_by_table: HashMap<String, Vec<ViewDef>>,
+    active_view_id_by_table: HashMap<String, i64>,
+    next_demo_view_id: i64,
+    suppress_filter_sync: bool,
+    view_save_seq: u64,
+    _view_save_task: Option<Task<()>>,
     url_override: Option<String>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -274,7 +299,6 @@ impl WorkspaceView {
                     );
                     (
                         DbBackend::Connecting {
-                            source_label: source_label.clone(),
                             cache_key,
                             hydrated_from_cache: true,
                             offline_error: None,
@@ -292,10 +316,12 @@ impl WorkspaceView {
                         true,
                     )
                 } else {
-                    let placeholder = empty_placeholder_snapshot("", "Connecting to PostgreSQL");
+                    let placeholder = empty_placeholder_snapshot(
+                        "",
+                        current_locale(cx).connecting_placeholder_title(),
+                    );
                     (
                         DbBackend::Connecting {
-                            source_label: source_label.clone(),
                             cache_key,
                             hydrated_from_cache: false,
                             offline_error: None,
@@ -343,7 +369,7 @@ impl WorkspaceView {
                     LoadingPhase::Idle,
                     Some(BannerMessage {
                         kind: BannerKind::Info,
-                        text: format!("Demo mode (in-memory, QuickJS formulas active). {err}"),
+                        text: current_locale(cx).banner_demo_mode(&err.to_string()),
                     }),
                     false,
                 )
@@ -377,7 +403,8 @@ impl WorkspaceView {
         });
 
         let (dock_area, dock_skin) =
-            DockSkin::dock_area("teabloom-main-dock", Some(1), window, cx);
+            DockSkin::dock_area("teabloom-main-dock", Some(DOCK_LAYOUT_VERSION), window, cx);
+        dock_skin.set_toggle_button_visible(false, cx);
         let dock_area_id = dock_area_entity_id(&dock_area);
         let host_ctx = WidgetHostContext {
             workspace: weak_self,
@@ -386,9 +413,9 @@ impl WorkspaceView {
         };
         DockHostRegistry::register_host(dock_area_id, host_ctx.clone(), cx);
 
-        let filter_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Filter rows (preserves parent tree)...")
-        });
+        let filter_placeholder = current_locale(cx).filter_placeholder();
+        let filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(filter_placeholder));
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.on_release(move |_, cx| {
@@ -399,13 +426,20 @@ impl WorkspaceView {
         subscriptions.push(cx.subscribe_in(
             &filter_input,
             window,
-            |this, state, event, _window, cx| {
+            |this, state, event, window, cx| {
                 if matches!(event, InputEvent::Change) {
+                    if this.suppress_filter_sync {
+                        return;
+                    }
                     let q = state.read(cx).value().to_string();
                     this.table_state.update(cx, |table, cx| {
-                        table.delegate_mut().snapshot.set_filter(q);
+                        table.delegate_mut().snapshot.set_filter(q.clone());
                         table.refresh(cx);
                     });
+                    if let Some(view) = this.active_view_mut() {
+                        view.config.filter_query = q;
+                    }
+                    this.schedule_active_view_save(window, cx);
                     cx.notify();
                 }
             },
@@ -434,16 +468,81 @@ impl WorkspaceView {
             },
         ));
 
-        // Persist DockArea layout changes with debounce
+        // Persist DockArea layout changes with debounce and keep bottom bar toggles in sync
         subscriptions.push(cx.subscribe_in(
             &dock_area,
             window,
             |this, _area, event, window, cx| {
-                if matches!(event, DockEvent::LayoutChanged) && !this.suppress_layout_save {
-                    this.schedule_layout_save(window, cx);
+                if matches!(event, DockEvent::LayoutChanged) {
+                    let (right_empty, right_size) = {
+                        let area = this.dock_area.read(cx);
+                        (
+                            area.has_dock(DockPlacement::Right)
+                                && area.is_empty(DockPlacement::Right, cx),
+                            area.dock_size(DockPlacement::Right),
+                        )
+                    };
+                    if let Some(size) = right_size.filter(|s| *s > px(100.0)) {
+                        this.last_right_dock_width = size;
+                    }
+                    if right_empty {
+                        this.dock_area.update(cx, |area, cx| {
+                            area.remove_dock(DockPlacement::Right, window, cx);
+                        });
+                        if window.focused(cx).is_none() {
+                            this.focus_grid(window, cx);
+                        }
+                    }
+                    if !this.suppress_layout_save {
+                        this.schedule_layout_save(window, cx);
+                    }
+                    cx.notify();
                 }
             },
         ));
+        subscriptions.push(cx.subscribe_in(
+            &dock_area,
+            window,
+            |this, _area, event: &DockToggleEvent, window, cx| {
+                if event.placement() == DockPlacement::Right
+                    && !event.is_open()
+                    && (right_dock_contains_focus(this.dock_area.read(cx), window, cx)
+                        || window.focused(cx).is_none())
+                {
+                    this.focus_grid(window, cx);
+                }
+                cx.notify();
+            },
+        ));
+
+        let mut views_by_table: HashMap<String, Vec<ViewDef>> = HashMap::new();
+        let mut active_view_id_by_table: HashMap<String, i64> = HashMap::new();
+        let mut next_demo_view_id: i64 = 1;
+        for summary in &initial_summaries {
+            let vid = next_demo_view_id;
+            next_demo_view_id += 1;
+            let vtype = if summary.tree_enabled {
+                ViewType::TreeGrid
+            } else {
+                ViewType::Grid
+            };
+            views_by_table.insert(
+                summary.name.clone(),
+                vec![ViewDef {
+                    id: vid,
+                    table_id: summary.id,
+                    name: "Default".to_string(),
+                    view_type: vtype,
+                    config: ViewConfig::default(),
+                    position: 0,
+                }],
+            );
+            active_view_id_by_table.insert(summary.name.clone(), vid);
+        }
+
+        table_state.update(cx, |table, _| {
+            table.delegate_mut().set_read_only(should_connect_pg);
+        });
 
         let mut view = Self {
             tokio,
@@ -455,6 +554,9 @@ impl WorkspaceView {
             selection,
             dock_area,
             _dock_skin: dock_skin,
+            sidebar_open: true,
+            last_right_dock_width: px(DEFAULT_RIGHT_DOCK_WIDTH),
+            layout_needs_save: false,
             filter_input,
             banner: initial_banner,
             loading_phase: initial_loading_phase,
@@ -474,7 +576,16 @@ impl WorkspaceView {
             _layout_save_task: None,
             _realtime_task: None,
             active_sheet: None,
-            dev_tools_open: false,
+            quick_add_col_popover: None,
+            edit_col_popover: None,
+            settings_page: None,
+            undo: UndoManager::new(),
+            views_by_table,
+            active_view_id_by_table,
+            next_demo_view_id,
+            suppress_filter_sync: false,
+            view_save_seq: 0,
+            _view_save_task: None,
             url_override: None,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
@@ -486,6 +597,10 @@ impl WorkspaceView {
         }
         // Keep layout saves suppressed until live PG connects (or immediately enabled in Demo mode).
         view.suppress_layout_save = should_connect_pg;
+        if !should_connect_pg && view.layout_needs_save {
+            view.layout_needs_save = false;
+            view.schedule_layout_save(window, cx);
+        }
 
         if should_connect_pg {
             cx.spawn_in(window, async move |weak, cx| {
@@ -518,11 +633,11 @@ impl WorkspaceView {
 
     fn guard_writable(&mut self, cx: &mut Context<Self>) -> bool {
         if let DbBackend::Connecting { offline_error, .. } = &self.db {
+            let locale = current_locale(cx);
             let msg = if offline_error.is_some() {
-                "Offline read-only mode (cached data). Click Retry Connect to edit.".to_string()
+                locale.banner_offline_read_only_edit().to_string()
             } else {
-                "Connecting to PostgreSQL — cached data is read-only until live sync completes."
-                    .to_string()
+                locale.banner_syncing_read_only_edit().to_string()
             };
             self.banner = Some(BannerMessage {
                 kind: if offline_error.is_some() {
@@ -573,34 +688,48 @@ impl WorkspaceView {
             cx,
         );
 
-        let layout = DockLayout::h_split()
-            .child(DockLayout::tabs().panel_view(grid_panel, cx), None)
+        let center_layout = DockLayout::tabs().panel_view(grid_panel, cx);
+        let right_layout = DockLayout::v_split()
+            .child(DockLayout::tabs().panel_view(detail_panel, cx), None)
             .child(
-                DockLayout::v_split()
-                    .child(DockLayout::tabs().panel_view(detail_panel, cx), None)
-                    .child(
-                        DockLayout::tabs().panel_view(summary_panel, cx),
-                        Some(px(340.0)),
-                    ),
-                Some(px(370.0)),
+                DockLayout::tabs().panel_view(summary_panel, cx),
+                Some(px(DEFAULT_SUMMARY_HEIGHT)),
             );
 
         self.dock_area.update(cx, |area, cx| {
-            area.set_center(layout, window, cx);
+            area.set_version(Some(DOCK_LAYOUT_VERSION), cx);
+            area.set_center(center_layout, window, cx);
+            area.set_dock(DockPlacement::Right, right_layout, window, cx);
+            area.set_dock_size(
+                DockPlacement::Right,
+                px(DEFAULT_RIGHT_DOCK_WIDTH),
+                window,
+                cx,
+            );
+            if !area.is_dock_open(DockPlacement::Right) {
+                area.toggle_dock(DockPlacement::Right, window, cx);
+            }
         });
+        self.last_right_dock_width = px(DEFAULT_RIGHT_DOCK_WIDTH);
 
         self.suppress_layout_save = prev_suppress;
     }
 
     pub fn reset_dock_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_open = true;
         self.install_default_layout(window, cx);
         if !self.suppress_layout_save {
             self.schedule_layout_save(window, cx);
         }
-        self.banner = Some(BannerMessage {
-            kind: BannerKind::Info,
-            text: "Restored default 3-panel Dock layout.".to_string(),
-        });
+        let msg = current_locale(cx).banner_layout_restored().to_string();
+        if let Some(settings) = &mut self.settings_page {
+            settings.notice = Some(msg);
+        } else {
+            self.banner = Some(BannerMessage {
+                kind: BannerKind::Info,
+                text: msg,
+            });
+        }
         cx.notify();
     }
 
@@ -616,13 +745,302 @@ impl WorkspaceView {
             return;
         };
 
+        if state.version != Some(DOCK_LAYOUT_VERSION) {
+            tracing::info!(
+                "Migrating saved dock layout from version {:?} to v{DOCK_LAYOUT_VERSION}",
+                state.version
+            );
+            self.install_default_layout(window, cx);
+            if self.suppress_layout_save || self.is_read_only() {
+                self.layout_needs_save = true;
+            } else {
+                self.schedule_layout_save(window, cx);
+            }
+            return;
+        }
+
+        let prev_suppress = self.suppress_layout_save;
         self.suppress_layout_save = true;
-        let load_res = self.dock_area.update(cx, |area, cx| area.load(state, window, cx));
+        let load_res = self.dock_area.update(cx, |area, cx| {
+            let res = area.load(state, window, cx);
+            if res.is_ok()
+                && area.has_dock(DockPlacement::Right)
+                && area.is_empty(DockPlacement::Right, cx)
+            {
+                area.remove_dock(DockPlacement::Right, window, cx);
+            }
+            res
+        });
         if let Err(err) = load_res {
             tracing::warn!("DockArea::load failed ({err}); falling back to default layout");
             self.install_default_layout(window, cx);
+        } else if let Some(size) = self
+            .dock_area
+            .read(cx)
+            .dock_size(DockPlacement::Right)
+            .filter(|s| *s > px(100.0))
+        {
+            self.last_right_dock_width = size;
         }
-        self.suppress_layout_save = false;
+        self.suppress_layout_save = prev_suppress;
+    }
+
+    fn focus_grid(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.table_state.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
+    fn toggle_left_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        if !self.sidebar_open && window.focused(cx).is_none() {
+            self.focus_grid(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn is_panel_visible(&self, panel_name: &str, cx: &App) -> bool {
+        find_panel_by_name(self.dock_area.read(cx), panel_name, cx).is_some_and(|loc| loc.is_visible)
+    }
+
+    fn is_right_dock_open(&self, cx: &App) -> bool {
+        let area = self.dock_area.read(cx);
+        area.is_dock_open(DockPlacement::Right) && !area.is_empty(DockPlacement::Right, cx)
+    }
+
+    fn toggle_right_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let right_empty = self.dock_area.read(cx).is_empty(DockPlacement::Right, cx);
+        if right_empty {
+            let (detail_loc, summary_loc) = {
+                let area = self.dock_area.read(cx);
+                (
+                    find_panel_by_name(area, PANEL_DETAIL_CARD, cx),
+                    find_panel_by_name(area, PANEL_SUMMARY_BAR, cx),
+                )
+            };
+            let host = self.widget_host_context(cx);
+            let layout = match (detail_loc.is_some(), summary_loc.is_some()) {
+                (false, false) => {
+                    let detail = DetailCardWidgetFactory.create_panel(
+                        PANEL_DETAIL_CARD.to_string(),
+                        serde_json::Value::Null,
+                        host.clone(),
+                        window,
+                        cx,
+                    );
+                    let summary = SummaryBarWidgetFactory.create_panel(
+                        PANEL_SUMMARY_BAR.to_string(),
+                        serde_json::Value::Null,
+                        host,
+                        window,
+                        cx,
+                    );
+                    DockLayout::v_split()
+                        .child(DockLayout::tabs().panel_view(detail, cx), None)
+                        .child(
+                            DockLayout::tabs().panel_view(summary, cx),
+                            Some(px(DEFAULT_SUMMARY_HEIGHT)),
+                        )
+                }
+                (false, true) => {
+                    let detail = DetailCardWidgetFactory.create_panel(
+                        PANEL_DETAIL_CARD.to_string(),
+                        serde_json::Value::Null,
+                        host,
+                        window,
+                        cx,
+                    );
+                    DockLayout::tabs().panel_view(detail, cx)
+                }
+                (true, false) => {
+                    let summary = SummaryBarWidgetFactory.create_panel(
+                        PANEL_SUMMARY_BAR.to_string(),
+                        serde_json::Value::Null,
+                        host,
+                        window,
+                        cx,
+                    );
+                    DockLayout::tabs().panel_view(summary, cx)
+                }
+                (true, true) => {
+                    // Both panels were dragged out of the right dock (e.g. into Center);
+                    // re-dock them into the right dock cleanly.
+                    self.dock_area.update(cx, |area, cx| {
+                        if let Some(loc) = detail_loc
+                            && let Some(view) = area.panel(loc.panel_id).map(|p| p.view())
+                            && let Ok(entity) = view.downcast::<DetailCardPanel>()
+                        {
+                            area.remove_panel(entity, window, cx);
+                        }
+                        if let Some(loc) = summary_loc
+                            && let Some(view) = area.panel(loc.panel_id).map(|p| p.view())
+                            && let Ok(entity) = view.downcast::<SummaryBarPanel>()
+                        {
+                            area.remove_panel(entity, window, cx);
+                        }
+                    });
+                    let detail = DetailCardWidgetFactory.create_panel(
+                        PANEL_DETAIL_CARD.to_string(),
+                        serde_json::Value::Null,
+                        host.clone(),
+                        window,
+                        cx,
+                    );
+                    let summary = SummaryBarWidgetFactory.create_panel(
+                        PANEL_SUMMARY_BAR.to_string(),
+                        serde_json::Value::Null,
+                        host,
+                        window,
+                        cx,
+                    );
+                    DockLayout::v_split()
+                        .child(DockLayout::tabs().panel_view(detail, cx), None)
+                        .child(
+                            DockLayout::tabs().panel_view(summary, cx),
+                            Some(px(DEFAULT_SUMMARY_HEIGHT)),
+                        )
+                }
+            };
+
+            let width = self.last_right_dock_width;
+            self.dock_area.update(cx, |area, cx| {
+                area.set_dock(DockPlacement::Right, layout, window, cx);
+                area.set_dock_size(DockPlacement::Right, width, window, cx);
+                if !area.is_dock_open(DockPlacement::Right) {
+                    area.toggle_dock(DockPlacement::Right, window, cx);
+                }
+            });
+            cx.notify();
+            return;
+        }
+
+        let (was_open, right_had_focus) = {
+            let area = self.dock_area.read(cx);
+            (
+                area.is_dock_open(DockPlacement::Right),
+                right_dock_contains_focus(area, window, cx),
+            )
+        };
+        self.dock_area.update(cx, |area, cx| {
+            area.toggle_dock(DockPlacement::Right, window, cx);
+        });
+        if was_open && (right_had_focus || window.focused(cx).is_none()) {
+            self.focus_grid(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_right_panel(
+        &mut self,
+        panel_name: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing = find_panel_by_name(self.dock_area.read(cx), panel_name, cx);
+        if let Some(loc) = existing {
+            if loc.is_visible {
+                let had_focus = self
+                    .dock_area
+                    .read(cx)
+                    .panel(loc.panel_id)
+                    .is_some_and(|v| v.focus_handle(cx).contains_focused(window, cx));
+                self.dock_area.update(cx, |area, cx| {
+                    let view = area.panel(loc.panel_id).map(|p| p.view());
+                    if let Some(view) = view {
+                        match panel_name {
+                            PANEL_DETAIL_CARD => {
+                                if let Ok(entity) = view.downcast::<DetailCardPanel>() {
+                                    area.remove_panel(entity, window, cx);
+                                }
+                            }
+                            PANEL_SUMMARY_BAR => {
+                                if let Ok(entity) = view.downcast::<SummaryBarPanel>() {
+                                    area.remove_panel(entity, window, cx);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if area.has_dock(DockPlacement::Right) && area.is_empty(DockPlacement::Right, cx)
+                    {
+                        area.remove_dock(DockPlacement::Right, window, cx);
+                    }
+                });
+                if had_focus || window.focused(cx).is_none() {
+                    self.focus_grid(window, cx);
+                }
+            } else {
+                self.dock_area.update(cx, |area, cx| {
+                    if loc.placement != DockPlacement::Center && !area.is_dock_open(loc.placement) {
+                        area.toggle_dock(loc.placement, window, cx);
+                    }
+                    area.select_panel(loc.panel_id, window, cx);
+                });
+            }
+            cx.notify();
+            return;
+        }
+
+        // Panel was previously closed — recreate and dock it on the right.
+        let host = self.widget_host_context(cx);
+        let new_panel = if panel_name == PANEL_DETAIL_CARD {
+            DetailCardWidgetFactory.create_panel(
+                PANEL_DETAIL_CARD.to_string(),
+                serde_json::Value::Null,
+                host,
+                window,
+                cx,
+            )
+        } else if panel_name == PANEL_SUMMARY_BAR {
+            SummaryBarWidgetFactory.create_panel(
+                PANEL_SUMMARY_BAR.to_string(),
+                serde_json::Value::Null,
+                host,
+                window,
+                cx,
+            )
+        } else {
+            return;
+        };
+        let new_panel_id = new_panel.panel_id(cx);
+        let width = self.last_right_dock_width;
+
+        self.dock_area.update(cx, |area, cx| {
+            if area.is_empty(DockPlacement::Right, cx) {
+                area.set_dock(
+                    DockPlacement::Right,
+                    DockLayout::tabs().panel_view(new_panel, cx),
+                    window,
+                    cx,
+                );
+                area.set_dock_size(DockPlacement::Right, width, window, cx);
+                if !area.is_dock_open(DockPlacement::Right) {
+                    area.toggle_dock(DockPlacement::Right, window, cx);
+                }
+            } else {
+                let anchor_node = first_tabs_node_in(area, DockPlacement::Right);
+                area.add_panel_view(new_panel, DockPlacement::Right, None, window, cx);
+                if let Some(target_node) = anchor_node {
+                    let (placement, size) = if panel_name == PANEL_DETAIL_CARD {
+                        (Placement::Top, None)
+                    } else {
+                        (Placement::Bottom, Some(px(DEFAULT_SUMMARY_HEIGHT)))
+                    };
+                    area.move_panel(
+                        new_panel_id,
+                        InsertTarget::Split {
+                            node: target_node,
+                            placement,
+                            size,
+                        },
+                        window,
+                        cx,
+                    );
+                }
+                if !area.is_dock_open(DockPlacement::Right) {
+                    area.toggle_dock(DockPlacement::Right, window, cx);
+                }
+            }
+        });
+        cx.notify();
     }
 
     fn schedule_layout_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -911,9 +1329,14 @@ impl WorkspaceView {
         };
         self.tables = summaries;
         self.table_cache.clear();
+        self.views_by_table.clear();
+        self.active_view_id_by_table.clear();
         self.live_sync_active = false;
         self.loading_phase = LoadingPhase::Idle;
         self.suppress_layout_save = false;
+        self.table_state.update(cx, |table, _| {
+            table.delegate_mut().set_read_only(false);
+        });
         self.apply_loaded_snapshot(snap, refs, ref_schemas, None, cx);
         self.banner = Some(banner);
     }
@@ -963,6 +1386,25 @@ impl WorkspaceView {
         preserved: Option<PreservedViewState>,
         cx: &mut Context<Self>,
     ) {
+        let table_name = snap.schema.name.clone();
+        if !table_name.is_empty() {
+            self.ensure_table_has_default_view(&table_name, snap.schema.id, snap.schema.tree_enabled);
+        }
+        let active_view = self.active_view_for(&table_name).cloned();
+        let (flat_mode, view_filter, view_sort, hidden_columns, column_order) =
+            if let Some(view) = active_view {
+                (
+                    view.view_type == ViewType::Grid,
+                    view.config.filter_query,
+                    view.config.sort,
+                    view.config.hidden_columns,
+                    view.config.column_order,
+                )
+            } else {
+                (false, String::new(), None, Vec::new(), Vec::new())
+            };
+
+        snap.set_flat_mode(flat_mode);
         if let Some(prev) = preserved {
             snap.filter_query = prev.filter_query;
             snap.sort = prev.sort;
@@ -971,24 +1413,648 @@ impl WorkspaceView {
                 .into_iter()
                 .filter(|id| snap.rows.contains_key(id))
                 .collect();
-            snap.rebuild_index();
+        } else {
+            snap.filter_query = view_filter;
+            snap.sort = view_sort;
         }
+        snap.rebuild_index();
 
-        let table_name = snap.schema.name.clone();
         let prev_selected = self.selection.read(cx).selected_for(&table_name);
         let next_selected = prev_selected
             .filter(|id| snap.rows.contains_key(id))
             .or_else(|| snap.visible_row(0).map(|v| v.row_id));
 
+        let is_read_only = self.is_read_only();
         self.active_table_name = table_name.clone();
         self.table_state.update(cx, |table, cx| {
-            table.delegate_mut().set_snapshot(snap, ref_index, ref_schemas);
+            let delegate = table.delegate_mut();
+            delegate.set_snapshot(snap, ref_index, ref_schemas);
+            delegate.set_view_projection(&hidden_columns, &column_order, is_read_only);
             table.refresh(cx);
         });
         self.selection.update(cx, |ch, cx| {
             ch.set_selection(table_name, next_selected, cx);
             ch.notify_data_updated(cx);
         });
+    }
+
+    // -----------------------------------------------------------------------
+    // Multi-View Management (TreeGrid / Flat Grid, Filter, Sort, Hidden Cols)
+    // -----------------------------------------------------------------------
+
+    fn ensure_table_has_default_view(
+        &mut self,
+        table_name: &str,
+        table_id: i64,
+        tree_enabled: bool,
+    ) {
+        let views = self.views_by_table.entry(table_name.to_string()).or_default();
+        if views.is_empty() {
+            let id = self.next_demo_view_id;
+            self.next_demo_view_id += 1;
+            views.push(ViewDef {
+                id,
+                table_id,
+                name: "Default".to_string(),
+                view_type: if tree_enabled {
+                    ViewType::TreeGrid
+                } else {
+                    ViewType::Grid
+                },
+                config: ViewConfig::default(),
+                position: 0,
+            });
+        }
+        let current = self.active_view_id_by_table.get(table_name).copied();
+        let valid = current.is_some_and(|cid| views.iter().any(|v| v.id == cid));
+        if !valid && let Some(first) = views.first() {
+            self.active_view_id_by_table
+                .insert(table_name.to_string(), first.id);
+        }
+    }
+
+    pub fn views_for_active_table(&self) -> &[ViewDef] {
+        self.views_by_table
+            .get(&self.active_table_name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn active_view_for(&self, table_name: &str) -> Option<&ViewDef> {
+        let views = self.views_by_table.get(table_name)?;
+        if let Some(&vid) = self.active_view_id_by_table.get(table_name)
+            && let Some(v) = views.iter().find(|v| v.id == vid)
+        {
+            return Some(v);
+        }
+        views.first()
+    }
+
+    pub fn active_view(&self) -> Option<&ViewDef> {
+        self.active_view_for(&self.active_table_name)
+    }
+
+    fn active_view_mut(&mut self) -> Option<&mut ViewDef> {
+        let active_table = self.active_table_name.clone();
+        let active_id = self.active_view_id_by_table.get(&active_table).copied();
+        let views = self.views_by_table.get_mut(&active_table)?;
+        if let Some(vid) = active_id
+            && let Some(pos) = views.iter().position(|v| v.id == vid)
+        {
+            return views.get_mut(pos);
+        }
+        views.first_mut()
+    }
+
+    fn sync_filter_input_from_active_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let q = self
+            .active_view()
+            .map(|v| v.config.filter_query.clone())
+            .unwrap_or_default();
+        self.suppress_filter_sync = true;
+        self.filter_input.update(cx, |input, cx| {
+            input.set_value(&q, window, cx);
+        });
+        self.suppress_filter_sync = false;
+    }
+
+    fn apply_active_view_to_grid(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.active_view().cloned() else {
+            return;
+        };
+        let flat = view.view_type == ViewType::Grid;
+        let is_read_only = self.is_read_only();
+        self.table_state.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            delegate.snapshot.set_flat_mode(flat);
+            delegate.snapshot.set_filter(view.config.filter_query);
+            delegate.snapshot.set_sort(view.config.sort);
+            delegate.set_view_projection(
+                &view.config.hidden_columns,
+                &view.config.column_order,
+                is_read_only,
+            );
+            table.refresh(cx);
+        });
+    }
+
+    fn schedule_active_view_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let DbBackend::Connected { core, .. } = &self.db else {
+            return;
+        };
+        let Some(view) = self.active_view().cloned() else {
+            return;
+        };
+        let core = core.clone();
+        self.view_save_seq = self.view_save_seq.wrapping_add(1);
+        let seq = self.view_save_seq;
+        let task = cx.spawn_in(window, async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(VIEW_SAVE_DEBOUNCE_MS))
+                .await;
+            let should_run = weak
+                .read_with(cx, |this, _| this.view_save_seq == seq)
+                .unwrap_or(false);
+            if !should_run {
+                return;
+            }
+            let _ = weak.update(cx, |this, _| {
+                let core = core.clone();
+                let name = view.name.clone();
+                let vtype = view.view_type;
+                let cfg = view.config.clone();
+                let vid = view.id;
+                drop(this.tokio.spawn(async move {
+                    let _ = core
+                        .update_view(vid, Some(&name), Some(vtype), Some(&cfg))
+                        .await;
+                }));
+            });
+        });
+        self._view_save_task = Some(task);
+    }
+
+    fn load_views_for_table(
+        &mut self,
+        table_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let DbBackend::Connected { core, .. } = &self.db else {
+            return;
+        };
+        if table_name.is_empty() {
+            return;
+        }
+        let core = core.clone();
+        let target = table_name.clone();
+        let rx = self.tokio.spawn(async move { core.list_views(&target).await });
+        cx.spawn_in(window, async move |weak, cx| {
+            if let Ok(Ok(views)) = rx.await {
+                let _ = weak.update_in(cx, |this, window, cx| {
+                    if views.is_empty() {
+                        return;
+                    }
+                    let prev_id = this.active_view_id_by_table.get(&table_name).copied();
+                    let next_id = prev_id
+                        .filter(|id| views.iter().any(|v| v.id == *id))
+                        .unwrap_or_else(|| views[0].id);
+                    this.views_by_table.insert(table_name.clone(), views);
+                    this.active_view_id_by_table
+                        .insert(table_name.clone(), next_id);
+                    if this.active_table_name == table_name {
+                        this.sync_filter_input_from_active_view(window, cx);
+                        this.apply_active_view_to_grid(cx);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn select_view(&mut self, view_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_table_name.is_empty() {
+            return;
+        }
+        self.cancel_active_edit(window, cx);
+        self.active_view_id_by_table
+            .insert(self.active_table_name.clone(), view_id);
+        self.sync_filter_input_from_active_view(window, cx);
+        self.apply_active_view_to_grid(cx);
+        cx.notify();
+    }
+
+    pub fn open_create_view_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) || self.active_table_name.is_empty() {
+            return;
+        }
+        self.close_column_popovers(cx);
+        let tree_enabled = self
+            .table_state
+            .read(cx)
+            .delegate()
+            .snapshot
+            .schema
+            .tree_enabled;
+        let default_type = if tree_enabled {
+            ViewType::TreeGrid
+        } else {
+            ViewType::Grid
+        };
+        self.active_sheet = Some(ActiveSheet::ViewForm(ViewForm::new_create(
+            default_type,
+            window,
+            cx,
+        )));
+        cx.notify();
+    }
+
+    pub fn open_rename_view_sheet(
+        &mut self,
+        view_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_writable(cx) || self.active_table_name.is_empty() {
+            return;
+        }
+        self.close_column_popovers(cx);
+        let Some(view) = self
+            .views_for_active_table()
+            .iter()
+            .find(|v| v.id == view_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.active_sheet = Some(ActiveSheet::ViewForm(ViewForm::new_rename(
+            view.id,
+            &view.name,
+            view.view_type,
+            window,
+            cx,
+        )));
+        cx.notify();
+    }
+
+    pub fn toggle_view_type(
+        &mut self,
+        view_id: i64,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_writable(cx) || self.active_table_name.is_empty() {
+            return;
+        }
+        let tree_enabled = self
+            .table_state
+            .read(cx)
+            .delegate()
+            .snapshot
+            .schema
+            .tree_enabled;
+        if !tree_enabled {
+            return;
+        }
+        let active_table = self.active_table_name.clone();
+        let next_view = if let Some(views) = self.views_by_table.get_mut(&active_table)
+            && let Some(v) = views.iter_mut().find(|v| v.id == view_id)
+        {
+            v.view_type = match v.view_type {
+                ViewType::TreeGrid => ViewType::Grid,
+                ViewType::Grid => ViewType::TreeGrid,
+            };
+            Some(v.clone())
+        } else {
+            None
+        };
+        let Some(updated) = next_view else {
+            return;
+        };
+        if self.active_view().is_some_and(|v| v.id == view_id) {
+            self.apply_active_view_to_grid(cx);
+        }
+        if let DbBackend::Connected { core, .. } = &self.db {
+            let core = core.clone();
+            drop(self.tokio.spawn(async move {
+                let _ = core
+                    .update_view(
+                        updated.id,
+                        Some(&updated.name),
+                        Some(updated.view_type),
+                        Some(&updated.config),
+                    )
+                    .await;
+            }));
+        }
+        cx.notify();
+    }
+
+    fn submit_view_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        let (mode, name, view_type) = match &self.active_sheet {
+            Some(ActiveSheet::ViewForm(form)) => (
+                form.mode,
+                form.name_input.read(cx).value().trim().to_string(),
+                form.view_type,
+            ),
+            _ => return,
+        };
+        if name.is_empty() {
+            if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
+                form.error = Some("Enter a view name.".to_string());
+            }
+            cx.notify();
+            return;
+        }
+
+        let active_table = self.active_table_name.clone();
+        let table_id = self.table_state.read(cx).delegate().snapshot.schema.id;
+
+        match mode {
+            ViewFormMode::Create => match &self.db {
+                DbBackend::Connecting { .. } => {}
+                DbBackend::DemoInMemory { .. } => {
+                    let exists = self
+                        .views_by_table
+                        .get(&active_table)
+                        .is_some_and(|vs| vs.iter().any(|v| v.name.eq_ignore_ascii_case(&name)));
+                    if exists {
+                        if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
+                            form.error = Some(format!("A view named `{name}` already exists."));
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    let id = self.next_demo_view_id;
+                    self.next_demo_view_id += 1;
+                    let position = self
+                        .views_by_table
+                        .get(&active_table)
+                        .map_or(0, |v| v.len() as i32);
+                    let new_view = ViewDef {
+                        id,
+                        table_id,
+                        name,
+                        view_type,
+                        config: ViewConfig::default(),
+                        position,
+                    };
+                    self.views_by_table
+                        .entry(active_table.clone())
+                        .or_default()
+                        .push(new_view);
+                    self.active_sheet = None;
+                    self.select_view(id, window, cx);
+                }
+                DbBackend::Connected { core, .. } => {
+                    if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
+                        form.submitting = true;
+                        form.error = None;
+                    }
+                    cx.notify();
+                    let core = core.clone();
+                    let target = active_table.clone();
+                    let name_c = name.clone();
+                    let rx = self.tokio.spawn(async move {
+                        let created = core
+                            .create_view(&target, &name_c, view_type, &ViewConfig::default())
+                            .await?;
+                        let all = core.list_views(&target).await?;
+                        Ok::<_, CoreError>((created, all))
+                    });
+                    cx.spawn_in(window, async move |weak, cx| {
+                        let res = rx.await;
+                        let _ = weak.update_in(cx, |this, window, cx| {
+                            match res {
+                                Ok(Ok((created, all))) => {
+                                    this.views_by_table.insert(active_table.clone(), all);
+                                    this.active_sheet = None;
+                                    if this.active_table_name == active_table {
+                                        this.select_view(created.id, window, cx);
+                                    }
+                                }
+                                Ok(Err(err)) => {
+                                    if let Some(ActiveSheet::ViewForm(form)) =
+                                        &mut this.active_sheet
+                                    {
+                                        form.submitting = false;
+                                        form.error = Some(err.to_string());
+                                    }
+                                }
+                                Err(_) => {
+                                    if let Some(ActiveSheet::ViewForm(form)) =
+                                        &mut this.active_sheet
+                                    {
+                                        form.submitting = false;
+                                        form.error = Some("Background task stopped.".to_string());
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            },
+            ViewFormMode::Rename { view_id } => match &self.db {
+                DbBackend::Connecting { .. } => {}
+                DbBackend::DemoInMemory { .. } => {
+                    if let Some(views) = self.views_by_table.get_mut(&active_table)
+                        && let Some(v) = views.iter_mut().find(|v| v.id == view_id)
+                    {
+                        v.name = name;
+                        v.view_type = view_type;
+                    }
+                    self.active_sheet = None;
+                    if self.active_view().is_some_and(|v| v.id == view_id) {
+                        self.apply_active_view_to_grid(cx);
+                    }
+                    cx.notify();
+                }
+                DbBackend::Connected { core, .. } => {
+                    if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
+                        form.submitting = true;
+                        form.error = None;
+                    }
+                    cx.notify();
+                    let core = core.clone();
+                    let target = active_table.clone();
+                    let name_c = name.clone();
+                    let rx = self.tokio.spawn(async move {
+                        let _ = core
+                            .update_view(view_id, Some(&name_c), Some(view_type), None)
+                            .await?;
+                        core.list_views(&target).await
+                    });
+                    cx.spawn_in(window, async move |weak, cx| {
+                        let res = rx.await;
+                        let _ = weak.update_in(cx, |this, window, cx| {
+                            match res {
+                                Ok(Ok(all)) => {
+                                    this.views_by_table.insert(active_table.clone(), all);
+                                    this.active_sheet = None;
+                                    if this.active_table_name == active_table {
+                                        this.sync_filter_input_from_active_view(window, cx);
+                                        this.apply_active_view_to_grid(cx);
+                                    }
+                                }
+                                Ok(Err(err)) => {
+                                    if let Some(ActiveSheet::ViewForm(form)) =
+                                        &mut this.active_sheet
+                                    {
+                                        form.submitting = false;
+                                        form.error = Some(err.to_string());
+                                    }
+                                }
+                                Err(_) => {
+                                    if let Some(ActiveSheet::ViewForm(form)) =
+                                        &mut this.active_sheet
+                                    {
+                                        form.submitting = false;
+                                        form.error = Some("Background task stopped.".to_string());
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            },
+        }
+    }
+
+    pub fn delete_view(&mut self, view_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) || self.active_table_name.is_empty() {
+            return;
+        }
+        let active_table = self.active_table_name.clone();
+        if self.views_for_active_table().len() <= 1 {
+            self.set_warning_banner("A table must keep at least one view.".to_string(), cx);
+            return;
+        }
+        match &self.db {
+            DbBackend::Connecting { .. } => {}
+            DbBackend::DemoInMemory { .. } => {
+                if let Some(views) = self.views_by_table.get_mut(&active_table) {
+                    views.retain(|v| v.id != view_id);
+                    if let Some(first) = views.first() {
+                        let next_id = first.id;
+                        if self.active_view_id_by_table.get(&active_table).copied()
+                            == Some(view_id)
+                        {
+                            self.active_view_id_by_table
+                                .insert(active_table.clone(), next_id);
+                        }
+                    }
+                }
+                self.sync_filter_input_from_active_view(window, cx);
+                self.apply_active_view_to_grid(cx);
+                cx.notify();
+            }
+            DbBackend::Connected { core, .. } => {
+                let core = core.clone();
+                let target = active_table.clone();
+                let rx = self.tokio.spawn(async move {
+                    core.delete_view(view_id).await?;
+                    core.list_views(&target).await
+                });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let res = rx.await;
+                    let _ = weak.update_in(cx, |this, window, cx| {
+                        match res {
+                            Ok(Ok(views)) => {
+                                if !views.is_empty() {
+                                    let next_id = this
+                                        .active_view_id_by_table
+                                        .get(&active_table)
+                                        .copied()
+                                        .filter(|id| views.iter().any(|v| v.id == *id))
+                                        .unwrap_or_else(|| views[0].id);
+                                    this.views_by_table.insert(active_table.clone(), views);
+                                    this.active_view_id_by_table
+                                        .insert(active_table.clone(), next_id);
+                                    if this.active_table_name == active_table {
+                                        this.sync_filter_input_from_active_view(window, cx);
+                                        this.apply_active_view_to_grid(cx);
+                                    }
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Error,
+                                    text: format!("Failed to delete view: {err}"),
+                                });
+                            }
+                            Err(_) => {}
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    pub fn set_view_sort(
+        &mut self,
+        spec: Option<SortSpec>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.table_state.update(cx, |table, cx| {
+            table.delegate_mut().snapshot.set_sort(spec.clone());
+            table.refresh(cx);
+        });
+        if let Some(view) = self.active_view_mut() {
+            view.config.sort = spec;
+        }
+        self.schedule_active_view_save(window, cx);
+        cx.notify();
+    }
+
+    pub fn on_grid_sort_changed(
+        &mut self,
+        spec: Option<SortSpec>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.active_view_mut() {
+            view.config.sort = spec;
+        }
+        self.schedule_active_view_save(window, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_column_visibility(
+        &mut self,
+        col_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let total_cols = self
+            .table_state
+            .read(cx)
+            .delegate()
+            .snapshot
+            .schema
+            .columns
+            .len();
+        let Some(view) = self.active_view_mut() else {
+            return;
+        };
+        if let Some(pos) = view.config.hidden_columns.iter().position(|n| n == &col_name) {
+            view.config.hidden_columns.remove(pos);
+        } else {
+            if view.config.hidden_columns.len() + 1 >= total_cols {
+                self.set_warning_banner(
+                    "At least one column must remain visible in this view.".to_string(),
+                    cx,
+                );
+                return;
+            }
+            view.config.hidden_columns.push(col_name);
+        }
+        self.apply_active_view_to_grid(cx);
+        self.schedule_active_view_save(window, cx);
+        cx.notify();
+    }
+
+    pub fn show_all_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.active_view_mut() {
+            view.config.hidden_columns.clear();
+        }
+        self.apply_active_view_to_grid(cx);
+        self.schedule_active_view_save(window, cx);
+        cx.notify();
     }
 
     fn recompute_active_formulas_for(&mut self, changed_ids: &[RowId], cx: &mut Context<Self>) {
@@ -1025,6 +2091,7 @@ impl WorkspaceView {
             Ok((
                 TeabloomConfig {
                     database_url: override_url,
+                    locale: None,
                 },
                 ConfigSource::File(
                     TeabloomConfig::default_config_path()
@@ -1096,11 +2163,13 @@ impl WorkspaceView {
         };
 
         self.db = DbBackend::Connecting {
-            source_label: source_label.clone(),
             cache_key: cache_key.clone(),
             hydrated_from_cache,
             offline_error: None,
         };
+        self.table_state.update(cx, |table, _| {
+            table.delegate_mut().set_read_only(true);
+        });
         self.suppress_layout_save = true;
         self.loading_phase = if hydrated_from_cache {
             LoadingPhase::RevalidatingCache {
@@ -1128,8 +2197,8 @@ impl WorkspaceView {
                 .filter(|pref| tables.iter().any(|t| &t.name == pref))
                 .or_else(|| tables.first().map(|t| t.name.clone()));
 
-            // Eliminate serial RTTs: fetch the initial table (+ refs concurrently) and saved Dock
-            // layout in parallel.
+            // Eliminate serial RTTs: fetch the initial table (+ refs concurrently), saved Dock
+            // layout, and table views in parallel.
             let empty_refs = HashMap::new();
             let snapshot_fut = async {
                 match &target_table {
@@ -1148,9 +2217,16 @@ impl WorkspaceView {
                     .flatten()
                     .map(|p| p.dock_state_json)
             };
-            let (first_loaded_res, saved_layout) = tokio::join!(snapshot_fut, layout_fut);
+            let views_fut = async {
+                match &target_table {
+                    Some(name) => core.list_views(name).await.unwrap_or_default(),
+                    None => Vec::new(),
+                }
+            };
+            let (first_loaded_res, saved_layout, first_views) =
+                tokio::join!(snapshot_fut, layout_fut, views_fut);
             let first_loaded = first_loaded_res?;
-            Ok::<_, CoreError>((core, tables, first_loaded, saved_layout))
+            Ok::<_, CoreError>((core, tables, first_loaded, saved_layout, first_views))
         });
 
         cx.spawn_in(window, async move |weak, cx| {
@@ -1160,14 +2236,16 @@ impl WorkspaceView {
                     return;
                 }
                 match res {
-                    Ok(Ok((core, tables, first_loaded, saved_layout))) => {
+                    Ok(Ok((core, tables, first_loaded, saved_layout, first_views))) => {
                         let db_url = core.store().database_url().to_string();
                         let current_active = this.active_table_name.clone();
                         this.db = DbBackend::Connected {
                             core,
-                            source_label: source_label.clone(),
                             cache_key: cache_key.clone(),
                         };
+                        this.table_state.update(cx, |table, _| {
+                            table.delegate_mut().set_read_only(false);
+                        });
                         this.tables = tables;
                         this.loading_phase = LoadingPhase::Idle;
 
@@ -1180,6 +2258,17 @@ impl WorkspaceView {
                         if let Some(loaded) = first_loaded {
                             this.record_loaded_into_cache(&loaded, true, cx);
                             let loaded_name = loaded.snapshot.schema.name.clone();
+                            if !first_views.is_empty() {
+                                let next_vid = this
+                                    .active_view_id_by_table
+                                    .get(&loaded_name)
+                                    .copied()
+                                    .filter(|id| first_views.iter().any(|v| v.id == *id))
+                                    .unwrap_or_else(|| first_views[0].id);
+                                this.views_by_table.insert(loaded_name.clone(), first_views);
+                                this.active_view_id_by_table
+                                    .insert(loaded_name.clone(), next_vid);
+                            }
                             let user_switched_elsewhere = !current_active.is_empty()
                                 && current_active != loaded_name
                                 && this.tables.iter().any(|t| t.name == current_active);
@@ -1188,6 +2277,7 @@ impl WorkspaceView {
                                 // User navigated to another cached table while PG was connecting;
                                 // keep their selection and immediately revalidate that table.
                                 this.revalidate_active_table_from_pg(window, cx);
+                                this.load_views_for_table(current_active, window, cx);
                             } else {
                                 let preserved = if current_active == loaded_name {
                                     Some(this.capture_view_state(cx))
@@ -1201,6 +2291,7 @@ impl WorkspaceView {
                                     preserved,
                                     cx,
                                 );
+                                this.sync_filter_input_from_active_view(window, cx);
                             }
                         } else {
                             this.schedule_disk_flush(None, true, cx);
@@ -1213,20 +2304,19 @@ impl WorkspaceView {
                             this.cached_layout = Some(layout_json);
                         }
                         this.suppress_layout_save = false;
+                        if this.layout_needs_save {
+                            this.layout_needs_save = false;
+                            this.schedule_layout_save(window, cx);
+                        }
                         this.start_realtime_listener(db_url, window, cx);
-                        this.banner = Some(BannerMessage {
-                            kind: BannerKind::Info,
-                            text: format!(
-                                "Connected to PostgreSQL ({source_label}) · LISTEN/NOTIFY live sync active."
-                            ),
-                        });
+                        this.banner = None;
                     }
                     Ok(Err(err)) => {
                         this.loading_phase = LoadingPhase::Idle;
                         this.live_sync_active = false;
+                        let locale = current_locale(cx);
                         if hydrated_from_cache {
                             this.db = DbBackend::Connecting {
-                                source_label: source_label.clone(),
                                 cache_key: cache_key.clone(),
                                 hydrated_from_cache: true,
                                 offline_error: Some(err.to_string()),
@@ -1234,16 +2324,12 @@ impl WorkspaceView {
                             this.suppress_layout_save = true;
                             this.banner = Some(BannerMessage {
                                 kind: BannerKind::OfflineCached,
-                                text: format!(
-                                    "PostgreSQL unreachable ({err}). Showing cached data in read-only mode."
-                                ),
+                                text: locale.banner_pg_unreachable_cached(&err.to_string()),
                             });
                         } else {
                             let banner = BannerMessage {
                                 kind: BannerKind::Warning,
-                                text: format!(
-                                    "PostgreSQL connection failed ({err}). Running in local Demo mode."
-                                ),
+                                text: locale.banner_pg_failed_demo(&err.to_string()),
                             };
                             this.fallback_to_demo(err.to_string(), banner, cx);
                         }
@@ -1251,9 +2337,9 @@ impl WorkspaceView {
                     Err(_) => {
                         this.loading_phase = LoadingPhase::Idle;
                         this.live_sync_active = false;
+                        let locale = current_locale(cx);
                         if hydrated_from_cache {
                             this.db = DbBackend::Connecting {
-                                source_label: source_label.clone(),
                                 cache_key: cache_key.clone(),
                                 hydrated_from_cache: true,
                                 offline_error: Some("Background worker stopped.".to_string()),
@@ -1261,12 +2347,12 @@ impl WorkspaceView {
                             this.suppress_layout_save = true;
                             this.banner = Some(BannerMessage {
                                 kind: BannerKind::OfflineCached,
-                                text: "Background PostgreSQL worker stopped. Showing cached data in read-only mode.".to_string(),
+                                text: locale.banner_pg_worker_stopped_cached().to_string(),
                             });
                         } else {
                             let banner = BannerMessage {
                                 kind: BannerKind::Error,
-                                text: "Background PostgreSQL worker stopped unexpectedly. Running in local Demo mode.".to_string(),
+                                text: locale.banner_pg_worker_stopped_demo().to_string(),
                             };
                             this.fallback_to_demo(
                                 "Background worker stopped".to_string(),
@@ -1649,6 +2735,9 @@ impl WorkspaceView {
             RealtimeEvent::TablesChanged => {
                 self.refresh_table_summaries(window, cx);
             }
+            RealtimeEvent::ViewsChanged { table } => {
+                self.load_views_for_table(table, window, cx);
+            }
             RealtimeEvent::Reconnected => {
                 // Listener missed notifications while disconnected: invalidate all cached tables.
                 for entry in self.table_cache.values_mut() {
@@ -1675,7 +2764,7 @@ impl WorkspaceView {
                 });
                 cx.spawn_in(window, async move |weak, cx| {
                     if let Ok(Ok((tables, loaded))) = rx.await {
-                        let _ = weak.update(cx, |this, cx| {
+                        let _ = weak.update_in(cx, |this, window, cx| {
                             this.tables = tables;
                             this.prune_removed_tables_from_cache();
                             if let Some(loaded) = loaded {
@@ -1690,6 +2779,7 @@ impl WorkspaceView {
                                         Some(preserved),
                                         cx,
                                     );
+                                    this.load_views_for_table(target.clone(), window, cx);
                                 }
                             } else {
                                 this.schedule_disk_flush(None, true, cx);
@@ -1745,9 +2835,7 @@ impl WorkspaceView {
         self.stash_active_snapshot_into_cache(cx);
 
         self.cancel_active_edit(window, cx);
-        self.filter_input.update(cx, |input, cx| {
-            input.set_value("", window, cx);
-        });
+        self.close_column_popovers(cx);
         self.table_load_seq = self.table_load_seq.wrapping_add(1);
         let load_seq = self.table_load_seq;
 
@@ -1760,6 +2848,7 @@ impl WorkspaceView {
                         tables.insert(table_name.clone(), snap.clone());
                     }
                     self.apply_loaded_snapshot(snap, ref_index, ref_schemas, None, cx);
+                    self.sync_filter_input_from_active_view(window, cx);
                     self.banner = None;
                     cx.notify();
                 }
@@ -1795,6 +2884,7 @@ impl WorkspaceView {
                         },
                     );
                     self.apply_loaded_snapshot(snap, ref_index, ref_schemas, None, cx);
+                    self.sync_filter_input_from_active_view(window, cx);
                 } else {
                     self.banner = Some(BannerMessage {
                         kind: BannerKind::Info,
@@ -1849,6 +2939,10 @@ impl WorkspaceView {
                     }
                     self.loading_phase = LoadingPhase::Idle;
                     self.apply_loaded_snapshot(snap, ref_index, ref_schemas, None, cx);
+                    self.sync_filter_input_from_active_view(window, cx);
+                    if !self.views_by_table.contains_key(&table_name) {
+                        self.load_views_for_table(table_name, window, cx);
+                    }
                     self.banner = None;
                     self.schedule_disk_flush(None, true, cx);
                     cx.notify();
@@ -1916,7 +3010,7 @@ impl WorkspaceView {
 
                 cx.spawn_in(window, async move |weak, cx| {
                     let res = rx.await;
-                    let _ = weak.update_in(cx, |this, _window, cx| {
+                    let _ = weak.update_in(cx, |this, window, cx| {
                         let is_current = this.table_load_seq == load_seq;
                         if is_current {
                             this.loading_phase = LoadingPhase::Idle;
@@ -1934,6 +3028,8 @@ impl WorkspaceView {
                                         preserved,
                                         cx,
                                     );
+                                    this.sync_filter_input_from_active_view(window, cx);
+                                    this.load_views_for_table(table_name.clone(), window, cx);
                                     this.banner = None;
                                 }
                             }
@@ -2015,12 +3111,23 @@ impl WorkspaceView {
                                 } else {
                                     this.schedule_disk_flush(None, true, cx);
                                 }
+                                if let Some(settings) = &mut this.settings_page {
+                                    settings.notice = Some(
+                                        current_locale(cx).settings_refresh_done().to_string(),
+                                    );
+                                }
                             }
                             Ok(Err(err)) if is_current => {
-                                this.banner = Some(BannerMessage {
-                                    kind: BannerKind::Error,
-                                    text: format!("Refresh failed: {err}"),
-                                });
+                                let msg = current_locale(cx)
+                                    .settings_refresh_failed(&err.to_string());
+                                if let Some(settings) = &mut this.settings_page {
+                                    settings.notice = Some(msg);
+                                } else {
+                                    this.banner = Some(BannerMessage {
+                                        kind: BannerKind::Error,
+                                        text: msg,
+                                    });
+                                }
                             }
                             _ => {}
                         }
@@ -2097,21 +3204,31 @@ impl WorkspaceView {
                         } else {
                             this.schedule_disk_flush(None, true, cx);
                         }
+                        let locale = current_locale(cx);
                         let msg = if created.is_empty() {
-                            "Sample tables (`suppliers`, `todos`, `inventory`) verified & V0.2 formulas ensured.".to_string()
+                            locale.settings_seed_samples_verified().to_string()
                         } else {
-                            format!("Seeded sample tables: {}", created.join(", "))
+                            locale.settings_seed_samples_created(&created.join(", "))
                         };
-                        this.banner = Some(BannerMessage {
-                            kind: BannerKind::Info,
-                            text: msg,
-                        });
+                        if let Some(settings) = &mut this.settings_page {
+                            settings.notice = Some(msg);
+                        } else {
+                            this.banner = Some(BannerMessage {
+                                kind: BannerKind::Info,
+                                text: msg,
+                            });
+                        }
                     }
                     Ok(Err(err)) => {
-                        this.banner = Some(BannerMessage {
-                            kind: BannerKind::Error,
-                            text: format!("Seed failed: {err}"),
-                        });
+                        let msg = current_locale(cx).settings_seed_failed(&err.to_string());
+                        if let Some(settings) = &mut this.settings_page {
+                            settings.notice = Some(msg);
+                        } else {
+                            this.banner = Some(BannerMessage {
+                                kind: BannerKind::Error,
+                                text: msg,
+                            });
+                        }
                     }
                     Err(_) => {}
                 }
@@ -2173,24 +3290,32 @@ impl WorkspaceView {
                                 None,
                                 cx,
                             );
+                            let locale = current_locale(cx);
                             let msg = if inserted == 0 {
-                                "Loaded existing `inventory_bench_10k` table.".to_string()
+                                locale.settings_seed_10k_loaded().to_string()
                             } else {
-                                format!(
-                                    "Seeded and loaded {inserted} rows into `inventory_bench_10k`."
-                                )
+                                locale.settings_seed_10k_created(inserted)
                             };
-                            this.banner = Some(BannerMessage {
-                                kind: BannerKind::Info,
-                                text: msg,
-                            });
+                            if let Some(settings) = &mut this.settings_page {
+                                settings.notice = Some(msg);
+                            } else {
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Info,
+                                    text: msg,
+                                });
+                            }
                         }
                     }
                     Ok(Err(err)) if is_current => {
-                        this.banner = Some(BannerMessage {
-                            kind: BannerKind::Error,
-                            text: format!("10k stress seed failed: {err}"),
-                        });
+                        let msg = current_locale(cx).settings_seed_failed(&err.to_string());
+                        if let Some(settings) = &mut this.settings_page {
+                            settings.notice = Some(msg);
+                        } else {
+                            this.banner = Some(BannerMessage {
+                                kind: BannerKind::Error,
+                                text: msg,
+                            });
+                        }
                     }
                     _ => {}
                 }
@@ -2399,14 +3524,18 @@ impl WorkspaceView {
         if !self.guard_writable(cx) {
             return;
         }
+        self.close_column_popovers(cx);
         let info = {
             let table = self.table_state.read(cx);
             let delegate = table.delegate();
+            if delegate.is_add_column_slot(col_ix) {
+                return;
+            }
             let snap = &delegate.snapshot;
             let Some(visible) = snap.visible_row(row_ix) else {
                 return;
             };
-            let Some(col) = snap.schema.columns.get(col_ix) else {
+            let Some(col) = delegate.visible_column(col_ix) else {
                 return;
             };
             let Some(row) = snap.row(visible.row_id) else {
@@ -2444,6 +3573,7 @@ impl WorkspaceView {
             || (col_type == ColType::Reference && ref_choice_count > 0 && ref_choice_count <= 6)
         {
             self.table_state.update(cx, |table, cx| {
+                table.delegate_mut().active_header_edit = None;
                 table.delegate_mut().active_edit = Some(ActiveEdit {
                     row_id,
                     col_name,
@@ -2497,6 +3627,7 @@ impl WorkspaceView {
         });
 
         self.table_state.update(cx, |table, cx| {
+            table.delegate_mut().active_header_edit = None;
             table.delegate_mut().active_edit = Some(ActiveEdit {
                 row_id,
                 col_name,
@@ -2508,13 +3639,229 @@ impl WorkspaceView {
         });
     }
 
-    pub fn cancel_active_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let had_edit = self.table_state.update(cx, |table, cx| {
-            let had = table.delegate_mut().active_edit.take().is_some();
-            if had {
+    pub fn begin_edit_column_header(
+        &mut self,
+        col_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_writable(cx) || self.active_table_name.is_empty() {
+            return;
+        }
+        self.close_column_popovers(cx);
+        let original_display_name = {
+            let table = self.table_state.read(cx);
+            let Some(col) = table.delegate().snapshot.schema.column_by_name(&col_name) else {
+                return;
+            };
+            col.display_name.clone()
+        };
+
+        let locale = current_locale(cx);
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(original_display_name.clone())
+                .placeholder(locale.ph_col_title())
+        });
+
+        input.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.select_all(window, cx);
+        });
+
+        let sub = cx.subscribe_in(&input, window, |this, state, event, window, cx| {
+            match event {
+                InputEvent::PressEnter { .. } => {
+                    let is_composing =
+                        state.update(cx, |s, cx| s.marked_text_range(window, cx).is_some());
+                    if is_composing {
+                        return;
+                    }
+                    this.commit_active_header_edit(true, window, cx);
+                }
+                InputEvent::Blur => {
+                    this.commit_active_header_edit(false, window, cx);
+                }
+                _ => {}
+            }
+        });
+
+        self.table_state.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            delegate.active_edit = None;
+            delegate.active_header_edit = Some(ActiveHeaderEdit {
+                col_name,
+                original_display_name,
+                input,
+                _subscriptions: vec![sub],
+            });
+            table.refresh(cx);
+        });
+    }
+
+    fn commit_active_header_edit(
+        &mut self,
+        refocus_table: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_writable(cx) {
+            self.cancel_active_edit(window, cx);
+            return;
+        }
+        let edit_info = self.table_state.update(cx, |table, cx| {
+            let edit = table.delegate_mut().active_header_edit.take()?;
+            let raw = edit.input.read(cx).value().trim().to_string();
+            table.refresh(cx);
+            Some((edit.col_name, edit.original_display_name, raw))
+        });
+
+        let Some((col_name, original_display_name, next_display_name)) = edit_info else {
+            return;
+        };
+
+        if refocus_table {
+            let handle = self.table_state.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        }
+
+        if next_display_name.is_empty() || next_display_name == original_display_name {
+            return;
+        }
+
+        self.rename_column_inline(col_name, original_display_name, next_display_name, window, cx);
+    }
+
+    fn rename_column_inline(
+        &mut self,
+        col_name: String,
+        original_display_name: String,
+        new_display_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_writable(cx) || self.active_table_name.is_empty() {
+            return;
+        }
+        let patch = ColumnUpdatePatch {
+            display_name: Some(new_display_name),
+            col_type: None,
+            options: None,
+            width_px: None,
+        };
+        let active_table = self.active_table_name.clone();
+
+        // Optimistically update the column title immediately.
+        let local_res = self.table_state.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            let res = delegate.snapshot.update_column_local(&col_name, &patch);
+            if res.is_ok() {
+                table.refresh(cx);
+            }
+            res
+        });
+
+        if let Err(err) = local_res {
+            self.banner = Some(BannerMessage {
+                kind: BannerKind::Error,
+                text: err.to_string(),
+            });
+            cx.notify();
+            return;
+        }
+
+        let updated_snap = self.table_state.read(cx).delegate().snapshot.clone();
+        self.selection
+            .update(cx, |ch, cx| ch.notify_data_updated(cx));
+
+        match &mut self.db {
+            DbBackend::Connecting { .. } => {}
+            DbBackend::DemoInMemory { tables, .. } => {
+                tables.insert(active_table, updated_snap);
                 cx.notify();
             }
-            had
+            DbBackend::Connected { core, .. } => {
+                self.table_cache.insert(
+                    active_table.clone(),
+                    CachedTable {
+                        snapshot: updated_snap,
+                        dirty: false,
+                    },
+                );
+                let core = core.clone();
+                let col_c = col_name.clone();
+                let target = active_table.clone();
+                let load_seq = self.table_load_seq;
+                let rx = self.tokio.spawn(async move {
+                    core.update_column(&active_table, &col_c, &patch).await
+                });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let res = rx.await;
+                    let _ = weak.update(cx, |this, cx| {
+                        match res {
+                            Ok(Ok(_)) => {
+                                this.schedule_disk_flush(Some(target), false, cx);
+                            }
+                            Ok(Err(err)) => {
+                                let revert = ColumnUpdatePatch {
+                                    display_name: Some(original_display_name),
+                                    col_type: None,
+                                    options: None,
+                                    width_px: None,
+                                };
+                                if this.table_load_seq == load_seq
+                                    && this.active_table_name == target
+                                {
+                                    this.table_state.update(cx, |table, cx| {
+                                        let _ = table
+                                            .delegate_mut()
+                                            .snapshot
+                                            .update_column_local(&col_name, &revert);
+                                        table.refresh(cx);
+                                    });
+                                    let snap = this.table_state.read(cx).delegate().snapshot.clone();
+                                    this.table_cache.insert(
+                                        target,
+                                        CachedTable {
+                                            snapshot: snap,
+                                            dirty: false,
+                                        },
+                                    );
+                                    this.selection
+                                        .update(cx, |ch, cx| ch.notify_data_updated(cx));
+                                }
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Error,
+                                    text: format!("Failed to rename column `{col_name}`: {err}"),
+                                });
+                            }
+                            Err(_) => {
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Error,
+                                    text: "Background worker stopped.".to_string(),
+                                });
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn cancel_active_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_edit = self.table_state.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            let had_cell = delegate.active_edit.take().is_some();
+            let had_hdr = delegate.active_header_edit.take().is_some();
+            if had_hdr {
+                table.refresh(cx);
+            } else if had_cell {
+                cx.notify();
+            }
+            had_cell || had_hdr
         });
         if had_edit {
             let handle = self.table_state.read(cx).focus_handle(cx);
@@ -2597,6 +3944,8 @@ impl WorkspaceView {
         let Some((schema, prev_row, mut next_row)) = optimistic else {
             return;
         };
+        let old_value = prev_row.get(&col_name).clone();
+        let value_changed = old_value != new_value;
 
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
@@ -2614,6 +3963,17 @@ impl WorkspaceView {
                 );
                 let snap = self.table_state.read(cx).delegate().snapshot.clone();
                 tables.insert(self.active_table_name.clone(), snap);
+                if value_changed {
+                    self.undo.record(
+                        &schema.name,
+                        UndoEntry::CellEdit {
+                            row_id,
+                            col_name,
+                            old_value,
+                            new_value,
+                        },
+                    );
+                }
                 self.banner = None;
                 cx.notify();
             }
@@ -2627,7 +3987,7 @@ impl WorkspaceView {
                     cx,
                 );
                 let mut patch = BTreeMap::new();
-                patch.insert(col_name, new_value);
+                patch.insert(col_name.clone(), new_value.clone());
                 let expected_version = prev_row.row_version;
                 let target_table = schema.name.clone();
 
@@ -2644,6 +4004,17 @@ impl WorkspaceView {
                         match res {
                             Ok(Ok(committed_row)) => {
                                 let rid = committed_row.id;
+                                if value_changed {
+                                    this.undo.record(
+                                        &target_table,
+                                        UndoEntry::CellEdit {
+                                            row_id: rid,
+                                            col_name: col_name.clone(),
+                                            old_value: old_value.clone(),
+                                            new_value: new_value.clone(),
+                                        },
+                                    );
+                                }
                                 if same_table {
                                     this.table_state.update(cx, |table, _| {
                                         table.delegate_mut().snapshot.upsert_row(committed_row);
@@ -2723,6 +4094,7 @@ impl WorkspaceView {
             (snap.schema.clone(), row)
         };
         let (schema, prev_row) = info;
+        let old_value = prev_row.get(&col_name).clone();
 
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
@@ -2761,7 +4133,7 @@ impl WorkspaceView {
                     }
                     _ => CellValue::Integer(delta.max(0.0) as i64),
                 };
-                next.values.insert(col_name, updated);
+                next.values.insert(col_name.clone(), updated.clone());
                 next.row_version += 1;
                 self.table_state.update(cx, |table, _| {
                     table.delegate_mut().snapshot.upsert_row(next);
@@ -2775,15 +4147,27 @@ impl WorkspaceView {
                 );
                 let snap = self.table_state.read(cx).delegate().snapshot.clone();
                 tables.insert(self.active_table_name.clone(), snap);
+                if old_value != updated {
+                    self.undo.record(
+                        &schema.name,
+                        UndoEntry::CellEdit {
+                            row_id,
+                            col_name,
+                            old_value,
+                            new_value: updated,
+                        },
+                    );
+                }
                 self.banner = None;
                 cx.notify();
             }
             DbBackend::Connected { core, .. } => {
                 let store = core.store().clone();
                 let target_table = schema.name.clone();
+                let col_c = col_name.clone();
                 let rx = self.tokio.spawn(async move {
                     store
-                        .adjust_numeric(&schema, row_id, &col_name, delta, min_value, None)
+                        .adjust_numeric(&schema, row_id, &col_c, delta, min_value, None)
                         .await
                 });
                 cx.spawn_in(window, async move |weak, cx| {
@@ -2792,6 +4176,18 @@ impl WorkspaceView {
                         match res {
                             Ok(Ok(row)) => {
                                 let rid = row.id;
+                                let new_value = row.get(&col_name).clone();
+                                if old_value != new_value {
+                                    this.undo.record(
+                                        &target_table,
+                                        UndoEntry::CellEdit {
+                                            row_id: rid,
+                                            col_name: col_name.clone(),
+                                            old_value: old_value.clone(),
+                                            new_value,
+                                        },
+                                    );
+                                }
                                 if this.active_table_name == target_table {
                                     this.table_state.update(cx, |table, _| {
                                         table.delegate_mut().snapshot.upsert_row(row);
@@ -2846,9 +4242,9 @@ impl WorkspaceView {
             if snap.schema.name.is_empty() {
                 return;
             }
-            let parent_id = if snap.schema.tree_enabled && as_child_of_selected {
+            let parent_id = if snap.is_tree_view() && as_child_of_selected {
                 self.selected_row_id(cx)
-            } else if snap.schema.tree_enabled {
+            } else if snap.is_tree_view() {
                 self.selected_row_id(cx)
                     .and_then(|id| snap.row(id))
                     .and_then(|r| r.parent_id)
@@ -2907,6 +4303,7 @@ impl WorkspaceView {
                     created_at: now,
                     updated_at: now,
                 };
+                let row_for_undo = row.clone();
                 self.table_state.update(cx, |table, _| {
                     table.delegate_mut().snapshot.upsert_row(row);
                 });
@@ -2920,6 +4317,8 @@ impl WorkspaceView {
                 let snap = self.table_state.read(cx).delegate().snapshot.clone();
                 tables.insert(self.active_table_name.clone(), snap);
                 self.tables = summarize_demo_tables(tables);
+                self.undo
+                    .record(&schema.name, UndoEntry::RowCreated { row: row_for_undo });
                 self.selection.update(cx, |ch, cx| {
                     ch.set_selection(self.active_table_name.clone(), Some(id), cx);
                 });
@@ -2940,6 +4339,8 @@ impl WorkspaceView {
                         match res {
                             Ok(Ok(row)) => {
                                 let rid = row.id;
+                                this.undo
+                                    .record(&target_table, UndoEntry::RowCreated { row: row.clone() });
                                 if let Some(sum) = this
                                     .tables
                                     .iter_mut()
@@ -2992,11 +4393,12 @@ impl WorkspaceView {
         if !self.guard_writable(cx) {
             return;
         }
-        let (schema, parent_before_delete) = {
+        let (schema, parent_before_delete, undo_entry) = {
             let snap = &self.table_state.read(cx).delegate().snapshot;
             (
                 snap.schema.clone(),
                 snap.row(row_id).and_then(|r| r.parent_id),
+                capture_delete_undo(snap, row_id, policy),
             )
         };
 
@@ -3015,6 +4417,9 @@ impl WorkspaceView {
                 });
                 match res {
                     Ok(_) => {
+                        if let Some(entry) = undo_entry {
+                            self.undo.record(&schema.name, entry);
+                        }
                         if let Some(pid) = parent_before_delete {
                             recompute_table_formulas(
                                 &self.formula,
@@ -3064,6 +4469,9 @@ impl WorkspaceView {
                     let _ = weak.update_in(cx, |this, _window, cx| {
                         match res {
                             Ok(Ok(deleted)) => {
+                                if let Some(entry) = undo_entry {
+                                    this.undo.record(&target_table, entry);
+                                }
                                 if let Some(sum) = this
                                     .tables
                                     .iter_mut()
@@ -3150,15 +4558,18 @@ impl WorkspaceView {
         let selected = self.table_state.read(cx).selected_cell();
         if let Some((row_ix, col_ix)) = selected {
             let cell_info = {
-                let snap = &self.table_state.read(cx).delegate().snapshot;
+                let table = self.table_state.read(cx);
+                let delegate = table.delegate();
+                let snap = &delegate.snapshot;
                 let vis = snap.visible_row(row_ix).cloned();
-                let col = snap.schema.columns.get(col_ix).cloned();
+                let col = delegate.visible_column(col_ix).cloned();
+                let is_tree = snap.is_tree_view();
                 vis.zip(col).map(|(v, c)| {
                     let val = snap.cell_value(v.row_id, &c).clone();
-                    (v, c, val)
+                    (v, c, val, is_tree)
                 })
             };
-            if let Some((vis, col, val)) = cell_info {
+            if let Some((vis, col, val, is_tree)) = cell_info {
                 if col.col_type == ColType::Boolean && !col.is_formula {
                     let next = !matches!(val, CellValue::Boolean(true));
                     self.commit_cell_value(
@@ -3168,7 +4579,7 @@ impl WorkspaceView {
                         window,
                         cx,
                     );
-                } else if vis.has_children {
+                } else if vis.has_children && is_tree {
                     self.table_state.update(cx, |table, cx| {
                         table.delegate_mut().snapshot.toggle_expand(vis.row_id);
                         table.refresh(cx);
@@ -3204,7 +4615,7 @@ impl WorkspaceView {
 
         let move_info = {
             let snap = &self.table_state.read(cx).delegate().snapshot;
-            if !snap.schema.tree_enabled {
+            if !snap.is_tree_view() {
                 return;
             }
             let Some(row) = snap.row(row_id) else {
@@ -3248,7 +4659,7 @@ impl WorkspaceView {
         };
         let target = {
             let snap = &self.table_state.read(cx).delegate().snapshot;
-            if !snap.schema.tree_enabled {
+            if !snap.is_tree_view() {
                 return;
             }
             let Some(row) = snap.row(row_id) else {
@@ -3290,7 +4701,7 @@ impl WorkspaceView {
         };
         let target = {
             let snap = &self.table_state.read(cx).delegate().snapshot;
-            if !snap.schema.tree_enabled {
+            if !snap.is_tree_view() {
                 return;
             }
             let Some(row) = snap.row(row_id) else {
@@ -3341,12 +4752,13 @@ impl WorkspaceView {
         let plan_res = {
             let snap = &self.table_state.read(cx).delegate().snapshot;
             let old_parent_id = snap.row(row_id).and_then(|r| r.parent_id);
+            let old_sort_order = snap.row(row_id).map(|r| r.sort_order).unwrap_or(0.0);
             snap.plan_move_row(row_id, new_parent_id, after_sibling)
-                .map(|plan| (old_parent_id, plan))
+                .map(|plan| (old_parent_id, old_sort_order, plan))
         };
 
-        let (old_parent_id, plan) = match plan_res {
-            Ok(pair) => pair,
+        let (old_parent_id, old_sort_order, plan) = match plan_res {
+            Ok(triple) => triple,
             Err(err) => {
                 self.banner = Some(BannerMessage {
                     kind: BannerKind::Error,
@@ -3366,6 +4778,17 @@ impl WorkspaceView {
         }
 
         let active_table = self.active_table_name.clone();
+        let new_sort_order = match &plan {
+            SortOrderPlan::Single(order) => *order,
+            SortOrderPlan::Rebalance { new_order, .. } => *new_order,
+        };
+        let move_undo = UndoEntry::RowMoved {
+            row_id,
+            old_parent_id,
+            old_sort_order,
+            new_parent_id,
+            new_sort_order,
+        };
 
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
@@ -3388,6 +4811,7 @@ impl WorkspaceView {
                     cx.notify();
                     return;
                 }
+                self.undo.record(&active_table, move_undo);
                 recompute_table_formulas(
                     &self.formula,
                     &self.table_state,
@@ -3413,6 +4837,7 @@ impl WorkspaceView {
                     let _ = weak.update(cx, |this, cx| {
                         match res {
                             Ok(Ok(updated_row)) => {
+                                this.undo.record(&active_table, move_undo);
                                 if this.active_table_name == active_table {
                                     this.table_state.update(cx, |table, cx| {
                                         let snap = &mut table.delegate_mut().snapshot;
@@ -3460,44 +4885,860 @@ impl WorkspaceView {
     }
 
     // -----------------------------------------------------------------------
-    // Schema DDL Sheets (Create Table / Add & Drop Columns / Drop Table) & PG Config
+    // Per-Table Undo / Redo Execution
+    // -----------------------------------------------------------------------
+
+    pub fn perform_undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) || self.is_grid_editing(cx) || self.active_table_name.is_empty()
+        {
+            return;
+        }
+        let table = self.active_table_name.clone();
+        let Some(entry) = self.undo.pop_undo(&table) else {
+            return;
+        };
+        self.undo.push_redo(&table, entry.clone());
+        self.apply_undo_or_redo(table, entry, true, window, cx);
+    }
+
+    pub fn perform_redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) || self.is_grid_editing(cx) || self.active_table_name.is_empty()
+        {
+            return;
+        }
+        let table = self.active_table_name.clone();
+        let Some(entry) = self.undo.pop_redo(&table) else {
+            return;
+        };
+        self.undo.push_undo_only(&table, entry.clone());
+        self.apply_undo_or_redo(table, entry, false, window, cx);
+    }
+
+    fn apply_undo_or_redo(
+        &mut self,
+        target_table: String,
+        entry: UndoEntry,
+        is_undo: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let verb = if is_undo { "Undid" } else { "Redid" };
+        let label = entry.label();
+        let schema = self
+            .table_state
+            .read(cx)
+            .delegate()
+            .snapshot
+            .schema
+            .clone();
+
+        match entry {
+            UndoEntry::CellEdit {
+                row_id,
+                col_name,
+                old_value,
+                new_value,
+            } => {
+                let target_val = if is_undo { old_value } else { new_value };
+                match &mut self.db {
+                    DbBackend::Connecting { .. } => {}
+                    DbBackend::DemoInMemory { tables, .. } => {
+                        let updated = self.table_state.update(cx, |table, cx| {
+                            let snap = &mut table.delegate_mut().snapshot;
+                            let Some(mut row) = snap.row(row_id).cloned() else {
+                                return false;
+                            };
+                            row.values.insert(col_name.clone(), target_val.clone());
+                            row.row_version += 1;
+                            row.updated_at = Utc::now();
+                            snap.upsert_row(row);
+                            table.refresh(cx);
+                            true
+                        });
+                        if updated {
+                            recompute_table_formulas(
+                                &self.formula,
+                                &self.table_state,
+                                &self.selection,
+                                &[row_id],
+                                cx,
+                            );
+                            let snap = self.table_state.read(cx).delegate().snapshot.clone();
+                            tables.insert(target_table, snap);
+                            self.banner = Some(BannerMessage {
+                                kind: BannerKind::Info,
+                                text: format!("{verb} {label}."),
+                            });
+                        }
+                        cx.notify();
+                    }
+                    DbBackend::Connected { core, .. } => {
+                        let expected_version = self
+                            .table_state
+                            .read(cx)
+                            .delegate()
+                            .snapshot
+                            .row(row_id)
+                            .map(|r| r.row_version)
+                            .unwrap_or(1);
+                        let store = core.store().clone();
+                        let mut patch = BTreeMap::new();
+                        patch.insert(col_name, target_val);
+                        let rx = self.tokio.spawn(async move {
+                            store
+                                .update_row(&schema, row_id, &patch, expected_version)
+                                .await
+                        });
+                        cx.spawn_in(window, async move |weak, cx| {
+                            let res = rx.await;
+                            let _ = weak.update(cx, |this, cx| {
+                                match res {
+                                    Ok(Ok(committed_row)) => {
+                                        let rid = committed_row.id;
+                                        if this.active_table_name == target_table {
+                                            this.table_state.update(cx, |table, cx| {
+                                                table
+                                                    .delegate_mut()
+                                                    .snapshot
+                                                    .upsert_row(committed_row);
+                                                table.refresh(cx);
+                                            });
+                                            this.recompute_active_formulas_for(&[rid], cx);
+                                            this.mirror_active_snapshot_to_cache(false, cx);
+                                        }
+                                        this.banner = Some(BannerMessage {
+                                            kind: BannerKind::Info,
+                                            text: format!("{verb} {label}."),
+                                        });
+                                    }
+                                    Ok(Err(err)) => {
+                                        this.banner = Some(BannerMessage {
+                                            kind: BannerKind::Warning,
+                                            text: format!("{verb} {label} failed: {err}"),
+                                        });
+                                    }
+                                    Err(_) => {}
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
+                }
+            }
+            UndoEntry::RowCreated { row } => {
+                if is_undo {
+                    // Undo create -> delete the created row.
+                    let row_id = row.id;
+                    let parent_id = row.parent_id;
+                    match &mut self.db {
+                        DbBackend::Connecting { .. } => {}
+                        DbBackend::DemoInMemory { tables, .. } => {
+                            let _ = self.table_state.update(cx, |table, cx| {
+                                let r = table
+                                    .delegate_mut()
+                                    .snapshot
+                                    .remove_row_local(row_id, ChildDeletePolicy::Cascade);
+                                table.refresh(cx);
+                                r
+                            });
+                            if let Some(pid) = parent_id {
+                                recompute_table_formulas(
+                                    &self.formula,
+                                    &self.table_state,
+                                    &self.selection,
+                                    &[pid],
+                                    cx,
+                                );
+                            }
+                            let snap = self.table_state.read(cx).delegate().snapshot.clone();
+                            let next_sel = snap.visible_row(0).map(|v| v.row_id);
+                            tables.insert(target_table.clone(), snap);
+                            self.tables = summarize_demo_tables(tables);
+                            self.selection.update(cx, |ch, cx| {
+                                ch.set_selection(target_table, next_sel, cx);
+                            });
+                            self.banner = Some(BannerMessage {
+                                kind: BannerKind::Info,
+                                text: format!("{verb} {label}."),
+                            });
+                            cx.notify();
+                        }
+                        DbBackend::Connected { core, .. } => {
+                            let store = core.store().clone();
+                            let rx = self.tokio.spawn(async move {
+                                store
+                                    .delete_row(&schema, row_id, ChildDeletePolicy::Cascade)
+                                    .await
+                            });
+                            cx.spawn_in(window, async move |weak, cx| {
+                                let res = rx.await;
+                                let _ = weak.update(cx, |this, cx| {
+                                    match res {
+                                        Ok(Ok(deleted)) => {
+                                            if let Some(sum) = this
+                                                .tables
+                                                .iter_mut()
+                                                .find(|t| t.name == target_table)
+                                            {
+                                                sum.row_count =
+                                                    (sum.row_count - deleted as i64).max(0);
+                                            }
+                                            if this.active_table_name == target_table {
+                                                this.table_state.update(cx, |table, cx| {
+                                                    let _ = table
+                                                        .delegate_mut()
+                                                        .snapshot
+                                                        .remove_row_local(
+                                                            row_id,
+                                                            ChildDeletePolicy::Cascade,
+                                                        );
+                                                    table.refresh(cx);
+                                                });
+                                                if let Some(pid) = parent_id {
+                                                    this.recompute_active_formulas_for(&[pid], cx);
+                                                }
+                                                this.mirror_active_snapshot_to_cache(true, cx);
+                                            }
+                                            this.banner = Some(BannerMessage {
+                                                kind: BannerKind::Info,
+                                                text: format!("{verb} {label}."),
+                                            });
+                                        }
+                                        Ok(Err(err)) => {
+                                            this.banner = Some(BannerMessage {
+                                                kind: BannerKind::Warning,
+                                                text: format!("{verb} {label} failed: {err}"),
+                                            });
+                                        }
+                                        Err(_) => {}
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
+                        }
+                    }
+                } else {
+                    // Redo create -> restore the created row with original ID.
+                    self.apply_restore_rows_for_undo(
+                        target_table,
+                        vec![row],
+                        Vec::new(),
+                        verb,
+                        label,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            UndoEntry::RowsDeleted {
+                policy,
+                deleted_rows,
+                reparented_children,
+            } => {
+                if is_undo {
+                    self.apply_restore_rows_for_undo(
+                        target_table,
+                        deleted_rows,
+                        reparented_children,
+                        verb,
+                        label,
+                        window,
+                        cx,
+                    );
+                } else if let Some(root) = deleted_rows.first() {
+                    let row_id = root.id;
+                    let parent_id = root.parent_id;
+                    match &mut self.db {
+                        DbBackend::Connecting { .. } => {}
+                        DbBackend::DemoInMemory { tables, .. } => {
+                            let _ = self.table_state.update(cx, |table, cx| {
+                                let r = table
+                                    .delegate_mut()
+                                    .snapshot
+                                    .remove_row_local(row_id, policy);
+                                table.refresh(cx);
+                                r
+                            });
+                            if let Some(pid) = parent_id {
+                                recompute_table_formulas(
+                                    &self.formula,
+                                    &self.table_state,
+                                    &self.selection,
+                                    &[pid],
+                                    cx,
+                                );
+                            }
+                            let snap = self.table_state.read(cx).delegate().snapshot.clone();
+                            let next_sel = snap.visible_row(0).map(|v| v.row_id);
+                            tables.insert(target_table.clone(), snap);
+                            self.tables = summarize_demo_tables(tables);
+                            self.selection.update(cx, |ch, cx| {
+                                ch.set_selection(target_table, next_sel, cx);
+                            });
+                            self.banner = Some(BannerMessage {
+                                kind: BannerKind::Info,
+                                text: format!("{verb} {label}."),
+                            });
+                            cx.notify();
+                        }
+                        DbBackend::Connected { core, .. } => {
+                            let store = core.store().clone();
+                            let rx = self.tokio.spawn(async move {
+                                store.delete_row(&schema, row_id, policy).await
+                            });
+                            cx.spawn_in(window, async move |weak, cx| {
+                                let res = rx.await;
+                                let _ = weak.update(cx, |this, cx| {
+                                    match res {
+                                        Ok(Ok(deleted)) => {
+                                            if let Some(sum) = this
+                                                .tables
+                                                .iter_mut()
+                                                .find(|t| t.name == target_table)
+                                            {
+                                                sum.row_count =
+                                                    (sum.row_count - deleted as i64).max(0);
+                                            }
+                                            if this.active_table_name == target_table {
+                                                this.table_state.update(cx, |table, cx| {
+                                                    let _ = table
+                                                        .delegate_mut()
+                                                        .snapshot
+                                                        .remove_row_local(row_id, policy);
+                                                    table.refresh(cx);
+                                                });
+                                                if let Some(pid) = parent_id {
+                                                    this.recompute_active_formulas_for(&[pid], cx);
+                                                }
+                                                this.mirror_active_snapshot_to_cache(true, cx);
+                                            }
+                                            this.banner = Some(BannerMessage {
+                                                kind: BannerKind::Info,
+                                                text: format!("{verb} {label}."),
+                                            });
+                                        }
+                                        Ok(Err(err)) => {
+                                            this.banner = Some(BannerMessage {
+                                                kind: BannerKind::Warning,
+                                                text: format!("{verb} {label} failed: {err}"),
+                                            });
+                                        }
+                                        Err(_) => {}
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
+                        }
+                    }
+                }
+            }
+            UndoEntry::RowMoved {
+                row_id,
+                old_parent_id,
+                old_sort_order,
+                new_parent_id,
+                new_sort_order,
+            } => {
+                let (dest_parent, dest_sort) = if is_undo {
+                    (old_parent_id, old_sort_order)
+                } else {
+                    (new_parent_id, new_sort_order)
+                };
+                let mut recompute_ids = vec![row_id];
+                if let Some(pid) = old_parent_id {
+                    recompute_ids.push(pid);
+                }
+                if let Some(pid) = new_parent_id {
+                    recompute_ids.push(pid);
+                }
+                match &mut self.db {
+                    DbBackend::Connecting { .. } => {}
+                    DbBackend::DemoInMemory { tables, .. } => {
+                        self.table_state.update(cx, |table, cx| {
+                            let snap = &mut table.delegate_mut().snapshot;
+                            if let Some(row) = snap.rows.get_mut(&row_id) {
+                                row.parent_id = dest_parent;
+                                row.sort_order = dest_sort;
+                                row.row_version += 1;
+                                row.updated_at = Utc::now();
+                            }
+                            if let Some(pid) = dest_parent {
+                                snap.tree.expanded.insert(pid);
+                            }
+                            snap.rebuild_index();
+                            table.refresh(cx);
+                        });
+                        recompute_table_formulas(
+                            &self.formula,
+                            &self.table_state,
+                            &self.selection,
+                            &recompute_ids,
+                            cx,
+                        );
+                        let snap = self.table_state.read(cx).delegate().snapshot.clone();
+                        tables.insert(target_table, snap);
+                        self.select_row_by_id(row_id, cx);
+                        self.banner = Some(BannerMessage {
+                            kind: BannerKind::Info,
+                            text: format!("{verb} {label}."),
+                        });
+                        cx.notify();
+                    }
+                    DbBackend::Connected { core, .. } => {
+                        let store = core.store().clone();
+                        let rx = self.tokio.spawn(async move {
+                            store
+                                .move_node(&schema, row_id, dest_parent, dest_sort)
+                                .await
+                        });
+                        cx.spawn_in(window, async move |weak, cx| {
+                            let res = rx.await;
+                            let _ = weak.update(cx, |this, cx| {
+                                match res {
+                                    Ok(Ok(updated_row)) => {
+                                        if this.active_table_name == target_table {
+                                            this.table_state.update(cx, |table, cx| {
+                                                let snap = &mut table.delegate_mut().snapshot;
+                                                if let Some(pid) = dest_parent {
+                                                    snap.tree.expanded.insert(pid);
+                                                }
+                                                snap.upsert_row(updated_row);
+                                                table.refresh(cx);
+                                            });
+                                            this.recompute_active_formulas_for(&recompute_ids, cx);
+                                            this.mirror_active_snapshot_to_cache(false, cx);
+                                            this.select_row_by_id(row_id, cx);
+                                        }
+                                        this.banner = Some(BannerMessage {
+                                            kind: BannerKind::Info,
+                                            text: format!("{verb} {label}."),
+                                        });
+                                    }
+                                    Ok(Err(err)) => {
+                                        this.banner = Some(BannerMessage {
+                                            kind: BannerKind::Warning,
+                                            text: format!("{verb} {label} failed: {err}"),
+                                        });
+                                    }
+                                    Err(_) => {}
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_restore_rows_for_undo(
+        &mut self,
+        target_table: String,
+        rows: Vec<RowData>,
+        reparented_children: Vec<(RowId, Option<RowId>, Option<RowId>)>,
+        verb: &'static str,
+        label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        let first_id = rows[0].id;
+        let mut recompute_ids: Vec<RowId> = rows.iter().map(|r| r.id).collect();
+        if let Some(pid) = rows[0].parent_id {
+            recompute_ids.push(pid);
+        }
+        match &mut self.db {
+            DbBackend::Connecting { .. } => {}
+            DbBackend::DemoInMemory { tables, .. } => {
+                self.table_state.update(cx, |table, cx| {
+                    table
+                        .delegate_mut()
+                        .snapshot
+                        .restore_rows_local(&rows, &reparented_children);
+                    table.refresh(cx);
+                });
+                recompute_table_formulas(
+                    &self.formula,
+                    &self.table_state,
+                    &self.selection,
+                    &recompute_ids,
+                    cx,
+                );
+                let snap = self.table_state.read(cx).delegate().snapshot.clone();
+                tables.insert(target_table, snap);
+                self.tables = summarize_demo_tables(tables);
+                self.select_row_by_id(first_id, cx);
+                self.banner = Some(BannerMessage {
+                    kind: BannerKind::Info,
+                    text: format!("{verb} {label}."),
+                });
+                cx.notify();
+            }
+            DbBackend::Connected { core, .. } => {
+                let core = core.clone();
+                let target_c = target_table.clone();
+                let rows_c = rows.clone();
+                let reparent_c = reparented_children.clone();
+                let rx = self.tokio.spawn(async move {
+                    core.restore_rows(&target_c, &rows_c, &reparent_c).await
+                });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let res = rx.await;
+                    let _ = weak.update(cx, |this, cx| {
+                        match res {
+                            Ok(Ok(restored)) => {
+                                let count = restored.len() as i64;
+                                if let Some(sum) = this
+                                    .tables
+                                    .iter_mut()
+                                    .find(|t| t.name == target_table)
+                                {
+                                    sum.row_count += count;
+                                }
+                                if this.active_table_name == target_table {
+                                    this.table_state.update(cx, |table, cx| {
+                                        table
+                                            .delegate_mut()
+                                            .snapshot
+                                            .restore_rows_local(&restored, &reparented_children);
+                                        table.refresh(cx);
+                                    });
+                                    this.recompute_active_formulas_for(&recompute_ids, cx);
+                                    this.mirror_active_snapshot_to_cache(true, cx);
+                                    this.select_row_by_id(first_id, cx);
+                                }
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Info,
+                                    text: format!("{verb} {label}."),
+                                });
+                            }
+                            Ok(Err(err)) => {
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Warning,
+                                    text: format!("{verb} {label} failed: {err}"),
+                                });
+                            }
+                            Err(_) => {}
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Schema DDL Sheets (Create / Rename Table, Quick Add / Edit Column) & Settings
     // -----------------------------------------------------------------------
 
     pub fn open_create_table_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.guard_writable(cx) {
             return;
         }
+        self.close_column_popovers(cx);
         let default_ref = self.tables.first().map(|t| t.name.clone());
         let form = CreateTableForm::new(default_ref, window, cx);
         self.active_sheet = Some(ActiveSheet::CreateTable(form));
         cx.notify();
     }
 
-    pub fn open_manage_columns_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_rename_table_sheet(
+        &mut self,
+        table_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.guard_writable(cx) {
             return;
         }
-        if self.active_table_name.is_empty() {
+        self.close_column_popovers(cx);
+        let Some(summary) = self.tables.iter().find(|t| t.name == table_name) else {
+            return;
+        };
+        let form = RenameTableForm::new(
+            table_name,
+            &summary.display_name,
+            summary.tree_enabled,
+            window,
+            cx,
+        );
+        self.active_sheet = Some(ActiveSheet::RenameTable(form));
+        cx.notify();
+    }
+
+    pub fn quick_add_col_popover(&self) -> Option<&QuickAddColumnForm> {
+        self.quick_add_col_popover.as_ref()
+    }
+
+    pub fn edit_col_popover(&self) -> Option<&EditColumnForm> {
+        self.edit_col_popover.as_ref()
+    }
+
+    pub fn available_table_names(&self) -> Vec<String> {
+        self.tables.iter().map(|t| t.name.clone()).collect()
+    }
+
+    pub fn close_quick_add_column(&mut self, cx: &mut Context<Self>) {
+        if self.quick_add_col_popover.take().is_some() {
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn close_edit_column(&mut self, cx: &mut Context<Self>) {
+        if self.edit_col_popover.take().is_some() {
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn close_column_popovers(&mut self, cx: &mut Context<Self>) {
+        let had = self.quick_add_col_popover.take().is_some()
+            | self.edit_col_popover.take().is_some();
+        if had {
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn set_quick_add_col_type(&mut self, ty: ColType, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.quick_add_col_popover {
+            form.col_type = ty;
+            form.error = None;
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn set_quick_add_col_ref_table(&mut self, table: String, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.quick_add_col_popover {
+            form.ref_table = Some(table);
+            form.error = None;
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn set_quick_add_col_stepper(&mut self, stepper: bool, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.quick_add_col_popover {
+            form.stepper = stepper;
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn set_edit_col_type(&mut self, ty: ColType, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.edit_col_popover {
+            form.col_type = ty;
+            form.error = None;
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn set_edit_col_ref_table(&mut self, table: String, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.edit_col_popover {
+            form.ref_table = Some(table);
+            form.error = None;
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn set_edit_col_stepper(&mut self, stepper: bool, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.edit_col_popover {
+            form.stepper = stepper;
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn set_edit_col_confirm_delete(&mut self, confirm: bool, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.edit_col_popover {
+            form.confirm_delete = confirm;
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn open_quick_add_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) || self.active_table_name.is_empty() {
             return;
         }
+        self.cancel_active_edit(window, cx);
+        self.edit_col_popover = None;
         let default_ref = self
             .tables
             .iter()
             .find(|t| t.name != self.active_table_name)
             .or_else(|| self.tables.first())
             .map(|t| t.name.clone());
-        let form = ManageColumnsForm::new(default_ref, window, cx);
-        self.active_sheet = Some(ActiveSheet::ManageColumns(form));
+        let mut form = QuickAddColumnForm::new(default_ref, window, cx);
+        for input in [
+            &form.display_name_input,
+            &form.choices_input,
+            &form.unit_input,
+        ] {
+            let sub = cx.subscribe_in(input, window, |this, state, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let is_composing =
+                        state.update(cx, |s, cx| s.marked_text_range(window, cx).is_some());
+                    if !is_composing {
+                        this.submit_quick_add_column(window, cx);
+                    }
+                }
+            });
+            form._subscriptions.push(sub);
+        }
+        let input_to_focus = form.display_name_input.clone();
+        self.quick_add_col_popover = Some(form);
+        self.table_state.update(cx, |_, cx| cx.notify());
+        window.defer(cx, move |window, cx| {
+            input_to_focus.update(cx, |s, cx| s.focus(window, cx));
+        });
         cx.notify();
     }
 
-    pub fn open_connection_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_edit_column(
+        &mut self,
+        col_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_writable(cx) || self.active_table_name.is_empty() {
+            return;
+        }
+        self.cancel_active_edit(window, cx);
+        self.quick_add_col_popover = None;
+        let col_opt = self
+            .table_state
+            .read(cx)
+            .delegate()
+            .snapshot
+            .schema
+            .column_by_name(&col_name)
+            .cloned();
+        let Some(col) = col_opt else {
+            return;
+        };
+        let default_ref = self
+            .tables
+            .iter()
+            .find(|t| t.name != self.active_table_name)
+            .or_else(|| self.tables.first())
+            .map(|t| t.name.clone());
+        let mut form = EditColumnForm::from_schema(&col, default_ref, window, cx);
+        for input in [
+            &form.display_name_input,
+            &form.choices_input,
+            &form.unit_input,
+        ] {
+            let sub = cx.subscribe_in(input, window, |this, state, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let is_composing =
+                        state.update(cx, |s, cx| s.marked_text_range(window, cx).is_some());
+                    if !is_composing {
+                        this.submit_edit_column(window, cx);
+                    }
+                }
+            });
+            form._subscriptions.push(sub);
+        }
+        // Ensure PopoverState records the grid as previous_focus_handle before
+        // syncing open(true) and moving focus into display_name_input via track_focus.
+        let table_handle = self.table_state.read(cx).focus_handle(cx);
+        window.focus(&table_handle, cx);
+        self.edit_col_popover = Some(form);
+        self.table_state.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    pub fn drop_column_from_grid(
+        &mut self,
+        col_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_writable(cx) || self.active_table_name.is_empty() {
+            return;
+        }
+        self.open_edit_column(col_name, window, cx);
+        if let Some(form) = &mut self.edit_col_popover {
+            form.confirm_delete = true;
+        }
+        self.table_state.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    pub fn open_settings_page(
+        &mut self,
+        section: SettingsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing) = &mut self.settings_page {
+            existing.section = section;
+            existing.notice = None;
+            cx.notify();
+            return;
+        }
         let current_url = match &self.db {
             DbBackend::Connected { core, .. } => Some(core.store().database_url().to_string()),
             _ => self.url_override.clone(),
         };
-        let form = ConnectionForm::new(current_url.as_deref(), window, cx);
-        self.active_sheet = Some(ActiveSheet::ConnectionSettings(form));
+        self.active_sheet = None;
+        self.close_column_popovers(cx);
+        self.settings_page = Some(SettingsForm::new(
+            section,
+            current_url.as_deref(),
+            window,
+            cx,
+        ));
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_settings_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_page.is_some() {
+            self.close_settings_page(window, cx);
+        } else {
+            self.open_settings_page(SettingsSection::General, window, cx);
+        }
+    }
+
+    pub fn close_settings_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_page = None;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn clear_local_disk_cache(&mut self, cx: &mut Context<Self>) {
+        let locale = current_locale(cx);
+        let msg = if let (Some(disk_cache), Some(cache_key)) =
+            (&self.disk_cache, self.cache_key().map(str::to_string))
+        {
+            match disk_cache.clear_namespace(&cache_key) {
+                Ok(()) => {
+                    self.table_cache.clear();
+                    locale.settings_cache_cleared_disk().to_string()
+                }
+                Err(err) => locale.settings_cache_clear_failed(&err.to_string()),
+            }
+        } else {
+            self.table_cache.clear();
+            locale.settings_cache_cleared_mem().to_string()
+        };
+        if let Some(form) = &mut self.settings_page {
+            form.notice = Some(msg);
+        }
         cx.notify();
     }
 
@@ -3629,24 +5870,163 @@ impl WorkspaceView {
         }
     }
 
-    fn submit_add_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn submit_rename_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.guard_writable(cx) {
             return;
         }
-        let built = match &self.active_sheet {
-            Some(ActiveSheet::ManageColumns(form)) => form.build_column_def(cx),
+        let (table_name, display_name, tree_enabled) = match &self.active_sheet {
+            Some(ActiveSheet::RenameTable(form)) => (
+                form.table_name.clone(),
+                form.display_name_input.read(cx).value().trim().to_string(),
+                form.tree_enabled,
+            ),
             _ => return,
         };
-        let def: NewColumnDef = match built {
+        if display_name.is_empty() {
+            if let Some(ActiveSheet::RenameTable(form)) = &mut self.active_sheet {
+                form.error = Some("Table name cannot be empty.".to_string());
+            }
+            cx.notify();
+            return;
+        }
+
+        match &mut self.db {
+            DbBackend::Connecting { .. } => {}
+            DbBackend::DemoInMemory { tables, .. } => {
+                if let Some(snap) = tables.get_mut(&table_name) {
+                    snap.schema.display_name = display_name.clone();
+                    snap.schema.tree_enabled = tree_enabled;
+                    snap.rebuild_index();
+                }
+                if self.active_table_name == table_name {
+                    self.table_state.update(cx, |table, cx| {
+                        let snap = &mut table.delegate_mut().snapshot;
+                        snap.schema.display_name = display_name.clone();
+                        snap.schema.tree_enabled = tree_enabled;
+                        snap.rebuild_index();
+                        table.refresh(cx);
+                    });
+                }
+                self.tables = summarize_demo_tables(tables);
+                self.active_sheet = None;
+                self.banner = Some(BannerMessage {
+                    kind: BannerKind::Info,
+                    text: format!("Updated table `{display_name}` (Demo mode)."),
+                });
+                cx.notify();
+            }
+            DbBackend::Connected { core, .. } => {
+                if let Some(ActiveSheet::RenameTable(form)) = &mut self.active_sheet {
+                    form.submitting = true;
+                    form.error = None;
+                }
+                cx.notify();
+
+                let core = core.clone();
+                let target = table_name.clone();
+                let dn_c = display_name.clone();
+                let is_active = self.active_table_name == table_name;
+                let preserved = self.capture_view_state(cx);
+                let clean_refs = self.clean_cached_ref_snapshots(&table_name);
+                let load_seq = self.table_load_seq;
+
+                let rx = self.tokio.spawn(async move {
+                    core.update_table_meta(&target, &dn_c, tree_enabled).await?;
+                    let tables = core.list_tables().await?;
+                    let loaded = if is_active {
+                        Some(
+                            core.load_evaluated_snapshot_with_cache(&target, &clean_refs)
+                                .await?,
+                        )
+                    } else {
+                        None
+                    };
+                    Ok::<_, CoreError>((tables, loaded))
+                });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let res = rx.await;
+                    let _ = weak.update(cx, |this, cx| {
+                        match res {
+                            Ok(Ok((tables, loaded))) => {
+                                this.tables = tables;
+                                if let Some(loaded) = loaded {
+                                    this.record_loaded_into_cache(&loaded, true, cx);
+                                    if this.table_load_seq == load_seq
+                                        && this.active_table_name == table_name
+                                    {
+                                        this.apply_loaded_snapshot(
+                                            loaded.snapshot,
+                                            loaded.ref_index,
+                                            loaded.ref_schemas,
+                                            Some(preserved),
+                                            cx,
+                                        );
+                                    }
+                                } else if let Some(entry) = this.table_cache.get_mut(&table_name) {
+                                    entry.dirty = true;
+                                }
+                                this.active_sheet = None;
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Info,
+                                    text: format!("Updated table `{display_name}`."),
+                                });
+                            }
+                            Ok(Err(err)) => {
+                                if let Some(ActiveSheet::RenameTable(form)) = &mut this.active_sheet
+                                {
+                                    form.submitting = false;
+                                    form.error = Some(err.to_string());
+                                }
+                            }
+                            Err(_) => {
+                                if let Some(ActiveSheet::RenameTable(form)) = &mut this.active_sheet
+                                {
+                                    form.submitting = false;
+                                    form.error = Some("Background worker stopped.".to_string());
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    pub fn submit_quick_add_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        let built = match &self.quick_add_col_popover {
+            Some(form) => {
+                if form.submitting {
+                    return;
+                }
+                form.build_column_def(cx)
+            }
+            None => return,
+        };
+        let mut def: NewColumnDef = match built {
             Ok(d) => d,
             Err(msg) => {
-                if let Some(ActiveSheet::ManageColumns(form)) = &mut self.active_sheet {
+                if let Some(form) = &mut self.quick_add_col_popover {
                     form.error = Some(msg);
                 }
+                self.table_state.update(cx, |_, cx| cx.notify());
                 cx.notify();
                 return;
             }
         };
+
+        // Auto-deduplicate internal SQL identifier so users can freely add columns
+        // whose display name slugs to an existing (possibly renamed) column's SQL name.
+        {
+            let schema = &self.table_state.read(cx).delegate().snapshot.schema;
+            def.name = deduplicate_column_name(&def.name, |candidate| {
+                schema.column_by_name(candidate).is_some()
+            });
+        }
 
         let active_table = self.active_table_name.clone();
         let preserved = self.capture_view_state(cx);
@@ -3655,22 +6035,6 @@ impl WorkspaceView {
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
             DbBackend::DemoInMemory { tables, .. } => {
-                let exists = self
-                    .table_state
-                    .read(cx)
-                    .delegate()
-                    .snapshot
-                    .schema
-                    .column_by_name(&def.name)
-                    .is_some();
-                if exists {
-                    if let Some(ActiveSheet::ManageColumns(form)) = &mut self.active_sheet {
-                        form.error = Some(format!("Column `{}` already exists.", def.name));
-                    }
-                    cx.notify();
-                    return;
-                }
-                let col_name = def.name.clone();
                 let new_schema_for_refs = self.table_state.update(cx, |table, _cx| {
                     let delegate = table.delegate_mut();
                     let next_id = delegate
@@ -3697,35 +6061,34 @@ impl WorkspaceView {
                         position: next_pos,
                     };
                     delegate.snapshot.add_column_local(col);
+                    delegate.rebuild_visible_columns();
                     delegate.snapshot.schema.clone()
                 });
                 let (ref_index, ref_schemas) = build_demo_refs_for(&new_schema_for_refs, tables);
+                self.quick_add_col_popover = None;
                 self.table_state.update(cx, |table, cx| {
                     let delegate = table.delegate_mut();
                     delegate.ref_index = ref_index;
                     delegate.ref_schemas = ref_schemas;
                     table.refresh(cx);
                 });
+                let handle = self.table_state.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
                 let snap = self.table_state.read(cx).delegate().snapshot.clone();
                 tables.insert(active_table, snap);
                 self.selection
                     .update(cx, |ch, cx| ch.notify_data_updated(cx));
-                self.active_sheet = None;
-                self.banner = Some(BannerMessage {
-                    kind: BannerKind::Info,
-                    text: format!("Added column `{col_name}` (Demo mode)."),
-                });
                 cx.notify();
             }
             DbBackend::Connected { core, .. } => {
-                if let Some(ActiveSheet::ManageColumns(form)) = &mut self.active_sheet {
+                if let Some(form) = &mut self.quick_add_col_popover {
                     form.error = None;
                     form.submitting = true;
                 }
+                self.table_state.update(cx, |_, cx| cx.notify());
                 cx.notify();
 
                 let core = core.clone();
-                let col_name = def.name.clone();
                 let target = active_table.clone();
                 let load_seq = self.table_load_seq;
                 let rx = self.tokio.spawn(async move {
@@ -3735,10 +6098,11 @@ impl WorkspaceView {
                 });
                 cx.spawn_in(window, async move |weak, cx| {
                     let res = rx.await;
-                    let _ = weak.update(cx, |this, cx| {
+                    let _ = weak.update_in(cx, |this, window, cx| {
                         match res {
                             Ok(Ok(loaded)) => {
                                 this.record_loaded_into_cache(&loaded, false, cx);
+                                let was_open = this.quick_add_col_popover.take().is_some();
                                 if this.table_load_seq == load_seq
                                     && this.active_table_name == target
                                 {
@@ -3749,28 +6113,184 @@ impl WorkspaceView {
                                         Some(preserved),
                                         cx,
                                     );
+                                } else {
+                                    this.table_state.update(cx, |_, cx| cx.notify());
                                 }
-                                this.active_sheet = None;
-                                this.banner = Some(BannerMessage {
-                                    kind: BannerKind::Info,
-                                    text: format!("Added column `{col_name}` to `{target}`."),
-                                });
+                                if was_open {
+                                    let handle = this.table_state.read(cx).focus_handle(cx);
+                                    window.focus(&handle, cx);
+                                }
                             }
                             Ok(Err(err)) => {
-                                if let Some(ActiveSheet::ManageColumns(form)) =
-                                    &mut this.active_sheet
-                                {
+                                if let Some(form) = &mut this.quick_add_col_popover {
                                     form.submitting = false;
                                     form.error = Some(err.to_string());
                                 }
+                                this.table_state.update(cx, |_, cx| cx.notify());
                             }
                             Err(_) => {
-                                if let Some(ActiveSheet::ManageColumns(form)) =
-                                    &mut this.active_sheet
-                                {
+                                if let Some(form) = &mut this.quick_add_col_popover {
                                     form.submitting = false;
                                     form.error = Some("Background worker stopped.".to_string());
                                 }
+                                this.table_state.update(cx, |_, cx| cx.notify());
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    pub fn submit_edit_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        let (col_name, type_changed, built) = match &self.edit_col_popover {
+            Some(form) => {
+                if form.submitting {
+                    return;
+                }
+                (
+                    form.col_name.clone(),
+                    form.col_type != form.original_type,
+                    form.build_patch(cx),
+                )
+            }
+            None => return,
+        };
+        let patch = match built {
+            Ok(p) => p,
+            Err(msg) => {
+                if let Some(form) = &mut self.edit_col_popover {
+                    form.error = Some(msg);
+                }
+                self.table_state.update(cx, |_, cx| cx.notify());
+                cx.notify();
+                return;
+            }
+        };
+
+        let active_table = self.active_table_name.clone();
+        let preserved = self.capture_view_state(cx);
+        let clean_refs = self.clean_cached_ref_snapshots(&active_table);
+
+        match &mut self.db {
+            DbBackend::Connecting { .. } => {}
+            DbBackend::DemoInMemory { tables, .. } => {
+                let formula = self.formula.clone();
+                let res = self.table_state.update(cx, |table, cx| {
+                    let delegate = table.delegate_mut();
+                    delegate.active_edit = None;
+                    let r = delegate.snapshot.update_column_local(&col_name, &patch);
+                    if r.is_ok() {
+                        delegate.rebuild_visible_columns();
+                        if delegate.snapshot.schema.has_formula_columns() {
+                            let _ = formula
+                                .evaluate_snapshot(&mut delegate.snapshot, &delegate.ref_index);
+                        }
+                        table.refresh(cx);
+                    }
+                    r
+                });
+                match res {
+                    Ok(_updated_col) => {
+                        let new_schema = self
+                            .table_state
+                            .read(cx)
+                            .delegate()
+                            .snapshot
+                            .schema
+                            .clone();
+                        let (ref_index, ref_schemas) = build_demo_refs_for(&new_schema, tables);
+                        self.edit_col_popover = None;
+                        self.table_state.update(cx, |table, cx| {
+                            let delegate = table.delegate_mut();
+                            delegate.ref_index = ref_index;
+                            delegate.ref_schemas = ref_schemas;
+                            table.refresh(cx);
+                        });
+                        let handle = self.table_state.read(cx).focus_handle(cx);
+                        window.focus(&handle, cx);
+                        let snap = self.table_state.read(cx).delegate().snapshot.clone();
+                        tables.insert(active_table.clone(), snap);
+                        if type_changed {
+                            self.undo.clear_table(&active_table);
+                        }
+                        self.selection
+                            .update(cx, |ch, cx| ch.notify_data_updated(cx));
+                    }
+                    Err(err) => {
+                        if let Some(form) = &mut self.edit_col_popover {
+                            form.error = Some(err.to_string());
+                        }
+                        self.table_state.update(cx, |_, cx| cx.notify());
+                    }
+                }
+                cx.notify();
+            }
+            DbBackend::Connected { core, .. } => {
+                if let Some(form) = &mut self.edit_col_popover {
+                    form.submitting = true;
+                    form.error = None;
+                }
+                self.table_state.update(cx, |_, cx| cx.notify());
+                cx.notify();
+
+                let core = core.clone();
+                let col_c = col_name.clone();
+                let target = active_table.clone();
+                let load_seq = self.table_load_seq;
+                let rx = self.tokio.spawn(async move {
+                    let updated = core.update_column(&active_table, &col_c, &patch).await?;
+                    let loaded = core
+                        .load_evaluated_snapshot_with_cache(&active_table, &clean_refs)
+                        .await?;
+                    Ok::<_, CoreError>((updated, loaded))
+                });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let res = rx.await;
+                    let _ = weak.update_in(cx, |this, window, cx| {
+                        match res {
+                            Ok(Ok((_updated, loaded))) => {
+                                this.record_loaded_into_cache(&loaded, false, cx);
+                                if type_changed {
+                                    this.undo.clear_table(&target);
+                                }
+                                let was_open = this.edit_col_popover.take().is_some();
+                                if this.table_load_seq == load_seq
+                                    && this.active_table_name == target
+                                {
+                                    this.apply_loaded_snapshot(
+                                        loaded.snapshot,
+                                        loaded.ref_index,
+                                        loaded.ref_schemas,
+                                        Some(preserved),
+                                        cx,
+                                    );
+                                } else {
+                                    this.table_state.update(cx, |_, cx| cx.notify());
+                                }
+                                if was_open {
+                                    let handle = this.table_state.read(cx).focus_handle(cx);
+                                    window.focus(&handle, cx);
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                if let Some(form) = &mut this.edit_col_popover {
+                                    form.submitting = false;
+                                    form.error = Some(err.to_string());
+                                }
+                                this.table_state.update(cx, |_, cx| cx.notify());
+                            }
+                            Err(_) => {
+                                if let Some(form) = &mut this.edit_col_popover {
+                                    form.submitting = false;
+                                    form.error = Some("Background worker stopped.".to_string());
+                                }
+                                this.table_state.update(cx, |_, cx| cx.notify());
                             }
                         }
                         cx.notify();
@@ -3806,8 +6326,10 @@ impl WorkspaceView {
                 let res = self.table_state.update(cx, |table, cx| {
                     let delegate = table.delegate_mut();
                     delegate.active_edit = None;
+                    delegate.active_header_edit = None;
                     let r = delegate.snapshot.drop_column_local(&col_name);
                     if r.is_ok() {
+                        delegate.rebuild_visible_columns();
                         if delegate.snapshot.schema.has_formula_columns() {
                             let _ = formula
                                 .evaluate_snapshot(&mut delegate.snapshot, &delegate.ref_index);
@@ -3818,17 +6340,22 @@ impl WorkspaceView {
                 });
                 res?;
                 let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                tables.insert(active_table, snap);
+                tables.insert(active_table.clone(), snap);
+                self.undo.clear_table(&active_table);
+                if let Some(views) = self.views_by_table.get_mut(&active_table) {
+                    for v in views.iter_mut() {
+                        v.config.hidden_columns.retain(|n| n != &col_name);
+                        v.config.column_order.retain(|n| n != &col_name);
+                    }
+                }
                 self.selection
                     .update(cx, |ch, cx| ch.notify_data_updated(cx));
-                if let Some(ActiveSheet::ManageColumns(form)) = &mut self.active_sheet {
-                    form.pending_drop_col = None;
-                    form.error = None;
+                let was_open = self.edit_col_popover.take().is_some();
+                self.table_state.update(cx, |_, cx| cx.notify());
+                if was_open {
+                    let handle = self.table_state.read(cx).focus_handle(cx);
+                    window.focus(&handle, cx);
                 }
-                self.banner = Some(BannerMessage {
-                    kind: BannerKind::Info,
-                    text: format!("Removed column `{col_name}` (Demo mode)."),
-                });
                 cx.notify();
                 Ok(())
             }
@@ -3844,10 +6371,18 @@ impl WorkspaceView {
                 });
                 cx.spawn_in(window, async move |weak, cx| {
                     let res = rx.await;
-                    let _ = weak.update(cx, |this, cx| {
+                    let _ = weak.update_in(cx, |this, window, cx| {
                         match res {
                             Ok(Ok(loaded)) => {
                                 this.record_loaded_into_cache(&loaded, false, cx);
+                                this.undo.clear_table(&target);
+                                if let Some(views) = this.views_by_table.get_mut(&target) {
+                                    for v in views.iter_mut() {
+                                        v.config.hidden_columns.retain(|n| n != &col_name);
+                                        v.config.column_order.retain(|n| n != &col_name);
+                                    }
+                                }
+                                let was_open = this.edit_col_popover.take().is_some();
                                 if this.table_load_seq == load_seq
                                     && this.active_table_name == target
                                 {
@@ -3858,24 +6393,20 @@ impl WorkspaceView {
                                         Some(preserved),
                                         cx,
                                     );
+                                } else {
+                                    this.table_state.update(cx, |_, cx| cx.notify());
                                 }
-                                if let Some(ActiveSheet::ManageColumns(form)) =
-                                    &mut this.active_sheet
-                                {
-                                    form.pending_drop_col = None;
-                                    form.error = None;
+                                if was_open {
+                                    let handle = this.table_state.read(cx).focus_handle(cx);
+                                    window.focus(&handle, cx);
                                 }
-                                this.banner = Some(BannerMessage {
-                                    kind: BannerKind::Info,
-                                    text: format!("Removed column `{col_name}` from `{target}`."),
-                                });
                             }
                             Ok(Err(err)) => {
-                                if let Some(ActiveSheet::ManageColumns(form)) =
-                                    &mut this.active_sheet
-                                {
+                                if let Some(form) = &mut this.edit_col_popover {
                                     form.error = Some(err.to_string());
+                                    form.confirm_delete = false;
                                 }
+                                this.table_state.update(cx, |_, cx| cx.notify());
                                 this.banner = Some(BannerMessage {
                                     kind: BannerKind::Error,
                                     text: format!("Failed to drop column `{col_name}`: {err}"),
@@ -3933,6 +6464,9 @@ impl WorkspaceView {
                     return;
                 }
                 tables.remove(&table_name);
+                self.undo.clear_table(&table_name);
+                self.views_by_table.remove(&table_name);
+                self.active_view_id_by_table.remove(&table_name);
                 self.tables = summarize_demo_tables(tables);
                 self.banner = Some(BannerMessage {
                     kind: BannerKind::Info,
@@ -3958,6 +6492,9 @@ impl WorkspaceView {
                         match res {
                             Ok(Ok(tables)) => {
                                 this.tables = tables;
+                                this.undo.clear_table(&table_name);
+                                this.views_by_table.remove(&table_name);
+                                this.active_view_id_by_table.remove(&table_name);
                                 this.prune_removed_tables_from_cache();
                                 this.schedule_disk_flush(None, true, cx);
                                 this.banner = Some(BannerMessage {
@@ -3986,32 +6523,70 @@ impl WorkspaceView {
         }
     }
 
+    fn set_locale_preference(
+        &mut self,
+        pref: LocalePreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = I18n::with_preference(pref);
+        let locale = next.locale;
+        cx.set_global(next);
+
+        let config_val = match pref {
+            LocalePreference::System => None,
+            _ => Some(pref.as_config_str()),
+        };
+        if let Err(err) = TeabloomConfig::save_locale_preference(config_val) {
+            tracing::warn!("Failed to persist locale preference: {err}");
+        }
+
+        self.filter_input.update(cx, |input, cx| {
+            input.set_placeholder(locale.filter_placeholder(), window, cx);
+        });
+        self.table_state.update(cx, |table, cx| {
+            table.refresh(cx);
+        });
+        self.dock_area.update(cx, |_, cx| {
+            cx.notify();
+        });
+        cx.set_menus(build_app_menus(locale));
+        window.refresh();
+        cx.notify();
+    }
+
     fn submit_connection_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw_url = match &self.active_sheet {
-            Some(ActiveSheet::ConnectionSettings(form)) => {
-                form.url_input.read(cx).value().trim().to_string()
-            }
-            _ => return,
+        let raw_url = match &self.settings_page {
+            Some(settings) => settings
+                .connection
+                .url_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string(),
+            None => return,
         };
         let cfg = TeabloomConfig {
             database_url: raw_url,
+            locale: None,
         };
         let validated_url = match cfg.validate() {
             Ok(u) => u,
             Err(err) => {
-                if let Some(ActiveSheet::ConnectionSettings(form)) = &mut self.active_sheet {
-                    form.error = Some(err.to_string());
-                    form.status = None;
+                if let Some(settings) = &mut self.settings_page {
+                    settings.connection.error = Some(err.to_string());
+                    settings.connection.status = None;
                 }
                 cx.notify();
                 return;
             }
         };
 
-        if let Some(ActiveSheet::ConnectionSettings(form)) = &mut self.active_sheet {
-            form.testing = true;
-            form.error = None;
-            form.status = Some("Testing PostgreSQL connection...".to_string());
+        let locale = current_locale(cx);
+        if let Some(settings) = &mut self.settings_page {
+            settings.connection.testing = true;
+            settings.connection.error = None;
+            settings.connection.status = Some(locale.status_connecting().to_string());
         }
         cx.notify();
 
@@ -4026,52 +6601,47 @@ impl WorkspaceView {
         cx.spawn_in(window, async move |weak, cx| {
             let res = rx.await;
             let _ = weak.update_in(cx, |this, window, cx| {
+                let locale = current_locale(cx);
                 match res {
                     Ok(Ok(())) => {
                         let save_cfg = TeabloomConfig {
                             database_url: validated_url.clone(),
+                            locale: None,
                         };
                         match save_cfg.save_to_default_path() {
-                            Ok(saved_path) => {
+                            Ok(_saved_path) => {
                                 this.url_override = Some(validated_url);
                                 this.table_cache.clear();
-                                this.active_sheet = None;
-                                this.banner = Some(BannerMessage {
-                                    kind: BannerKind::Info,
-                                    text: format!(
-                                        "Saved PostgreSQL config to {}. Connecting...",
-                                        saved_path.display()
-                                    ),
-                                });
+                                this.settings_page = None;
+                                this.banner = None;
+                                this.focus_handle.focus(window, cx);
                                 this.connect_postgres(window, cx);
                             }
                             Err(err) => {
-                                if let Some(ActiveSheet::ConnectionSettings(form)) =
-                                    &mut this.active_sheet
-                                {
-                                    form.testing = false;
-                                    form.status = None;
-                                    form.error = Some(format!(
-                                        "Connection succeeded, but saving config.toml failed: {err}"
-                                    ));
+                                if let Some(settings) = &mut this.settings_page {
+                                    settings.connection.testing = false;
+                                    settings.connection.status = None;
+                                    settings.connection.error = Some(
+                                        locale.settings_conn_save_failed(&err.to_string()),
+                                    );
                                 }
                             }
                         }
                     }
                     Ok(Err(err)) => {
-                        if let Some(ActiveSheet::ConnectionSettings(form)) = &mut this.active_sheet
-                        {
-                            form.testing = false;
-                            form.status = None;
-                            form.error = Some(format!("Connection failed: {err}"));
+                        if let Some(settings) = &mut this.settings_page {
+                            settings.connection.testing = false;
+                            settings.connection.status = None;
+                            settings.connection.error =
+                                Some(locale.settings_conn_failed(&err.to_string()));
                         }
                     }
                     Err(_) => {
-                        if let Some(ActiveSheet::ConnectionSettings(form)) = &mut this.active_sheet
-                        {
-                            form.testing = false;
-                            form.status = None;
-                            form.error = Some("Background connection check stopped.".to_string());
+                        if let Some(settings) = &mut this.settings_page {
+                            settings.connection.testing = false;
+                            settings.connection.status = None;
+                            settings.connection.error =
+                                Some(locale.settings_conn_worker_stopped().to_string());
                         }
                     }
                 }
@@ -4086,7 +6656,9 @@ impl WorkspaceView {
     // -----------------------------------------------------------------------
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        let theme = cx.theme().clone();
+        let locale = current_locale(cx);
+        let is_dark = theme.is_dark();
         let is_pg = matches!(self.db, DbBackend::Connected { .. });
         let is_connecting = matches!(
             self.loading_phase,
@@ -4111,36 +6683,36 @@ impl WorkspaceView {
                 && self.tables.is_empty();
 
         let status_dot = if is_pg {
-            hsla(142.0 / 360.0, 0.72, 0.45, 1.0)
+            theme::live_accent(is_dark)
         } else if is_offline_cached {
-            hsla(0.0, 0.78, 0.55, 1.0)
+            theme::error_color(is_dark)
         } else {
-            hsla(38.0 / 360.0, 0.90, 0.50, 1.0)
+            theme::warning_color(is_dark)
         };
         let status_label = match (&self.db, &self.loading_phase) {
-            (_, LoadingPhase::ConnectingInitial { .. }) => "Connecting to PG...",
-            (_, LoadingPhase::RevalidatingCache { .. }) => "Syncing PG (Cached)...",
+            (_, LoadingPhase::ConnectingInitial { .. }) => locale.status_connecting(),
+            (_, LoadingPhase::RevalidatingCache { .. }) => locale.status_syncing(),
             (
                 DbBackend::Connecting {
                     offline_error: Some(_),
                     ..
                 },
                 _,
-            ) => "Offline (Cached · RO)",
-            (DbBackend::Connecting { .. }, _) => "Connecting to PG...",
-            (DbBackend::Connected { .. }, LoadingPhase::Seeding { .. }) => "Seeding PostgreSQL...",
+            ) => locale.status_offline_ro(),
+            (DbBackend::Connecting { .. }, _) => locale.status_connecting(),
+            (DbBackend::Connected { .. }, LoadingPhase::Seeding { .. }) => locale.status_seeding(),
             (DbBackend::Connected { .. }, _) => {
                 if self.live_sync_active {
-                    "PG Live (LISTEN/NOTIFY)"
+                    locale.status_live()
                 } else {
-                    "PostgreSQL Connected"
+                    locale.status_connected()
                 }
             }
-            (DbBackend::DemoInMemory { .. }, _) => "Demo Mode (QuickJS)",
+            (DbBackend::DemoInMemory { .. }, _) => locale.status_demo(),
         };
 
         v_flex()
-            .w(px(224.0))
+            .w(px(240.0))
             .h_full()
             .flex_shrink_0()
             .border_r_1()
@@ -4158,11 +6730,21 @@ impl WorkspaceView {
                             .items_center()
                             .justify_between()
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child("Teabloom"),
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(IconName::Leaf)
+                                            .size(px(14.0))
+                                            .text_color(theme::live_accent(is_dark)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child("Teabloom"),
+                                    ),
                             )
                             .child(
                                 div()
@@ -4182,8 +6764,8 @@ impl WorkspaceView {
                                     .into_any_element()
                             } else {
                                 div()
-                                    .w(px(8.0))
-                                    .h(px(8.0))
+                                    .w(px(6.0))
+                                    .h(px(6.0))
                                     .rounded_full()
                                     .bg(status_dot)
                                     .into_any_element()
@@ -4212,14 +6794,15 @@ impl WorkspaceView {
                                     .text_xs()
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .text_color(theme.muted_foreground)
-                                    .child("TABLES"),
+                                    .child(locale.sidebar_tables()),
                             )
                             .child(
                                 Button::new("btn-new-table")
                                     .xsmall()
                                     .ghost()
                                     .disabled(self.is_read_only() || is_connecting)
-                                    .label("+ New")
+                                    .icon(IconName::Plus)
+                                    .label(locale.btn_new())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_create_table_sheet(window, cx);
                                     })),
@@ -4230,12 +6813,12 @@ impl WorkspaceView {
                             let width = match i % 3 {
                                 0 => px(112.0),
                                 1 => px(88.0),
-                                _ => px(130.0),
+                                _ => px(132.0),
                             };
                             h_flex()
                                 .w_full()
                                 .px_2()
-                                .py(px(7.0))
+                                .py_2()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
@@ -4243,19 +6826,28 @@ impl WorkspaceView {
                                     h_flex()
                                         .items_center()
                                         .gap_2()
-                                        .child(Skeleton::new().w(px(14.0)).h(px(14.0)).rounded(px(3.0)))
-                                        .child(Skeleton::new().w(width).h(px(12.0)).rounded(px(4.0))),
+                                        .child(
+                                            Skeleton::new()
+                                                .w(px(14.0))
+                                                .h(px(14.0))
+                                                .rounded(px(4.0)),
+                                        )
+                                        .child(
+                                            Skeleton::new().w(width).h(px(12.0)).rounded(px(4.0)),
+                                        ),
                                 )
                                 .child(
                                     Skeleton::new()
                                         .secondary()
-                                        .w(px(22.0))
+                                        .w(px(24.0))
                                         .h(px(10.0))
-                                        .rounded(px(3.0)),
+                                        .rounded(px(4.0)),
                                 )
                         }))
                     })
                     .when(!show_sidebar_skeleton, |el| {
+                        let is_read_only = self.is_read_only();
+                        let ws_weak = cx.entity().downgrade();
                         el.children(self.tables.iter().map(|tbl| {
                             let is_active = tbl.name == self.active_table_name;
                             let is_tbl_loading = match &self.loading_phase {
@@ -4267,235 +6859,251 @@ impl WorkspaceView {
                                 _ => false,
                             };
                             let tbl_name = tbl.name.clone();
+                            let tbl_name_menu = tbl.name.clone();
+                            let ws_menu = ws_weak.clone();
+                            let menu_disabled = is_read_only || is_connecting;
                             h_flex()
                                 .id(("sidebar-table", tbl.id as usize))
                                 .w_full()
                                 .px_2()
-                                .py(px(6.0))
+                                .py_1()
+                                .gap_1()
                                 .rounded(px(6.0))
                                 .items_center()
                                 .justify_between()
-                                .cursor_pointer()
                                 .bg(if is_active {
                                     theme.secondary
                                 } else {
                                     gpui_kit::transparent_black()
                                 })
                                 .hover(|s| s.bg(theme.secondary.opacity(0.7)))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.select_table(tbl_name.clone(), window, cx);
-                                }))
                                 .child(
                                     h_flex()
-                                        .items_center()
-                                        .gap_2()
+                                        .id(("sidebar-table-select", tbl.id as usize))
+                                        .flex_1()
                                         .min_w_0()
+                                        .py(px(2.0))
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.select_table(tbl_name.clone(), window, cx);
+                                        }))
                                         .child(
-                                            Icon::new(if tbl.tree_enabled {
-                                                IconName::Folder
-                                            } else {
-                                                IconName::Inbox
-                                            })
-                                            .size(px(14.0))
-                                            .text_color(if is_active {
-                                                theme.foreground
-                                            } else {
-                                                theme.muted_foreground
-                                            }),
+                                            h_flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .min_w_0()
+                                                .child(
+                                                    Icon::new(if tbl.tree_enabled {
+                                                        IconName::ListTree
+                                                    } else {
+                                                        IconName::Table2
+                                                    })
+                                                    .size(px(14.0))
+                                                    .text_color(if is_active {
+                                                        theme::live_accent(is_dark)
+                                                    } else {
+                                                        theme.muted_foreground
+                                                    }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(if is_active {
+                                                            gpui_kit::FontWeight::MEDIUM
+                                                        } else {
+                                                            gpui_kit::FontWeight::NORMAL
+                                                        })
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_ellipsis()
+                                                        .text_color(theme.foreground)
+                                                        .child(tbl.display_name.clone()),
+                                                ),
                                         )
                                         .child(
-                                            div()
-                                                .text_sm()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_ellipsis()
-                                                .text_color(theme.foreground)
-                                                .child(tbl.display_name.clone()),
+                                            h_flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .flex_shrink_0()
+                                                .when(is_tbl_loading, |row_el| {
+                                                    row_el.child(
+                                                        Spinner::new()
+                                                            .xsmall()
+                                                            .color(theme.muted_foreground),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(format_i64(tbl.row_count)),
+                                                ),
                                         ),
                                 )
                                 .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .when(is_tbl_loading, |row_el| {
-                                            row_el.child(
-                                                Spinner::new()
-                                                    .xsmall()
-                                                    .color(theme.muted_foreground),
+                                    Button::new(("sidebar-tbl-menu", tbl.id as usize))
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .disabled(menu_disabled)
+                                        .icon(IconName::Ellipsis)
+                                        .dropdown_menu(move |menu, _window, _cx| {
+                                            let ws_r = ws_menu.clone();
+                                            let tn_r = tbl_name_menu.clone();
+                                            let ws_d = ws_menu.clone();
+                                            let tn_d = tbl_name_menu.clone();
+                                            menu.item(
+                                                PopupMenuItem::new(locale.menu_rename_table())
+                                                    .icon(IconName::Settings2)
+                                                    .on_click(move |_, window, cx| {
+                                                        let _ = ws_r.update(cx, |ws, cx| {
+                                                            ws.open_rename_table_sheet(
+                                                                tn_r.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
                                             )
-                                        })
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child(tbl.row_count.to_string()),
-                                        ),
+                                            .separator()
+                                            .item(
+                                                PopupMenuItem::new(locale.menu_delete_table())
+                                                    .icon(IconName::Trash)
+                                                    .on_click(move |_, _window, cx| {
+                                                        let _ = ws_d.update(cx, |ws, cx| {
+                                                            ws.request_drop_table(tn_d.clone(), cx);
+                                                        });
+                                                    }),
+                                            )
+                                        }),
                                 )
                         }))
                     }),
             )
             .child(
-                v_flex()
-                    .p_2()
+                h_flex()
+                    .px_2()
+                    .py_2()
                     .gap_1()
+                    .items_center()
+                    .justify_between()
                     .border_t_1()
                     .border_color(theme.border)
                     .child(
-                        Button::new("btn-db-settings")
+                        Button::new("btn-open-settings")
                             .small()
                             .ghost()
-                            .label("Database Connection")
+                            .icon(IconName::Settings)
+                            .label(locale.btn_settings())
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_connection_sheet(window, cx);
+                                this.open_settings_page(SettingsSection::General, window, cx);
                             })),
                     )
                     .child(
-                        Button::new("btn-refresh")
+                        Button::new("btn-refresh-footer")
                             .small()
                             .ghost()
                             .loading(is_refreshing)
-                            .label(if is_pg {
-                                "Refresh Tables"
-                            } else if is_connecting {
-                                "Connecting..."
-                            } else {
-                                "Retry PG Connect"
-                            })
+                            .icon(IconName::RefreshCw)
+                            .tooltip(locale.btn_refresh_tables())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.refresh_current_table(window, cx);
                             })),
-                    )
-                    .child(
-                        Button::new("btn-reset-layout")
-                            .small()
-                            .ghost()
-                            .label("Reset Dock Layout")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.reset_dock_layout(window, cx);
-                            })),
-                    )
-                    .when(is_pg, |el| {
-                        let dev_open = self.dev_tools_open || self.tables.is_empty();
-                        el.child(
-                            Button::new("btn-toggle-dev-tools")
-                                .xsmall()
-                                .ghost()
-                                .label(if dev_open {
-                                    "Dev Tools ▾"
-                                } else {
-                                    "Dev Tools ▸"
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.dev_tools_open = !this.dev_tools_open;
-                                    cx.notify();
-                                })),
-                        )
-                        .when(dev_open, |sub| {
-                            sub.child(
-                                Button::new("btn-seed-samples")
-                                    .small()
-                                    .ghost()
-                                    .disabled(is_seeding)
-                                    .loading(is_seeding)
-                                    .label("Seed Sample Tables")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.seed_pg_samples(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("btn-seed-10k")
-                                    .small()
-                                    .ghost()
-                                    .disabled(is_seeding)
-                                    .loading(is_seeding)
-                                    .label("Seed 10k Stress Table")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.seed_pg_stress_10k(window, cx);
-                                    })),
-                            )
-                        })
-                    }),
+                    ),
             )
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (title, tree_enabled, visible, total, formula_count) = {
+        let locale = current_locale(cx);
+        let is_dark = theme.is_dark();
+        let (title, is_tree_view, visible, total, all_cols) = {
             let snap = &self.table_state.read(cx).delegate().snapshot;
             (
                 snap.schema.display_name.clone(),
-                snap.schema.tree_enabled,
+                snap.is_tree_view(),
                 snap.visible_count(),
                 snap.total_rows(),
-                snap.schema.columns.iter().filter(|c| c.is_formula).count(),
+                snap.schema
+                    .columns
+                    .iter()
+                    .map(|c| (c.name.clone(), c.display_name.clone()))
+                    .collect::<Vec<_>>(),
             )
         };
-        let has_selected = self.selected_row_id(cx).is_some();
+        let hidden_cols: HashSet<String> = self
+            .active_view()
+            .map(|v| v.config.hidden_columns.iter().cloned().collect())
+            .unwrap_or_default();
+        let hidden_count = hidden_cols.len();
         let is_read_only = self.is_read_only();
         let is_blocking = self.loading_phase.is_blocking_grid();
         let write_disabled = is_read_only || is_blocking;
-        let phase_badge = self.loading_phase.short_label();
+        let can_undo = self.undo.can_undo(&self.active_table_name);
+        let can_redo = self.undo.can_redo(&self.active_table_name);
+        let phase_badge = self.loading_phase.short_label(locale);
+        let ws_weak = cx.entity().downgrade();
 
         h_flex()
             .w_full()
+            .min_w_0()
+            .h(px(44.0))
             .px_3()
-            .py_2()
-            .gap_2()
+            .gap_3()
             .items_center()
             .justify_between()
+            .overflow_hidden()
             .border_b_1()
             .border_color(theme.border)
             .bg(theme.background)
             .child(
                 h_flex()
+                    .flex_1()
+                    .min_w_0()
                     .items_center()
                     .gap_2()
+                    .overflow_hidden()
                     .child(
                         div()
-                            .text_base()
+                            .min_w_0()
+                            .text_sm()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
                             .child(title),
                     )
                     .when(!is_blocking, |el| {
                         el.child(
                             div()
-                                .px_2()
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(theme.secondary)
+                                .flex_shrink_0()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child(format!("{visible} / {total} rows")),
-                        )
-                    })
-                    .when(formula_count > 0 && !is_blocking, |el| {
-                        el.child(
-                            div()
-                                .px_2()
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(hsla(215.0 / 360.0, 0.80, 0.55, 0.14))
-                                .text_xs()
-                                .text_color(hsla(215.0 / 360.0, 0.75, 0.42, 1.0))
-                                .child(format!("ƒ {formula_count} formula")),
+                                .child(locale.row_count_compact(visible, total)),
                         )
                     })
                     .when(is_read_only && !is_blocking, |el| {
+                        let warn = theme::warning_color(is_dark);
                         el.child(
                             div()
+                                .flex_shrink_0()
                                 .px_2()
                                 .py(px(2.0))
                                 .rounded(px(4.0))
-                                .bg(hsla(38.0 / 360.0, 0.90, 0.50, 0.14))
+                                .bg(warn.opacity(0.12))
                                 .text_xs()
-                                .text_color(hsla(38.0 / 360.0, 0.80, 0.36, 1.0))
-                                .child("Read-only (cached)"),
+                                .text_color(warn)
+                                .child(locale.read_only_badge()),
                         )
                     })
                     .when_some(phase_badge, |el, label| {
                         el.child(
                             h_flex()
+                                .flex_shrink_0()
                                 .px_2()
                                 .py(px(2.0))
                                 .gap_1()
@@ -4514,159 +7122,386 @@ impl WorkspaceView {
             )
             .child(
                 h_flex()
+                    .min_w_0()
+                    .flex_shrink(1.0)
                     .items_center()
                     .gap_2()
                     .child(
                         div()
-                            .w(px(220.0))
+                            .w(px(168.0))
+                            .min_w(px(88.0))
+                            .flex_shrink(1.0)
                             .child(Input::new(&self.filter_input).small().disabled(is_blocking)),
                     )
-                    .when(tree_enabled && !is_blocking, |el| {
-                        el.child(
-                            Button::new("btn-expand-all")
-                                .small()
-                                .ghost()
-                                .label("Expand")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.table_state.update(cx, |table, cx| {
-                                        table.delegate_mut().snapshot.expand_all();
-                                        table.refresh(cx);
-                                    });
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("btn-collapse-all")
-                                .small()
-                                .ghost()
-                                .label("Collapse")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.table_state.update(cx, |table, cx| {
-                                        table.delegate_mut().snapshot.collapse_all();
-                                        table.refresh(cx);
-                                    });
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .when(tree_enabled && has_selected && !is_blocking, |el| {
-                        el.child(
-                            Button::new("btn-move-up")
-                                .small()
-                                .ghost()
-                                .disabled(write_disabled)
-                                .label("↑")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.move_selected_row_vertical(-1, window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("btn-move-down")
-                                .small()
-                                .ghost()
-                                .disabled(write_disabled)
-                                .label("↓")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.move_selected_row_vertical(1, window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("btn-indent-row")
-                                .small()
-                                .ghost()
-                                .disabled(write_disabled)
-                                .label("→")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.indent_selected_row(window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("btn-outdent-row")
-                                .small()
-                                .ghost()
-                                .disabled(write_disabled)
-                                .label("←")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.outdent_selected_row(window, cx);
-                                })),
-                        )
-                    })
                     .child(
-                        Button::new("btn-manage-columns")
-                            .small()
-                            .outline()
-                            .disabled(write_disabled || self.active_table_name.is_empty())
-                            .label("Schema")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_manage_columns_sheet(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("btn-add-row")
-                            .small()
-                            .primary()
-                            .disabled(write_disabled)
-                            .label("+ Row")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.add_row(false, window, cx);
-                            })),
-                    )
-                    .when(tree_enabled, |el| {
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_2()
+                            .when(!all_cols.is_empty() && !is_blocking, |el| {
+                        let fields_label = locale.fields_label(hidden_count);
+                        let cols_for_menu = all_cols.clone();
+                        let hidden_for_menu = hidden_cols.clone();
+                        let ws_fields = ws_weak.clone();
                         el.child(
-                            Button::new("btn-add-child")
+                            Button::new("btn-fields-visibility")
                                 .small()
-                                .outline()
-                                .disabled(write_disabled)
-                                .label("+ Child")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.add_row(true, window, cx);
-                                })),
-                        )
-                    })
-                    .when(has_selected, |el| {
-                        el.child(
-                            Button::new("btn-delete-row")
-                                .small()
-                                .danger()
-                                .disabled(write_disabled)
-                                .label("Delete")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if let Some(row_id) = this.selected_row_id(cx) {
-                                        this.delete_row_with_policy(
-                                            row_id,
-                                            ChildDeletePolicy::Reject,
-                                            window,
-                                            cx,
+                                .ghost()
+                                .icon(if hidden_count > 0 {
+                                    IconName::EyeOff
+                                } else {
+                                    IconName::Eye
+                                })
+                                .label(fields_label)
+                                .dropdown_menu(move |mut menu, _window, _cx| {
+                                    for (col_name, col_title) in &cols_for_menu {
+                                        let is_vis = !hidden_for_menu.contains(col_name);
+                                        let ws_t = ws_fields.clone();
+                                        let cn = col_name.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(col_title.clone())
+                                                .checked(is_vis)
+                                                .on_click(move |_, window, cx| {
+                                                    let _ = ws_t.update(cx, |ws, cx| {
+                                                        ws.toggle_column_visibility(
+                                                            cn.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
                                         );
                                     }
-                                })),
+                                    if !hidden_for_menu.is_empty() {
+                                        let ws_all = ws_fields.clone();
+                                        menu = menu.separator().item(
+                                            PopupMenuItem::new(locale.show_all_columns()).on_click(
+                                                move |_, window, cx| {
+                                                    let _ = ws_all.update(cx, |ws, cx| {
+                                                        ws.show_all_columns(window, cx);
+                                                    });
+                                                },
+                                            ),
+                                        );
+                                    }
+                                    menu
+                                }),
                         )
-                    }),
+                    })
+                    .when(is_tree_view && !is_blocking, |el| {
+                        let ws_fold = ws_weak.clone();
+                        el.child(
+                            Button::new("btn-tree-fold")
+                                .small()
+                                .ghost()
+                                .icon(IconName::ChevronsUpDown)
+                                .tooltip(format!(
+                                    "{} / {}",
+                                    locale.expand_all(),
+                                    locale.collapse_all()
+                                ))
+                                .dropdown_menu(move |menu, _window, _cx| {
+                                    let ws_e = ws_fold.clone();
+                                    let ws_c = ws_fold.clone();
+                                    menu.item(
+                                        PopupMenuItem::new(locale.expand_all())
+                                            .icon(IconName::UnfoldVertical)
+                                            .on_click(move |_, _window, cx| {
+                                                let _ = ws_e.update(cx, |ws, cx| {
+                                                    ws.table_state.update(cx, |table, cx| {
+                                                        table.delegate_mut().snapshot.expand_all();
+                                                        table.refresh(cx);
+                                                    });
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new(locale.collapse_all())
+                                            .icon(IconName::FoldVertical)
+                                            .on_click(move |_, _window, cx| {
+                                                let _ = ws_c.update(cx, |ws, cx| {
+                                                    ws.table_state.update(cx, |table, cx| {
+                                                        table
+                                                            .delegate_mut()
+                                                            .snapshot
+                                                            .collapse_all();
+                                                        table.refresh(cx);
+                                                    });
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                }),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(
+                                Button::new("btn-undo")
+                                    .small()
+                                    .ghost()
+                                    .disabled(write_disabled || !can_undo)
+                                    .icon(IconName::Undo2)
+                                    .tooltip(format!("{} (Cmd+Z)", locale.menu_undo()))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.perform_undo(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-redo")
+                                    .small()
+                                    .ghost()
+                                    .disabled(write_disabled || !can_redo)
+                                    .icon(IconName::Redo2)
+                                    .tooltip(format!("{} (Shift+Cmd+Z)", locale.menu_redo()))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.perform_redo(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(
+                                Button::new("btn-add-row")
+                                    .small()
+                                    .primary()
+                                    .disabled(write_disabled)
+                                    .icon(IconName::Plus)
+                                    .label(locale.btn_new_row())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_row(false, window, cx);
+                                    })),
+                            )
+                            .when(is_tree_view, |el| {
+                                let ws_add = ws_weak.clone();
+                                el.child(
+                                    Button::new("btn-add-row-menu")
+                                        .small()
+                                        .ghost()
+                                        .compact()
+                                        .disabled(write_disabled)
+                                        .icon(IconName::ChevronDown)
+                                        .tooltip(locale.menu_new_child_row())
+                                        .dropdown_menu(move |menu, _window, _cx| {
+                                            let ws_s = ws_add.clone();
+                                            let ws_c = ws_add.clone();
+                                            menu.item(
+                                                PopupMenuItem::new(locale.menu_new_sibling_row())
+                                                    .icon(IconName::Plus)
+                                                    .on_click(move |_, window, cx| {
+                                                        let _ = ws_s.update(cx, |ws, cx| {
+                                                            ws.add_row(false, window, cx);
+                                                        });
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new(locale.menu_new_child_row())
+                                                    .icon(IconName::CornerDownRight)
+                                                    .on_click(move |_, window, cx| {
+                                                        let _ = ws_c.update(cx, |ws, cx| {
+                                                            ws.add_row(true, window, cx);
+                                                        });
+                                                    }),
+                                            )
+                                        }),
+                                )
+                            }),
+                    ),
+                ),
             )
+    }
+
+    fn render_view_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.active_table_name.is_empty() || self.loading_phase.is_blocking_grid() {
+            return None;
+        }
+        let views = self.views_for_active_table();
+        if views.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let locale = current_locale(cx);
+        let active_vid = self.active_view().map(|v| v.id);
+        let tree_enabled = self
+            .table_state
+            .read(cx)
+            .delegate()
+            .snapshot
+            .schema
+            .tree_enabled;
+        let can_delete = views.len() > 1;
+        let write_disabled = self.is_read_only();
+        let ws_weak = cx.entity().downgrade();
+
+        Some(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .px_3()
+                .py_1()
+                .gap_1()
+                .items_center()
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(theme.sidebar)
+                .children(views.iter().map(|v| {
+                    let vid = v.id;
+                    let is_active = active_vid == Some(vid);
+                    let vtype = v.view_type;
+                    let icon = match vtype {
+                        ViewType::TreeGrid => IconName::ListTree,
+                        ViewType::Grid => IconName::Table2,
+                    };
+                    let view_label = if v.name == "Default" {
+                        locale.view_default_name().to_string()
+                    } else {
+                        v.name.clone()
+                    };
+                    let ws_m = ws_weak.clone();
+                    h_flex()
+                        .id(("view-pill", vid as usize))
+                        .px_2()
+                        .py(px(3.0))
+                        .gap_1()
+                        .items_center()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(if is_active {
+                            theme.border
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .bg(if is_active {
+                            theme.background
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .hover(|s| {
+                            if is_active {
+                                s
+                            } else {
+                                s.bg(theme.secondary.opacity(0.6))
+                            }
+                        })
+                        .child(
+                            h_flex()
+                                .id(("view-pill-select", vid as usize))
+                                .items_center()
+                                .gap_1()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.select_view(vid, window, cx);
+                                }))
+                                .child(Icon::new(icon).size(px(12.0)).text_color(if is_active {
+                                    theme.foreground
+                                } else {
+                                    theme.muted_foreground
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(if is_active {
+                                            gpui_kit::FontWeight::MEDIUM
+                                        } else {
+                                            gpui_kit::FontWeight::NORMAL
+                                        })
+                                        .text_color(if is_active {
+                                            theme.foreground
+                                        } else {
+                                            theme.muted_foreground
+                                        })
+                                        .child(view_label),
+                                ),
+                        )
+                        .when(is_active, |el| {
+                            el.child(
+                                Button::new(("view-pill-menu", vid as usize))
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .disabled(write_disabled)
+                                    .icon(IconName::Ellipsis)
+                                    .dropdown_menu(move |mut menu, _window, _cx| {
+                                        let ws_r = ws_m.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(locale.menu_rename_view())
+                                                .icon(IconName::Settings2)
+                                                .on_click(move |_, window, cx| {
+                                                    let _ = ws_r.update(cx, |ws, cx| {
+                                                        ws.open_rename_view_sheet(vid, window, cx);
+                                                    });
+                                                }),
+                                        );
+                                        if tree_enabled {
+                                            let ws_t = ws_m.clone();
+                                            let toggle_label = match vtype {
+                                                ViewType::TreeGrid => locale.menu_switch_flat(),
+                                                ViewType::Grid => locale.menu_switch_tree(),
+                                            };
+                                            menu = menu.item(
+                                                PopupMenuItem::new(toggle_label).on_click(
+                                                    move |_, window, cx| {
+                                                        let _ = ws_t.update(cx, |ws, cx| {
+                                                            ws.toggle_view_type(vid, window, cx);
+                                                        });
+                                                    },
+                                                ),
+                                            );
+                                        }
+                                        let ws_d = ws_m.clone();
+                                        menu = menu.separator().item(
+                                            PopupMenuItem::new(locale.menu_delete_view())
+                                                .icon(IconName::Trash)
+                                                .disabled(!can_delete)
+                                                .on_click(move |_, window, cx| {
+                                                    let _ = ws_d.update(cx, |ws, cx| {
+                                                        ws.delete_view(vid, window, cx);
+                                                    });
+                                                }),
+                                        );
+                                        menu
+                                    }),
+                            )
+                        })
+                }))
+                .child(
+                    Button::new("btn-add-view")
+                        .xsmall()
+                        .ghost()
+                        .disabled(write_disabled)
+                        .icon(IconName::Plus)
+                        .label(locale.btn_add_view())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_create_view_sheet(window, cx);
+                        })),
+                ),
+        )
     }
 
     fn render_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let banner = self.banner.as_ref()?;
         let theme = cx.theme();
+        let locale = current_locale(cx);
+        let is_dark = theme.is_dark();
         let (bg, border, text_col) = match &banner.kind {
-            BannerKind::Info => (
-                hsla(215.0 / 360.0, 0.80, 0.55, 0.10),
-                hsla(215.0 / 360.0, 0.70, 0.55, 0.30),
-                theme.foreground,
-            ),
+            BannerKind::Info => (theme.muted, theme.border, theme.foreground),
             BannerKind::Warning
             | BannerKind::OfflineCached
             | BannerKind::VersionConflict
-            | BannerKind::ConfirmDeleteChildren { .. } => (
-                hsla(38.0 / 360.0, 0.90, 0.50, 0.12),
-                hsla(38.0 / 360.0, 0.80, 0.50, 0.38),
-                theme.foreground,
-            ),
-            BannerKind::Error | BannerKind::ConfirmDeleteTable { .. } => (
-                hsla(0.0, 0.80, 0.55, 0.12),
-                hsla(0.0, 0.70, 0.55, 0.38),
-                theme.foreground,
-            ),
+            | BannerKind::ConfirmDeleteChildren { .. } => {
+                let warn = theme::warning_color(is_dark);
+                (warn.opacity(0.10), warn.opacity(0.28), theme.foreground)
+            }
+            BannerKind::Error | BannerKind::ConfirmDeleteTable { .. } => {
+                let err = theme::error_color(is_dark);
+                (err.opacity(0.10), err.opacity(0.28), theme.foreground)
+            }
         };
 
         let kind = banner.kind.clone();
@@ -4676,7 +7511,7 @@ impl WorkspaceView {
             h_flex()
                 .w_full()
                 .px_3()
-                .py(px(6.0))
+                .py_2()
                 .gap_2()
                 .items_center()
                 .justify_between()
@@ -4698,7 +7533,7 @@ impl WorkspaceView {
                                     Button::new("btn-del-reparent")
                                         .small()
                                         .outline()
-                                        .label("Reparent Children")
+                                        .label(locale.btn_reparent_children())
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.delete_row_with_policy(
                                                 row_id,
@@ -4712,7 +7547,7 @@ impl WorkspaceView {
                                     Button::new("btn-del-cascade")
                                         .small()
                                         .danger()
-                                        .label("Delete Subtree")
+                                        .label(locale.btn_delete_subtree())
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.delete_row_with_policy(
                                                 row_id,
@@ -4729,7 +7564,7 @@ impl WorkspaceView {
                                 Button::new("btn-reload-conflict")
                                     .small()
                                     .outline()
-                                    .label("Reload Table")
+                                    .label(locale.btn_reload_table())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.refresh_current_table(window, cx);
                                     })),
@@ -4745,7 +7580,7 @@ impl WorkspaceView {
                                     Button::new("btn-confirm-drop-table")
                                         .small()
                                         .danger()
-                                        .label("Confirm Delete Table")
+                                        .label(locale.btn_confirm_delete_table())
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.confirm_drop_table(table_name.clone(), window, cx);
                                         })),
@@ -4757,7 +7592,7 @@ impl WorkspaceView {
                                 Button::new("btn-retry-offline")
                                     .small()
                                     .outline()
-                                    .label("Retry Connect")
+                                    .label(locale.btn_retry_connect())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.connect_postgres(window, cx);
                                     })),
@@ -4766,9 +7601,13 @@ impl WorkspaceView {
                                 Button::new("btn-config-pg-offline")
                                     .small()
                                     .ghost()
-                                    .label("Configure PG")
+                                    .label(locale.btn_configure_pg())
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_connection_sheet(window, cx);
+                                        this.open_settings_page(
+                                            SettingsSection::Database,
+                                            window,
+                                            cx,
+                                        );
                                     })),
                             )
                         })
@@ -4780,9 +7619,13 @@ impl WorkspaceView {
                                     Button::new("btn-config-pg-demo")
                                         .small()
                                         .outline()
-                                        .label("Connect PostgreSQL")
+                                        .label(locale.btn_connect_pg())
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_connection_sheet(window, cx);
+                                            this.open_settings_page(
+                                                SettingsSection::Database,
+                                                window,
+                                                cx,
+                                            );
                                         })),
                                 )
                             },
@@ -4791,7 +7634,7 @@ impl WorkspaceView {
                             Button::new("btn-dismiss-banner")
                                 .small()
                                 .ghost()
-                                .label("Dismiss")
+                                .label(locale.btn_dismiss())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.banner = None;
                                     cx.notify();
@@ -4804,11 +7647,15 @@ impl WorkspaceView {
     fn render_active_sheet(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
         let sheet = self.active_sheet.as_ref()?;
         let theme = cx.theme().clone();
+        let locale = current_locale(cx);
+        let is_dark = theme.is_dark();
+        let err_color = theme::error_color(is_dark);
         let available_tables: Vec<String> = self.tables.iter().map(|t| t.name.clone()).collect();
 
         match sheet {
             ActiveSheet::CreateTable(form) => {
                 let tree_enabled = form.tree_enabled;
+                let show_advanced = form.show_advanced;
                 let submitting = form.submitting;
                 let error_text = form.error.clone();
                 let col_count = form.columns.len();
@@ -4825,7 +7672,7 @@ impl WorkspaceView {
                         type_pills = type_pills.child(
                             div()
                                 .id(("ct-type", idx * 16 + ty as usize))
-                                .px(px(6.0))
+                                .px_2()
                                 .py(px(2.0))
                                 .rounded(px(4.0))
                                 .border_1()
@@ -4835,7 +7682,7 @@ impl WorkspaceView {
                                     theme.border
                                 })
                                 .bg(if selected {
-                                    theme.primary.opacity(0.14)
+                                    theme.primary.opacity(0.12)
                                 } else {
                                     theme.background
                                 })
@@ -4851,7 +7698,7 @@ impl WorkspaceView {
                                         cx.notify();
                                     }
                                 }))
-                                .child(col_type_label(ty)),
+                                .child(col_type_label(ty, locale)),
                         );
                     }
 
@@ -4875,7 +7722,7 @@ impl WorkspaceView {
                                         Button::new(("ct-rm-col", idx))
                                             .xsmall()
                                             .ghost()
-                                            .label("Remove")
+                                            .label(locale.btn_delete())
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if let Some(ActiveSheet::CreateTable(f)) =
                                                     &mut this.active_sheet
@@ -4898,7 +7745,7 @@ impl WorkspaceView {
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child("Target table:"),
+                                .child(locale.field_reference_target()),
                         );
                         for (t_idx, tname) in available_tables.iter().enumerate() {
                             let selected = cur_ref.as_deref() == Some(tname.as_str());
@@ -4906,7 +7753,7 @@ impl WorkspaceView {
                             ref_pills = ref_pills.child(
                                 div()
                                     .id(("ct-ref", idx * 64 + t_idx))
-                                    .px(px(6.0))
+                                    .px_2()
                                     .py(px(2.0))
                                     .rounded(px(4.0))
                                     .border_1()
@@ -4916,7 +7763,7 @@ impl WorkspaceView {
                                         theme.border
                                     })
                                     .bg(if selected {
-                                        theme.primary.opacity(0.14)
+                                        theme.primary.opacity(0.12)
                                     } else {
                                         theme.secondary.opacity(0.4)
                                     })
@@ -4957,7 +7804,7 @@ impl WorkspaceView {
                                     div()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
-                                        .child("Show inline -/+ atomic stepper buttons"),
+                                        .child(locale.field_stepper()),
                                 ),
                         );
                     }
@@ -4985,13 +7832,13 @@ impl WorkspaceView {
                                     div()
                                         .text_sm()
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .child("Create New Table"),
+                                        .child(locale.sheet_create_table_title()),
                                 )
                                 .child(
                                     Button::new("btn-close-create-table")
                                         .xsmall()
                                         .ghost()
-                                        .label("Close")
+                                        .label(locale.btn_close())
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.close_sheet(cx);
                                         })),
@@ -5010,22 +7857,24 @@ impl WorkspaceView {
                                             div()
                                                 .text_xs()
                                                 .text_color(theme.muted_foreground)
-                                                .child("Display Name"),
+                                                .child(locale.field_display_name()),
                                         )
                                         .child(Input::new(&form.display_name_input).small()),
                                 )
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child("Table ID (optional snake_case)"),
-                                        )
-                                        .child(Input::new(&form.table_id_input).small()),
-                                )
+                                .when(show_advanced, |el| {
+                                    el.child(
+                                        v_flex()
+                                            .flex_1()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(locale.field_table_id()),
+                                            )
+                                            .child(Input::new(&form.table_id_input).small()),
+                                    )
+                                })
                                 .child(
                                     h_flex()
                                         .pt_4()
@@ -5045,59 +7894,82 @@ impl WorkspaceView {
                                             div()
                                                 .text_xs()
                                                 .text_color(theme.foreground)
-                                                .child("Enable Tree Hierarchy"),
+                                                .child(locale.field_tree_hierarchy()),
                                         ),
                                 ),
                         )
                         .child(
-                            v_flex()
-                                .w_full()
-                                .gap_2()
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                .text_color(theme.muted_foreground)
-                                                .child("INITIAL COLUMNS (FIRST COLUMN IS PRIMARY)"),
-                                        )
-                                        .child(
-                                            Button::new("btn-ct-add-col")
-                                                .xsmall()
-                                                .outline()
-                                                .label("+ Add Field")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    let default_ref =
-                                                        this.tables.first().map(|t| t.name.clone());
-                                                    let draft = DraftColumnInput::new(
-                                                        "",
-                                                        "",
-                                                        ColType::Text,
-                                                        default_ref,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                    if let Some(ActiveSheet::CreateTable(f)) =
-                                                        &mut this.active_sheet
-                                                    {
-                                                        f.columns.push(draft);
-                                                        cx.notify();
-                                                    }
-                                                })),
-                                        ),
-                                )
-                                .child(cols_list),
+                            h_flex().items_center().justify_between().child(
+                                Button::new("btn-ct-toggle-advanced")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(if show_advanced {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .label(if show_advanced {
+                                        locale.toggle_advanced_open()
+                                    } else {
+                                        locale.toggle_advanced_closed()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(ActiveSheet::CreateTable(f)) =
+                                            &mut this.active_sheet
+                                        {
+                                            f.show_advanced = !f.show_advanced;
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
                         )
-                        .when_some(error_text, |el, msg| {
+                        .when(show_advanced, |el| {
                             el.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(hsla(0.0, 0.72, 0.45, 1.0))
-                                    .child(msg),
+                                v_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(locale.initial_columns_heading()),
+                                            )
+                                            .child(
+                                                Button::new("btn-ct-add-col")
+                                                    .xsmall()
+                                                    .outline()
+                                                    .icon(IconName::Plus)
+                                                    .label(locale.btn_add_field())
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        let default_ref =
+                                                            this.tables.first().map(|t| t.name.clone());
+                                                        let draft = DraftColumnInput::new(
+                                                            "",
+                                                            "",
+                                                            ColType::Text,
+                                                            default_ref,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        if let Some(ActiveSheet::CreateTable(f)) =
+                                                            &mut this.active_sheet
+                                                        {
+                                                            f.columns.push(draft);
+                                                            cx.notify();
+                                                        }
+                                                    })),
+                                            ),
+                                    )
+                                    .child(cols_list),
                             )
+                        })
+                        .when_some(error_text, |el, msg| {
+                            el.child(div().text_xs().text_color(err_color).child(msg))
                         })
                         .child(
                             h_flex()
@@ -5109,7 +7981,7 @@ impl WorkspaceView {
                                         .primary()
                                         .loading(submitting)
                                         .disabled(submitting)
-                                        .label("Create Table")
+                                        .label(locale.btn_create_table())
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.submit_create_table(window, cx);
                                         })),
@@ -5118,7 +7990,7 @@ impl WorkspaceView {
                                     Button::new("btn-cancel-create-table")
                                         .small()
                                         .ghost()
-                                        .label("Cancel")
+                                        .label(locale.btn_cancel())
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.close_sheet(cx);
                                         })),
@@ -5127,362 +7999,13 @@ impl WorkspaceView {
                         .into_any_element(),
                 )
             }
-            ActiveSheet::ManageColumns(form) => {
-                let cur_type = form.col_type;
-                let cur_ref = form.ref_table.clone();
-                let cur_stepper = form.stepper;
-                let pending_drop = form.pending_drop_col.clone();
+            ActiveSheet::RenameTable(form) => {
+                let table_name = form.table_name.clone();
+                let tree_enabled = form.tree_enabled;
                 let submitting = form.submitting;
                 let error_text = form.error.clone();
-                let active_table = self.active_table_name.clone();
                 let can_delete_table = self.tables.len() > 1;
-
-                let existing_cols: Vec<(String, String, ColType, bool, bool)> = {
-                    let snap = &self.table_state.read(cx).delegate().snapshot;
-                    snap.schema
-                        .columns
-                        .iter()
-                        .map(|c| {
-                            (
-                                c.name.clone(),
-                                c.display_name.clone(),
-                                c.col_type,
-                                c.is_formula,
-                                c.options.stepper,
-                            )
-                        })
-                        .collect()
-                };
-                let can_drop_col = existing_cols.len() > 1;
-
-                let mut existing_pills = h_flex().flex_wrap().gap_2();
-                for (idx, (cname, disp, ctype, is_formula, has_stepper)) in
-                    existing_cols.into_iter().enumerate()
-                {
-                    let is_confirming = pending_drop.as_deref() == Some(cname.as_str());
-                    let cname_a = cname.clone();
-                    let cname_b = cname.clone();
-                    let tag = if is_formula {
-                        "Formula".to_string()
-                    } else if has_stepper {
-                        format!("{} · -/+", col_type_label(ctype))
-                    } else {
-                        col_type_label(ctype).to_string()
-                    };
-
-                    existing_pills = existing_pills.child(
-                        h_flex()
-                            .px_2()
-                            .py(px(4.0))
-                            .gap_2()
-                            .items_center()
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.background)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .child(format!("{disp} ({cname})")),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(tag),
-                            )
-                            .when(can_drop_col, |el| {
-                                if is_confirming {
-                                    el.child(
-                                        Button::new(("mc-confirm-drop", idx))
-                                            .xsmall()
-                                            .danger()
-                                            .label("Confirm")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                let _ =
-                                                    this.drop_column(cname_a.clone(), window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(("mc-cancel-drop", idx))
-                                            .xsmall()
-                                            .ghost()
-                                            .label("No")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if let Some(ActiveSheet::ManageColumns(f)) =
-                                                    &mut this.active_sheet
-                                                {
-                                                    f.pending_drop_col = None;
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    )
-                                } else {
-                                    el.child(
-                                        Button::new(("mc-ask-drop", idx))
-                                            .xsmall()
-                                            .ghost()
-                                            .label("×")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(ActiveSheet::ManageColumns(f)) =
-                                                    &mut this.active_sheet
-                                                {
-                                                    f.pending_drop_col = Some(cname_b.clone());
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    )
-                                }
-                            }),
-                    );
-                }
-
-                let mut type_pills = h_flex().flex_wrap().gap_1();
-                for &ty in PHYSICAL_COL_TYPES {
-                    let selected = ty == cur_type;
-                    type_pills = type_pills.child(
-                        div()
-                            .id(("mc-type", ty as usize))
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(if selected {
-                                theme.primary
-                            } else {
-                                theme.border
-                            })
-                            .bg(if selected {
-                                theme.primary.opacity(0.14)
-                            } else {
-                                theme.background
-                            })
-                            .text_xs()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(ActiveSheet::ManageColumns(f)) = &mut this.active_sheet
-                                {
-                                    f.col_type = ty;
-                                    cx.notify();
-                                }
-                            }))
-                            .child(col_type_label(ty)),
-                    );
-                }
-
-                let active_for_drop = active_table.clone();
-
-                Some(
-                    v_flex()
-                        .w_full()
-                        .max_h(px(360.0))
-                        .id("sheet-manage-columns")
-                        .overflow_y_scroll()
-                        .p_3()
-                        .gap_3()
-                        .bg(theme.sidebar)
-                        .border_b_1()
-                        .border_color(theme.border)
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .child(format!("Table Schema — `{active_table}`")),
-                                )
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .when(can_delete_table, |el| {
-                                            el.child(
-                                                Button::new("btn-sheet-delete-table")
-                                                    .xsmall()
-                                                    .danger()
-                                                    .label("Delete Table")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.request_drop_table(
-                                                            active_for_drop.clone(),
-                                                            cx,
-                                                        );
-                                                    })),
-                                            )
-                                        })
-                                        .child(
-                                            Button::new("btn-close-manage-columns")
-                                                .xsmall()
-                                                .ghost()
-                                                .label("Close")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.close_sheet(cx);
-                                                })),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(theme.muted_foreground)
-                                        .child("EXISTING COLUMNS"),
-                                )
-                                .child(existing_pills),
-                        )
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .pt_2()
-                                .gap_2()
-                                .border_t_1()
-                                .border_color(theme.border)
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(theme.muted_foreground)
-                                        .child("ADD PHYSICAL COLUMN (FOR FORMULAS, USE FORMULA STUDIO)"),
-                                )
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .child(Input::new(&form.display_name_input).small()),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .child(Input::new(&form.col_id_input).small()),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(110.0))
-                                                .child(Input::new(&form.unit_input).small()),
-                                        ),
-                                )
-                                .child(type_pills)
-                                .when(
-                                    matches!(cur_type, ColType::SingleSelect | ColType::MultiSelect),
-                                    |el| el.child(Input::new(&form.choices_input).small()),
-                                )
-                                .when(cur_type == ColType::Reference, |el| {
-                                    let mut ref_pills = h_flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child("Target table:"),
-                                        );
-                                    for (t_idx, tname) in available_tables.iter().enumerate() {
-                                        let selected = cur_ref.as_deref() == Some(tname.as_str());
-                                        let t_c = tname.clone();
-                                        ref_pills = ref_pills.child(
-                                            div()
-                                                .id(("mc-ref", t_idx))
-                                                .px(px(6.0))
-                                                .py(px(2.0))
-                                                .rounded(px(4.0))
-                                                .border_1()
-                                                .border_color(if selected {
-                                                    theme.primary
-                                                } else {
-                                                    theme.border
-                                                })
-                                                .bg(if selected {
-                                                    theme.primary.opacity(0.14)
-                                                } else {
-                                                    theme.background
-                                                })
-                                                .text_xs()
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(ActiveSheet::ManageColumns(f)) =
-                                                        &mut this.active_sheet
-                                                    {
-                                                        f.ref_table = Some(t_c.clone());
-                                                        cx.notify();
-                                                    }
-                                                }))
-                                                .child(tname.clone()),
-                                        );
-                                    }
-                                    el.child(ref_pills)
-                                })
-                                .when(cur_type.is_numeric(), |el| {
-                                    el.child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                Checkbox::new("mc-stepper")
-                                                    .checked(cur_stepper)
-                                                    .on_click(cx.listener(|this, next, _, cx| {
-                                                        if let Some(ActiveSheet::ManageColumns(f)) =
-                                                            &mut this.active_sheet
-                                                        {
-                                                            f.stepper = *next;
-                                                            cx.notify();
-                                                        }
-                                                    })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child("Show inline -/+ atomic stepper buttons"),
-                                            ),
-                                    )
-                                })
-                                .when_some(error_text, |el, msg| {
-                                    el.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(hsla(0.0, 0.72, 0.45, 1.0))
-                                            .child(msg),
-                                    )
-                                })
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            Button::new("btn-submit-add-column")
-                                                .small()
-                                                .primary()
-                                                .loading(submitting)
-                                                .disabled(submitting)
-                                                .label("Add Column")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.submit_add_column(window, cx);
-                                                })),
-                                        ),
-                                ),
-                        )
-                        .into_any_element(),
-                )
-            }
-            ActiveSheet::ConnectionSettings(form) => {
-                let testing = form.testing;
-                let error_text = form.error.clone();
-                let status_text = form.status.clone();
-                let env_override = form.env_override_active;
-                let cfg_path = TeabloomConfig::default_config_path()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "~/.config/teabloom/config.toml".to_string());
+                let drop_name = table_name.clone();
 
                 Some(
                     v_flex()
@@ -5501,75 +8024,226 @@ impl WorkspaceView {
                                     div()
                                         .text_sm()
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .child("PostgreSQL Connection Settings"),
+                                        .child(locale.sheet_table_settings_title(&table_name)),
                                 )
                                 .child(
-                                    Button::new("btn-close-db-settings")
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .when(can_delete_table, |el| {
+                                            el.child(
+                                                Button::new("btn-rename-sheet-delete-table")
+                                                    .xsmall()
+                                                    .danger()
+                                                    .label(locale.menu_delete_table())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.request_drop_table(
+                                                            drop_name.clone(),
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("btn-close-rename-table")
+                                                .xsmall()
+                                                .ghost()
+                                                .label(locale.btn_close())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.close_sheet(cx);
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&form.display_name_input).small()),
+                                )
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Checkbox::new("rt-tree-enabled")
+                                                .checked(tree_enabled)
+                                                .on_click(cx.listener(|this, next, _, cx| {
+                                                    if let Some(ActiveSheet::RenameTable(f)) =
+                                                        &mut this.active_sheet
+                                                    {
+                                                        f.tree_enabled = *next;
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .child(locale.field_tree_hierarchy()),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("btn-submit-rename-table")
+                                        .small()
+                                        .primary()
+                                        .loading(submitting)
+                                        .disabled(submitting)
+                                        .label(locale.btn_save())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.submit_rename_table(window, cx);
+                                        })),
+                                ),
+                        )
+                        .when_some(error_text, |el, msg| {
+                            el.child(div().text_xs().text_color(err_color).child(msg))
+                        })
+                        .into_any_element(),
+                )
+            }
+            ActiveSheet::ViewForm(form) => {
+                let is_create = matches!(form.mode, ViewFormMode::Create);
+                let cur_type = form.view_type;
+                let submitting = form.submitting;
+                let error_text = form.error.clone();
+                let tree_enabled = self
+                    .table_state
+                    .read(cx)
+                    .delegate()
+                    .snapshot
+                    .schema
+                    .tree_enabled;
+
+                Some(
+                    v_flex()
+                        .w_full()
+                        .p_3()
+                        .gap_2()
+                        .bg(theme.sidebar)
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .child(if is_create {
+                                            locale.sheet_new_view_title()
+                                        } else {
+                                            locale.sheet_rename_view_title()
+                                        }),
+                                )
+                                .child(
+                                    Button::new("btn-close-view-form")
                                         .xsmall()
                                         .ghost()
-                                        .label("Close")
+                                        .label(locale.btn_close())
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.close_sheet(cx);
                                         })),
                                 ),
                         )
                         .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(format!(
-                                    "Saved with 0600 permissions to {cfg_path}. Auto-runs migrations on connect."
-                                )),
-                        )
-                        .when(env_override, |el| {
-                            el.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(hsla(32.0 / 360.0, 0.80, 0.35, 1.0))
-                                    .child(
-                                        "Note: DATABASE_URL env var is set in this shell. Saving here connects immediately for this session and persists config.toml for future launches.",
-                                    ),
-                            )
-                        })
-                        .child(
                             h_flex()
                                 .w_full()
                                 .items_center()
                                 .gap_2()
-                                .child(div().flex_1().child(Input::new(&form.url_input).small()))
                                 .child(
-                                    Button::new("btn-submit-db-connect")
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&form.name_input).small()),
+                                )
+                                .when(tree_enabled, |el| {
+                                    el.child(
+                                        h_flex()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .id("vf-type-tree")
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded(px(4.0))
+                                                    .border_1()
+                                                    .border_color(if cur_type == ViewType::TreeGrid {
+                                                        theme.primary
+                                                    } else {
+                                                        theme.border
+                                                    })
+                                                    .bg(if cur_type == ViewType::TreeGrid {
+                                                        theme.primary.opacity(0.12)
+                                                    } else {
+                                                        theme.background
+                                                    })
+                                                    .text_xs()
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if let Some(ActiveSheet::ViewForm(f)) =
+                                                            &mut this.active_sheet
+                                                        {
+                                                            f.view_type = ViewType::TreeGrid;
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                    .child(locale.view_type_tree()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("vf-type-flat")
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded(px(4.0))
+                                                    .border_1()
+                                                    .border_color(if cur_type == ViewType::Grid {
+                                                        theme.primary
+                                                    } else {
+                                                        theme.border
+                                                    })
+                                                    .bg(if cur_type == ViewType::Grid {
+                                                        theme.primary.opacity(0.12)
+                                                    } else {
+                                                        theme.background
+                                                    })
+                                                    .text_xs()
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if let Some(ActiveSheet::ViewForm(f)) =
+                                                            &mut this.active_sheet
+                                                        {
+                                                            f.view_type = ViewType::Grid;
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                    .child(locale.view_type_flat()),
+                                            ),
+                                    )
+                                })
+                                .child(
+                                    Button::new("btn-submit-view-form")
                                         .small()
                                         .primary()
-                                        .loading(testing)
-                                        .disabled(testing)
-                                        .label("Test & Connect")
+                                        .loading(submitting)
+                                        .disabled(submitting)
+                                        .label(if is_create {
+                                            locale.btn_create_view()
+                                        } else {
+                                            locale.btn_save()
+                                        })
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.submit_connection_settings(window, cx);
+                                            this.submit_view_form(window, cx);
                                         })),
                                 ),
                         )
-                        .when_some(status_text, |el, msg| {
-                            el.child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(Spinner::new().xsmall().color(theme.primary))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(msg),
-                                    ),
-                            )
-                        })
                         .when_some(error_text, |el, msg| {
-                            el.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(hsla(0.0, 0.72, 0.45, 1.0))
-                                    .child(msg),
-                            )
+                            el.child(div().text_xs().text_color(err_color).child(msg))
                         })
                         .into_any_element(),
                 )
@@ -5577,79 +8251,1035 @@ impl WorkspaceView {
         }
     }
 
+    fn render_settings_page(
+        &self,
+        settings: &SettingsForm,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let locale = current_locale(cx);
+        let pref = current_preference(cx);
+        let is_dark = theme.is_dark();
+        let err_color = theme::error_color(is_dark);
+        let warn_color = theme::warning_color(is_dark);
+        let live_color = theme::live_accent(is_dark);
+
+        let section = settings.section;
+        let conn = &settings.connection;
+        let testing = conn.testing;
+        let error_text = conn.error.clone();
+        let status_text = conn.status.clone();
+        let env_override = conn.env_override_active;
+        let notice = settings.notice.clone();
+
+        let is_pg = matches!(self.db, DbBackend::Connected { .. });
+        let is_connecting = matches!(
+            self.loading_phase,
+            LoadingPhase::ConnectingInitial { .. } | LoadingPhase::RevalidatingCache { .. }
+        );
+        let is_offline_cached = matches!(
+            self.db,
+            DbBackend::Connecting {
+                offline_error: Some(_),
+                ..
+            }
+        );
+        let is_refreshing = matches!(
+            self.loading_phase,
+            LoadingPhase::ConnectingInitial { .. }
+                | LoadingPhase::RevalidatingCache { .. }
+                | LoadingPhase::RefreshingTable { .. }
+        );
+        let is_seeding = matches!(self.loading_phase, LoadingPhase::Seeding { .. });
+        let cached_count = self.table_cache.len();
+
+        let db_dot_color = if is_pg {
+            live_color
+        } else if is_offline_cached || is_connecting {
+            warn_color
+        } else {
+            theme.muted_foreground.opacity(0.45)
+        };
+
+        let db_status_label = if is_pg {
+            locale.settings_pg_status_connected(self.live_sync_active)
+        } else if is_offline_cached {
+            locale.settings_pg_status_offline()
+        } else if is_connecting {
+            locale.settings_pg_status_connecting()
+        } else {
+            locale.settings_pg_status_demo()
+        };
+
+        let cfg_path = TeabloomConfig::default_config_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "~/.config/teabloom/config.toml".to_string());
+
+        let nav_items: [(SettingsSection, IconName, &str); 4] = [
+            (
+                SettingsSection::General,
+                IconName::SlidersHorizontal,
+                locale.settings_nav_general(),
+            ),
+            (
+                SettingsSection::Database,
+                IconName::Database,
+                locale.settings_nav_database(),
+            ),
+            (
+                SettingsSection::Workspace,
+                IconName::HardDrive,
+                locale.settings_nav_workspace(),
+            ),
+            (
+                SettingsSection::Developer,
+                IconName::Terminal,
+                locale.settings_nav_developer(),
+            ),
+        ];
+
+        let card_bg = theme.sidebar.opacity(0.42);
+        let border_color = theme.border;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let mono_font = theme.mono_font_family.clone();
+
+        let (page_title, page_subtitle) = match section {
+            SettingsSection::General => (
+                locale.settings_nav_general(),
+                locale.settings_general_subtitle(),
+            ),
+            SettingsSection::Database => (
+                locale.settings_nav_database(),
+                locale.settings_database_subtitle(),
+            ),
+            SettingsSection::Workspace => (
+                locale.settings_nav_workspace(),
+                locale.settings_workspace_subtitle(),
+            ),
+            SettingsSection::Developer => (
+                locale.settings_nav_developer(),
+                locale.settings_developer_subtitle(),
+            ),
+        };
+
+        let section_body: gpui_kit::AnyElement = match section {
+            SettingsSection::General => {
+                let lang_options = [
+                    (LocalePreference::System, locale.lang_follow_system()),
+                    (LocalePreference::En, "English"),
+                    (LocalePreference::ZhCn, "简体中文"),
+                ];
+                let shortcuts: [(&str, &str); 11] = if cfg!(target_os = "macos") {
+                    [
+                        (locale.shortcut_new_row(), "⌘N"),
+                        (locale.shortcut_new_child(), "⇧⌘N"),
+                        (locale.shortcut_edit_cell(), "Enter"),
+                        (locale.shortcut_toggle_expand(), "Space"),
+                        (locale.shortcut_undo_redo(), "⌘Z / ⇧⌘Z"),
+                        (locale.shortcut_indent_outdent(), "⌘] / ⌘["),
+                        (locale.shortcut_move_row(), "⌥↑ / ⌥↓"),
+                        (locale.shortcut_delete_row(), "⌘⌫"),
+                        (locale.shortcut_toggle_left_sidebar(), "⌘B"),
+                        (locale.shortcut_toggle_right_dock(), "⌥⌘B"),
+                        (locale.shortcut_open_settings(), "⌘,"),
+                    ]
+                } else {
+                    [
+                        (locale.shortcut_new_row(), "Ctrl+N"),
+                        (locale.shortcut_new_child(), "Ctrl+Shift+N"),
+                        (locale.shortcut_edit_cell(), "Enter"),
+                        (locale.shortcut_toggle_expand(), "Space"),
+                        (locale.shortcut_undo_redo(), "Ctrl+Z / Ctrl+Y"),
+                        (locale.shortcut_indent_outdent(), "Ctrl+] / Ctrl+["),
+                        (locale.shortcut_move_row(), "Alt+↑ / Alt+↓"),
+                        (locale.shortcut_delete_row(), "Ctrl+Backspace"),
+                        (locale.shortcut_toggle_left_sidebar(), "Ctrl+B"),
+                        (locale.shortcut_toggle_right_dock(), "Ctrl+Alt+B"),
+                        (locale.shortcut_open_settings(), "Ctrl+,"),
+                    ]
+                };
+
+                v_flex()
+                    .w_full()
+                    .gap_6()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(border_color)
+                            .bg(card_bg)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .px_4()
+                                    .py_3()
+                                    .gap_4()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(2.0))
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        Icon::new(IconName::Languages)
+                                                            .size(px(14.0))
+                                                            .text_color(muted),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::MEDIUM,
+                                                            )
+                                                            .text_color(fg)
+                                                            .child(
+                                                                locale.settings_language_heading(),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(locale.settings_language_desc()),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .p(px(2.0))
+                                            .gap(px(2.0))
+                                            .rounded(px(8.0))
+                                            .bg(theme.secondary)
+                                            .border_1()
+                                            .border_color(border_color)
+                                            .children(lang_options.into_iter().enumerate().map(
+                                                |(i, (opt, lbl))| {
+                                                    let selected = pref == opt;
+                                                    div()
+                                                        .id(("settings-lang", i))
+                                                        .px(px(10.0))
+                                                        .py(px(4.0))
+                                                        .rounded(px(6.0))
+                                                        .border_1()
+                                                        .border_color(if selected {
+                                                            border_color
+                                                        } else {
+                                                            gpui_kit::transparent_black()
+                                                        })
+                                                        .bg(if selected {
+                                                            theme.background
+                                                        } else {
+                                                            gpui_kit::transparent_black()
+                                                        })
+                                                        .text_xs()
+                                                        .font_weight(if selected {
+                                                            gpui_kit::FontWeight::MEDIUM
+                                                        } else {
+                                                            gpui_kit::FontWeight::NORMAL
+                                                        })
+                                                        .text_color(if selected { fg } else { muted })
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.set_locale_preference(
+                                                                    opt, window, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(lbl)
+                                                },
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .px_1()
+                                    .gap(px(2.0))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Icon::new(IconName::Keyboard)
+                                                    .size(px(14.0))
+                                                    .text_color(muted),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(fg)
+                                                    .child(locale.settings_shortcuts_heading()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(locale.settings_shortcuts_desc()),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .rounded(px(10.0))
+                                    .border_1()
+                                    .border_color(border_color)
+                                    .bg(card_bg)
+                                    .children(shortcuts.into_iter().enumerate().map(
+                                        |(idx, (label, keys))| {
+                                            h_flex()
+                                                .w_full()
+                                                .px_4()
+                                                .py(px(9.0))
+                                                .items_center()
+                                                .justify_between()
+                                                .when(idx > 0, |el| {
+                                                    el.border_t_1().border_color(border_color)
+                                                })
+                                                .child(div().text_xs().text_color(fg).child(label))
+                                                .child(
+                                                    div()
+                                                        .px(px(7.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(4.0))
+                                                        .border_1()
+                                                        .border_color(border_color)
+                                                        .bg(theme.background)
+                                                        .text_xs()
+                                                        .font_family(mono_font.clone())
+                                                        .text_color(muted)
+                                                        .child(keys),
+                                                )
+                                        },
+                                    )),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            SettingsSection::Database => v_flex()
+                .w_full()
+                .gap_4()
+                .child(
+                    v_flex()
+                        .w_full()
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(border_color)
+                        .bg(card_bg)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .px_4()
+                                .py_3()
+                                .items_center()
+                                .justify_between()
+                                .border_b_1()
+                                .border_color(border_color)
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .w(px(8.0))
+                                                .h(px(8.0))
+                                                .rounded(px(4.0))
+                                                .bg(db_dot_color),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(fg)
+                                                .child(db_status_label),
+                                        ),
+                                )
+                                .when(env_override, |el| {
+                                    el.child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(warn_color.opacity(0.12))
+                                            .text_xs()
+                                            .font_family(mono_font.clone())
+                                            .text_color(warn_color)
+                                            .child("DATABASE_URL"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .p_4()
+                                .gap_3()
+                                .child(
+                                    v_flex()
+                                        .w_full()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(fg)
+                                                .child(locale.settings_pg_uri_label()),
+                                        )
+                                        .child(
+                                            div().w_full().child(
+                                                Input::new(&conn.url_input).small().mask_toggle(),
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(locale.settings_pg_hint(&cfg_path)),
+                                        ),
+                                )
+                                .when(env_override, |el| {
+                                    el.child(
+                                        div()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded(px(6.0))
+                                            .bg(warn_color.opacity(0.10))
+                                            .border_1()
+                                            .border_color(warn_color.opacity(0.28))
+                                            .text_xs()
+                                            .text_color(warn_color)
+                                            .child(locale.settings_env_override_note()),
+                                    )
+                                })
+                                .when_some(status_text, |el, msg| {
+                                    el.child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(Spinner::new().xsmall().color(theme.primary))
+                                            .child(div().text_xs().text_color(muted).child(msg)),
+                                    )
+                                })
+                                .when_some(error_text, |el, msg| {
+                                    el.child(
+                                        div()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded(px(6.0))
+                                            .bg(err_color.opacity(0.10))
+                                            .border_1()
+                                            .border_color(err_color.opacity(0.28))
+                                            .text_xs()
+                                            .text_color(err_color)
+                                            .child(msg),
+                                    )
+                                })
+                                .child(
+                                    h_flex().w_full().justify_end().child(
+                                        Button::new("btn-submit-db-connect")
+                                            .small()
+                                            .primary()
+                                            .loading(testing)
+                                            .disabled(testing)
+                                            .label(locale.btn_test_connect())
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.submit_connection_settings(window, cx);
+                                            })),
+                                    ),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+            SettingsSection::Workspace => v_flex()
+                .w_full()
+                .gap_4()
+                .child(
+                    v_flex()
+                        .w_full()
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(border_color)
+                        .bg(card_bg)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .px_4()
+                                .py_3()
+                                .gap_4()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(fg)
+                                                .child(locale.settings_reset_layout_title()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(locale.settings_reset_layout_desc()),
+                                        ),
+                                )
+                                .child(
+                                    h_flex().flex_shrink_0().child(
+                                        Button::new("btn-settings-reset-layout")
+                                            .small()
+                                            .outline()
+                                            .label(locale.btn_reset_layout())
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.reset_dock_layout(window, cx);
+                                            })),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .px_4()
+                                .py_3()
+                                .gap_4()
+                                .items_center()
+                                .justify_between()
+                                .border_t_1()
+                                .border_color(border_color)
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(fg)
+                                                .child(locale.settings_refresh_title()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(locale.settings_refresh_desc()),
+                                        ),
+                                )
+                                .child(
+                                    h_flex().flex_shrink_0().child(
+                                        Button::new("btn-settings-refresh")
+                                            .small()
+                                            .outline()
+                                            .loading(is_refreshing)
+                                            .disabled(is_refreshing)
+                                            .label(locale.btn_refresh_tables())
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let msg = current_locale(cx)
+                                                    .settings_refresh_triggered()
+                                                    .to_string();
+                                                if let Some(s) = &mut this.settings_page {
+                                                    s.notice = Some(msg);
+                                                }
+                                                this.refresh_current_table(window, cx);
+                                            })),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .px_4()
+                                .py_3()
+                                .gap_4()
+                                .items_center()
+                                .justify_between()
+                                .border_t_1()
+                                .border_color(border_color)
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(fg)
+                                                .child(locale.settings_clear_cache_title()),
+                                        )
+                                        .child(
+                                            div().text_xs().text_color(muted).child(
+                                                locale.settings_clear_cache_desc(cached_count),
+                                            ),
+                                        ),
+                                )
+                                .child(
+                                    h_flex().flex_shrink_0().child(
+                                        Button::new("btn-settings-clear-cache")
+                                            .small()
+                                            .outline()
+                                            .label(locale.btn_clear_cache())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.clear_local_disk_cache(cx);
+                                            })),
+                                    ),
+                                ),
+                        ),
+                )
+                .when_some(notice, |el, msg| {
+                    el.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(border_color)
+                            .bg(theme.secondary.opacity(0.6))
+                            .text_xs()
+                            .text_color(fg)
+                            .child(msg),
+                    )
+                })
+                .into_any_element(),
+            SettingsSection::Developer => v_flex()
+                .w_full()
+                .gap_4()
+                .when(!is_pg, |el| {
+                    el.child(
+                        h_flex()
+                            .w_full()
+                            .p_4()
+                            .gap_4()
+                            .items_center()
+                            .justify_between()
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(border_color)
+                            .bg(card_bg)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(locale.settings_dev_requires_pg()),
+                            )
+                            .child(
+                                h_flex().flex_shrink_0().child(
+                                    Button::new("btn-settings-dev-go-db")
+                                        .small()
+                                        .outline()
+                                        .label(locale.settings_go_to_database())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(s) = &mut this.settings_page {
+                                                s.section = SettingsSection::Database;
+                                                s.notice = None;
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                            ),
+                    )
+                })
+                .when(is_pg, |el| {
+                    el.child(
+                        v_flex()
+                            .w_full()
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(border_color)
+                            .bg(card_bg)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .px_4()
+                                    .py_3()
+                                    .gap_4()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(fg)
+                                                    .child(locale.btn_seed_samples()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(locale.settings_seed_samples_desc()),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex().flex_shrink_0().child(
+                                            Button::new("btn-settings-seed-samples")
+                                                .small()
+                                                .outline()
+                                                .disabled(is_seeding)
+                                                .loading(is_seeding)
+                                                .label(locale.btn_seed_samples())
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.seed_pg_samples(window, cx);
+                                                })),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .px_4()
+                                    .py_3()
+                                    .gap_4()
+                                    .items_center()
+                                    .justify_between()
+                                    .border_t_1()
+                                    .border_color(border_color)
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(fg)
+                                                    .child(locale.btn_seed_10k()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(locale.settings_seed_10k_desc()),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex().flex_shrink_0().child(
+                                            Button::new("btn-settings-seed-10k")
+                                                .small()
+                                                .outline()
+                                                .disabled(is_seeding)
+                                                .loading(is_seeding)
+                                                .label(locale.btn_seed_10k())
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.seed_pg_stress_10k(window, cx);
+                                                })),
+                                        ),
+                                    ),
+                            ),
+                    )
+                })
+                .when_some(
+                    self.loading_phase.status_text(locale).filter(|_| is_seeding),
+                    |el, msg| {
+                        el.child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(Spinner::new().xsmall().color(theme.primary))
+                                .child(div().text_xs().text_color(muted).child(msg)),
+                        )
+                    },
+                )
+                .when_some(notice, |el, msg| {
+                    el.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(border_color)
+                            .bg(theme.secondary.opacity(0.6))
+                            .text_xs()
+                            .text_color(fg)
+                            .child(msg),
+                    )
+                })
+                .into_any_element(),
+        };
+
+        h_flex()
+            .key_context("TeabloomSettings")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.close_settings_page(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseSettings, window, cx| {
+                this.close_settings_page(window, cx);
+            }))
+            .size_full()
+            .bg(theme.background)
+            .text_color(fg)
+            .child(
+                v_flex()
+                    .w(px(240.0))
+                    .flex_shrink_0()
+                    .h_full()
+                    .bg(theme.sidebar)
+                    .border_r_1()
+                    .border_color(border_color)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .h(px(44.0))
+                            .px_2()
+                            .items_center()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(border_color)
+                            .child(
+                                Button::new("btn-settings-back")
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::ArrowLeft)
+                                    .label(locale.settings_back_to_workspace())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_settings_page(window, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(border_color)
+                                    .text_xs()
+                                    .font_family(mono_font)
+                                    .text_color(muted)
+                                    .child("Esc"),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .p_2()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .px_2()
+                                    .pt_2()
+                                    .pb_1()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(muted)
+                                    .child(locale.sheet_settings_title()),
+                            )
+                            .children(nav_items.into_iter().enumerate().map(
+                                |(idx, (item_section, icon, label))| {
+                                    let active = section == item_section;
+                                    h_flex()
+                                        .id(("settings-nav", idx))
+                                        .w_full()
+                                        .h(px(34.0))
+                                        .px_2()
+                                        .gap_2()
+                                        .items_center()
+                                        .justify_between()
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .bg(if active {
+                                            theme.secondary
+                                        } else {
+                                            gpui_kit::transparent_black()
+                                        })
+                                        .hover(|s| {
+                                            if active {
+                                                s
+                                            } else {
+                                                s.bg(theme.secondary.opacity(0.6))
+                                            }
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some(s) = &mut this.settings_page {
+                                                s.section = item_section;
+                                                s.notice = None;
+                                                this.focus_handle.focus(window, cx);
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(Icon::new(icon).size(px(14.0)).text_color(
+                                                    if active { fg } else { muted },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(if active {
+                                                            gpui_kit::FontWeight::MEDIUM
+                                                        } else {
+                                                            gpui_kit::FontWeight::NORMAL
+                                                        })
+                                                        .text_color(if active { fg } else { muted })
+                                                        .child(label),
+                                                ),
+                                        )
+                                        .when(item_section == SettingsSection::Database, |el| {
+                                            el.child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded(px(3.0))
+                                                    .bg(db_dot_color),
+                                            )
+                                        })
+                                },
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .gap_2()
+                            .items_center()
+                            .border_t_1()
+                            .border_color(border_color)
+                            .child(
+                                Icon::new(IconName::Leaf)
+                                    .size(px(12.0))
+                                    .text_color(theme.primary),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(format!("Teabloom v{}", env!("CARGO_PKG_VERSION"))),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("settings-scroll-body")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .bg(theme.background)
+                    .child(
+                        v_flex().w_full().items_center().child(
+                            v_flex()
+                                .w_full()
+                                .max_w(px(640.0))
+                                .px_8()
+                                .py_8()
+                                .gap_6()
+                                .child(
+                                    v_flex()
+                                        .w_full()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_lg()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(fg)
+                                                .child(page_title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(page_subtitle),
+                                        ),
+                                )
+                                .child(section_body),
+                        ),
+                    ),
+            )
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let locale = current_locale(cx);
         let selected_info: SharedString = {
             let table = self.table_state.read(cx);
-            let snap = &table.delegate().snapshot;
+            let delegate = table.delegate();
+            let snap = &delegate.snapshot;
             if let Some((r, c)) = table.selected_cell() {
                 if let Some(vis) = snap.visible_row(r) {
                     let ver = snap.row(vis.row_id).map(|row| row.row_version).unwrap_or(0);
-                    let col_name = snap
-                        .schema
-                        .columns
-                        .get(c)
-                        .map(|col| col.display_name.as_str())
-                        .unwrap_or("?");
-                    format!(
-                        "Cell ({}, {}) · Row #{} (v{}, depth {})",
-                        r + 1,
-                        col_name,
-                        vis.row_id,
-                        ver,
-                        vis.depth
-                    )
-                    .into()
+                    let col_name = if delegate.is_add_column_slot(c) {
+                        "+"
+                    } else {
+                        delegate
+                            .visible_column(c)
+                            .map(|col| col.display_name.as_str())
+                            .unwrap_or("?")
+                    };
+                    locale
+                        .status_cell_info(r + 1, col_name, vis.row_id, ver, vis.depth)
+                        .into()
                 } else {
-                    "Ready".into()
+                    locale.status_ready().into()
                 }
             } else if let Some(rid) = self.selection.read(cx).active_row_id() {
-                format!("Row #{rid} selected").into()
+                locale.status_row_selected(rid).into()
             } else {
-                "Select a cell to edit".into()
+                locale.status_select_cell().into()
             }
         };
 
         let cached_count = self.table_cache.len();
         let right_hint: SharedString = match &self.db {
             DbBackend::Connecting {
-                source_label,
                 hydrated_from_cache,
                 offline_error,
                 ..
             } => {
                 if offline_error.is_some() {
-                    format!("Offline cached ({source_label}) · Read-only · Click Retry Connect")
-                        .into()
+                    locale.status_pg_offline().into()
                 } else if *hydrated_from_cache {
-                    format!("PG ({source_label}) · Hydrated from local cache · Revalidating...")
-                        .into()
+                    locale.status_pg_revalidating().into()
                 } else {
-                    format!("Connecting to PG ({source_label})...").into()
+                    locale.phase_connecting().into()
                 }
             }
-            DbBackend::Connected { source_label, .. } => {
-                let sync = if self.live_sync_active {
-                    "Live Sync ON"
-                } else {
-                    "Sync Offline"
-                };
-                format!("PG ({source_label}) · {sync} · {cached_count} cached").into()
-            }
-            DbBackend::DemoInMemory { .. } => {
-                "Demo Mode (QuickJS active) · Drag tabs to rearrange Dock · Set DATABASE_URL for PG"
-                    .into()
-            }
+            DbBackend::Connected { .. } => locale
+                .status_pg_connected(self.live_sync_active, cached_count)
+                .into(),
+            DbBackend::DemoInMemory { .. } => locale.status_demo_hint().into(),
         };
 
-        let phase_status = self.loading_phase.status_text();
+        let phase_status = self.loading_phase.status_text(locale);
+        let left_open = self.sidebar_open;
+        let detail_visible = self.is_panel_visible(PANEL_DETAIL_CARD, cx);
+        let summary_visible = self.is_panel_visible(PANEL_SUMMARY_BAR, cx);
+        let right_dock_open = self.is_right_dock_open(cx);
+        let active_icon_color = theme.primary;
+        let inactive_icon_color = theme.muted_foreground;
 
         h_flex()
             .w_full()
-            .px_3()
-            .py(px(5.0))
+            .h(px(28.0))
+            .px_2()
+            .gap_1()
             .items_center()
-            .justify_between()
             .border_t_1()
             .border_color(theme.border)
             .bg(theme.sidebar)
@@ -5657,16 +9287,142 @@ impl WorkspaceView {
             .text_color(theme.muted_foreground)
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .items_center()
-                    .gap_2()
-                    .when_some(phase_status, |el, status| {
-                        el.child(Spinner::new().xsmall().color(theme.primary))
-                            .child(div().text_color(theme.foreground).child(status))
-                            .child(div().child("·"))
-                    })
-                    .child(selected_info),
+                    .child(
+                        Button::new("status-toggle-left-sidebar")
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .selected(left_open)
+                            .toggled(left_open)
+                            .icon(
+                                Icon::new(IconName::PanelLeft)
+                                    .size(px(14.0))
+                                    .text_color(if left_open {
+                                        active_icon_color
+                                    } else {
+                                        inactive_icon_color
+                                    }),
+                            )
+                            .tooltip_with_action(
+                                locale.status_toggle_left_sidebar(),
+                                &ToggleLeftSidebar,
+                                Some("TeabloomWorkspace"),
+                            )
+                            .tooltip_placement(Placement::Top)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_left_sidebar(window, cx);
+                            })),
+                    )
+                    .child(div().h(px(14.0)).w(px(1.0)).mx(px(6.0)).bg(theme.border)),
             )
-            .child(right_hint)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .items_center()
+                            .gap_2()
+                            .when_some(phase_status, |el, status| {
+                                el.child(Spinner::new().xsmall().color(theme.primary))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(theme.foreground)
+                                            .child(status),
+                                    )
+                                    .child(div().flex_shrink_0().child("·"))
+                            })
+                            .child(div().min_w_0().truncate().child(selected_info)),
+                    )
+                    .child(div().flex_shrink_0().child(right_hint)),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(div().h(px(14.0)).w(px(1.0)).mx(px(6.0)).bg(theme.border))
+                    .child(
+                        Button::new("status-toggle-detail-panel")
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .selected(detail_visible)
+                            .toggled(detail_visible)
+                            .icon(
+                                Icon::new(IconName::FileText)
+                                    .size(px(14.0))
+                                    .text_color(if detail_visible {
+                                        active_icon_color
+                                    } else {
+                                        inactive_icon_color
+                                    }),
+                            )
+                            .tooltip(locale.status_toggle_detail_panel())
+                            .tooltip_placement(Placement::Top)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_right_panel(PANEL_DETAIL_CARD, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("status-toggle-summary-panel")
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .selected(summary_visible)
+                            .toggled(summary_visible)
+                            .icon(
+                                Icon::new(IconName::ChartPie)
+                                    .size(px(14.0))
+                                    .text_color(if summary_visible {
+                                        active_icon_color
+                                    } else {
+                                        inactive_icon_color
+                                    }),
+                            )
+                            .tooltip(locale.status_toggle_summary_panel())
+                            .tooltip_placement(Placement::Top)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_right_panel(PANEL_SUMMARY_BAR, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("status-toggle-right-dock")
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .selected(right_dock_open)
+                            .toggled(right_dock_open)
+                            .icon(
+                                Icon::new(IconName::PanelRight)
+                                    .size(px(14.0))
+                                    .text_color(if right_dock_open {
+                                        active_icon_color
+                                    } else {
+                                        inactive_icon_color
+                                    }),
+                            )
+                            .tooltip_with_action(
+                                locale.status_toggle_right_dock(),
+                                &ToggleRightDock,
+                                Some("TeabloomWorkspace"),
+                            )
+                            .tooltip_placement(Placement::Top)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_right_dock(window, cx);
+                            })),
+                    ),
+            )
     }
 }
 
@@ -5678,32 +9434,200 @@ impl Focusable for WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(settings) = &self.settings_page {
+            return self.render_settings_page(settings, cx).into_any_element();
+        }
+
         let theme = cx.theme();
 
-        h_flex()
+        v_flex()
             .key_context("TeabloomWorkspace")
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.toggle_settings_page(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleLeftSidebar, window, cx| {
+                this.toggle_left_sidebar(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleRightDock, window, cx| {
+                this.toggle_right_dock(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &UndoAction, window, cx| {
+                this.perform_undo(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RedoAction, window, cx| {
+                this.perform_redo(window, cx);
+            }))
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(self.render_sidebar(cx))
             .child(
-                v_flex()
+                h_flex()
                     .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(self.render_toolbar(cx))
-                    .children(self.render_banner(cx))
-                    .children(self.render_active_sheet(cx))
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .when(self.sidebar_open, |el| el.child(self.render_sidebar(cx)))
                     .child(
-                        div()
+                        v_flex()
                             .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .child(self.dock_area.clone()),
-                    )
-                    .child(self.render_status_bar(cx)),
+                            .min_w_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .child(self.render_toolbar(cx))
+                            .children(self.render_view_bar(cx))
+                            .children(self.render_banner(cx))
+                            .children(self.render_active_sheet(cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .child(self.dock_area.clone()),
+                            ),
+                    ),
             )
+            .child(self.render_status_bar(cx))
+            .into_any_element()
+    }
+}
+
+struct PanelLocation {
+    placement: DockPlacement,
+    panel_id: PanelId,
+    is_visible: bool,
+}
+
+fn find_panel_by_name(area: &DockArea, target_name: &str, cx: &App) -> Option<PanelLocation> {
+    for placement in [
+        DockPlacement::Right,
+        DockPlacement::Center,
+        DockPlacement::Left,
+        DockPlacement::Bottom,
+    ] {
+        let Some(tree) = area.layout(placement) else {
+            continue;
+        };
+        let region_open = placement == DockPlacement::Center || area.is_dock_open(placement);
+        let mut found: Option<PanelLocation> = None;
+        tree.root().walk(&mut |node: &PaneNode| {
+            if found.is_some() {
+                return;
+            }
+            if let PaneRef::Tabs { panels, active_ix } = node.kind() {
+                for (ix, &panel_id) in panels.iter().enumerate() {
+                    if area
+                        .panel(panel_id)
+                        .is_some_and(|view| view.panel_name(cx) == target_name)
+                    {
+                        found = Some(PanelLocation {
+                            placement,
+                            panel_id,
+                            is_visible: region_open && ix == active_ix,
+                        });
+                        return;
+                    }
+                }
+            }
+        });
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+fn first_tabs_node_in(area: &DockArea, placement: DockPlacement) -> Option<NodeId> {
+    let tree = area.layout(placement)?;
+    let mut found = None;
+    tree.root().walk(&mut |node: &PaneNode| {
+        if found.is_none() && matches!(node.kind(), PaneRef::Tabs { .. }) {
+            found = Some(node.id());
+        }
+    });
+    found
+}
+
+fn right_dock_contains_focus(area: &DockArea, window: &Window, cx: &App) -> bool {
+    let Some(tree) = area.layout(DockPlacement::Right) else {
+        return false;
+    };
+    let mut focused = false;
+    tree.root().walk(&mut |node: &PaneNode| {
+        if focused {
+            return;
+        }
+        if let PaneRef::Tabs { panels, .. } = node.kind() {
+            for &panel_id in panels {
+                if area
+                    .panel(panel_id)
+                    .is_some_and(|view| view.focus_handle(cx).contains_focused(window, cx))
+                {
+                    focused = true;
+                    return;
+                }
+            }
+        }
+    });
+    focused
+}
+
+/// Capture a reversible [`UndoEntry::RowsDeleted`] snapshot BEFORE deleting `row_id`.
+fn capture_delete_undo(
+    snap: &TableSnapshot,
+    row_id: RowId,
+    policy: ChildDeletePolicy,
+) -> Option<UndoEntry> {
+    let target = snap.row(row_id)?.clone();
+    match policy {
+        ChildDeletePolicy::Reject => Some(UndoEntry::RowsDeleted {
+            policy,
+            deleted_rows: vec![target],
+            reparented_children: Vec::new(),
+        }),
+        ChildDeletePolicy::Reparent => {
+            let grandparent = target.parent_id;
+            let reparented_children: Vec<(RowId, Option<RowId>, Option<RowId>)> = snap
+                .rows
+                .values()
+                .filter(|r| r.parent_id == Some(row_id))
+                .map(|child| (child.id, Some(row_id), grandparent))
+                .collect();
+            Some(UndoEntry::RowsDeleted {
+                policy,
+                deleted_rows: vec![target],
+                reparented_children,
+            })
+        }
+        ChildDeletePolicy::Cascade => {
+            // BFS guarantees parent-before-child ordering so restore never violates parent FK.
+            let mut deleted_rows = Vec::new();
+            let mut queue = std::collections::VecDeque::new();
+            queue.push_back(row_id);
+            while let Some(cur) = queue.pop_front() {
+                if let Some(row) = snap.row(cur) {
+                    deleted_rows.push(row.clone());
+                }
+                let mut children: Vec<&RowData> = snap
+                    .rows
+                    .values()
+                    .filter(|r| r.parent_id == Some(cur))
+                    .collect();
+                children.sort_by(|a, b| {
+                    a.sort_order
+                        .total_cmp(&b.sort_order)
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                for ch in children {
+                    queue.push_back(ch.id);
+                }
+            }
+            Some(UndoEntry::RowsDeleted {
+                policy,
+                deleted_rows,
+                reparented_children: Vec::new(),
+            })
+        }
     }
 }
 

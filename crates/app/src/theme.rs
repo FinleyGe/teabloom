@@ -1,0 +1,274 @@
+//! Teabloom visual theme: neutral graphite surfaces paired with a single botanical
+//! deep tea-moss accent derived from the Teabloom app mark.
+
+use gpui_kit::component::theme::Theme;
+use gpui_kit::{App, Hsla, hsla, px};
+
+/// Deep tea-moss accent on light surfaces (> 6.2:1 contrast with white text and light backgrounds).
+pub const TEA_MOSS_LIGHT: Hsla = Hsla {
+    h: 158.0 / 360.0,
+    s: 0.46,
+    l: 0.28,
+    a: 1.0,
+};
+
+/// Slightly brighter tea-moss for dark surfaces (live indicator, active border, formula highlight).
+pub const TEA_MOSS_DARK: Hsla = Hsla {
+    h: 156.0 / 360.0,
+    s: 0.44,
+    l: 0.48,
+    a: 1.0,
+};
+
+/// Apply Teabloom's neutral graphite ramp + botanical tea-moss accent to the global GPUI theme.
+pub fn apply_teabloom_theme(cx: &mut App) {
+    Theme::update(cx, |theme| {
+        let is_dark = theme.is_dark();
+
+        // Crisp, restrained nested radii (controls 6px, sheets/cards 12px).
+        theme.radius = px(6.0);
+        theme.radius_lg = px(12.0);
+
+        if is_dark {
+            // Graphite dark ramp — calm neutral surfaces, never tinted green/blue.
+            let deepest = hsla(240.0 / 360.0, 0.03, 0.06, 1.0); // #0f0f10
+            let bg = hsla(240.0 / 360.0, 0.03, 0.08, 1.0); // #141415
+            let surface = hsla(240.0 / 360.0, 0.03, 0.105, 1.0); // #1a1a1c
+            let raised = hsla(240.0 / 360.0, 0.03, 0.145, 1.0); // #242426
+            let raised_hover = hsla(240.0 / 360.0, 0.03, 0.18, 1.0);
+            let fg = hsla(0.0, 0.0, 0.93, 1.0); // #ededed
+            let muted_fg = hsla(240.0 / 360.0, 0.03, 0.56, 1.0); // #8c8c92
+            let hairline = hsla(0.0, 0.0, 0.93, 0.09);
+
+            theme.colors.background = bg;
+            theme.colors.foreground = fg;
+            theme.colors.muted = surface;
+            theme.colors.muted_foreground = muted_fg;
+            theme.colors.border = hairline;
+            theme.colors.input = hsla(0.0, 0.0, 0.93, 0.14);
+
+            theme.colors.sidebar = deepest;
+            theme.colors.sidebar_foreground = fg;
+            theme.colors.sidebar_border = hairline;
+            theme.colors.sidebar_accent = raised;
+            theme.colors.sidebar_accent_foreground = fg;
+            theme.colors.sidebar_primary = TEA_MOSS_DARK;
+            theme.colors.sidebar_primary_foreground = deepest;
+
+            theme.colors.secondary = raised;
+            theme.colors.secondary_foreground = fg;
+            theme.colors.secondary_hover = raised_hover;
+            theme.colors.secondary_active = hsla(240.0 / 360.0, 0.03, 0.21, 1.0);
+            theme.colors.accent = raised;
+            theme.colors.accent_foreground = fg;
+
+            // Primary action on dark: crisp off-white with dark text; moss stays in ring/selection.
+            theme.colors.primary = TEA_MOSS_DARK;
+            theme.colors.primary_hover = hsla(156.0 / 360.0, 0.44, 0.54, 1.0);
+            theme.colors.primary_active = hsla(156.0 / 360.0, 0.44, 0.42, 1.0);
+            theme.colors.primary_foreground = deepest;
+
+            theme.colors.button_primary = fg;
+            theme.colors.button_primary_hover = hsla(0.0, 0.0, 0.85, 1.0);
+            theme.colors.button_primary_active = hsla(0.0, 0.0, 0.78, 1.0);
+            theme.colors.button_primary_foreground = deepest;
+
+            theme.colors.ring = TEA_MOSS_DARK;
+            theme.colors.caret = TEA_MOSS_DARK;
+            theme.colors.selection = hsla(156.0 / 360.0, 0.42, 0.46, 0.24);
+            theme.colors.link = TEA_MOSS_DARK;
+            theme.colors.link_hover = hsla(156.0 / 360.0, 0.46, 0.58, 1.0);
+
+            theme.colors.table = bg;
+            theme.colors.table_even = bg;
+            theme.colors.table_head = surface;
+            theme.colors.table_head_foreground = muted_fg;
+            theme.colors.table_row_border = hairline;
+            theme.colors.table_hover = hsla(0.0, 0.0, 1.0, 0.035);
+            theme.colors.table_active = hsla(156.0 / 360.0, 0.36, 0.46, 0.11);
+            theme.colors.table_active_border = TEA_MOSS_DARK;
+
+            theme.colors.tab_bar = deepest;
+            theme.colors.tab = deepest;
+            theme.colors.tab_foreground = muted_fg;
+            theme.colors.tab_active = bg;
+            theme.colors.tab_active_foreground = fg;
+
+            theme.colors.popover = surface;
+            theme.colors.popover_foreground = fg;
+            theme.colors.title_bar = deepest;
+            theme.colors.title_bar_border = hairline;
+            theme.colors.status_bar = deepest;
+            theme.colors.status_bar_border = hairline;
+
+            theme.colors.danger = hsla(358.0 / 360.0, 0.72, 0.56, 1.0);
+            theme.colors.danger_hover = hsla(358.0 / 360.0, 0.72, 0.50, 1.0);
+            theme.colors.danger_active = hsla(358.0 / 360.0, 0.72, 0.44, 1.0);
+            theme.colors.danger_foreground = hsla(0.0, 0.0, 0.98, 1.0);
+        } else {
+            // Graphite light ramp — paper-clean neutrals with hairline borders.
+            let bg = hsla(0.0, 0.0, 1.0, 1.0); // #ffffff
+            let sidebar = hsla(240.0 / 360.0, 0.05, 0.97, 1.0); // #f7f7f8
+            let raised = hsla(240.0 / 360.0, 0.05, 0.945, 1.0); // #f0f0f2
+            let raised_hover = hsla(240.0 / 360.0, 0.05, 0.91, 1.0);
+            let fg = hsla(0.0, 0.0, 0.09, 1.0); // #171717
+            let muted_fg = hsla(0.0, 0.0, 0.44, 1.0); // #707070 (> 4.8:1 on white)
+            let hairline = hsla(0.0, 0.0, 0.09, 0.085);
+
+            theme.colors.background = bg;
+            theme.colors.foreground = fg;
+            theme.colors.muted = sidebar;
+            theme.colors.muted_foreground = muted_fg;
+            theme.colors.border = hairline;
+            theme.colors.input = hsla(0.0, 0.0, 0.09, 0.14);
+
+            theme.colors.sidebar = sidebar;
+            theme.colors.sidebar_foreground = fg;
+            theme.colors.sidebar_border = hairline;
+            theme.colors.sidebar_accent = raised;
+            theme.colors.sidebar_accent_foreground = fg;
+            theme.colors.sidebar_primary = TEA_MOSS_LIGHT;
+            theme.colors.sidebar_primary_foreground = bg;
+
+            theme.colors.secondary = raised;
+            theme.colors.secondary_foreground = fg;
+            theme.colors.secondary_hover = raised_hover;
+            theme.colors.secondary_active = hsla(240.0 / 360.0, 0.05, 0.87, 1.0);
+            theme.colors.accent = raised;
+            theme.colors.accent_foreground = fg;
+
+            // Single botanical deep tea-moss accent.
+            theme.colors.primary = TEA_MOSS_LIGHT;
+            theme.colors.primary_hover = hsla(158.0 / 360.0, 0.46, 0.23, 1.0);
+            theme.colors.primary_active = hsla(158.0 / 360.0, 0.46, 0.19, 1.0);
+            theme.colors.primary_foreground = hsla(0.0, 0.0, 0.99, 1.0);
+
+            theme.colors.button_primary = TEA_MOSS_LIGHT;
+            theme.colors.button_primary_hover = hsla(158.0 / 360.0, 0.46, 0.23, 1.0);
+            theme.colors.button_primary_active = hsla(158.0 / 360.0, 0.46, 0.19, 1.0);
+            theme.colors.button_primary_foreground = hsla(0.0, 0.0, 0.99, 1.0);
+
+            theme.colors.ring = TEA_MOSS_LIGHT;
+            theme.colors.caret = TEA_MOSS_LIGHT;
+            theme.colors.selection = hsla(158.0 / 360.0, 0.42, 0.32, 0.16);
+            theme.colors.link = TEA_MOSS_LIGHT;
+            theme.colors.link_hover = hsla(158.0 / 360.0, 0.46, 0.22, 1.0);
+
+            theme.colors.table = bg;
+            theme.colors.table_even = bg;
+            theme.colors.table_head = sidebar;
+            theme.colors.table_head_foreground = muted_fg;
+            theme.colors.table_row_border = hairline;
+            theme.colors.table_hover = hsla(0.0, 0.0, 0.09, 0.03);
+            theme.colors.table_active = hsla(158.0 / 360.0, 0.38, 0.32, 0.075);
+            theme.colors.table_active_border = TEA_MOSS_LIGHT;
+
+            theme.colors.tab_bar = sidebar;
+            theme.colors.tab = sidebar;
+            theme.colors.tab_foreground = muted_fg;
+            theme.colors.tab_active = bg;
+            theme.colors.tab_active_foreground = fg;
+
+            theme.colors.popover = bg;
+            theme.colors.popover_foreground = fg;
+            theme.colors.title_bar = sidebar;
+            theme.colors.title_bar_border = hairline;
+            theme.colors.status_bar = sidebar;
+            theme.colors.status_bar_border = hairline;
+
+            theme.colors.danger = hsla(0.0, 0.68, 0.48, 1.0);
+            theme.colors.danger_hover = hsla(0.0, 0.68, 0.42, 1.0);
+            theme.colors.danger_active = hsla(0.0, 0.68, 0.36, 1.0);
+            theme.colors.danger_foreground = hsla(0.0, 0.0, 0.99, 1.0);
+        }
+    });
+}
+
+/// Quiet, low-chroma status/select tag colors: `(dot_color, subtle_bg, text_color)`.
+/// Avoids bright neon pills and loud colored borders across dense tables.
+pub fn tag_colors(color_name: Option<&str>, is_dark: bool) -> (Hsla, Hsla, Hsla) {
+    let dot = match color_name {
+        Some("green") => {
+            if is_dark {
+                hsla(152.0 / 360.0, 0.52, 0.54, 1.0)
+            } else {
+                hsla(152.0 / 360.0, 0.58, 0.36, 1.0)
+            }
+        }
+        Some("blue") => {
+            if is_dark {
+                hsla(212.0 / 360.0, 0.58, 0.60, 1.0)
+            } else {
+                hsla(212.0 / 360.0, 0.58, 0.44, 1.0)
+            }
+        }
+        Some("amber") => {
+            if is_dark {
+                hsla(36.0 / 360.0, 0.72, 0.56, 1.0)
+            } else {
+                hsla(34.0 / 360.0, 0.76, 0.44, 1.0)
+            }
+        }
+        Some("red") => {
+            if is_dark {
+                hsla(358.0 / 360.0, 0.68, 0.60, 1.0)
+            } else {
+                hsla(358.0 / 360.0, 0.66, 0.48, 1.0)
+            }
+        }
+        Some("purple") => {
+            if is_dark {
+                hsla(266.0 / 360.0, 0.44, 0.64, 1.0)
+            } else {
+                hsla(266.0 / 360.0, 0.40, 0.48, 1.0)
+            }
+        }
+        _ => {
+            if is_dark {
+                hsla(240.0 / 360.0, 0.06, 0.58, 1.0)
+            } else {
+                hsla(240.0 / 360.0, 0.06, 0.52, 1.0)
+            }
+        }
+    };
+
+    let (bg, fg) = if is_dark {
+        (
+            hsla(240.0 / 360.0, 0.04, 0.16, 1.0),
+            hsla(0.0, 0.0, 0.88, 1.0),
+        )
+    } else {
+        (
+            hsla(240.0 / 360.0, 0.06, 0.955, 1.0),
+            hsla(0.0, 0.0, 0.22, 1.0),
+        )
+    };
+    (dot, bg, fg)
+}
+
+/// Live-sync accent color matching the active light/dark mode.
+pub fn live_accent(is_dark: bool) -> Hsla {
+    if is_dark {
+        TEA_MOSS_DARK
+    } else {
+        TEA_MOSS_LIGHT
+    }
+}
+
+/// Toned-down semantic warning/amber color.
+pub fn warning_color(is_dark: bool) -> Hsla {
+    if is_dark {
+        hsla(36.0 / 360.0, 0.72, 0.58, 1.0)
+    } else {
+        hsla(34.0 / 360.0, 0.76, 0.38, 1.0)
+    }
+}
+
+/// Toned-down semantic error/danger color.
+pub fn error_color(is_dark: bool) -> Hsla {
+    if is_dark {
+        hsla(358.0 / 360.0, 0.72, 0.60, 1.0)
+    } else {
+        hsla(358.0 / 360.0, 0.68, 0.46, 1.0)
+    }
+}

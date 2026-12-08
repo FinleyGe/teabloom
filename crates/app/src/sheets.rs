@@ -1,9 +1,11 @@
 use gpui_kit::component::input::InputState;
-use gpui_kit::{App, AppContext as _, Entity, Window};
+use gpui_kit::{App, AppContext as _, Entity, Subscription, Window};
 use teabloom_core::{
-    ColType, ColumnOptions, NewColumnDef, NewTableDef, SelectOption, TeabloomConfig,
-    validate_column_name, validate_table_name,
+    ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch, NewColumnDef, NewTableDef,
+    SelectOption, TeabloomConfig, ViewType, validate_column_name, validate_table_name,
 };
+
+use crate::i18n::{Locale, current_locale};
 
 pub const PHYSICAL_COL_TYPES: &[ColType] = &[
     ColType::Text,
@@ -16,18 +18,8 @@ pub const PHYSICAL_COL_TYPES: &[ColType] = &[
     ColType::Reference,
 ];
 
-pub fn col_type_label(ty: ColType) -> &'static str {
-    match ty {
-        ColType::Text => "Text",
-        ColType::Integer => "Integer",
-        ColType::Number => "Number",
-        ColType::Boolean => "Checkbox",
-        ColType::Date => "Date",
-        ColType::SingleSelect => "Select",
-        ColType::MultiSelect => "Multi-Select",
-        ColType::Reference => "Reference",
-        ColType::Formula => "Formula",
-    }
+pub fn col_type_label(ty: ColType, locale: Locale) -> &'static str {
+    locale.col_type_label(ty)
 }
 
 /// Convert a human-readable title into a safe `snake_case` SQL identifier candidate.
@@ -55,6 +47,29 @@ pub fn slugify_identifier(raw: &str) -> String {
     prefixed.chars().take(60).collect()
 }
 
+/// Ensure a generated SQL column identifier is unique within a table by appending
+/// `_2`, `_3`, … while staying within the 60-character identifier budget.
+pub fn deduplicate_column_name<F>(base: &str, exists: F) -> String
+where
+    F: Fn(&str) -> bool,
+{
+    if !exists(base) {
+        return base.to_string();
+    }
+    for n in 2usize..=9999 {
+        let suffix = format!("_{n}");
+        let max_prefix_len = 60usize.saturating_sub(suffix.len());
+        let prefix: String = base.chars().take(max_prefix_len).collect();
+        let trimmed = prefix.trim_end_matches('_');
+        let stem = if trimmed.is_empty() { "col" } else { trimmed };
+        let candidate = format!("{stem}{suffix}");
+        if !exists(&candidate) {
+            return candidate;
+        }
+    }
+    base.to_string()
+}
+
 pub fn parse_choices_csv(raw: &str) -> Vec<SelectOption> {
     const PALETTE: &[&str] = &["blue", "green", "amber", "purple", "red", "slate"];
     raw.split(',')
@@ -67,8 +82,17 @@ pub fn parse_choices_csv(raw: &str) -> Vec<SelectOption> {
 
 pub enum ActiveSheet {
     CreateTable(CreateTableForm),
-    ManageColumns(ManageColumnsForm),
-    ConnectionSettings(ConnectionForm),
+    RenameTable(RenameTableForm),
+    ViewForm(ViewForm),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsSection {
+    #[default]
+    General,
+    Database,
+    Workspace,
+    Developer,
 }
 
 pub struct DraftColumnInput {
@@ -89,22 +113,23 @@ impl DraftColumnInput {
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
+        let locale = current_locale(cx);
         let id_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("column_id");
+            let mut s = InputState::new(window, cx).placeholder(locale.ph_col_id());
             if !default_id.is_empty() {
                 s.set_value(default_id, window, cx);
             }
             s
         });
         let title_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("Display Title");
+            let mut s = InputState::new(window, cx).placeholder(locale.ph_col_title());
             if !default_title.is_empty() {
                 s.set_value(default_title, window, cx);
             }
             s
         });
         let choices_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Choices (comma-separated, e.g. Todo, Done)")
+            InputState::new(window, cx).placeholder(locale.ph_choices())
         });
         Self {
             id_input,
@@ -117,6 +142,7 @@ impl DraftColumnInput {
     }
 
     pub fn build_def(&self, cx: &App) -> Result<NewColumnDef, String> {
+        let locale = current_locale(cx);
         let raw_title = self.title_input.read(cx).value().trim().to_string();
         let raw_id = self.id_input.read(cx).value().trim().to_string();
         let name = if raw_id.is_empty() {
@@ -125,7 +151,12 @@ impl DraftColumnInput {
             raw_id
         };
         if name.is_empty() {
-            return Err("Every column must have a valid identifier (snake_case).".to_string());
+            return Err(locale
+                .pick(
+                    "Every column needs a valid identifier (snake_case).",
+                    "每一列都需要有效的标识（snake_case）。",
+                )
+                .to_string());
         }
         validate_column_name(&name).map_err(|e| e.to_string())?;
         let display_name = if raw_title.is_empty() {
@@ -145,8 +176,11 @@ impl DraftColumnInput {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        format!("Reference column `{name}` requires a target table.")
+                    .ok_or_else(|| match locale {
+                        Locale::En => {
+                            format!("Reference column `{name}` requires a target table.")
+                        }
+                        Locale::ZhCn => format!("关联列 `{name}` 需要选择一个目标表。"),
                     })?;
                 options.ref_table = Some(target.to_string());
             }
@@ -181,6 +215,7 @@ pub struct CreateTableForm {
     pub display_name_input: Entity<InputState>,
     pub table_id_input: Entity<InputState>,
     pub tree_enabled: bool,
+    pub show_advanced: bool,
     pub columns: Vec<DraftColumnInput>,
     pub error: Option<String>,
     pub submitting: bool,
@@ -188,17 +223,28 @@ pub struct CreateTableForm {
 
 impl CreateTableForm {
     pub fn new(default_ref: Option<String>, window: &mut Window, cx: &mut App) -> Self {
-        let display_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Project Roadmap"));
-        let table_id_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("auto snake_case (e.g. project_roadmap)")
+        let locale = current_locale(cx);
+        let display_name_input = cx.new(|cx| {
+            let s = InputState::new(window, cx).placeholder(locale.ph_table_name());
+            s.focus(window, cx);
+            s
         });
-        let initial_col =
-            DraftColumnInput::new("title", "Title", ColType::Text, default_ref, window, cx);
+        let table_id_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale.ph_table_id())
+        });
+        let initial_col = DraftColumnInput::new(
+            "title",
+            locale.pick("Title", "标题"),
+            ColType::Text,
+            default_ref,
+            window,
+            cx,
+        );
         Self {
             display_name_input,
             table_id_input,
             tree_enabled: true,
+            show_advanced: false,
             columns: vec![initial_col],
             error: None,
             submitting: false,
@@ -206,15 +252,24 @@ impl CreateTableForm {
     }
 
     pub fn build_table_def(&self, cx: &App) -> Result<NewTableDef, String> {
+        let locale = current_locale(cx);
         let display_raw = self.display_name_input.read(cx).value().trim().to_string();
         let id_raw = self.table_id_input.read(cx).value().trim().to_string();
-        let name = if id_raw.is_empty() {
+        let mut name = if id_raw.is_empty() {
             slugify_identifier(&display_raw)
         } else {
             id_raw
         };
+        if name.is_empty() && !display_raw.is_empty() {
+            let hash = display_raw
+                .bytes()
+                .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
+            name = format!("tbl_{:06x}", hash & 0x00ff_ffff);
+        }
         if name.is_empty() {
-            return Err("Enter a table display name or snake_case table ID.".to_string());
+            return Err(locale
+                .pick("Enter a table name.", "请输入表名称。")
+                .to_string());
         }
         validate_table_name(&name).map_err(|e| e.to_string())?;
         let display_name = if display_raw.is_empty() {
@@ -223,14 +278,19 @@ impl CreateTableForm {
             display_raw
         };
         if self.columns.is_empty() {
-            return Err("Add at least one column.".to_string());
+            return Err(locale
+                .pick("Add at least one column.", "请至少添加一列。")
+                .to_string());
         }
         let mut columns = Vec::with_capacity(self.columns.len());
         let mut seen = std::collections::HashSet::new();
         for draft in &self.columns {
             let def = draft.build_def(cx)?;
             if !seen.insert(def.name.clone()) {
-                return Err(format!("Duplicate column identifier `{}`.", def.name));
+                return Err(match locale {
+                    Locale::En => format!("Duplicate column identifier `{}`.", def.name),
+                    Locale::ZhCn => format!("列标识 `{}` 重复。", def.name),
+                });
             }
             columns.push(def);
         }
@@ -245,60 +305,92 @@ impl CreateTableForm {
     }
 }
 
-pub struct ManageColumnsForm {
-    pub col_id_input: Entity<InputState>,
+pub struct RenameTableForm {
+    pub table_name: String,
+    pub display_name_input: Entity<InputState>,
+    pub tree_enabled: bool,
+    pub error: Option<String>,
+    pub submitting: bool,
+}
+
+impl RenameTableForm {
+    pub fn new(
+        table_name: String,
+        current_display: &str,
+        tree_enabled: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let locale = current_locale(cx);
+        let display_name_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(locale.field_display_name());
+            s.set_value(current_display, window, cx);
+            s.focus(window, cx);
+            s
+        });
+        Self {
+            table_name,
+            display_name_input,
+            tree_enabled,
+            error: None,
+            submitting: false,
+        }
+    }
+}
+
+pub struct QuickAddColumnForm {
     pub display_name_input: Entity<InputState>,
     pub col_type: ColType,
     pub choices_input: Entity<InputState>,
     pub unit_input: Entity<InputState>,
     pub ref_table: Option<String>,
     pub stepper: bool,
-    pub pending_drop_col: Option<String>,
     pub error: Option<String>,
     pub submitting: bool,
+    pub _subscriptions: Vec<Subscription>,
 }
 
-impl ManageColumnsForm {
+impl QuickAddColumnForm {
     pub fn new(default_ref: Option<String>, window: &mut Window, cx: &mut App) -> Self {
-        let col_id_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("auto snake_case (e.g. priority)"));
+        let locale = current_locale(cx);
         let display_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Priority"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(locale.ph_col_title()));
         let choices_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Comma-separated choices, e.g. Low, Medium, High")
+            InputState::new(window, cx).placeholder(locale.ph_choices())
         });
-        let unit_input = cx.new(|cx| InputState::new(window, cx).placeholder("Unit (e.g. ¥, %)"));
+        let unit_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale.formula_unit_placeholder())
+        });
         Self {
-            col_id_input,
             display_name_input,
             col_type: ColType::Text,
             choices_input,
             unit_input,
             ref_table: default_ref,
             stepper: false,
-            pending_drop_col: None,
             error: None,
             submitting: false,
+            _subscriptions: Vec::new(),
         }
     }
 
     pub fn build_column_def(&self, cx: &App) -> Result<NewColumnDef, String> {
+        let locale = current_locale(cx);
         let raw_title = self.display_name_input.read(cx).value().trim().to_string();
-        let raw_id = self.col_id_input.read(cx).value().trim().to_string();
-        let name = if raw_id.is_empty() {
-            slugify_identifier(&raw_title)
-        } else {
-            raw_id
-        };
+        if raw_title.is_empty() {
+            return Err(locale
+                .pick("Enter a column name.", "请输入列名。")
+                .to_string());
+        }
+        let mut name = slugify_identifier(&raw_title);
         if name.is_empty() {
-            return Err("Enter a column title or snake_case column ID.".to_string());
+            // Non-ASCII column names (e.g. Chinese) get a deterministic safe SQL identifier.
+            let hash = raw_title
+                .bytes()
+                .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
+            name = format!("col_{:06x}", hash & 0x00ff_ffff);
         }
         validate_column_name(&name).map_err(|e| e.to_string())?;
-        let display_name = if raw_title.is_empty() {
-            name.clone()
-        } else {
-            raw_title
-        };
 
         let unit = {
             let u = self.unit_input.read(cx).value().trim().to_string();
@@ -319,7 +411,14 @@ impl ManageColumnsForm {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| "Select a target table for this Reference column.".to_string())?;
+                    .ok_or_else(|| {
+                        locale
+                            .pick(
+                                "Select a target table for this reference column.",
+                                "请为关联列选择目标表。",
+                            )
+                            .to_string()
+                    })?;
                 options.ref_table = Some(target.to_string());
             }
             ColType::Integer | ColType::Number => {
@@ -330,7 +429,7 @@ impl ManageColumnsForm {
 
         let width_px = match self.col_type {
             ColType::Text => 200.0,
-            ColType::Boolean => 76.0,
+            ColType::Boolean => 80.0,
             ColType::Integer | ColType::Number => 110.0,
             ColType::Date => 120.0,
             ColType::SingleSelect | ColType::MultiSelect | ColType::Reference => 140.0,
@@ -339,13 +438,212 @@ impl ManageColumnsForm {
 
         Ok(NewColumnDef {
             name,
-            display_name,
+            display_name: raw_title,
             col_type: self.col_type,
             is_formula: false,
             formula_expr: None,
             options,
             width_px,
         })
+    }
+}
+
+pub struct EditColumnForm {
+    pub col_name: String,
+    pub original_type: ColType,
+    pub is_formula: bool,
+    pub display_name_input: Entity<InputState>,
+    pub col_type: ColType,
+    pub choices_input: Entity<InputState>,
+    pub unit_input: Entity<InputState>,
+    pub ref_table: Option<String>,
+    pub stepper: bool,
+    pub confirm_delete: bool,
+    pub error: Option<String>,
+    pub submitting: bool,
+    pub _subscriptions: Vec<Subscription>,
+}
+
+impl EditColumnForm {
+    pub fn from_schema(
+        col: &ColumnSchema,
+        default_ref: Option<String>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let locale = current_locale(cx);
+        let display_name_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(locale.ph_col_title());
+            s.set_value(&col.display_name, window, cx);
+            s
+        });
+        let choices_csv = col
+            .options
+            .choices
+            .iter()
+            .map(|c| c.value.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let choices_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(locale.ph_choices());
+            if !choices_csv.is_empty() {
+                s.set_value(&choices_csv, window, cx);
+            }
+            s
+        });
+        let unit_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(locale.formula_unit_placeholder());
+            if let Some(ref u) = col.options.unit {
+                s.set_value(u, window, cx);
+            }
+            s
+        });
+        Self {
+            col_name: col.name.clone(),
+            original_type: col.col_type,
+            is_formula: col.is_formula || col.col_type == ColType::Formula,
+            display_name_input,
+            col_type: col.col_type,
+            choices_input,
+            unit_input,
+            ref_table: col.options.ref_table.clone().or(default_ref),
+            stepper: col.options.stepper,
+            confirm_delete: false,
+            error: None,
+            submitting: false,
+            _subscriptions: Vec::new(),
+        }
+    }
+
+    pub fn build_patch(&self, cx: &App) -> Result<ColumnUpdatePatch, String> {
+        let locale = current_locale(cx);
+        let title = self.display_name_input.read(cx).value().trim().to_string();
+        if title.is_empty() {
+            return Err(locale
+                .pick("Column name cannot be empty.", "列名不能为空。")
+                .to_string());
+        }
+        let unit = {
+            let u = self.unit_input.read(cx).value().trim().to_string();
+            if u.is_empty() { None } else { Some(u) }
+        };
+        let mut options = ColumnOptions {
+            unit,
+            ..Default::default()
+        };
+        if !self.is_formula {
+            match self.col_type {
+                ColType::SingleSelect | ColType::MultiSelect => {
+                    options.choices = parse_choices_csv(&self.choices_input.read(cx).value());
+                }
+                ColType::Reference => {
+                    let target = self
+                        .ref_table
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            locale
+                                .pick(
+                                    "Select a target table for this reference column.",
+                                    "请为关联列选择目标表。",
+                                )
+                                .to_string()
+                        })?;
+                    options.ref_table = Some(target.to_string());
+                }
+                ColType::Integer | ColType::Number => {
+                    options.stepper = self.stepper;
+                }
+                _ => {}
+            }
+        }
+        Ok(ColumnUpdatePatch {
+            display_name: Some(title),
+            col_type: if !self.is_formula && self.col_type != self.original_type {
+                Some(self.col_type)
+            } else {
+                None
+            },
+            options: Some(options),
+            width_px: None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ViewFormMode {
+    Create,
+    Rename { view_id: i64 },
+}
+
+pub struct ViewForm {
+    pub mode: ViewFormMode,
+    pub name_input: Entity<InputState>,
+    pub view_type: ViewType,
+    pub error: Option<String>,
+    pub submitting: bool,
+}
+
+impl ViewForm {
+    pub fn new_create(default_type: ViewType, window: &mut Window, cx: &mut App) -> Self {
+        let locale = current_locale(cx);
+        let name_input = cx.new(|cx| {
+            let s = InputState::new(window, cx).placeholder(locale.ph_view_name());
+            s.focus(window, cx);
+            s
+        });
+        Self {
+            mode: ViewFormMode::Create,
+            name_input,
+            view_type: default_type,
+            error: None,
+            submitting: false,
+        }
+    }
+
+    pub fn new_rename(
+        view_id: i64,
+        current_name: &str,
+        view_type: ViewType,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let locale = current_locale(cx);
+        let name_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(locale.field_view_name());
+            s.set_value(current_name, window, cx);
+            s.focus(window, cx);
+            s
+        });
+        Self {
+            mode: ViewFormMode::Rename { view_id },
+            name_input,
+            view_type,
+            error: None,
+            submitting: false,
+        }
+    }
+}
+
+pub struct SettingsForm {
+    pub section: SettingsSection,
+    pub connection: ConnectionForm,
+    pub notice: Option<String>,
+}
+
+impl SettingsForm {
+    pub fn new(
+        section: SettingsSection,
+        initial_url: Option<&str>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        Self {
+            section,
+            connection: ConnectionForm::new(initial_url, window, cx),
+            notice: None,
+        }
     }
 }
 
@@ -375,6 +673,7 @@ impl ConnectionForm {
                 .placeholder("postgres://user:password@host:5432/teabloom");
             if !prefill.is_empty() {
                 s.set_value(&prefill, window, cx);
+                s.set_masked(true, window, cx);
             }
             s
         });
@@ -385,5 +684,32 @@ impl ConnectionForm {
             status: None,
             env_override_active,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deduplicate_column_name_appends_incrementing_suffixes() {
+        assert_eq!(deduplicate_column_name("status", |_| false), "status");
+        assert_eq!(
+            deduplicate_column_name("status", |n| n == "status"),
+            "status_2"
+        );
+        assert_eq!(
+            deduplicate_column_name("status", |n| matches!(n, "status" | "status_2")),
+            "status_3"
+        );
+    }
+
+    #[test]
+    fn deduplicate_column_name_respects_60_char_limit_and_validates() {
+        let base = "a".repeat(60);
+        let deduped = deduplicate_column_name(&base, |n| n == base);
+        assert!(deduped.len() <= 60);
+        assert!(deduped.ends_with("_2"));
+        assert!(validate_column_name(&deduped).is_ok());
     }
 }

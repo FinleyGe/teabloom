@@ -7,8 +7,9 @@ use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 use crate::error::{CoreError, Result};
 use crate::ident::{qualified_data_table, quote_ident, validate_column_name, validate_table_name};
 use crate::model::{
-    CellValue, ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema, NewColumnDef,
-    NewTableDef, PageLayout, RowData, RowId, TableSchema, TableSummary, WidgetLink, WidgetLinkKind,
+    CellValue, ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch,
+    NewColumnDef, NewTableDef, PageLayout, RowData, RowId, TableSchema, TableSummary, ViewConfig,
+    ViewDef, ViewType, WidgetLink, WidgetLinkKind,
 };
 use crate::seed::{
     SeedRowSpec, inventory_table_def, sample_inventory_rows, sample_suppliers_rows,
@@ -169,6 +170,23 @@ impl PgStore {
              FOR EACH ROW EXECUTE FUNCTION teabloom_meta.notify_row_change()"
         );
         sqlx::query(&trg_sql).execute(&mut *tx).await?;
+
+        let default_view_type = if def.tree_enabled {
+            ViewType::TreeGrid.as_str()
+        } else {
+            ViewType::Grid.as_str()
+        };
+        sqlx::query(
+            r#"
+            INSERT INTO teabloom_meta.views (table_id, name, view_type, config_json, position)
+            VALUES ($1, 'Default', $2, '{}'::jsonb, 0)
+            ON CONFLICT (table_id, name) DO NOTHING
+            "#,
+        )
+        .bind(table_id)
+        .bind(default_view_type)
+        .execute(&mut *tx)
+        .await?;
 
         tx.commit().await?;
 
@@ -1177,6 +1195,484 @@ impl PgStore {
         Ok(())
     }
 
+    /// Update a table's display name and tree_enabled flag in `teabloom_meta.tables`.
+    pub async fn update_table_meta(
+        &self,
+        table_name: &str,
+        display_name: &str,
+        tree_enabled: bool,
+    ) -> Result<()> {
+        validate_table_name(table_name)?;
+        let trimmed = display_name.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidValue {
+                column: "display_name".to_string(),
+                expected: "non-empty string".to_string(),
+                detail: "table display name cannot be empty".to_string(),
+            });
+        }
+        let res = sqlx::query(
+            r#"
+            UPDATE teabloom_meta.tables
+            SET display_name = $1, tree_enabled = $2, updated_at = now()
+            WHERE name = $3
+            "#,
+        )
+        .bind(trimmed)
+        .bind(tree_enabled)
+        .bind(table_name)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(CoreError::UnknownTable(table_name.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Update a column's metadata and/or physical SQL type in place inside a single transaction.
+    pub async fn update_column(
+        &self,
+        table_name: &str,
+        col_name: &str,
+        patch: &ColumnUpdatePatch,
+    ) -> Result<ColumnSchema> {
+        validate_table_name(table_name)?;
+        validate_column_name(col_name)?;
+
+        let mut tx = self.pool.begin().await?;
+        let table_id: i64 =
+            sqlx::query_scalar("SELECT id FROM teabloom_meta.tables WHERE name = $1")
+                .bind(table_name)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| CoreError::UnknownTable(table_name.to_string()))?;
+
+        let row = sqlx::query(
+            r#"
+            SELECT id, display_name, col_type, is_formula, formula_expr, formula_version,
+                   options_json, width_px, position
+            FROM teabloom_meta.columns
+            WHERE table_id = $1 AND name = $2
+            "#,
+        )
+        .bind(table_id)
+        .bind(col_name)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| CoreError::UnknownColumn {
+            table: table_name.to_string(),
+            column: col_name.to_string(),
+        })?;
+
+        let col_id: ColId = row.try_get("id")?;
+        let cur_display: String = row.try_get("display_name")?;
+        let cur_type_str: String = row.try_get("col_type")?;
+        let cur_type = ColType::parse(&cur_type_str)?;
+        let is_formula: bool = row.try_get("is_formula")?;
+        let formula_expr: Option<String> = row.try_get("formula_expr")?;
+        let formula_version: i32 = row.try_get("formula_version")?;
+        let cur_opts_val: serde_json::Value = row.try_get("options_json")?;
+        let cur_opts: ColumnOptions = serde_json::from_value(cur_opts_val)?;
+        let cur_width: f32 = row.try_get("width_px")?;
+        let position: i32 = row.try_get("position")?;
+
+        let next_display = match &patch.display_name {
+            Some(dn) => {
+                let t = dn.trim();
+                if t.is_empty() {
+                    return Err(CoreError::InvalidValue {
+                        column: "display_name".to_string(),
+                        expected: "non-empty string".to_string(),
+                        detail: "column display name cannot be empty".to_string(),
+                    });
+                }
+                t.to_string()
+            }
+            None => cur_display,
+        };
+
+        let next_type = patch.col_type.unwrap_or(cur_type);
+        if next_type != cur_type {
+            if is_formula || next_type == ColType::Formula {
+                return Err(CoreError::ConstraintViolation(
+                    "cannot convert between physical and formula column types".to_string(),
+                ));
+            }
+            let old_sql = cur_type.pg_sql_type();
+            let new_sql = next_type.pg_sql_type();
+            if old_sql != new_sql {
+                let fq_table = qualified_data_table(table_name)?;
+                let qcol = quote_ident(col_name)?;
+                let using_expr = match (cur_type, next_type) {
+                    (ColType::MultiSelect, ColType::Text | ColType::SingleSelect) => {
+                        format!("array_to_string({qcol}, ', ')")
+                    }
+                    (_, ColType::Text | ColType::SingleSelect) => format!("{qcol}::TEXT"),
+                    (ColType::Number, ColType::Integer | ColType::Reference) => {
+                        format!("ROUND({qcol})::BIGINT")
+                    }
+                    (ColType::Boolean, ColType::Integer | ColType::Reference) => {
+                        format!("CASE WHEN {qcol} THEN 1::BIGINT ELSE 0::BIGINT END")
+                    }
+                    (_, ColType::Integer | ColType::Reference) => {
+                        format!(
+                            "NULLIF(regexp_replace({qcol}::TEXT, '[^0-9\\-]', '', 'g'), '')::BIGINT"
+                        )
+                    }
+                    (ColType::Integer | ColType::Reference, ColType::Number) => {
+                        format!("{qcol}::DOUBLE PRECISION")
+                    }
+                    (ColType::Boolean, ColType::Number) => {
+                        format!("CASE WHEN {qcol} THEN 1.0::DOUBLE PRECISION ELSE 0.0::DOUBLE PRECISION END")
+                    }
+                    (_, ColType::Number) => {
+                        format!("NULLIF(trim({qcol}::TEXT), '')::DOUBLE PRECISION")
+                    }
+                    (ColType::Integer | ColType::Number | ColType::Reference, ColType::Boolean) => {
+                        format!("({qcol} <> 0)")
+                    }
+                    (_, ColType::Boolean) => {
+                        format!(
+                            "CASE WHEN {qcol} IS NULL OR trim({qcol}::TEXT) = '' THEN NULL \
+                             ELSE lower(trim({qcol}::TEXT)) IN ('true', 't', '1', 'yes', 'y') END"
+                        )
+                    }
+                    (_, ColType::Date) => format!("NULLIF(trim({qcol}::TEXT), '')::DATE"),
+                    (_, ColType::MultiSelect) => {
+                        format!(
+                            "CASE WHEN {qcol} IS NULL OR trim({qcol}::TEXT) = '' \
+                             THEN ARRAY[]::TEXT[] ELSE string_to_array({qcol}::TEXT, ',') END"
+                        )
+                    }
+                    (_, ColType::Formula) => unreachable!(),
+                };
+                let alter_sql = format!(
+                    "ALTER TABLE {fq_table} ALTER COLUMN {qcol} TYPE {new_sql} USING {using_expr}"
+                );
+                sqlx::query(&alter_sql).execute(&mut *tx).await?;
+            }
+        }
+
+        let next_opts = patch.options.clone().unwrap_or(cur_opts);
+        let next_width = patch.width_px.unwrap_or(cur_width).clamp(60.0, 1200.0);
+        let opts_json = serde_json::to_value(&next_opts)?;
+
+        sqlx::query(
+            r#"
+            UPDATE teabloom_meta.columns
+            SET display_name = $1,
+                col_type = $2,
+                options_json = $3,
+                width_px = $4
+            WHERE id = $5
+            "#,
+        )
+        .bind(&next_display)
+        .bind(next_type.as_str())
+        .bind(opts_json)
+        .bind(next_width)
+        .bind(col_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query("UPDATE teabloom_meta.tables SET updated_at = now() WHERE id = $1")
+            .bind(table_id)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+
+        Ok(ColumnSchema {
+            id: col_id,
+            table_id,
+            name: col_name.to_string(),
+            display_name: next_display,
+            col_type: next_type,
+            is_formula,
+            formula_expr,
+            formula_version,
+            options: next_opts,
+            width_px: next_width,
+            position,
+        })
+    }
+
+    /// Restore previously deleted rows (preserving original `id`s and reparented children)
+    /// atomically inside a single transaction, and advance the table's `id` sequence.
+    pub async fn restore_rows(
+        &self,
+        schema: &TableSchema,
+        rows: &[RowData],
+        reparented_children: &[(RowId, Option<RowId>, Option<RowId>)],
+    ) -> Result<Vec<RowData>> {
+        let fq_table = qualified_data_table(&schema.name)?;
+        let select_cols = build_select_list(schema)?;
+        let mut tx = self.pool.begin().await?;
+        let mut restored = Vec::with_capacity(rows.len());
+
+        for row in rows {
+            let mut col_names = vec![
+                "id".to_string(),
+                "parent_id".to_string(),
+                "sort_order".to_string(),
+            ];
+            let mut bound_cols: Vec<(&ColumnSchema, CellValue)> = Vec::new();
+            for col in &schema.columns {
+                if col.is_formula {
+                    continue;
+                }
+                if let Some(val) = row.values.get(&col.name) {
+                    col_names.push(quote_ident(&col.name)?);
+                    bound_cols.push((col, val.clone()));
+                }
+            }
+
+            let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!(
+                "INSERT INTO {fq_table} ({}) VALUES (",
+                col_names.join(", ")
+            ));
+            qb.push_bind(row.id);
+            qb.push(", ");
+            qb.push_bind(row.parent_id);
+            qb.push(", ");
+            qb.push_bind(row.sort_order);
+            for (col, val) in bound_cols {
+                qb.push(", ");
+                push_cell_bind(&mut qb, col, val)?;
+            }
+            qb.push(format!(
+                ") ON CONFLICT (id) DO NOTHING RETURNING {select_cols}"
+            ));
+
+            if let Some(pg_row) = qb.build().fetch_optional(&mut *tx).await? {
+                restored.push(decode_row(&pg_row, schema)?);
+            }
+        }
+
+        for &(child_id, old_parent_id, _) in reparented_children {
+            let reparent_sql = format!(
+                "UPDATE {fq_table} \
+                 SET parent_id = $1, row_version = row_version + 1, updated_at = now() \
+                 WHERE id = $2"
+            );
+            sqlx::query(&reparent_sql)
+                .bind(old_parent_id)
+                .bind(child_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        let seq_sql = format!(
+            "SELECT setval(pg_get_serial_sequence($1, 'id'), \
+             COALESCE((SELECT MAX(id) FROM {fq_table}), 1), true)"
+        );
+        let _ = sqlx::query_scalar::<_, Option<i64>>(&seq_sql)
+            .bind(&fq_table)
+            .fetch_one(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        Ok(restored)
+    }
+
+    /// List all saved views for `table_name`, lazily creating a default view if none exist yet.
+    pub async fn list_views(&self, table_name: &str) -> Result<Vec<ViewDef>> {
+        validate_table_name(table_name)?;
+        let tbl_row = sqlx::query(
+            "SELECT id, tree_enabled FROM teabloom_meta.tables WHERE name = $1",
+        )
+        .bind(table_name)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| CoreError::UnknownTable(table_name.to_string()))?;
+        let table_id: i64 = tbl_row.try_get("id")?;
+        let tree_enabled: bool = tbl_row.try_get("tree_enabled")?;
+
+        let rows = sqlx::query(
+            r#"
+            SELECT id, table_id, name, view_type, config_json, position
+            FROM teabloom_meta.views
+            WHERE table_id = $1
+            ORDER BY position ASC, id ASC
+            "#,
+        )
+        .bind(table_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        if rows.is_empty() {
+            let default_ty = if tree_enabled {
+                ViewType::TreeGrid.as_str()
+            } else {
+                ViewType::Grid.as_str()
+            };
+            let _ = sqlx::query(
+                r#"
+                INSERT INTO teabloom_meta.views (table_id, name, view_type, config_json, position)
+                VALUES ($1, 'Default', $2, '{}'::jsonb, 0)
+                ON CONFLICT (table_id, name) DO NOTHING
+                "#,
+            )
+            .bind(table_id)
+            .bind(default_ty)
+            .execute(&self.pool)
+            .await?;
+
+            let seeded_rows = sqlx::query(
+                r#"
+                SELECT id, table_id, name, view_type, config_json, position
+                FROM teabloom_meta.views
+                WHERE table_id = $1
+                ORDER BY position ASC, id ASC
+                "#,
+            )
+            .bind(table_id)
+            .fetch_all(&self.pool)
+            .await?;
+            return seeded_rows.iter().map(decode_view_row).collect();
+        }
+
+        rows.iter().map(decode_view_row).collect()
+    }
+
+    pub async fn create_view(
+        &self,
+        table_name: &str,
+        name: &str,
+        view_type: ViewType,
+        config: &ViewConfig,
+    ) -> Result<ViewDef> {
+        validate_table_name(table_name)?;
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidValue {
+                column: "name".to_string(),
+                expected: "non-empty string".to_string(),
+                detail: "view name cannot be empty".to_string(),
+            });
+        }
+        let mut tx = self.pool.begin().await?;
+        let table_id: i64 =
+            sqlx::query_scalar("SELECT id FROM teabloom_meta.tables WHERE name = $1")
+                .bind(table_name)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| CoreError::UnknownTable(table_name.to_string()))?;
+
+        let max_pos: i32 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(position), -1) FROM teabloom_meta.views WHERE table_id = $1",
+        )
+        .bind(table_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let config_json = serde_json::to_value(config)?;
+
+        let pg_row = sqlx::query(
+            r#"
+            INSERT INTO teabloom_meta.views (table_id, name, view_type, config_json, position)
+            VALUES ($1, $2, $3, $4, $5)
+            RETURNING id, table_id, name, view_type, config_json, position
+            "#,
+        )
+        .bind(table_id)
+        .bind(trimmed)
+        .bind(view_type.as_str())
+        .bind(config_json)
+        .bind(max_pos + 1)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        decode_view_row(&pg_row)
+    }
+
+    pub async fn update_view(
+        &self,
+        view_id: i64,
+        name: Option<&str>,
+        view_type: Option<ViewType>,
+        config: Option<&ViewConfig>,
+    ) -> Result<ViewDef> {
+        let mut tx = self.pool.begin().await?;
+        let existing_row = sqlx::query(
+            r#"
+            SELECT id, table_id, name, view_type, config_json, position
+            FROM teabloom_meta.views
+            WHERE id = $1
+            "#,
+        )
+        .bind(view_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| CoreError::ConstraintViolation(format!("view {view_id} not found")))?;
+
+        let existing = decode_view_row(&existing_row)?;
+        let next_name = match name {
+            Some(n) => {
+                let t = n.trim();
+                if t.is_empty() {
+                    return Err(CoreError::InvalidValue {
+                        column: "name".to_string(),
+                        expected: "non-empty string".to_string(),
+                        detail: "view name cannot be empty".to_string(),
+                    });
+                }
+                t.to_string()
+            }
+            None => existing.name,
+        };
+        let next_type = view_type.unwrap_or(existing.view_type);
+        let next_config = config.cloned().unwrap_or(existing.config);
+        let config_json = serde_json::to_value(&next_config)?;
+
+        let updated = sqlx::query(
+            r#"
+            UPDATE teabloom_meta.views
+            SET name = $1, view_type = $2, config_json = $3, updated_at = now()
+            WHERE id = $4
+            RETURNING id, table_id, name, view_type, config_json, position
+            "#,
+        )
+        .bind(&next_name)
+        .bind(next_type.as_str())
+        .bind(config_json)
+        .bind(view_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        decode_view_row(&updated)
+    }
+
+    pub async fn delete_view(&self, view_id: i64) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let table_id: i64 =
+            sqlx::query_scalar("SELECT table_id FROM teabloom_meta.views WHERE id = $1")
+                .bind(view_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| CoreError::ConstraintViolation(format!("view {view_id} not found")))?;
+
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM teabloom_meta.views WHERE table_id = $1")
+                .bind(table_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if count <= 1 {
+            return Err(CoreError::ConstraintViolation(
+                "cannot delete the last remaining view of a table".to_string(),
+            ));
+        }
+
+        sqlx::query("DELETE FROM teabloom_meta.views WHERE id = $1")
+            .bind(view_id)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Persist a DockArea layout JSON under `name` in `teabloom_meta.pages`.
     pub async fn save_page_layout(
         &self,
@@ -1573,6 +2069,20 @@ fn decode_row(pg_row: &PgRow, schema: &TableSchema) -> Result<RowData> {
         values,
         created_at: pg_row.try_get::<DateTime<Utc>, _>("created_at")?,
         updated_at: pg_row.try_get::<DateTime<Utc>, _>("updated_at")?,
+    })
+}
+
+fn decode_view_row(pg_row: &PgRow) -> Result<ViewDef> {
+    let view_type_str: String = pg_row.try_get("view_type")?;
+    let config_val: serde_json::Value = pg_row.try_get("config_json")?;
+    let config: ViewConfig = serde_json::from_value(config_val)?;
+    Ok(ViewDef {
+        id: pg_row.try_get("id")?,
+        table_id: pg_row.try_get("table_id")?,
+        name: pg_row.try_get("name")?,
+        view_type: ViewType::parse(&view_type_str)?,
+        config,
+        position: pg_row.try_get("position")?,
     })
 }
 

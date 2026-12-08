@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     dock::{BasePanel, BasePanelView, Panel, PanelEvent, panel_handle, register_panel},
@@ -17,12 +18,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EntityInputHandler as _, EventEmitter, FocusHandle,
     Focusable, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, hsla,
-    px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use teabloom_core::{CellValue, ChildDeletePolicy, ColType, RowId};
 
-use crate::delegate::{badge_colors, format_formula_display};
+use crate::delegate::{col_type_icon, format_formula_display};
+use crate::i18n::{Locale, current_locale, format_usize};
+use crate::theme;
 use crate::widgets::{DockHostRegistry, WidgetFactory, WidgetHostContext};
 use crate::workspace::{
     AddChildRow, AddSiblingRow, CancelEditCell, DeleteSelectedRow, IndentRow, LoadingPhase,
@@ -82,21 +84,27 @@ impl BasePanel for TreeGridPanel {
 
 impl Panel for TreeGridPanel {
     fn title(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let snap = &self.host.table_state.read(cx).delegate().snapshot;
-        format!(
-            "{} ({}/{})",
-            snap.schema.display_name,
-            snap.visible_count(),
-            snap.total_rows()
-        )
+        let locale = current_locale(cx);
+        let active_view = self
+            .host
+            .workspace
+            .upgrade()
+            .and_then(|ws| ws.read(cx).active_view().map(|v| v.name.clone()));
+        match active_view {
+            Some(name) if name != "Default" => name,
+            _ => locale.panel_grid_tab().to_string(),
+        }
     }
 
     fn tab_name(&self, cx: &App) -> Option<SharedString> {
-        let snap = &self.host.table_state.read(cx).delegate().snapshot;
-        Some(snap.schema.display_name.clone().into())
+        Some(current_locale(cx).panel_grid_tab().into())
     }
 
     fn inner_padding(&self, _cx: &App) -> bool {
+        false
+    }
+
+    fn title_bar(&self, _cx: &App) -> bool {
         false
     }
 }
@@ -104,6 +112,7 @@ impl Panel for TreeGridPanel {
 impl Render for TreeGridPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let locale = current_locale(cx);
         let (loading_phase, is_read_only) = self
             .host
             .workspace
@@ -116,8 +125,8 @@ impl Render for TreeGridPanel {
 
         if loading_phase.is_blocking_grid() {
             let status_msg = loading_phase
-                .status_text()
-                .unwrap_or_else(|| "Loading table...".to_string());
+                .status_text(locale)
+                .unwrap_or_else(|| locale.loading_table_fallback().to_string());
             return render_grid_skeleton(&status_msg, &theme).into_any_element();
         }
 
@@ -176,17 +185,17 @@ impl Render for TreeGridPanel {
             })
             .when(loading_phase.is_busy(), |el| {
                 let status_msg = loading_phase
-                    .status_text()
-                    .unwrap_or_else(|| "Syncing...".to_string());
+                    .status_text(locale)
+                    .unwrap_or_else(|| locale.status_syncing().to_string());
                 el.child(
                     h_flex()
                         .w_full()
-                        .h(px(26.0))
+                        .h(px(28.0))
                         .px_3()
                         .gap_2()
                         .items_center()
                         .justify_between()
-                        .bg(hsla(210.0 / 360.0, 0.70, 0.50, 0.08))
+                        .bg(theme.muted)
                         .border_b_1()
                         .border_color(theme.border)
                         .child(
@@ -206,7 +215,10 @@ impl Render for TreeGridPanel {
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child("Cached preview · read-only until connected"),
+                                    .child(locale.pick(
+                                        "Cached preview · read-only until connected",
+                                        "缓存预览 · 连接就绪前只读",
+                                    )),
                             )
                         }),
                 )
@@ -227,18 +239,18 @@ fn render_grid_skeleton(
     status_msg: &str,
     theme: &gpui_kit::component::theme::Theme,
 ) -> impl IntoElement {
-    let header_widths = [px(70.0), px(220.0), px(120.0), px(110.0), px(130.0)];
+    let header_widths = [px(72.0), px(220.0), px(120.0), px(112.0), px(128.0)];
     let row_patterns: [[f32; 5]; 10] = [
-        [46.0, 190.0, 88.0, 74.0, 96.0],
-        [46.0, 150.0, 96.0, 62.0, 110.0],
-        [46.0, 210.0, 78.0, 84.0, 82.0],
-        [46.0, 165.0, 92.0, 70.0, 102.0],
-        [46.0, 200.0, 84.0, 66.0, 90.0],
-        [46.0, 140.0, 104.0, 78.0, 88.0],
-        [46.0, 185.0, 86.0, 68.0, 112.0],
-        [46.0, 160.0, 94.0, 72.0, 86.0],
-        [46.0, 205.0, 80.0, 64.0, 98.0],
-        [46.0, 155.0, 90.0, 76.0, 92.0],
+        [48.0, 192.0, 88.0, 72.0, 96.0],
+        [48.0, 152.0, 96.0, 64.0, 112.0],
+        [48.0, 208.0, 80.0, 84.0, 84.0],
+        [48.0, 164.0, 92.0, 72.0, 104.0],
+        [48.0, 200.0, 84.0, 68.0, 92.0],
+        [48.0, 144.0, 104.0, 80.0, 88.0],
+        [48.0, 184.0, 88.0, 68.0, 112.0],
+        [48.0, 160.0, 96.0, 72.0, 88.0],
+        [48.0, 204.0, 80.0, 64.0, 96.0],
+        [48.0, 156.0, 92.0, 76.0, 92.0],
     ];
 
     let mut rows_col = v_flex().size_full().bg(theme.background).child(
@@ -248,7 +260,7 @@ fn render_grid_skeleton(
             .px_3()
             .gap_4()
             .items_center()
-            .bg(theme.secondary.opacity(0.45))
+            .bg(theme.muted)
             .border_b_1()
             .border_color(theme.border)
             .children(
@@ -261,21 +273,21 @@ fn render_grid_skeleton(
     for (idx, widths) in row_patterns.iter().enumerate() {
         let mut row = h_flex()
             .w_full()
-            .h(px(30.0))
+            .h(px(32.0))
             .px_3()
             .gap_4()
             .items_center()
             .border_b_1()
             .border_color(theme.border.opacity(0.6));
         if idx % 2 == 1 {
-            row = row.bg(theme.secondary.opacity(0.2));
+            row = row.bg(theme.muted.opacity(0.45));
         }
         for &w in widths {
             row = row.child(
                 Skeleton::new()
                     .secondary()
                     .w(px(w))
-                    .h(px(11.0))
+                    .h(px(12.0))
                     .rounded(px(4.0)),
             );
         }
@@ -350,9 +362,9 @@ struct CachedFieldInput {
 pub struct DetailCardPanel {
     host: WidgetHostContext,
     focus_handle: FocusHandle,
-    /// Cache key: `(table_name, row_id, row_version, col_names_sig)` so `InputState` entities are
-    /// never recreated during render, while schema DDL changes immediately refresh the card.
-    cached_key: Option<(String, RowId, i64, String)>,
+    /// Cache key: `(table_name, row_id, row_version, col_names_sig, locale)` so `InputState`
+    /// entities are never recreated during render, while schema DDL or language changes refresh.
+    cached_key: Option<(String, RowId, i64, String, Locale)>,
     field_inputs: BTreeMap<String, CachedFieldInput>,
     parent_picker_open: bool,
     _subscriptions: Vec<Subscription>,
@@ -384,6 +396,7 @@ impl DetailCardPanel {
     }
 
     fn sync_inputs_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = current_locale(cx);
         let selected_row_id = self.host.selection.read(cx).active_row_id();
         let next_key = {
             let table = self.host.table_state.read(cx);
@@ -397,7 +410,7 @@ impl DetailCardPanel {
                 .join(",");
             selected_row_id.and_then(|rid| {
                 snap.row(rid)
-                    .map(|row| (snap.schema.name.clone(), rid, row.row_version, col_sig))
+                    .map(|row| (snap.schema.name.clone(), rid, row.row_version, col_sig, locale))
             })
         };
 
@@ -412,7 +425,7 @@ impl DetailCardPanel {
         self.cached_key = next_key.clone();
         self.field_inputs.clear();
 
-        let Some((_, row_id, _, _)) = next_key else {
+        let Some((_, row_id, _, _, _)) = next_key else {
             return;
         };
 
@@ -443,10 +456,10 @@ impl DetailCardPanel {
             let initial_text = initial_val.display_string();
             let placeholder = match col_type {
                 ColType::Date => "YYYY-MM-DD",
-                ColType::MultiSelect => "tag1, tag2",
-                ColType::Integer => "integer",
-                ColType::Number => "number",
-                _ => "empty",
+                ColType::MultiSelect => locale.pick("tag1, tag2", "标签1, 标签2"),
+                ColType::Integer => locale.col_type_label(ColType::Integer),
+                ColType::Number => locale.col_type_label(ColType::Number),
+                _ => locale.empty_value(),
             };
 
             let input = cx.new(|cx| {
@@ -540,14 +553,12 @@ impl BasePanel for DetailCardPanel {
 
 impl Panel for DetailCardPanel {
     fn title(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        match self.host.selection.read(cx).active_row_id() {
-            Some(rid) => format!("Record Detail (#{rid})"),
-            None => "Record Detail".to_string(),
-        }
+        let locale = current_locale(cx);
+        locale.panel_detail_title(self.host.selection.read(cx).active_row_id())
     }
 
-    fn tab_name(&self, _cx: &App) -> Option<SharedString> {
-        Some("Detail".into())
+    fn tab_name(&self, cx: &App) -> Option<SharedString> {
+        Some(current_locale(cx).panel_detail_tab().into())
     }
 
     fn inner_padding(&self, _cx: &App) -> bool {
@@ -560,6 +571,8 @@ impl Render for DetailCardPanel {
         self.sync_inputs_if_needed(window, cx);
 
         let theme = cx.theme().clone();
+        let is_dark = theme.is_dark();
+        let locale = current_locale(cx);
         let selected_row_id = self.host.selection.read(cx).active_row_id();
 
         let Some(row_id) = selected_row_id else {
@@ -575,13 +588,13 @@ impl Render for DetailCardPanel {
                         .text_sm()
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
-                        .child("No row selected"),
+                        .child(locale.no_row_selected()),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(theme.muted_foreground.opacity(0.75))
-                        .child("Click any row in the TreeGrid to inspect and edit its fields."),
+                        .child(locale.no_row_selected_hint()),
                 )
                 .into_any_element();
         };
@@ -591,7 +604,13 @@ impl Render for DetailCardPanel {
             let delegate = table.delegate();
             let snap = &delegate.snapshot;
             let Some(row) = snap.row(row_id).cloned() else {
-                return div().size_full().p_4().child("Row removed").into_any_element();
+                return div()
+                    .size_full()
+                    .p_4()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(locale.row_removed())
+                    .into_any_element();
             };
 
             let primary_name = snap
@@ -684,47 +703,60 @@ impl Render for DetailCardPanel {
 
         for (col, val, ref_choices) in cols_with_data {
             let col_name = col.name.clone();
+            let is_formula = col.is_formula || col.col_type == ColType::Formula;
             let label_row = h_flex()
                 .w_full()
                 .items_center()
                 .justify_between()
                 .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(theme.muted_foreground)
-                        .child(if col.is_formula {
-                            format!("ƒ {}", col.display_name)
-                        } else if col.col_type == ColType::Reference {
-                            format!("↗ {}", col.display_name)
-                        } else {
-                            col.display_name.clone()
-                        }),
+                    h_flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            Icon::new(col_type_icon(&col))
+                                .size(px(12.0))
+                                .text_color(if is_formula {
+                                    theme::live_accent(is_dark)
+                                } else {
+                                    theme.muted_foreground
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(theme.muted_foreground)
+                                .child(col.display_name.clone()),
+                        ),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(theme.muted_foreground.opacity(0.65))
-                        .child(col.col_type.as_str().to_string()),
+                        .child(locale.col_type_label(if is_formula {
+                            ColType::Formula
+                        } else {
+                            col.col_type
+                        })),
                 );
 
-            let editor_el = if col.is_formula || col.col_type == ColType::Formula {
+            let editor_el = if is_formula {
                 match &val {
                     CellValue::Error(err) => {
-                        let (bg, fg, border) = badge_colors(Some("red"));
+                        let err_fg = theme::error_color(is_dark);
                         v_flex()
                             .w_full()
                             .p_2()
                             .gap_1()
                             .rounded(px(6.0))
                             .border_1()
-                            .border_color(border)
-                            .bg(bg)
+                            .border_color(err_fg.opacity(0.35))
+                            .bg(err_fg.opacity(0.08))
                             .child(
                                 div()
                                     .text_xs()
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(fg)
+                                    .text_color(err_fg)
                                     .child(err.badge().to_string()),
                             )
                             .child(
@@ -741,17 +773,17 @@ impl Render for DetailCardPanel {
                         v_flex()
                             .w_full()
                             .px_2()
-                            .py(px(5.0))
+                            .py(px(6.0))
                             .gap_1()
                             .rounded(px(6.0))
-                            .bg(theme.secondary.opacity(0.5))
+                            .bg(theme.muted)
                             .border_1()
                             .border_color(theme.border)
                             .child(
                                 div()
                                     .text_sm()
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(hsla(215.0 / 360.0, 0.70, 0.42, 1.0))
+                                    .text_color(theme::live_accent(is_dark))
                                     .child(if formatted.is_empty() {
                                         "—".to_string()
                                     } else {
@@ -800,7 +832,11 @@ impl Render for DetailCardPanel {
                                 div()
                                     .text_xs()
                                     .text_color(theme.foreground)
-                                    .child(if checked { "Checked" } else { "Unchecked" }),
+                                    .child(if checked {
+                                        locale.checkbox_checked()
+                                    } else {
+                                        locale.checkbox_unchecked()
+                                    }),
                             )
                             .into_any_element()
                     }
@@ -810,17 +846,19 @@ impl Render for DetailCardPanel {
                         for (idx, opt) in col.options.choices.iter().enumerate() {
                             let val_str = opt.value.clone();
                             let is_curr = val_str == current;
-                            let (bg, fg, border) = badge_colors(opt.color.as_deref());
+                            let (dot, bg, fg) = theme::tag_colors(opt.color.as_deref(), is_dark);
                             let ws = self.host.workspace.clone();
                             let col_c = col_name.clone();
                             pills = pills.child(
-                                div()
+                                h_flex()
                                     .id(("detail-opt", (col.id as usize) * 31 + idx))
+                                    .items_center()
+                                    .gap(px(6.0))
                                     .px_2()
                                     .py(px(2.0))
                                     .rounded(px(4.0))
                                     .border_1()
-                                    .border_color(if is_curr { theme.primary } else { border })
+                                    .border_color(if is_curr { theme.ring } else { theme.border })
                                     .bg(bg)
                                     .text_color(fg)
                                     .text_xs()
@@ -841,6 +879,7 @@ impl Render for DetailCardPanel {
                                             },
                                         )
                                     })
+                                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot))
                                     .child(opt.value.clone()),
                             );
                         }
@@ -848,33 +887,83 @@ impl Render for DetailCardPanel {
                     }
                     ColType::Reference => {
                         let current_id = val.as_row_id();
-                        let (bg, fg, border) = badge_colors(Some("purple"));
                         let mut pills = h_flex().flex_wrap().gap_1();
-                        for (idx, (target_id, label)) in ref_choices.into_iter().enumerate() {
-                            let is_curr = current_id == Some(target_id);
-                            let ws = self.host.workspace.clone();
-                            let col_c = col_name.clone();
+                        if ref_choices.is_empty() {
                             pills = pills.child(
                                 div()
-                                    .id(("detail-ref", (col.id as usize) * 41 + idx))
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(locale.no_target_rows()),
+                            );
+                        } else {
+                            for (idx, (target_id, label)) in ref_choices.into_iter().enumerate() {
+                                let is_curr = current_id == Some(target_id);
+                                let ws = self.host.workspace.clone();
+                                let col_c = col_name.clone();
+                                pills = pills.child(
+                                    h_flex()
+                                        .id(("detail-ref", (col.id as usize) * 41 + idx))
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(if is_curr {
+                                            theme.ring
+                                        } else {
+                                            theme.border
+                                        })
+                                        .bg(theme.secondary)
+                                        .text_color(theme.foreground)
+                                        .text_xs()
+                                        .when(is_read_only, |el| el.opacity(0.65))
+                                        .when(!is_read_only, |el| {
+                                            el.cursor_pointer().on_mouse_down(
+                                                MouseButton::Left,
+                                                move |_, window, cx| {
+                                                    let _ = ws.update(cx, |ws, cx| {
+                                                        ws.commit_cell_value(
+                                                            row_id,
+                                                            col_c.clone(),
+                                                            CellValue::Integer(target_id),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                },
+                                            )
+                                        })
+                                        .child(
+                                            Icon::new(IconName::ArrowUpRight)
+                                                .size(px(11.0))
+                                                .text_color(theme.muted_foreground),
+                                        )
+                                        .child(label),
+                                );
+                            }
+                            let ws_clear = self.host.workspace.clone();
+                            let col_clear = col_name.clone();
+                            pills = pills.child(
+                                div()
+                                    .id(("detail-ref-clear", col.id as usize))
                                     .px_2()
                                     .py(px(2.0))
                                     .rounded(px(4.0))
                                     .border_1()
-                                    .border_color(if is_curr { theme.primary } else { border })
-                                    .bg(bg)
-                                    .text_color(fg)
+                                    .border_color(theme.border)
                                     .text_xs()
-                                    .when(is_read_only, |el| el.opacity(0.65))
+                                    .text_color(theme.muted_foreground)
+                                    .when(is_read_only, |el| el.opacity(0.5))
                                     .when(!is_read_only, |el| {
                                         el.cursor_pointer().on_mouse_down(
                                             MouseButton::Left,
                                             move |_, window, cx| {
-                                                let _ = ws.update(cx, |ws, cx| {
+                                                let _ = ws_clear.update(cx, |ws, cx| {
                                                     ws.commit_cell_value(
                                                         row_id,
-                                                        col_c.clone(),
-                                                        CellValue::Integer(target_id),
+                                                        col_clear.clone(),
+                                                        CellValue::Null,
                                                         window,
                                                         cx,
                                                     );
@@ -882,40 +971,9 @@ impl Render for DetailCardPanel {
                                             },
                                         )
                                     })
-                                    .child(format!("↗ {label}")),
+                                    .child(locale.btn_clear()),
                             );
                         }
-                        let ws_clear = self.host.workspace.clone();
-                        let col_clear = col_name.clone();
-                        pills = pills.child(
-                            div()
-                                .id(("detail-ref-clear", col.id as usize))
-                                .px_2()
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .border_1()
-                                .border_color(theme.border)
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .when(is_read_only, |el| el.opacity(0.5))
-                                .when(!is_read_only, |el| {
-                                    el.cursor_pointer().on_mouse_down(
-                                        MouseButton::Left,
-                                        move |_, window, cx| {
-                                            let _ = ws_clear.update(cx, |ws, cx| {
-                                                ws.commit_cell_value(
-                                                    row_id,
-                                                    col_clear.clone(),
-                                                    CellValue::Null,
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        },
-                                    )
-                                })
-                                .child("Clear"),
-                        );
                         pills.into_any_element()
                     }
                     _ => {
@@ -969,28 +1027,25 @@ impl Render for DetailCardPanel {
                                             .text_sm()
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(theme.foreground)
-                                            .child(format!("Row #{row_id}")),
+                                            .child(locale.status_row_selected(row_id)),
                                     )
                                     .child(
                                         div()
-                                            .px(px(6.0))
-                                            .py(px(1.0))
-                                            .rounded(px(4.0))
-                                            .bg(theme.secondary)
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
                                             .child(format!("v{row_version}")),
                                     )
                                     .when(is_read_only, |el| {
+                                        let warn = theme::warning_color(is_dark);
                                         el.child(
                                             div()
                                                 .px(px(6.0))
                                                 .py(px(1.0))
                                                 .rounded(px(4.0))
-                                                .bg(hsla(38.0 / 360.0, 0.85, 0.50, 0.14))
+                                                .bg(warn.opacity(0.12))
                                                 .text_xs()
-                                                .text_color(hsla(32.0 / 360.0, 0.80, 0.35, 1.0))
-                                                .child("Read-only"),
+                                                .text_color(warn)
+                                                .child(locale.read_only_badge()),
                                         )
                                     }),
                             )
@@ -1002,8 +1057,9 @@ impl Render for DetailCardPanel {
                                         el.child(
                                             Button::new("detail-add-child")
                                                 .xsmall()
-                                                .outline()
-                                                .label("+ Child")
+                                                .ghost()
+                                                .icon(IconName::CornerDownRight)
+                                                .label(locale.btn_add_child())
                                                 .disabled(is_read_only)
                                                 .on_click(move |_, window, cx| {
                                                     let _ = ws_add_child.update(cx, |ws, cx| {
@@ -1015,8 +1071,9 @@ impl Render for DetailCardPanel {
                                     .child(
                                         Button::new("detail-del-row")
                                             .xsmall()
-                                            .danger()
-                                            .label("Delete")
+                                            .ghost()
+                                            .icon(IconName::Trash)
+                                            .tooltip(locale.btn_delete())
                                             .disabled(is_read_only)
                                             .on_click(move |_, window, cx| {
                                                 let _ = ws_del.update(cx, |ws, cx| {
@@ -1047,21 +1104,37 @@ impl Render for DetailCardPanel {
                                 .gap_2()
                                 .child(
                                     h_flex()
+                                        .flex_1()
+                                        .min_w_0()
                                         .gap_3()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
-                                        .child(format!(
-                                            "Parent: {}",
-                                            parent_label.as_deref().unwrap_or("Root")
-                                        ))
-                                        .child(format!("Children: {child_count}")),
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .child(locale.detail_parent_label(
+                                                    parent_label.as_deref(),
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .child(locale.detail_children_label(child_count)),
+                                        ),
                                 )
                                 .child(
                                     Button::new("detail-toggle-parent-picker")
                                         .xsmall()
                                         .ghost()
                                         .disabled(is_read_only)
-                                        .label(if picker_open { "Close" } else { "Move Parent" })
+                                        .label(if picker_open {
+                                            locale.btn_close()
+                                        } else {
+                                            locale.move_parent()
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.parent_picker_open = !this.parent_picker_open;
                                             cx.notify();
@@ -1076,8 +1149,9 @@ impl Render for DetailCardPanel {
                                     Button::new("detail-move-up")
                                         .xsmall()
                                         .outline()
+                                        .icon(IconName::ArrowUp)
+                                        .tooltip(locale.pick("Move up (Opt+Up)", "上移 (Opt+↑)"))
                                         .disabled(is_read_only)
-                                        .label("↑ Up")
                                         .on_click(move |_, window, cx| {
                                             let _ = ws_up.update(cx, |ws, cx| {
                                                 ws.move_selected_row_vertical(-1, window, cx);
@@ -1088,8 +1162,9 @@ impl Render for DetailCardPanel {
                                     Button::new("detail-move-down")
                                         .xsmall()
                                         .outline()
+                                        .icon(IconName::ArrowDown)
+                                        .tooltip(locale.pick("Move down (Opt+Down)", "下移 (Opt+↓)"))
                                         .disabled(is_read_only)
-                                        .label("↓ Down")
                                         .on_click(move |_, window, cx| {
                                             let _ = ws_down.update(cx, |ws, cx| {
                                                 ws.move_selected_row_vertical(1, window, cx);
@@ -1100,8 +1175,9 @@ impl Render for DetailCardPanel {
                                     Button::new("detail-indent")
                                         .xsmall()
                                         .outline()
+                                        .icon(IconName::ListIndentIncrease)
+                                        .tooltip(locale.pick("Indent (Cmd+])", "增加缩进 (Cmd+])"))
                                         .disabled(is_read_only)
-                                        .label("→ Indent")
                                         .on_click(move |_, window, cx| {
                                             let _ = ws_indent.update(cx, |ws, cx| {
                                                 ws.indent_selected_row(window, cx);
@@ -1112,8 +1188,9 @@ impl Render for DetailCardPanel {
                                     Button::new("detail-outdent")
                                         .xsmall()
                                         .outline()
+                                        .icon(IconName::ListIndentDecrease)
+                                        .tooltip(locale.pick("Outdent (Cmd+[)", "减少缩进 (Cmd+[)"))
                                         .disabled(is_read_only)
-                                        .label("← Outdent")
                                         .on_click(move |_, window, cx| {
                                             let _ = ws_outdent.update(cx, |ws, cx| {
                                                 ws.outdent_selected_row(window, cx);
@@ -1129,24 +1206,24 @@ impl Render for DetailCardPanel {
                                 .rounded(px(6.0))
                                 .border_1()
                                 .border_color(theme.border)
-                                .bg(theme.secondary.opacity(0.4))
+                                .bg(theme.muted)
                                 .child(
                                     div()
                                         .text_xs()
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(theme.muted_foreground)
-                                        .child("Select new parent (descendants excluded):"),
+                                        .child(locale.select_new_parent()),
                                 )
                                 .child(
                                     div()
                                         .id("detail-parent-opt-root")
                                         .px_2()
-                                        .py(px(3.0))
+                                        .py(px(4.0))
                                         .rounded(px(4.0))
                                         .text_xs()
                                         .cursor_pointer()
                                         .bg(if current_parent_id.is_none() {
-                                            theme.primary.opacity(0.15)
+                                            theme.primary.opacity(0.14)
                                         } else {
                                             gpui_kit::transparent_black()
                                         })
@@ -1158,7 +1235,7 @@ impl Render for DetailCardPanel {
                                             });
                                             cx.notify();
                                         }))
-                                        .child("Root (Top Level)"),
+                                        .child(locale.root_top_level()),
                                 );
 
                             for (cand_id, cand_label, depth) in parent_candidates {
@@ -1243,21 +1320,22 @@ pub struct SummaryBarPanel {
     display_name_input: Entity<InputState>,
     unit_input: Entity<InputState>,
     expr_input: Entity<InputState>,
+    cached_locale: Locale,
     feedback: Option<FormulaFeedback>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl SummaryBarPanel {
     pub fn new(host: WidgetHostContext, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let locale = current_locale(cx);
         let col_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. margin_pct"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(locale.formula_id_placeholder()));
         let display_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Margin"));
-        let unit_input = cx.new(|cx| InputState::new(window, cx).placeholder("%, ¥, $ (opt)"));
-        let expr_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("e.g. round((row.qty || 0) * (row.unit_price || 0), 2)")
-        });
+            cx.new(|cx| InputState::new(window, cx).placeholder(locale.formula_title_placeholder()));
+        let unit_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(locale.formula_unit_placeholder()));
+        let expr_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(locale.formula_expr_placeholder()));
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.observe(&host.table_state, |_, _, cx| {
@@ -1279,9 +1357,30 @@ impl SummaryBarPanel {
             display_name_input,
             unit_input,
             expr_input,
+            cached_locale: locale,
             feedback: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    fn sync_placeholders_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = current_locale(cx);
+        if self.cached_locale == locale {
+            return;
+        }
+        self.cached_locale = locale;
+        self.col_name_input.update(cx, |s, cx| {
+            s.set_placeholder(locale.formula_id_placeholder(), window, cx);
+        });
+        self.display_name_input.update(cx, |s, cx| {
+            s.set_placeholder(locale.formula_title_placeholder(), window, cx);
+        });
+        self.unit_input.update(cx, |s, cx| {
+            s.set_placeholder(locale.formula_unit_placeholder(), window, cx);
+        });
+        self.expr_input.update(cx, |s, cx| {
+            s.set_placeholder(locale.formula_expr_placeholder(), window, cx);
+        });
     }
 
     fn load_formula_into_inputs(
@@ -1319,10 +1418,16 @@ impl SummaryBarPanel {
     }
 
     fn on_dry_run(&mut self, cx: &mut Context<Self>) {
+        let locale = current_locale(cx);
         let (name, display_name, unit, expr) = self.read_form(cx);
         if name.is_empty() || expr.is_empty() {
             self.feedback = Some(FormulaFeedback::Error(
-                "Enter both Column Name and JS Formula Expression.".to_string(),
+                locale
+                    .pick(
+                        "Enter both Column ID and formula expression.",
+                        "请填写列标识和公式表达式。",
+                    )
+                    .to_string(),
             ));
             cx.notify();
             return;
@@ -1354,17 +1459,27 @@ impl SummaryBarPanel {
                 self.feedback = Some(FormulaFeedback::Error(err.to_string()));
             }
             Err(_) => {
-                self.feedback = Some(FormulaFeedback::Error("Workspace unavailable".to_string()));
+                self.feedback = Some(FormulaFeedback::Error(
+                    locale
+                        .pick("Workspace unavailable", "工作区不可用")
+                        .to_string(),
+                ));
             }
         }
         cx.notify();
     }
 
     fn on_save_formula(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = current_locale(cx);
         let (name, display_name, unit, expr) = self.read_form(cx);
         if name.is_empty() || expr.is_empty() {
             self.feedback = Some(FormulaFeedback::Error(
-                "Enter both Column Name and JS Formula Expression.".to_string(),
+                locale
+                    .pick(
+                        "Enter both Column ID and formula expression.",
+                        "请填写列标识和公式表达式。",
+                    )
+                    .to_string(),
             ));
             cx.notify();
             return;
@@ -1380,21 +1495,24 @@ impl SummaryBarPanel {
         });
         match res {
             Ok(Ok(())) => {
-                self.feedback = Some(FormulaFeedback::Saved(format!(
-                    "Validated and saving formula column `{name}`..."
-                )));
+                self.feedback = Some(FormulaFeedback::Saved(locale.formula_saved_msg(&name)));
             }
             Ok(Err(err)) => {
                 self.feedback = Some(FormulaFeedback::Error(err.to_string()));
             }
             Err(_) => {
-                self.feedback = Some(FormulaFeedback::Error("Workspace unavailable".to_string()));
+                self.feedback = Some(FormulaFeedback::Error(
+                    locale
+                        .pick("Workspace unavailable", "工作区不可用")
+                        .to_string(),
+                ));
             }
         }
         cx.notify();
     }
 
     fn on_delete_formula(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = current_locale(cx);
         let name = self.col_name_input.read(cx).value().trim().to_string();
         if name.is_empty() {
             return;
@@ -1412,15 +1530,17 @@ impl SummaryBarPanel {
                     window,
                     cx,
                 );
-                self.feedback = Some(FormulaFeedback::Saved(format!(
-                    "Removed formula column `{name}`."
-                )));
+                self.feedback = Some(FormulaFeedback::Saved(locale.formula_removed_msg(&name)));
             }
             Ok(Err(err)) => {
                 self.feedback = Some(FormulaFeedback::Error(err.to_string()));
             }
             Err(_) => {
-                self.feedback = Some(FormulaFeedback::Error("Workspace unavailable".to_string()));
+                self.feedback = Some(FormulaFeedback::Error(
+                    locale
+                        .pick("Workspace unavailable", "工作区不可用")
+                        .to_string(),
+                ));
             }
         }
         cx.notify();
@@ -1442,12 +1562,12 @@ impl BasePanel for SummaryBarPanel {
 }
 
 impl Panel for SummaryBarPanel {
-    fn title(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        "Summary & Formulas"
+    fn title(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        current_locale(cx).panel_formulas_title()
     }
 
-    fn tab_name(&self, _cx: &App) -> Option<SharedString> {
-        Some("Formulas".into())
+    fn tab_name(&self, cx: &App) -> Option<SharedString> {
+        Some(current_locale(cx).panel_formulas_tab().into())
     }
 
     fn inner_padding(&self, _cx: &App) -> bool {
@@ -1456,8 +1576,11 @@ impl Panel for SummaryBarPanel {
 }
 
 impl Render for SummaryBarPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_placeholders_if_needed(window, cx);
         let theme = cx.theme().clone();
+        let is_dark = theme.is_dark();
+        let locale = current_locale(cx);
         let is_read_only = self
             .host
             .workspace
@@ -1526,7 +1649,10 @@ impl Render for SummaryBarPanel {
                     }
                 }
                 if errors > 0 {
-                    metrics.push((col.display_name.clone(), format!("{errors} err")));
+                    metrics.push((
+                        col.display_name.clone(),
+                        format!("{errors} {}", locale.formula_err_suffix()),
+                    ));
                 } else if count > 0 {
                     let is_pct = col.options.unit.as_deref() == Some("%");
                     let val = if is_pct { sum / count as f64 } else { sum };
@@ -1536,7 +1662,11 @@ impl Render for SummaryBarPanel {
                         CellValue::Number((val * 100.0).round() / 100.0)
                     };
                     let label = if is_pct {
-                        format!("Avg {}", format_formula_display(&num_cell, col.options.unit.as_deref()))
+                        format!(
+                            "{} {}",
+                            locale.formula_avg_prefix(),
+                            format_formula_display(&num_cell, col.options.unit.as_deref())
+                        )
                     } else {
                         format_formula_display(&num_cell, col.options.unit.as_deref())
                     };
@@ -1557,17 +1687,19 @@ impl Render for SummaryBarPanel {
             let d = disp.clone();
             let u = unit.clone();
             let e = expr.clone();
-            let (bg, fg, border) = badge_colors(Some("blue"));
+            let is_selected = editing_col_name == *name;
             formula_pills = formula_pills.child(
-                div()
+                h_flex()
                     .id(("formula-chip", idx))
+                    .items_center()
+                    .gap(px(4.0))
                     .px_2()
                     .py(px(2.0))
                     .rounded(px(4.0))
                     .border_1()
-                    .border_color(border)
-                    .bg(bg)
-                    .text_color(fg)
+                    .border_color(if is_selected { theme.ring } else { theme.border })
+                    .bg(theme.secondary)
+                    .text_color(theme.foreground)
                     .text_xs()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1580,12 +1712,19 @@ impl Render for SummaryBarPanel {
                             cx,
                         );
                     }))
-                    .child(format!("ƒ {name}")),
+                    .child(
+                        Icon::new(IconName::SquareFunction)
+                            .size(px(11.0))
+                            .text_color(theme::live_accent(is_dark)),
+                    )
+                    .child(name.clone()),
             );
         }
         formula_pills = formula_pills.child(
-            div()
+            h_flex()
                 .id("formula-chip-new")
+                .items_center()
+                .gap(px(4.0))
                 .px_2()
                 .py(px(2.0))
                 .rounded(px(4.0))
@@ -1593,6 +1732,7 @@ impl Render for SummaryBarPanel {
                 .border_color(theme.border)
                 .text_xs()
                 .text_color(theme.muted_foreground)
+                .hover(|s| s.bg(theme.secondary).text_color(theme.foreground))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.load_formula_into_inputs(
@@ -1604,7 +1744,8 @@ impl Render for SummaryBarPanel {
                         cx,
                     );
                 }))
-                .child("+ New"),
+                .child(Icon::new(IconName::Plus).size(px(11.0)))
+                .child(locale.btn_new()),
         );
 
         v_flex()
@@ -1620,8 +1761,20 @@ impl Render for SummaryBarPanel {
                 h_flex()
                     .flex_wrap()
                     .gap_2()
-                    .child(metric_tile("Visible / Total", format!("{visible_rows} / {total_rows}"), &theme))
-                    .child(metric_tile("Top Roots", root_count.to_string(), &theme))
+                    .child(metric_tile(
+                        locale.metric_visible_total(),
+                        format!(
+                            "{} / {}",
+                            format_usize(visible_rows),
+                            format_usize(total_rows)
+                        ),
+                        &theme,
+                    ))
+                    .child(metric_tile(
+                        locale.metric_top_roots(),
+                        format_usize(root_count),
+                        &theme,
+                    ))
                     .children(
                         rollup_metrics
                             .into_iter()
@@ -1645,7 +1798,7 @@ impl Render for SummaryBarPanel {
                                     .text_xs()
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
-                                    .child("QuickJS Formula Studio"),
+                                    .child(locale.formula_studio_heading()),
                             )
                             .child(
                                 div()
@@ -1667,7 +1820,7 @@ impl Render for SummaryBarPanel {
                                         div()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
-                                            .child("Column ID"),
+                                            .child(locale.formula_col_id()),
                                     )
                                     .child(Input::new(&self.col_name_input).small()),
                             )
@@ -1679,19 +1832,19 @@ impl Render for SummaryBarPanel {
                                         div()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
-                                            .child("Title"),
+                                            .child(locale.formula_title()),
                                     )
                                     .child(Input::new(&self.display_name_input).small()),
                             )
                             .child(
                                 v_flex()
-                                    .w(px(68.0))
+                                    .w(px(72.0))
                                     .gap_1()
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
-                                            .child("Unit"),
+                                            .child(locale.formula_unit()),
                                     )
                                     .child(Input::new(&self.unit_input).small()),
                             ),
@@ -1704,7 +1857,7 @@ impl Render for SummaryBarPanel {
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child("JavaScript Expression (50ms / 32MB sandbox)"),
+                                    .child(locale.formula_expr_label()),
                             )
                             .child(Input::new(&self.expr_input).small()),
                     )
@@ -1717,7 +1870,7 @@ impl Render for SummaryBarPanel {
                                 Button::new("btn-formula-dry-run")
                                     .small()
                                     .outline()
-                                    .label("Dry-Run Test")
+                                    .label(locale.btn_dry_run())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.on_dry_run(cx);
                                     })),
@@ -1726,7 +1879,7 @@ impl Render for SummaryBarPanel {
                                 Button::new("btn-formula-save")
                                     .small()
                                     .primary()
-                                    .label("Save Formula")
+                                    .label(locale.btn_save_formula())
                                     .disabled(is_read_only)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.on_save_formula(window, cx);
@@ -1737,7 +1890,7 @@ impl Render for SummaryBarPanel {
                                     Button::new("btn-formula-delete")
                                         .small()
                                         .danger()
-                                        .label("Delete")
+                                        .label(locale.btn_delete())
                                         .disabled(is_read_only)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.on_delete_formula(window, cx);
@@ -1749,12 +1902,12 @@ impl Render for SummaryBarPanel {
                                     div()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
-                                        .child("Read-only (dry-run still works)"),
+                                        .child(locale.formula_ro_hint()),
                                 )
                             }),
                     )
                     .when_some(self.feedback.clone(), |el, fb| {
-                        el.child(render_formula_feedback(&fb, &theme))
+                        el.child(render_formula_feedback(&fb, locale, &theme))
                     }),
             )
     }
@@ -1766,13 +1919,13 @@ fn metric_tile(
     theme: &gpui_kit::component::theme::Theme,
 ) -> impl IntoElement {
     v_flex()
-        .px_2()
-        .py(px(5.0))
+        .px_3()
+        .py_2()
         .rounded(px(6.0))
         .border_1()
         .border_color(theme.border)
-        .bg(theme.secondary.opacity(0.45))
-        .min_w(px(92.0))
+        .bg(theme.muted)
+        .min_w(px(96.0))
         .child(
             div()
                 .text_xs()
@@ -1790,59 +1943,61 @@ fn metric_tile(
 
 fn render_formula_feedback(
     feedback: &FormulaFeedback,
+    locale: Locale,
     theme: &gpui_kit::component::theme::Theme,
 ) -> impl IntoElement {
+    let is_dark = theme.is_dark();
     match feedback {
         FormulaFeedback::DryRunOk { samples } => {
-            let (bg, fg, border) = badge_colors(Some("green"));
+            let accent = theme::live_accent(is_dark);
             v_flex()
                 .w_full()
                 .p_2()
                 .gap_1()
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(border)
-                .bg(bg)
+                .border_color(accent.opacity(0.32))
+                .bg(accent.opacity(0.08))
                 .child(
                     div()
                         .text_xs()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(fg)
-                        .child("Dry-run passed (sample rows):"),
+                        .text_color(accent)
+                        .child(locale.formula_dry_run_ok()),
                 )
                 .children(samples.iter().map(|(rid, txt)| {
                     div()
                         .text_xs()
                         .text_color(theme.foreground)
-                        .child(format!("Row #{rid} => {txt}"))
+                        .child(format!("#{rid} → {txt}"))
                 }))
                 .into_any_element()
         }
         FormulaFeedback::Saved(msg) => {
-            let (bg, fg, border) = badge_colors(Some("blue"));
+            let accent = theme::live_accent(is_dark);
             div()
                 .w_full()
                 .p_2()
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(border)
-                .bg(bg)
+                .border_color(accent.opacity(0.32))
+                .bg(accent.opacity(0.08))
                 .text_xs()
-                .text_color(fg)
+                .text_color(accent)
                 .child(msg.clone())
                 .into_any_element()
         }
         FormulaFeedback::Error(msg) => {
-            let (bg, fg, border) = badge_colors(Some("red"));
+            let err_fg = theme::error_color(is_dark);
             div()
                 .w_full()
                 .p_2()
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(border)
-                .bg(bg)
+                .border_color(err_fg.opacity(0.35))
+                .bg(err_fg.opacity(0.08))
                 .text_xs()
-                .text_color(fg)
+                .text_color(err_fg)
                 .child(msg.clone())
                 .into_any_element()
         }

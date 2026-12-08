@@ -231,6 +231,18 @@ impl DiskCache {
             Err(err) => Err(err),
         }
     }
+
+    /// Remove the entire cached namespace directory for `cache_key` (manifest + all tables).
+    pub fn clear_namespace(&self, cache_key: &str) -> std::io::Result<()> {
+        let Some(ns_dir) = self.namespace_dir(cache_key) else {
+            return Ok(());
+        };
+        match fs::remove_dir_all(ns_dir) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
 }
 
 fn ensure_private_dir(path: &Path) -> std::io::Result<()> {

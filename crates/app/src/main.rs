@@ -1,21 +1,116 @@
 mod delegate;
+mod i18n;
+mod macos_icon;
 mod panels;
 mod runtime;
 mod sheets;
+mod theme;
+mod undo;
 mod widgets;
 mod workspace;
 
-use gpui_kit::{
-    AppContext as _, Bounds, KeyBinding, Menu, MenuItem, Size, TitlebarOptions, WindowBounds,
-    WindowOptions, application, assets, init, open_window, px,
-};
+use std::borrow::Cow;
 
+use gpui_kit::{
+    AppContext as _, AssetSource, Bounds, KeyBinding, Menu, MenuItem, Result as GpuiResult,
+    SharedString, Size, TitlebarOptions, WindowBounds, WindowOptions, application, assets, init,
+    open_window, px,
+};
+use teabloom_core::TeabloomConfig;
+
+assets::icon_assets!(
+    AppIconAssets,
+    [
+        ArrowDown,
+        ArrowLeft,
+        ArrowUp,
+        ArrowUpRight,
+        Calendar,
+        ChevronDown,
+        ChevronRight,
+        ChevronsUpDown,
+        CircleDot,
+        CornerDownRight,
+        Database,
+        Ellipsis,
+        Eye,
+        EyeOff,
+        FoldVertical,
+        HardDrive,
+        Hash,
+        Keyboard,
+        Languages,
+        Leaf,
+        ListIndentDecrease,
+        ListIndentIncrease,
+        ListTree,
+        Plus,
+        Redo2,
+        RefreshCw,
+        Settings,
+        Settings2,
+        SlidersHorizontal,
+        SortAscending,
+        SortDescending,
+        SquareCheck,
+        SquareFunction,
+        Table2,
+        Tags,
+        Terminal,
+        Trash,
+        Type,
+        Undo2,
+        UnfoldVertical,
+    ]
+);
+
+struct TeabloomAssets;
+
+impl AssetSource for TeabloomAssets {
+    fn load(&self, path: &str) -> GpuiResult<Option<Cow<'static, [u8]>>> {
+        if let Some(bytes) = AppIconAssets.load(path)? {
+            return Ok(Some(bytes));
+        }
+        assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> GpuiResult<Vec<SharedString>> {
+        let mut items = assets::Assets.list(path)?;
+        for extra in AppIconAssets.list(path)? {
+            if !items.contains(&extra) {
+                items.push(extra);
+            }
+        }
+        Ok(items)
+    }
+}
+
+use crate::i18n::{I18n, Locale};
 use crate::panels::register_builtin_panels;
 use crate::runtime::TokioBridge;
 use crate::workspace::{
-    AddChildRow, AddSiblingRow, CancelEditCell, DeleteSelectedRow, IndentRow, MoveRowDown,
-    MoveRowUp, OutdentRow, QuitApp, StartEditCell, ToggleExpandSelected, WorkspaceView,
+    AddChildRow, AddSiblingRow, CancelEditCell, CloseSettings, DeleteSelectedRow, IndentRow,
+    MoveRowDown, MoveRowUp, OpenSettings, OutdentRow, QuitApp, RedoAction, StartEditCell,
+    ToggleExpandSelected, ToggleLeftSidebar, ToggleRightDock, UndoAction, WorkspaceView,
 };
+
+pub fn build_app_menus(locale: Locale) -> Vec<Menu> {
+    vec![
+        Menu::new("Teabloom").items(vec![
+            MenuItem::action(locale.menu_settings(), OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action(locale.menu_quit(), QuitApp),
+        ]),
+        Menu::new(locale.menu_edit()).items(vec![
+            MenuItem::action(locale.menu_undo(), UndoAction),
+            MenuItem::action(locale.menu_redo(), RedoAction),
+        ]),
+        Menu::new(locale.menu_view()).items(vec![
+            MenuItem::action(locale.menu_toggle_left_sidebar(), ToggleLeftSidebar),
+            MenuItem::action(locale.menu_toggle_right_dock(), ToggleRightDock),
+        ]),
+    ]
+}
 
 fn main() {
     tracing_subscriber::fmt()
@@ -28,19 +123,48 @@ fn main() {
     let tokio = TokioBridge::new();
 
     application()
-        .with_assets(assets::Assets)
+        .with_assets(TeabloomAssets)
         .run(move |cx| {
             init(cx);
+            theme::apply_teabloom_theme(cx);
+            macos_icon::install_app_icon();
+
+            let initial_i18n = I18n::from_config(TeabloomConfig::load_locale_preference().as_deref());
+            let initial_locale = initial_i18n.locale;
+            cx.set_global(initial_i18n);
+
             register_builtin_panels(cx);
 
             cx.on_action(|_: &QuitApp, cx| cx.quit());
-            cx.set_menus(vec![
-                Menu::new("Teabloom").items(vec![MenuItem::action("Quit Teabloom", QuitApp)]),
-            ]);
+            cx.set_menus(build_app_menus(initial_locale));
 
             cx.bind_keys([
                 KeyBinding::new("cmd-q", QuitApp, None),
                 KeyBinding::new("ctrl-q", QuitApp, None),
+                KeyBinding::new("cmd-,", OpenSettings, None),
+                KeyBinding::new("ctrl-,", OpenSettings, None),
+                KeyBinding::new("escape", CloseSettings, Some("TeabloomSettings && !Input")),
+                #[cfg(target_os = "macos")]
+                KeyBinding::new("cmd-b", ToggleLeftSidebar, Some("TeabloomWorkspace")),
+                #[cfg(not(target_os = "macos"))]
+                KeyBinding::new("ctrl-b", ToggleLeftSidebar, Some("TeabloomWorkspace")),
+                #[cfg(target_os = "macos")]
+                KeyBinding::new("cmd-alt-b", ToggleRightDock, Some("TeabloomWorkspace")),
+                #[cfg(not(target_os = "macos"))]
+                KeyBinding::new("ctrl-alt-b", ToggleRightDock, Some("TeabloomWorkspace")),
+                KeyBinding::new("cmd-z", UndoAction, Some("TeabloomWorkspace && !Input")),
+                KeyBinding::new("ctrl-z", UndoAction, Some("TeabloomWorkspace && !Input")),
+                KeyBinding::new(
+                    "cmd-shift-z",
+                    RedoAction,
+                    Some("TeabloomWorkspace && !Input"),
+                ),
+                KeyBinding::new(
+                    "ctrl-shift-z",
+                    RedoAction,
+                    Some("TeabloomWorkspace && !Input"),
+                ),
+                KeyBinding::new("ctrl-y", RedoAction, Some("TeabloomWorkspace && !Input")),
                 KeyBinding::new(
                     "enter",
                     StartEditCell,
@@ -92,4 +216,77 @@ fn main() {
 
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::assets::IconName;
+
+    #[test]
+    fn teabloom_assets_resolve_all_app_and_default_icons() {
+        let icons = [
+            IconName::ArrowDown,
+            IconName::ArrowLeft,
+            IconName::ArrowUp,
+            IconName::ArrowUpRight,
+            IconName::Calendar,
+            IconName::ChevronDown,
+            IconName::ChevronRight,
+            IconName::ChevronsUpDown,
+            IconName::CircleDot,
+            IconName::CornerDownRight,
+            IconName::Database,
+            IconName::Ellipsis,
+            IconName::Eye,
+            IconName::EyeOff,
+            IconName::FoldVertical,
+            IconName::HardDrive,
+            IconName::Hash,
+            IconName::Keyboard,
+            IconName::Languages,
+            IconName::Leaf,
+            IconName::ListIndentDecrease,
+            IconName::ListIndentIncrease,
+            IconName::ListTree,
+            IconName::Plus,
+            IconName::Redo2,
+            IconName::RefreshCw,
+            IconName::Settings,
+            IconName::Settings2,
+            IconName::SlidersHorizontal,
+            IconName::SortAscending,
+            IconName::SortDescending,
+            IconName::SquareCheck,
+            IconName::SquareFunction,
+            IconName::Table2,
+            IconName::Tags,
+            IconName::Terminal,
+            IconName::Trash,
+            IconName::Type,
+            IconName::Undo2,
+            IconName::UnfoldVertical,
+            // Also verify default gpui-component icons used by Teabloom resolve via fallback
+            IconName::Search,
+            IconName::Check,
+            IconName::Close,
+            IconName::PanelLeft,
+            IconName::PanelRight,
+            IconName::FileText,
+            IconName::ChartPie,
+        ];
+
+        for icon in icons {
+            let path = icon.path();
+            let loaded = TeabloomAssets
+                .load(path.as_ref())
+                .expect("asset load should succeed");
+            assert!(
+                loaded.as_ref().is_some_and(|b| !b.is_empty()),
+                "missing SVG asset for {:?} at {}",
+                icon,
+                path
+            );
+        }
+    }
 }

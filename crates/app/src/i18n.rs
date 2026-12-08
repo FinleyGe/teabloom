@@ -1,0 +1,1285 @@
+//! Compile-time checked internationalization (English & Simplified Chinese) with system locale
+//! auto-detection and runtime switching via a GPUI `Global`.
+
+use gpui_kit::{App, Global};
+use teabloom_core::ColType;
+
+/// User-selected language preference persisted in `config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LocalePreference {
+    #[default]
+    System,
+    En,
+    ZhCn,
+}
+
+impl LocalePreference {
+    pub fn from_config_str(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("zh") | Some("zh-cn") | Some("zh_cn") | Some("zh-hans") => Self::ZhCn,
+            Some("en") | Some("en-us") | Some("en_us") => Self::En,
+            _ => Self::System,
+        }
+    }
+
+    pub fn as_config_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::En => "en",
+            Self::ZhCn => "zh-CN",
+        }
+    }
+
+    pub fn resolve(self) -> Locale {
+        match self {
+            Self::System => detect_system_locale(),
+            Self::En => Locale::En,
+            Self::ZhCn => Locale::ZhCn,
+        }
+    }
+}
+
+/// Active resolved UI language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Locale {
+    #[default]
+    En,
+    ZhCn,
+}
+
+/// Global GPUI state holding the user's locale preference and resolved active locale.
+#[derive(Debug, Clone, Copy)]
+pub struct I18n {
+    pub preference: LocalePreference,
+    pub locale: Locale,
+}
+
+impl Global for I18n {}
+
+impl I18n {
+    pub fn from_config(raw: Option<&str>) -> Self {
+        let preference = LocalePreference::from_config_str(raw);
+        Self {
+            preference,
+            locale: preference.resolve(),
+        }
+    }
+
+    pub fn with_preference(preference: LocalePreference) -> Self {
+        Self {
+            preference,
+            locale: preference.resolve(),
+        }
+    }
+}
+
+/// Read the active resolved [`Locale`] from the GPUI global (defaults to English if uninitialized).
+#[inline]
+pub fn current_locale(cx: &App) -> Locale {
+    cx.try_global::<I18n>().map(|g| g.locale).unwrap_or(Locale::En)
+}
+
+/// Read the active [`LocalePreference`] from the GPUI global.
+#[inline]
+pub fn current_preference(cx: &App) -> LocalePreference {
+    cx.try_global::<I18n>()
+        .map(|g| g.preference)
+        .unwrap_or(LocalePreference::System)
+}
+
+/// Detect the OS UI language (checks macOS `NSLocale::preferredLanguages` first on macOS, then
+/// `LC_ALL` / `LC_MESSAGES` / `LANG`).
+pub fn detect_system_locale() -> Locale {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_foundation::NSLocale;
+        let langs = NSLocale::preferredLanguages();
+        if let Some(first) = langs.firstObject() {
+            let tag = first.to_string().to_ascii_lowercase();
+            if tag.starts_with("zh") {
+                return Locale::ZhCn;
+            }
+            if !tag.is_empty() {
+                return Locale::En;
+            }
+        }
+    }
+
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(var) {
+            let lower = val.trim().to_ascii_lowercase();
+            if lower.starts_with("zh") {
+                return Locale::ZhCn;
+            }
+            if !lower.is_empty() && lower != "c" && lower != "posix" {
+                return Locale::En;
+            }
+        }
+    }
+
+    Locale::En
+}
+
+/// Format a non-negative integer with thousands separators (e.g. `10,000`) for uniform figures.
+pub fn format_usize(n: usize) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+/// Format a signed 64-bit integer with thousands separators.
+pub fn format_i64(n: i64) -> String {
+    if n < 0 {
+        format!("-{}", format_usize(n.unsigned_abs() as usize))
+    } else {
+        format_usize(n as usize)
+    }
+}
+
+impl Locale {
+    #[inline]
+    pub fn pick<'a>(self, en: &'a str, zh: &'a str) -> &'a str {
+        match self {
+            Self::En => en,
+            Self::ZhCn => zh,
+        }
+    }
+
+    // --- Native menus ---
+
+    pub fn menu_settings(self) -> &'static str {
+        self.pick("Settings…", "设置…")
+    }
+
+    pub fn menu_quit(self) -> &'static str {
+        self.pick("Quit Teabloom", "退出 Teabloom")
+    }
+
+    pub fn menu_edit(self) -> &'static str {
+        self.pick("Edit", "编辑")
+    }
+
+    pub fn menu_undo(self) -> &'static str {
+        self.pick("Undo", "撤销")
+    }
+
+    pub fn menu_redo(self) -> &'static str {
+        self.pick("Redo", "重做")
+    }
+
+    pub fn menu_view(self) -> &'static str {
+        self.pick("View", "视图")
+    }
+
+    pub fn menu_toggle_left_sidebar(self) -> &'static str {
+        self.pick("Toggle Left Sidebar", "切换左侧边栏")
+    }
+
+    pub fn menu_toggle_right_dock(self) -> &'static str {
+        self.pick("Toggle Right Dock", "切换右侧栏")
+    }
+
+    // --- Column types ---
+
+    pub fn col_type_label(self, ty: ColType) -> &'static str {
+        match ty {
+            ColType::Text => self.pick("Text", "文本"),
+            ColType::Integer => self.pick("Integer", "整数"),
+            ColType::Number => self.pick("Number", "小数"),
+            ColType::Boolean => self.pick("Checkbox", "复选框"),
+            ColType::Date => self.pick("Date", "日期"),
+            ColType::SingleSelect => self.pick("Select", "单选"),
+            ColType::MultiSelect => self.pick("Multi-select", "多选"),
+            ColType::Reference => self.pick("Reference", "关联"),
+            ColType::Formula => self.pick("Formula", "公式"),
+        }
+    }
+
+    // --- Connection & sidebar ---
+
+    pub fn status_connecting(self) -> &'static str {
+        self.pick("Connecting…", "正在连接…")
+    }
+
+    pub fn status_syncing(self) -> &'static str {
+        self.pick("Syncing…", "正在同步…")
+    }
+
+    pub fn status_offline_ro(self) -> &'static str {
+        self.pick("Offline · Read-only", "离线 · 只读")
+    }
+
+    pub fn status_seeding(self) -> &'static str {
+        self.pick("Seeding…", "写入示例数据…")
+    }
+
+    pub fn status_live(self) -> &'static str {
+        self.pick("Live sync", "实时同步")
+    }
+
+    pub fn status_connected(self) -> &'static str {
+        self.pick("Connected", "已连接")
+    }
+
+    pub fn status_demo(self) -> &'static str {
+        self.pick("Demo mode", "演示模式")
+    }
+
+    pub fn sidebar_tables(self) -> &'static str {
+        self.pick("Tables", "数据表")
+    }
+
+    pub fn btn_new(self) -> &'static str {
+        self.pick("New", "新建")
+    }
+
+    pub fn btn_settings(self) -> &'static str {
+        self.pick("Settings", "设置")
+    }
+
+    pub fn menu_rename_table(self) -> &'static str {
+        self.pick("Table settings…", "表设置…")
+    }
+
+    pub fn menu_delete_table(self) -> &'static str {
+        self.pick("Delete table", "删除表")
+    }
+
+    // --- Toolbar & View bar ---
+
+    pub fn filter_placeholder(self) -> &'static str {
+        self.pick("Filter", "筛选")
+    }
+
+    pub fn fields_label(self, hidden_count: usize) -> String {
+        if hidden_count == 0 {
+            self.pick("Fields", "字段").to_string()
+        } else {
+            match self {
+                Self::En => format!("Fields · {hidden_count}"),
+                Self::ZhCn => format!("字段 · 隐 {hidden_count}"),
+            }
+        }
+    }
+
+    pub fn show_all_columns(self) -> &'static str {
+        self.pick("Show all columns", "显示全部列")
+    }
+
+    pub fn expand_all(self) -> &'static str {
+        self.pick("Expand all", "全部展开")
+    }
+
+    pub fn collapse_all(self) -> &'static str {
+        self.pick("Collapse all", "全部折叠")
+    }
+
+    pub fn btn_new_row(self) -> &'static str {
+        self.pick("Row", "新建行")
+    }
+
+    pub fn menu_new_sibling_row(self) -> &'static str {
+        self.pick("New row", "新建同级行")
+    }
+
+    pub fn menu_new_child_row(self) -> &'static str {
+        self.pick("New child row", "新建子行")
+    }
+
+    pub fn read_only_badge(self) -> &'static str {
+        self.pick("Read-only", "只读")
+    }
+
+    pub fn btn_add_view(self) -> &'static str {
+        self.pick("View", "视图")
+    }
+
+    pub fn view_default_name(self) -> &'static str {
+        self.pick("Default", "默认")
+    }
+
+    pub fn menu_rename_view(self) -> &'static str {
+        self.pick("Rename view…", "重命名视图…")
+    }
+
+    pub fn menu_switch_flat(self) -> &'static str {
+        self.pick("Switch to flat grid", "切换为平铺表格")
+    }
+
+    pub fn menu_switch_tree(self) -> &'static str {
+        self.pick("Switch to tree grid", "切换为树状表格")
+    }
+
+    pub fn menu_delete_view(self) -> &'static str {
+        self.pick("Delete view", "删除视图")
+    }
+
+    pub fn row_count_compact(self, visible: usize, total: usize) -> String {
+        if visible == total {
+            format_usize(total)
+        } else {
+            format!("{} / {}", format_usize(visible), format_usize(total))
+        }
+    }
+
+    // --- Table header column menu ---
+
+    pub fn col_menu_edit(self) -> &'static str {
+        self.pick("Edit column…", "编辑列…")
+    }
+
+    pub fn col_menu_sort_asc(self) -> &'static str {
+        self.pick("Sort ascending", "升序排列")
+    }
+
+    pub fn col_menu_sort_desc(self) -> &'static str {
+        self.pick("Sort descending", "降序排列")
+    }
+
+    pub fn col_menu_clear_sort(self) -> &'static str {
+        self.pick("Clear sort", "清除排序")
+    }
+
+    pub fn col_menu_hide(self) -> &'static str {
+        self.pick("Hide in this view", "在此视图隐藏")
+    }
+
+    pub fn col_menu_delete(self) -> &'static str {
+        self.pick("Delete column", "删除列")
+    }
+
+    // --- Panels ---
+
+    pub fn panel_grid_tab(self) -> &'static str {
+        self.pick("Table", "表格")
+    }
+
+    pub fn panel_detail_title(self, row_id: Option<i64>) -> String {
+        match (self, row_id) {
+            (Self::En, Some(id)) => format!("Detail · #{id}"),
+            (Self::ZhCn, Some(id)) => format!("详情 · #{id}"),
+            (Self::En, None) => "Detail".to_string(),
+            (Self::ZhCn, None) => "详情".to_string(),
+        }
+    }
+
+    pub fn panel_detail_tab(self) -> &'static str {
+        self.pick("Detail", "详情")
+    }
+
+    pub fn panel_formulas_title(self) -> &'static str {
+        self.pick("Summary & Formulas", "汇总与公式")
+    }
+
+    pub fn panel_formulas_tab(self) -> &'static str {
+        self.pick("Formulas", "公式")
+    }
+
+    pub fn no_row_selected(self) -> &'static str {
+        self.pick("No row selected", "未选中行")
+    }
+
+    pub fn no_row_selected_hint(self) -> &'static str {
+        self.pick("Select a row to inspect or edit fields", "选择任意一行查看或编辑字段")
+    }
+
+    pub fn row_removed(self) -> &'static str {
+        self.pick("Row removed", "该行已删除")
+    }
+
+    pub fn detail_parent_label(self, parent: Option<&str>) -> String {
+        let p = parent.unwrap_or_else(|| self.root_label());
+        match self {
+            Self::En => format!("Parent · {p}"),
+            Self::ZhCn => format!("父节点 · {p}"),
+        }
+    }
+
+    pub fn detail_children_label(self, count: usize) -> String {
+        match self {
+            Self::En => format!("Children · {}", format_usize(count)),
+            Self::ZhCn => format!("子行 · {}", format_usize(count)),
+        }
+    }
+
+    pub fn root_label(self) -> &'static str {
+        self.pick("Root", "根节点")
+    }
+
+    pub fn root_top_level(self) -> &'static str {
+        self.pick("Root (top level)", "根节点（顶层）")
+    }
+
+    pub fn move_parent(self) -> &'static str {
+        self.pick("Move parent", "更改父节点")
+    }
+
+    pub fn select_new_parent(self) -> &'static str {
+        self.pick("Select parent (descendants excluded)", "选择新父节点（已排除子节点）")
+    }
+
+    pub fn btn_close(self) -> &'static str {
+        self.pick("Close", "关闭")
+    }
+
+    pub fn btn_cancel(self) -> &'static str {
+        self.pick("Cancel", "取消")
+    }
+
+    pub fn btn_save(self) -> &'static str {
+        self.pick("Save", "保存")
+    }
+
+    pub fn btn_delete(self) -> &'static str {
+        self.pick("Delete", "删除")
+    }
+
+    pub fn btn_clear(self) -> &'static str {
+        self.pick("Clear", "清空")
+    }
+
+    pub fn btn_add_child(self) -> &'static str {
+        self.pick("Child", "子行")
+    }
+
+    pub fn empty_value(self) -> &'static str {
+        self.pick("Empty", "空")
+    }
+
+    pub fn checkbox_checked(self) -> &'static str {
+        self.pick("Checked", "已勾选")
+    }
+
+    pub fn checkbox_unchecked(self) -> &'static str {
+        self.pick("Unchecked", "未勾选")
+    }
+
+    pub fn no_target_rows(self) -> &'static str {
+        self.pick("No linked rows available", "关联表暂无可选记录")
+    }
+
+    pub fn loading_table_fallback(self) -> &'static str {
+        self.pick("Loading table…", "正在加载数据表…")
+    }
+
+    // --- Summary & Formulas ---
+
+    pub fn metric_visible_total(self) -> &'static str {
+        self.pick("Visible / Total", "可见 / 总计")
+    }
+
+    pub fn metric_top_roots(self) -> &'static str {
+        self.pick("Top roots", "顶层节点")
+    }
+
+    pub fn formula_studio_heading(self) -> &'static str {
+        self.pick("QuickJS formulas", "QuickJS 公式")
+    }
+
+    pub fn formula_col_id(self) -> &'static str {
+        self.pick("Column ID", "列标识")
+    }
+
+    pub fn formula_title(self) -> &'static str {
+        self.pick("Title", "标题")
+    }
+
+    pub fn formula_unit(self) -> &'static str {
+        self.pick("Unit", "单位")
+    }
+
+    pub fn formula_expr_label(self) -> &'static str {
+        self.pick("Expression (50ms · 32MB sandbox)", "表达式（50ms · 32MB 沙箱）")
+    }
+
+    pub fn formula_id_placeholder(self) -> &'static str {
+        self.pick("margin_pct", "margin_pct")
+    }
+
+    pub fn formula_title_placeholder(self) -> &'static str {
+        self.pick("Margin", "毛利率")
+    }
+
+    pub fn formula_unit_placeholder(self) -> &'static str {
+        self.pick("%, ¥, $", "%, ¥, $")
+    }
+
+    pub fn formula_expr_placeholder(self) -> &'static str {
+        self.pick(
+            "round((row.qty || 0) * (row.unit_price || 0), 2)",
+            "round((row.qty || 0) * (row.unit_price || 0), 2)",
+        )
+    }
+
+    pub fn btn_dry_run(self) -> &'static str {
+        self.pick("Test", "试算")
+    }
+
+    pub fn btn_save_formula(self) -> &'static str {
+        self.pick("Save formula", "保存公式")
+    }
+
+    pub fn formula_ro_hint(self) -> &'static str {
+        self.pick("Read-only (test still works)", "只读模式（仍可试算）")
+    }
+
+    pub fn formula_avg_prefix(self) -> &'static str {
+        self.pick("Avg", "均值")
+    }
+
+    pub fn formula_err_suffix(self) -> &'static str {
+        self.pick("err", "错误")
+    }
+
+    pub fn formula_dry_run_ok(self) -> &'static str {
+        self.pick("Preview", "试算结果")
+    }
+
+    pub fn formula_saved_msg(self, name: &str) -> String {
+        match self {
+            Self::En => format!("Saved formula `{name}`"),
+            Self::ZhCn => format!("已保存公式 `{name}`"),
+        }
+    }
+
+    pub fn formula_removed_msg(self, name: &str) -> String {
+        match self {
+            Self::En => format!("Removed formula `{name}`"),
+            Self::ZhCn => format!("已删除公式 `{name}`"),
+        }
+    }
+
+    // --- Banners ---
+
+    pub fn btn_reparent_children(self) -> &'static str {
+        self.pick("Reparent children", "提升子行")
+    }
+
+    pub fn btn_delete_subtree(self) -> &'static str {
+        self.pick("Delete subtree", "删除子树")
+    }
+
+    pub fn btn_reload_table(self) -> &'static str {
+        self.pick("Reload", "重新加载")
+    }
+
+    pub fn btn_confirm_delete_table(self) -> &'static str {
+        self.pick("Delete table", "确认删除表")
+    }
+
+    pub fn btn_retry_connect(self) -> &'static str {
+        self.pick("Retry", "重试连接")
+    }
+
+    pub fn btn_configure_pg(self) -> &'static str {
+        self.pick("Configure", "配置连接")
+    }
+
+    pub fn btn_connect_pg(self) -> &'static str {
+        self.pick("Connect PostgreSQL", "连接 PostgreSQL")
+    }
+
+    pub fn btn_dismiss(self) -> &'static str {
+        self.pick("Dismiss", "忽略")
+    }
+
+    // --- Sheets: Create Table ---
+
+    pub fn sheet_create_table_title(self) -> &'static str {
+        self.pick("New table", "新建表")
+    }
+
+    pub fn field_display_name(self) -> &'static str {
+        self.pick("Name", "名称")
+    }
+
+    pub fn field_table_id(self) -> &'static str {
+        self.pick("Table ID (optional)", "表标识（可选）")
+    }
+
+    pub fn field_tree_hierarchy(self) -> &'static str {
+        self.pick("Tree hierarchy", "启用树层级")
+    }
+
+    pub fn toggle_advanced_open(self) -> &'static str {
+        self.pick("Hide advanced options", "收起高级选项")
+    }
+
+    pub fn toggle_advanced_closed(self) -> &'static str {
+        self.pick("Advanced options (ID & initial columns)", "高级选项（表标识与初始列）")
+    }
+
+    pub fn initial_columns_heading(self) -> &'static str {
+        self.pick("Initial columns (first column is primary)", "初始列（首列为主列）")
+    }
+
+    pub fn btn_add_field(self) -> &'static str {
+        self.pick("Add field", "添加列")
+    }
+
+    pub fn btn_create_table(self) -> &'static str {
+        self.pick("Create table", "创建表")
+    }
+
+    pub fn field_reference_target(self) -> &'static str {
+        self.pick("Target table", "关联目标表")
+    }
+
+    pub fn field_stepper(self) -> &'static str {
+        self.pick("Show − / + stepper", "显示 − / + 步进按钮")
+    }
+
+    // --- Sheets: Rename / Table Settings ---
+
+    pub fn sheet_table_settings_title(self, table_name: &str) -> String {
+        match self {
+            Self::En => format!("Table settings · {table_name}"),
+            Self::ZhCn => format!("表设置 · {table_name}"),
+        }
+    }
+
+    // --- Sheets: Quick Add Column / Edit Column ---
+
+    pub fn sheet_add_column_title(self) -> &'static str {
+        self.pick("Add column", "新增列")
+    }
+
+    pub fn field_column_name(self) -> &'static str {
+        self.pick("Column name", "列名")
+    }
+
+    pub fn field_column_type(self) -> &'static str {
+        self.pick("Type", "类型")
+    }
+
+    pub fn field_choices_csv(self) -> &'static str {
+        self.pick("Options (comma-separated)", "选项（逗号分隔）")
+    }
+
+    pub fn field_unit_optional(self) -> &'static str {
+        self.pick("Unit (optional)", "单位（可选）")
+    }
+
+    pub fn sheet_edit_column_title(self, col_name: &str) -> String {
+        match self {
+            Self::En => format!("Edit column · {col_name}"),
+            Self::ZhCn => format!("编辑列 · {col_name}"),
+        }
+    }
+
+    pub fn btn_confirm_delete(self) -> &'static str {
+        self.pick("Confirm delete", "确认删除")
+    }
+
+    // --- Sheets: View Form ---
+
+    pub fn sheet_new_view_title(self) -> &'static str {
+        self.pick("New view", "新建视图")
+    }
+
+    pub fn sheet_rename_view_title(self) -> &'static str {
+        self.pick("Rename view", "重命名视图")
+    }
+
+    pub fn field_view_name(self) -> &'static str {
+        self.pick("View name", "视图名称")
+    }
+
+    pub fn view_type_tree(self) -> &'static str {
+        self.pick("Tree grid", "树状表格")
+    }
+
+    pub fn view_type_flat(self) -> &'static str {
+        self.pick("Flat grid", "平铺表格")
+    }
+
+    pub fn btn_create_view(self) -> &'static str {
+        self.pick("Create view", "创建视图")
+    }
+
+    // --- Sheets: Settings ---
+
+    pub fn sheet_settings_title(self) -> &'static str {
+        self.pick("Settings", "设置")
+    }
+
+    pub fn settings_language_heading(self) -> &'static str {
+        self.pick("Language", "语言")
+    }
+
+    pub fn lang_follow_system(self) -> &'static str {
+        self.pick("Follow system", "跟随系统")
+    }
+
+    pub fn settings_pg_heading(self) -> &'static str {
+        self.pick("PostgreSQL connection", "PostgreSQL 连接")
+    }
+
+    pub fn settings_pg_hint(self, path: &str) -> String {
+        match self {
+            Self::En => format!("Saved with 0600 permissions to {path}"),
+            Self::ZhCn => format!("以 0600 权限保存到 {path}，连接时自动执行迁移"),
+        }
+    }
+
+    pub fn settings_env_override_note(self) -> &'static str {
+        self.pick(
+            "DATABASE_URL is set in this shell — saving connects now and updates config.toml for future launches",
+            "当前终端设置了 DATABASE_URL，保存后会立即切换本次连接并写入 config.toml",
+        )
+    }
+
+    pub fn btn_test_connect(self) -> &'static str {
+        self.pick("Test & Connect", "测试并连接")
+    }
+
+    pub fn settings_workspace_heading(self) -> &'static str {
+        self.pick("Workspace & cache", "工作区与缓存")
+    }
+
+    pub fn btn_reset_layout(self) -> &'static str {
+        self.pick("Reset layout", "重置布局")
+    }
+
+    pub fn btn_refresh_tables(self) -> &'static str {
+        self.pick("Refresh", "刷新数据")
+    }
+
+    pub fn btn_clear_cache(self) -> &'static str {
+        self.pick("Clear cache", "清除本地缓存")
+    }
+
+    pub fn settings_dev_tools(self) -> &'static str {
+        self.pick("Developer tools", "开发者工具")
+    }
+
+    pub fn btn_seed_samples(self) -> &'static str {
+        self.pick("Seed sample tables", "写入示例表")
+    }
+
+    pub fn btn_seed_10k(self) -> &'static str {
+        self.pick("Seed 10k stress table", "生成 10,000 行压测表")
+    }
+
+    // --- Dedicated Settings page ---
+
+    pub fn settings_back_to_workspace(self) -> &'static str {
+        self.pick("Back to workspace", "返回工作区")
+    }
+
+    pub fn settings_nav_general(self) -> &'static str {
+        self.pick("General", "常规")
+    }
+
+    pub fn settings_nav_database(self) -> &'static str {
+        self.pick("Database", "数据库连接")
+    }
+
+    pub fn settings_nav_workspace(self) -> &'static str {
+        self.pick("Workspace & cache", "工作区与缓存")
+    }
+
+    pub fn settings_nav_developer(self) -> &'static str {
+        self.pick("Developer", "开发者工具")
+    }
+
+    pub fn settings_general_subtitle(self) -> &'static str {
+        self.pick(
+            "Language preferences and keyboard shortcuts",
+            "界面语言偏好与常用快捷键参考",
+        )
+    }
+
+    pub fn settings_language_desc(self) -> &'static str {
+        self.pick(
+            "Display language for menus, panels, and labels (applied immediately)",
+            "控制菜单、面板与提示的显示语言，切换后即时生效",
+        )
+    }
+
+    pub fn settings_shortcuts_heading(self) -> &'static str {
+        self.pick("Keyboard shortcuts", "快捷键")
+    }
+
+    pub fn settings_shortcuts_desc(self) -> &'static str {
+        self.pick(
+            "Works when focus is inside the grid and not editing a text field",
+            "焦点位于表格且未在编辑文本时生效",
+        )
+    }
+
+    pub fn shortcut_new_row(self) -> &'static str {
+        self.pick("New sibling row", "新建同级行")
+    }
+
+    pub fn shortcut_new_child(self) -> &'static str {
+        self.pick("New child row", "新建子行")
+    }
+
+    pub fn shortcut_edit_cell(self) -> &'static str {
+        self.pick("Edit selected cell", "编辑当前单元格")
+    }
+
+    pub fn shortcut_toggle_expand(self) -> &'static str {
+        self.pick("Expand / collapse node", "展开 / 折叠节点")
+    }
+
+    pub fn shortcut_undo_redo(self) -> &'static str {
+        self.pick("Undo / Redo", "撤销 / 重做")
+    }
+
+    pub fn shortcut_indent_outdent(self) -> &'static str {
+        self.pick("Indent / Outdent row", "增加 / 减少缩进")
+    }
+
+    pub fn shortcut_move_row(self) -> &'static str {
+        self.pick("Move row up / down", "上移 / 下移行")
+    }
+
+    pub fn shortcut_delete_row(self) -> &'static str {
+        self.pick("Delete selected row", "删除当前行")
+    }
+
+    pub fn shortcut_open_settings(self) -> &'static str {
+        self.pick("Toggle Settings", "打开 / 关闭设置")
+    }
+
+    pub fn shortcut_toggle_left_sidebar(self) -> &'static str {
+        self.pick("Toggle left sidebar", "显示 / 收起左侧边栏")
+    }
+
+    pub fn shortcut_toggle_right_dock(self) -> &'static str {
+        self.pick("Toggle right dock", "显示 / 收起右侧栏")
+    }
+
+    pub fn settings_database_subtitle(self) -> &'static str {
+        self.pick(
+            "Connect to a PostgreSQL database for persistent storage and real-time sync",
+            "连接 PostgreSQL 数据库以持久化数据并开启多端实时同步",
+        )
+    }
+
+    pub fn settings_pg_uri_label(self) -> &'static str {
+        self.pick("Connection URI", "连接地址（URI）")
+    }
+
+    pub fn settings_pg_status_connected(self, live: bool) -> &'static str {
+        if live {
+            self.pick("Connected · PostgreSQL (Live sync)", "已连接 · PostgreSQL（实时同步）")
+        } else {
+            self.pick("Connected · PostgreSQL", "已连接 · PostgreSQL")
+        }
+    }
+
+    pub fn settings_pg_status_offline(self) -> &'static str {
+        self.pick("Offline · Showing cached data (Read-only)", "离线状态 · 展示本地缓存（只读）")
+    }
+
+    pub fn settings_pg_status_connecting(self) -> &'static str {
+        self.pick("Connecting to PostgreSQL…", "正在连接 PostgreSQL…")
+    }
+
+    pub fn settings_pg_status_demo(self) -> &'static str {
+        self.pick("Local Demo mode · In-memory only", "本地演示模式 · 仅内存数据")
+    }
+
+    pub fn settings_conn_failed(self, err: &str) -> String {
+        match self {
+            Self::En => format!("Connection failed: {err}"),
+            Self::ZhCn => format!("连接失败：{err}"),
+        }
+    }
+
+    pub fn settings_conn_save_failed(self, err: &str) -> String {
+        match self {
+            Self::En => format!("Connected, but failed to save config.toml: {err}"),
+            Self::ZhCn => format!("连接成功，但写入 config.toml 失败：{err}"),
+        }
+    }
+
+    pub fn settings_conn_worker_stopped(self) -> &'static str {
+        self.pick(
+            "Background connection check stopped.",
+            "后台连接检测任务已中止。",
+        )
+    }
+
+    pub fn settings_workspace_subtitle(self) -> &'static str {
+        self.pick(
+            "Manage panel layout, remote revalidation, and local SWR disk cache",
+            "管理三栏面板布局、远程数据刷新与本地离线缓存",
+        )
+    }
+
+    pub fn settings_reset_layout_title(self) -> &'static str {
+        self.pick("Panel layout", "面板布局")
+    }
+
+    pub fn settings_reset_layout_desc(self) -> &'static str {
+        self.pick(
+            "Restore the default 3-panel split (Grid, Details, Formulas)",
+            "恢复默认的表格、详情与公式三栏布局",
+        )
+    }
+
+    pub fn settings_refresh_title(self) -> &'static str {
+        self.pick("Remote data", "远程数据同步")
+    }
+
+    pub fn settings_refresh_desc(self) -> &'static str {
+        self.pick(
+            "Force reload table list and active table snapshot from PostgreSQL",
+            "从 PostgreSQL 强制重新拉取数据表列表与当前表快照",
+        )
+    }
+
+    pub fn settings_clear_cache_title(self) -> &'static str {
+        self.pick("Local disk cache", "本地磁盘缓存")
+    }
+
+    pub fn settings_clear_cache_desc(self, cached_count: usize) -> String {
+        match self {
+            Self::En => format!(
+                "Clear cached snapshots for this workspace ({cached_count} tables currently cached)"
+            ),
+            Self::ZhCn => format!("清除当前工作区的本地缓存快照（当前已缓存 {cached_count} 张表）"),
+        }
+    }
+
+    pub fn settings_cache_cleared_disk(self) -> &'static str {
+        self.pick(
+            "Cleared local disk cache for current workspace.",
+            "已清除当前工作区的本地磁盘缓存。",
+        )
+    }
+
+    pub fn settings_cache_cleared_mem(self) -> &'static str {
+        self.pick("Cleared in-memory table cache.", "已清除内存中的数据表缓存。")
+    }
+
+    pub fn settings_cache_clear_failed(self, err: &str) -> String {
+        match self {
+            Self::En => format!("Failed to clear disk cache: {err}"),
+            Self::ZhCn => format!("清除本地磁盘缓存失败：{err}"),
+        }
+    }
+
+    pub fn settings_refresh_triggered(self) -> &'static str {
+        self.pick("Refreshing table data…", "正在刷新数据表…")
+    }
+
+    pub fn settings_refresh_done(self) -> &'static str {
+        self.pick("Table data refreshed.", "数据表已刷新。")
+    }
+
+    pub fn settings_refresh_failed(self, err: &str) -> String {
+        match self {
+            Self::En => format!("Refresh failed: {err}"),
+            Self::ZhCn => format!("刷新失败：{err}"),
+        }
+    }
+
+    pub fn settings_seed_samples_verified(self) -> &'static str {
+        self.pick(
+            "Sample tables verified and formulas ready.",
+            "示例数据表已就绪，公式已校验。",
+        )
+    }
+
+    pub fn settings_seed_samples_created(self, created: &str) -> String {
+        match self {
+            Self::En => format!("Seeded sample tables: {created}"),
+            Self::ZhCn => format!("已写入示例表：{created}"),
+        }
+    }
+
+    pub fn settings_seed_10k_loaded(self) -> &'static str {
+        self.pick(
+            "Loaded existing 10k stress table (`inventory_bench_10k`).",
+            "已加载现有的 10,000 行压测表（inventory_bench_10k）。",
+        )
+    }
+
+    pub fn settings_seed_10k_created(self, rows: usize) -> String {
+        let count = format_usize(rows);
+        match self {
+            Self::En => format!("Seeded and loaded {count} rows into `inventory_bench_10k`."),
+            Self::ZhCn => format!("已生成并加载 {count} 行数据到 inventory_bench_10k。"),
+        }
+    }
+
+    pub fn settings_seed_failed(self, err: &str) -> String {
+        match self {
+            Self::En => format!("Seed failed: {err}"),
+            Self::ZhCn => format!("写入失败：{err}"),
+        }
+    }
+
+    pub fn settings_developer_subtitle(self) -> &'static str {
+        self.pick(
+            "Seed test datasets into the connected PostgreSQL database",
+            "向当前连接的 PostgreSQL 数据库写入示例或压测数据表",
+        )
+    }
+
+    pub fn settings_dev_requires_pg(self) -> &'static str {
+        self.pick(
+            "Connect to a PostgreSQL database first to enable database seeding tools.",
+            "请先连接 PostgreSQL 数据库后再使用开发者数据写入工具。",
+        )
+    }
+
+    pub fn settings_go_to_database(self) -> &'static str {
+        self.pick("Go to Database", "前往数据库连接")
+    }
+
+    pub fn settings_seed_samples_desc(self) -> &'static str {
+        self.pick(
+            "Create sample Todos, Inventory, and Suppliers tables if missing",
+            "写入待办事项、仓储与供应商示例数据表",
+        )
+    }
+
+    pub fn settings_seed_10k_desc(self) -> &'static str {
+        self.pick(
+            "Generate a 10,000-row hierarchical stress table to test scrolling and formulas",
+            "生成 10,000 行树形压测表，用于验证虚拟滚动与公式性能",
+        )
+    }
+
+    // --- Status bar ---
+
+    pub fn status_ready(self) -> &'static str {
+        self.pick("Ready", "就绪")
+    }
+
+    pub fn status_select_cell(self) -> &'static str {
+        self.pick("Select a cell to edit", "选择单元格开始编辑")
+    }
+
+    pub fn status_row_selected(self, row_id: i64) -> String {
+        match self {
+            Self::En => format!("Row #{row_id}"),
+            Self::ZhCn => format!("行 #{row_id}"),
+        }
+    }
+
+    pub fn status_cell_info(
+        self,
+        row_num: usize,
+        col_name: &str,
+        row_id: i64,
+        ver: i64,
+        depth: u16,
+    ) -> String {
+        match self {
+            Self::En => format!("R{row_num} · {col_name} · #{row_id} v{ver} · L{depth}"),
+            Self::ZhCn => format!("第 {row_num} 行 · {col_name} · #{row_id} v{ver} · {depth} 级"),
+        }
+    }
+
+    pub fn status_pg_connected(self, live: bool, cached_count: usize) -> String {
+        let sync = if live {
+            self.pick("Live", "实时同步")
+        } else {
+            self.pick("Polling", "未订阅实时")
+        };
+        match self {
+            Self::En => format!("PostgreSQL · {sync} · {cached_count} cached"),
+            Self::ZhCn => format!("PostgreSQL · {sync} · 已缓存 {cached_count} 张表"),
+        }
+    }
+
+    pub fn status_pg_revalidating(self) -> &'static str {
+        self.pick("PostgreSQL · Syncing cache…", "PostgreSQL · 正在同步缓存…")
+    }
+
+    pub fn status_pg_offline(self) -> &'static str {
+        self.pick("Offline cache · Read-only", "离线缓存 · 只读")
+    }
+
+    pub fn status_demo_hint(self) -> &'static str {
+        self.pick(
+            "Demo mode · Configure PostgreSQL in Settings",
+            "演示模式 · 可在设置中连接 PostgreSQL",
+        )
+    }
+
+    pub fn status_toggle_left_sidebar(self) -> &'static str {
+        self.pick("Toggle left sidebar", "切换左侧边栏")
+    }
+
+    pub fn status_toggle_detail_panel(self) -> &'static str {
+        self.pick("Toggle Row Detail panel", "切换行详情面板")
+    }
+
+    pub fn status_toggle_summary_panel(self) -> &'static str {
+        self.pick("Toggle Summary panel", "切换公式与统计面板")
+    }
+
+    pub fn status_toggle_right_dock(self) -> &'static str {
+        self.pick("Toggle right dock", "切换右侧栏")
+    }
+
+    // --- Sheet placeholders ---
+
+    pub fn ph_table_name(self) -> &'static str {
+        self.pick("e.g. Tasks", "例如：待办事项")
+    }
+
+    pub fn ph_table_id(self) -> &'static str {
+        self.pick("auto_generated", "自动生成")
+    }
+
+    pub fn ph_col_title(self) -> &'static str {
+        self.pick("Column name", "列名")
+    }
+
+    pub fn ph_col_id(self) -> &'static str {
+        self.pick("column_id", "列标识")
+    }
+
+    pub fn ph_choices(self) -> &'static str {
+        self.pick("Todo, In Progress, Done", "待办, 进行中, 已完成")
+    }
+
+    pub fn ph_view_name(self) -> &'static str {
+        self.pick("e.g. Flat list", "例如：平铺列表")
+    }
+
+    // --- Loading phases ---
+
+    pub fn phase_connecting(self) -> &'static str {
+        self.pick("Connecting…", "连接中…")
+    }
+
+    pub fn phase_syncing(self) -> &'static str {
+        self.pick("Syncing…", "同步中…")
+    }
+
+    pub fn phase_loading_table(self, name: &str) -> String {
+        match self {
+            Self::En => format!("Loading {name}…"),
+            Self::ZhCn => format!("加载 {name}…"),
+        }
+    }
+
+    pub fn phase_refreshing_table(self, name: &str) -> String {
+        match self {
+            Self::En => format!("Refreshing {name}…"),
+            Self::ZhCn => format!("刷新 {name}…"),
+        }
+    }
+
+    pub fn phase_seeding(self) -> &'static str {
+        self.pick("Seeding…", "写入中…")
+    }
+
+    pub fn connecting_placeholder_title(self) -> &'static str {
+        self.pick("Connecting to PostgreSQL", "正在连接 PostgreSQL")
+    }
+
+    // --- System & connection banners ---
+
+    pub fn banner_demo_mode(self, err: &str) -> String {
+        match self {
+            Self::En => format!("Demo mode (in-memory, QuickJS formulas active). {err}"),
+            Self::ZhCn => format!("演示模式（内存数据，QuickJS 公式已启用）。{err}"),
+        }
+    }
+
+    pub fn banner_offline_read_only_edit(self) -> &'static str {
+        self.pick(
+            "Offline read-only mode (cached data). Click Retry to edit.",
+            "当前为离线缓存只读模式，点击“重试”恢复连接后再编辑。",
+        )
+    }
+
+    pub fn banner_syncing_read_only_edit(self) -> &'static str {
+        self.pick(
+            "Connecting to PostgreSQL — cached data is read-only until live sync completes.",
+            "正在连接 PostgreSQL — 实时同步完成前缓存数据为只读。",
+        )
+    }
+
+    pub fn banner_layout_restored(self) -> &'static str {
+        self.pick("Restored default layout.", "已恢复默认面板布局。")
+    }
+
+    pub fn banner_pg_unreachable_cached(self, err: &str) -> String {
+        match self {
+            Self::En => format!("PostgreSQL unreachable ({err}). Showing cached data in read-only mode."),
+            Self::ZhCn => format!("无法连接 PostgreSQL（{err}），当前以只读模式展示本地缓存。"),
+        }
+    }
+
+    pub fn banner_pg_failed_demo(self, err: &str) -> String {
+        match self {
+            Self::En => format!("PostgreSQL connection failed ({err}). Running in local Demo mode."),
+            Self::ZhCn => format!("PostgreSQL 连接失败（{err}），已切换至本地演示模式。"),
+        }
+    }
+
+    pub fn banner_pg_worker_stopped_cached(self) -> &'static str {
+        self.pick(
+            "Background PostgreSQL worker stopped. Showing cached data in read-only mode.",
+            "后台 PostgreSQL 连接任务已停止，当前以只读模式展示本地缓存。",
+        )
+    }
+
+    pub fn banner_pg_worker_stopped_demo(self) -> &'static str {
+        self.pick(
+            "Background PostgreSQL worker stopped unexpectedly. Running in local Demo mode.",
+            "后台 PostgreSQL 连接任务意外停止，已切换至本地演示模式。",
+        )
+    }
+
+    pub fn phase_loading_short(self) -> &'static str {
+        self.pick("Loading…", "加载中…")
+    }
+
+    pub fn phase_refreshing_short(self) -> &'static str {
+        self.pick("Refreshing…", "刷新中…")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_usize_inserts_thousands_separators() {
+        assert_eq!(format_usize(0), "0");
+        assert_eq!(format_usize(504), "504");
+        assert_eq!(format_usize(1000), "1,000");
+        assert_eq!(format_usize(10000), "10,000");
+        assert_eq!(format_usize(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn locale_preference_parses_config_tags() {
+        assert_eq!(
+            LocalePreference::from_config_str(Some("zh-CN")),
+            LocalePreference::ZhCn
+        );
+        assert_eq!(
+            LocalePreference::from_config_str(Some("en")),
+            LocalePreference::En
+        );
+        assert_eq!(
+            LocalePreference::from_config_str(Some("system")),
+            LocalePreference::System
+        );
+        assert_eq!(
+            LocalePreference::from_config_str(None),
+            LocalePreference::System
+        );
+    }
+}
