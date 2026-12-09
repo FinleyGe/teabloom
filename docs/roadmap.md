@@ -37,8 +37,10 @@ P0 全部 4 项已完成并合入主线，详见实施记录 [docs/plans/mcp-and
 
 待个人主力打磨稳定、准备对外公开（Public Release）前推进：
 
+- [ ] **存储边界收口与后端抽象（多工作区 / 规模化前置）**
+  - 收口 `crates/app` 中现有 15 处 `core.store()` 直调至 `CoreService`，抽象 `WorkspaceStore` 与变更订阅流 trait，为单机 SQLite、多 Workspace 切换与远期远程同步服务端铺路（保留当前强类型物理表优势，详见 [docs/design.md](design.md) §10）。
 - [ ] **用户管理（多用户、多 Workspace）**
-  - 多用户账户与权限隔离、多逻辑 Workspace（多库或 Schema 隔离）创建与切换。
+  - 多用户账户与权限隔离、多逻辑 Workspace（多库 / Schema / 逻辑名与物理名解耦）创建与切换，以及远期服务端 API 与多租户存储扩展（复用 `AuditContext` 归因与结构化 Mutation）。
 - [ ] **欢迎页与使用指引**
   - 首次启动欢迎页、开箱即用模板（Todo / 仓储 / 项目管理）以及 PostgreSQL 连接与 TreeGrid/公式交互式上手引导。
 - [ ] **公开发布文档站（`website/`）与插件扩展宿主**

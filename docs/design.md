@@ -493,7 +493,33 @@ V0.3 引入 `gpui-shell` 时，只需新增一个 `ShellWidgetFactory` 实现上
 
 ---
 
-## 10. 参考资料
+## 10. 面向多工作区与规模化的架构演进边界（Architecture Guardrails）
+
+以类似 AFFiNE 的演进形态为远期参考（本地流畅优先 + 自托管多工作区 + 可选规模化云端协作），现阶段坚持「一表一物理表」与直连 PostgreSQL 的简洁和性能红利，仅守住低成本单向门边界，不做过早设计。
+
+### 必须长期遵守的 4 条架构护栏
+
+1. **存储边界收口（`CoreService` 屏蔽具体存储实现）**：
+   - 上层 `crates/app` 与 `crates/mcp` 统一通过 `CoreService` 访问后端，不再新增 `core.store()` 直调（`crates/mcp` 已保持 0 处穿透；`crates/app` 存量 15 处计划收口）。
+   - 后续将底层抽象为 `WorkspaceStore` 与变更订阅流 trait，以便无痛扩展单机 `SqliteStore`、多连接 PG 或远期 `RemoteApiStore`（服务端按规模选用每 Workspace 独立 DB / Schema 物理表，或在万级多租户 SaaS 场景替换为共享表 + `workspace_id` + RLS），TreeGrid、QuickJS 公式引擎、MCP 与 Skills 均无需重写。
+2. **逻辑契约与物理存储解耦**：
+   - UI、MCP 工具、Skills 与视图配置只引用逻辑表名 / 列名与 `TableSchema`，禁止把 `teabloom_data.*`、`teabloom_meta.*` 等物理 Schema 细节泄露到上层契约。
+   - 后续在单库内支持多 Workspace 时，只需在 `teabloom_meta.tables` 中解耦逻辑 `name` 与 `physical_name`（如 `t_<id>`）即可对上层透明切换。
+3. **结构化 Mutation + 审计归因作为唯一写入路径**：
+   - 所有写操作统一走结构化命令（`create` / `update` / `delete` / `move_node` / `adjust_numeric` / `batch_write_rows`），携带 `row_version` 乐观锁与 `AuditContext`（`actor_source` / `actor_detail` / `batch_id`）。
+   - 为未来服务端鉴权记人名（`actor_detail = user_id`）以及离线可写后的 Outbox 队列回放预留一致语义。
+4. **显式 Workspace 上下文思维**：
+   - 配置、本地磁盘缓存（已按连接串 SHA-256 隔离）、设置页与侧边栏布局避免焊死「全局唯一数据库连接」假设，为后续 `WorkspaceProfile` 多工作区切换预留空间。
+
+### 现阶段明确不提前做的 3 件事
+
+1. 不提前推翻「一表一物理表」改写 JSONB / EAV 宽表（通过存储 trait 边界保持该决策可逆）。
+2. 不对强结构化表格引入 CRDT（Yjs / Loro）；坚持乐观锁 + 原子数值增减 + 防环事务 + 行级审计回滚。
+3. 不在个人 / 单库阶段提前引入独立鉴权 API Server 或账号系统。
+
+---
+
+## 11. 参考资料
 
 - [GPUI Kit — DataTable 文档](https://gpui-kit.com/docs/components/data-table.md)
 - [GPUI Kit — Dock 组件文档](https://gpui-kit.com/component/dock)

@@ -17,6 +17,7 @@ Teabloom is a 3-crate Rust workspace (`edition = "2024"`, `resolver = "3"`):
 ## 2. Architecture & Runtime Invariants
 
 - **Single source of domain truth**: Schema validation, tree invariants (cycle detection, sibling ordering, delete policies), QuickJS formula evaluation, and PostgreSQL transactions live in `crates/core`. Never duplicate business rules in `crates/app` or `crates/mcp` — GUI and MCP must always observe identical schemas, trees, and formula outputs.
+- **`CoreService` storage boundary (multi-workspace / scale readiness)**: Keep `crates/app` and `crates/mcp` calling `CoreService` rather than `core.store()` directly (`crates/mcp` already has zero `core.store()` calls; do not add new `core.store()` calls in `crates/app`). Never leak physical PostgreSQL schema names (`teabloom_data.*` / `teabloom_meta.*`) into UI, MCP, or Skills contracts, and keep all writes on structured mutations carrying `AuditContext` (see `docs/design.md` §10).
 - **Non-blocking GPUI thread**: Never perform database or blocking I/O on the GPUI UI thread. Dispatch async Tokio work via `TokioBridge` (`crates/app/src/runtime.rs`) and keep `DiskCache` file I/O on blocking background threads.
 - **QuickJS sandbox limits**: Keep `rquickjs` without `rust-alloc` so memory, stack, and interrupt-timeout limits remain enforced on the formula worker.
 - **Clean MCP `stdio`**: `teabloom-mcp` in `stdio` mode must never write logs or diagnostics to `stdout` (write only to `stderr`).
