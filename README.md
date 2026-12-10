@@ -2,7 +2,21 @@
 
 Native high-performance TreeGrid & structured data workspace built with **Rust + GPUI (`gpui-kit`) + QuickJS + PostgreSQL + MCP**.
 
+![Teabloom Workspace — Hierarchical Todo Tasks & QuickJS Formulas](assets/screenshot-main.png)
+
 See [docs/design.md](docs/design.md) for the full architecture and roadmap.
+
+## Screenshots
+
+### Multi-Level Warehouse Inventory & Atomic Steppers
+4-level `Warehouse → Zone → Shelf → SKU` hierarchy with inline `−/+` atomic quantity steppers, `single_select` pills, linked Detail Card, and QuickJS tree-rollup formulas (`total_qty`, `stock_value`).
+
+![Warehouse Inventory TreeGrid](assets/screenshot-inventory.png)
+
+### 10,000-Row Virtual-Scrolled TreeGrid
+Native GPUI virtual scrolling over a 10,000-row, 4-level tree table with instant folding, filtering, and live rollups.
+
+![10,000-Row Stress Bench](assets/screenshot-stress.png)
 
 ## What's in v0.1.0
 
