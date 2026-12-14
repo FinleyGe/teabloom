@@ -11,6 +11,7 @@ mod settings;
 mod tables;
 mod undo_ops;
 mod views;
+mod write_queue;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -42,6 +43,7 @@ use crate::runtime::TokioBridge;
 use crate::sheets::{ActiveSheet, BatchEditForm, EditColumnForm, QuickAddColumnForm, SettingsForm};
 use crate::undo::UndoManager;
 use crate::widgets::{DockHostRegistry, SelectionChannel, WidgetHostContext, dock_area_entity_id};
+use self::write_queue::RowWriteCoordinator;
 
 use self::cache::{
     build_demo_refs_for, build_demo_tables, config_source_label, empty_placeholder_snapshot,
@@ -244,6 +246,7 @@ pub struct WorkspaceView {
     _view_save_task: Option<Task<()>>,
     url_override: Option<String>,
     rolling_back_audit_id: Option<i64>,
+    row_writes: RowWriteCoordinator,
     suppress_table_select_sync: bool,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -685,6 +688,7 @@ impl WorkspaceView {
             _view_save_task: None,
             url_override: None,
             rolling_back_audit_id: None,
+            row_writes: RowWriteCoordinator::new(),
             suppress_table_select_sync: false,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,

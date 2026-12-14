@@ -21,6 +21,7 @@ impl WorkspaceView {
     pub fn connect_postgres(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.connect_seq = self.connect_seq.wrapping_add(1);
         let connect_seq = self.connect_seq;
+        self.row_writes.clear_all();
 
         let cfg_res = if let Some(override_url) = self.url_override.clone() {
             Ok((
@@ -565,7 +566,20 @@ impl WorkspaceView {
                                     let mut dirty_ids = deleted_parents;
                                     this.table_state.update(cx, |tbl, _| {
                                         let snap = &mut tbl.delegate_mut().snapshot;
-                                        for row in rows {
+                                        for mut row in rows {
+                                            // Never let a delayed NOTIFY fetch clobber a row that still has
+                                            // in-flight/queued optimistic edits from this session.
+                                            if this.row_writes.has_pending(&table, row.id) {
+                                                if let Some(queued_cols) =
+                                                    this.row_writes.queued_columns(&table, row.id)
+                                                {
+                                                    for (col, val) in queued_cols {
+                                                        row.values.insert(col.clone(), val.clone());
+                                                    }
+                                                } else {
+                                                    continue;
+                                                }
+                                            }
                                             if let Some(prev_parent) =
                                                 snap.row(row.id).and_then(|r| r.parent_id)
                                                 && prev_parent != row.parent_id.unwrap_or(-1)

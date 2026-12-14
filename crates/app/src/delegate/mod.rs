@@ -389,14 +389,22 @@ impl TreeGridDelegate {
             ColType::Boolean => {
                 let checked = matches!(value, CellValue::Boolean(true));
                 h_flex()
+                    .id(("cell-chk-wrap", (row_id as usize) * 131 + col.id as usize))
                     .w_full()
                     .h_full()
                     .items_center()
                     .justify_center()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .child(
                         Checkbox::new(("cell-chk", (row_id as usize) * 131 + col.id as usize))
                             .checked(checked)
                             .on_click(move |next_checked, window, cx| {
+                                cx.stop_propagation();
                                 let next_val = CellValue::Boolean(*next_checked);
                                 let _ = workspace.update(cx, |ws, cx| {
                                     ws.commit_cell_value(
