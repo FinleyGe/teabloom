@@ -16,7 +16,7 @@ use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
-use teabloom_core::{ChildDeletePolicy, ViewType};
+use teabloom_core::{ChildDeletePolicy, ColType, ViewType};
 
 use crate::i18n::{current_locale, format_i64};
 use crate::panels::{PANEL_DETAIL_CARD, PANEL_SUMMARY_BAR};
@@ -874,6 +874,456 @@ impl WorkspaceView {
         )
     }
 
+    pub(super) fn render_multi_select_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let count = self.multi_selected_count(cx);
+        if count == 0 {
+            return None;
+        }
+        let theme = cx.theme().clone();
+        let is_dark = theme.is_dark();
+        let locale = current_locale(cx);
+        let (visible_count, is_tree_view, editable_cols, active_col, ref_choices) = {
+            let table = self.table_state.read(cx);
+            let delegate = table.delegate();
+            let snap = &delegate.snapshot;
+            let editable: Vec<teabloom_core::ColumnSchema> = snap
+                .schema
+                .columns
+                .iter()
+                .filter(|c| !c.is_formula && c.col_type != ColType::Formula)
+                .cloned()
+                .collect();
+            let active = self
+                .batch_edit_popover
+                .as_ref()
+                .and_then(|f| snap.schema.column_by_name(&f.col_name).cloned());
+            let refs = active
+                .as_ref()
+                .filter(|c| c.col_type == ColType::Reference)
+                .map(|c| delegate.reference_choices(c))
+                .unwrap_or_default();
+            (
+                snap.visible_count(),
+                snap.is_tree_view(),
+                editable,
+                active,
+                refs,
+            )
+        };
+        let write_disabled = self.is_read_only() || self.loading_phase.is_blocking_grid();
+        let all_visible_selected = visible_count > 0 && count >= visible_count;
+        let batch_open = self.batch_edit_popover.is_some();
+        let mod_key = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
+        let alt_key = if cfg!(target_os = "macos") { "⌥" } else { "Alt+" };
+        let del_key = if cfg!(target_os = "macos") { "⌘⌫" } else { "Ctrl+Backspace" };
+
+        let batch_editor_panel = if let (Some(form), Some(col)) = (&self.batch_edit_popover, active_col) {
+            let col_type = col.col_type;
+            let clear_to_null = form.clear_to_null;
+            let bool_val = form.bool_value;
+            let select_val = form.select_value.clone();
+            let multi_vals = form.multi_values.clone();
+            let ref_val = form.ref_value;
+            let value_input = form.value_input.clone();
+            let err_text = form.error.clone();
+            let choices = col.options.choices.clone();
+
+            let value_editor: gpui_kit::AnyElement = if clear_to_null {
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.0))
+                    .bg(theme.secondary)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(locale.batch_edit_will_clear())
+                    .into_any_element()
+            } else {
+                match col_type {
+                    ColType::Boolean => h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child({
+                            let mut b = Button::new("batch-bool-true").xsmall().label("true");
+                            b = if bool_val { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(f) = &mut this.batch_edit_popover {
+                                    f.bool_value = true;
+                                    f.error = None;
+                                }
+                                cx.notify();
+                            }))
+                        })
+                        .child({
+                            let mut b = Button::new("batch-bool-false").xsmall().label("false");
+                            b = if !bool_val { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(f) = &mut this.batch_edit_popover {
+                                    f.bool_value = false;
+                                    f.error = None;
+                                }
+                                cx.notify();
+                            }))
+                        })
+                        .into_any_element(),
+                    ColType::SingleSelect => h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .children(choices.into_iter().enumerate().map(|(idx, opt)| {
+                            let active = select_val.as_deref() == Some(opt.value.as_str());
+                            let val = opt.value.clone();
+                            let mut b = Button::new(("batch-sel-opt", idx))
+                                .xsmall()
+                                .label(opt.value);
+                            b = if active { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(f) = &mut this.batch_edit_popover {
+                                    f.select_value = Some(val.clone());
+                                    f.error = None;
+                                }
+                                cx.notify();
+                            }))
+                        }))
+                        .into_any_element(),
+                    ColType::MultiSelect => h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .children(choices.into_iter().enumerate().map(|(idx, opt)| {
+                            let active = multi_vals.contains(&opt.value);
+                            let val = opt.value.clone();
+                            let mut b = Button::new(("batch-msel-opt", idx))
+                                .xsmall()
+                                .label(opt.value);
+                            b = if active { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(f) = &mut this.batch_edit_popover {
+                                    if let Some(pos) = f.multi_values.iter().position(|x| x == &val)
+                                    {
+                                        f.multi_values.remove(pos);
+                                    } else {
+                                        f.multi_values.push(val.clone());
+                                    }
+                                    f.error = None;
+                                }
+                                cx.notify();
+                            }))
+                        }))
+                        .into_any_element(),
+                    ColType::Reference => h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .children(ref_choices.into_iter().take(16).enumerate().map(
+                            |(idx, (rid, label))| {
+                                let active = ref_val == Some(rid);
+                                let mut b = Button::new(("batch-ref-opt", idx))
+                                    .xsmall()
+                                    .label(label);
+                                b = if active { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(f) = &mut this.batch_edit_popover {
+                                        f.ref_value = Some(rid);
+                                        f.error = None;
+                                    }
+                                    cx.notify();
+                                }))
+                            },
+                        ))
+                        .into_any_element(),
+                    ColType::Text | ColType::Integer | ColType::Number | ColType::Date | ColType::Formula => {
+                        div()
+                            .w(px(220.0))
+                            .child(Input::new(&value_input).xsmall())
+                            .into_any_element()
+                    }
+                }
+            };
+
+            Some(
+                v_flex()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .bg(theme.sidebar)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(theme.muted_foreground)
+                                    .child(locale.batch_edit_column_label()),
+                            )
+                            .children(editable_cols.into_iter().enumerate().map(|(idx, c)| {
+                                let active = c.name == col.name;
+                                let col_clone = c.clone();
+                                let mut b = Button::new(("batch-col-pick", idx))
+                                    .xsmall()
+                                    .label(c.display_name);
+                                b = if active { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(f) = &mut this.batch_edit_popover {
+                                        f.switch_column(&col_clone, window, cx);
+                                    }
+                                    cx.notify();
+                                }))
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(theme.muted_foreground)
+                                            .child(locale.batch_edit_value_label()),
+                                    )
+                                    .child(value_editor)
+                                    .child({
+                                        let mut b = Button::new("batch-toggle-clear")
+                                            .xsmall()
+                                            .label(locale.batch_edit_clear_value());
+                                        b = if clear_to_null { b.primary() } else { b.ghost() };
+                                        b.on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(f) = &mut this.batch_edit_popover {
+                                                f.clear_to_null = !f.clear_to_null;
+                                                f.error = None;
+                                            }
+                                            cx.notify();
+                                        }))
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("batch-edit-cancel")
+                                            .xsmall()
+                                            .ghost()
+                                            .label(locale.btn_cancel())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.close_batch_edit_popover(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("batch-edit-apply")
+                                            .xsmall()
+                                            .primary()
+                                            .disabled(write_disabled)
+                                            .icon(IconName::Check)
+                                            .label(locale.batch_edit_apply(count))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.submit_batch_edit(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .when_some(err_text, |el, msg| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::error_color(is_dark))
+                                .child(msg),
+                        )
+                    }),
+            )
+        } else {
+            None
+        };
+
+        Some(
+            v_flex()
+                .w_full()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_h(px(36.0))
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .bg(theme.primary.opacity(0.08))
+                        .border_b_1()
+                        .border_color(theme.primary.opacity(0.24))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(theme.primary.opacity(0.16))
+                                        .child(
+                                            Icon::new(IconName::ListChecks)
+                                                .size(px(13.0))
+                                                .text_color(theme.primary),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(theme.primary)
+                                                .child(locale.multi_selected_count(count)),
+                                        ),
+                                )
+                                .when(!all_visible_selected, |el| {
+                                    el.child(
+                                        Button::new("btn-multi-select-all")
+                                            .xsmall()
+                                            .ghost()
+                                            .label(locale.btn_select_all_visible(visible_count))
+                                            .tooltip(format!("{mod_key}A"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.select_all_visible_rows(cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("btn-multi-clear")
+                                        .xsmall()
+                                        .ghost()
+                                        .label(locale.btn_clear_selection())
+                                        .tooltip("Esc")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_multi_selection(cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child({
+                                    let mut b = Button::new("btn-multi-batch-edit")
+                                        .xsmall()
+                                        .disabled(write_disabled)
+                                        .icon(IconName::Pencil)
+                                        .label(locale.batch_edit_label());
+                                    b = if batch_open { b.primary() } else { b.outline() };
+                                    b.on_click(cx.listener(|this, _, window, cx| {
+                                        if this.batch_edit_popover.is_some() {
+                                            this.close_batch_edit_popover(cx);
+                                        } else {
+                                            this.open_batch_edit_popover(window, cx);
+                                        }
+                                    }))
+                                })
+                                .child(
+                                    Button::new("btn-multi-copy")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Copy)
+                                        .label(locale.btn_copy())
+                                        .tooltip(format!("{mod_key}C"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.copy_selection_to_clipboard(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("btn-multi-duplicate")
+                                        .xsmall()
+                                        .ghost()
+                                        .disabled(write_disabled)
+                                        .icon(IconName::CopyPlus)
+                                        .label(locale.btn_duplicate())
+                                        .tooltip(format!("{mod_key}D"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.duplicate_selected_rows(window, cx);
+                                        })),
+                                )
+                                .when(is_tree_view, |el| {
+                                    el.child(
+                                        Button::new("btn-multi-move-up")
+                                            .xsmall()
+                                            .ghost()
+                                            .compact()
+                                            .disabled(write_disabled)
+                                            .icon(IconName::ArrowUp)
+                                            .tooltip(format!("{alt_key}↑"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.move_selected_row_vertical(-1, window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("btn-multi-move-down")
+                                            .xsmall()
+                                            .ghost()
+                                            .compact()
+                                            .disabled(write_disabled)
+                                            .icon(IconName::ArrowDown)
+                                            .tooltip(format!("{alt_key}↓"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.move_selected_row_vertical(1, window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("btn-multi-indent")
+                                            .xsmall()
+                                            .ghost()
+                                            .compact()
+                                            .disabled(write_disabled)
+                                            .icon(IconName::ListIndentIncrease)
+                                            .tooltip(format!("{mod_key}]"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.indent_selected_row(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("btn-multi-outdent")
+                                            .xsmall()
+                                            .ghost()
+                                            .compact()
+                                            .disabled(write_disabled)
+                                            .icon(IconName::ListIndentDecrease)
+                                            .tooltip(format!("{mod_key}["))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.outdent_selected_row(window, cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("btn-multi-delete")
+                                        .xsmall()
+                                        .danger()
+                                        .disabled(write_disabled)
+                                        .icon(IconName::Trash)
+                                        .label(locale.btn_delete())
+                                        .tooltip(del_key)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.handle_delete_selected_row(window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .children(batch_editor_panel),
+        )
+    }
+
     pub(super) fn render_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let banner = self.banner.as_ref()?;
         let theme = cx.theme();
@@ -884,7 +1334,8 @@ impl WorkspaceView {
             BannerKind::Warning
             | BannerKind::OfflineCached
             | BannerKind::VersionConflict
-            | BannerKind::ConfirmDeleteChildren { .. } => {
+            | BannerKind::ConfirmDeleteChildren { .. }
+            | BannerKind::ConfirmBatchDeleteChildren { .. } => {
                 let warn = theme::warning_color(is_dark);
                 (warn.opacity(0.10), warn.opacity(0.28), theme.foreground)
             }
@@ -941,6 +1392,46 @@ impl WorkspaceView {
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.delete_row_with_policy(
                                                 row_id,
+                                                ChildDeletePolicy::Cascade,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            },
+                        )
+                        .when_some(
+                            match &kind {
+                                BannerKind::ConfirmBatchDeleteChildren { row_ids } => {
+                                    Some(row_ids.clone())
+                                }
+                                _ => None,
+                            },
+                            |el, row_ids| {
+                                let ids_reparent = row_ids.clone();
+                                let ids_cascade = row_ids;
+                                el.child(
+                                    Button::new("btn-batch-del-reparent")
+                                        .small()
+                                        .outline()
+                                        .label(locale.btn_reparent_children())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.delete_rows_with_policy(
+                                                ids_reparent.clone(),
+                                                ChildDeletePolicy::Reparent,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("btn-batch-del-cascade")
+                                        .small()
+                                        .danger()
+                                        .label(locale.btn_delete_subtree())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.delete_rows_with_policy(
+                                                ids_cascade.clone(),
                                                 ChildDeletePolicy::Cascade,
                                                 window,
                                                 cx,
@@ -1037,14 +1528,19 @@ impl WorkspaceView {
     pub(super) fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let locale = current_locale(cx);
-        let selected_info: SharedString = {
+        let multi_count = self.multi_selected_count(cx);
+        let selected_info: SharedString = if multi_count > 0 {
+            locale.status_multi_selected(multi_count).into()
+        } else {
             let table = self.table_state.read(cx);
             let delegate = table.delegate();
             let snap = &delegate.snapshot;
             if let Some((r, c)) = table.selected_cell() {
                 if let Some(vis) = snap.visible_row(r) {
                     let ver = snap.row(vis.row_id).map(|row| row.row_version).unwrap_or(0);
-                    let col_name = if delegate.is_add_column_slot(c) {
+                    let col_name = if delegate.is_selection_col(c) {
+                        "✓"
+                    } else if delegate.is_add_column_slot(c) {
                         "+"
                     } else {
                         delegate

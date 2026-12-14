@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::component::dock::{BasePanelView, DockArea};
@@ -22,6 +22,8 @@ pub struct SelectionChanged {
 pub struct SelectionChannel {
     active_table: String,
     selected_by_table: HashMap<String, Option<RowId>>,
+    multi_by_table: HashMap<String, HashSet<RowId>>,
+    anchor_by_table: HashMap<String, RowId>,
 }
 
 impl EventEmitter<SelectionChanged> for SelectionChannel {}
@@ -31,6 +33,8 @@ impl SelectionChannel {
         Self {
             active_table: initial_table.into(),
             selected_by_table: HashMap::new(),
+            multi_by_table: HashMap::new(),
+            anchor_by_table: HashMap::new(),
         }
     }
 
@@ -47,6 +51,21 @@ impl SelectionChannel {
         self.selected_by_table.get(table).copied().flatten()
     }
 
+    pub fn multi_selected_for(&self, table: &str) -> HashSet<RowId> {
+        self.multi_by_table.get(table).cloned().unwrap_or_default()
+    }
+
+    pub fn active_multi_selected(&self) -> HashSet<RowId> {
+        self.multi_selected_for(&self.active_table)
+    }
+
+    pub fn active_multi_count(&self) -> usize {
+        self.multi_by_table
+            .get(&self.active_table)
+            .map_or(0, HashSet::len)
+    }
+
+    /// Single-row cursor selection (also clears explicit multi-selection on `table` and sets anchor).
     pub fn set_selection(
         &mut self,
         table: String,
@@ -54,11 +73,155 @@ impl SelectionChannel {
         cx: &mut Context<Self>,
     ) {
         let prev = self.selected_by_table.get(&table).copied().flatten();
+        let had_multi = self
+            .multi_by_table
+            .get(&table)
+            .is_some_and(|s| !s.is_empty());
         let active_changed = self.active_table != table;
-        if prev != row_id || active_changed {
+        if prev != row_id || had_multi || active_changed {
             self.active_table = table.clone();
             self.selected_by_table.insert(table.clone(), row_id);
+            if let Some(id) = row_id {
+                self.anchor_by_table.insert(table.clone(), id);
+            } else {
+                self.anchor_by_table.remove(&table);
+            }
+            if had_multi {
+                self.multi_by_table.remove(&table);
+            }
             cx.emit(SelectionChanged { table, row_id });
+            cx.notify();
+        }
+    }
+
+    /// Toggle `row_id` in the multi-selection set.
+    /// When `seed_from_active` is true (e.g. `Cmd/Ctrl+Click`) and no multi-selection exists yet,
+    /// the previously focused row is included before toggling `row_id`.
+    pub fn toggle_multi_row(
+        &mut self,
+        table: String,
+        row_id: RowId,
+        seed_from_active: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_table = table.clone();
+        let prev_active = self.selected_by_table.get(&table).copied().flatten();
+        let set = self.multi_by_table.entry(table.clone()).or_default();
+        if set.is_empty()
+            && seed_from_active
+            && let Some(prev) = prev_active
+            && prev != row_id
+        {
+            set.insert(prev);
+        }
+        if !set.remove(&row_id) {
+            set.insert(row_id);
+        }
+        self.selected_by_table.insert(table.clone(), Some(row_id));
+        self.anchor_by_table.insert(table.clone(), row_id);
+        cx.emit(SelectionChanged {
+            table,
+            row_id: Some(row_id),
+        });
+        cx.notify();
+    }
+
+    /// Select all rows in `visible_ids` between the current anchor (or active row) and `target_row_id`.
+    pub fn select_range(
+        &mut self,
+        table: String,
+        visible_ids: &[RowId],
+        target_row_id: RowId,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_table = table.clone();
+        let anchor = self
+            .anchor_by_table
+            .get(&table)
+            .copied()
+            .or_else(|| self.selected_by_table.get(&table).copied().flatten())
+            .filter(|id| visible_ids.contains(id))
+            .unwrap_or(target_row_id);
+        self.anchor_by_table.insert(table.clone(), anchor);
+
+        let range = compute_range_selection(visible_ids, anchor, target_row_id);
+        self.multi_by_table.insert(table.clone(), range);
+        self.selected_by_table
+            .insert(table.clone(), Some(target_row_id));
+        cx.emit(SelectionChanged {
+            table,
+            row_id: Some(target_row_id),
+        });
+        cx.notify();
+    }
+
+    /// Replace the multi-selection set on `table` (e.g. Select All Visible).
+    pub fn set_multi_selection(
+        &mut self,
+        table: String,
+        row_ids: HashSet<RowId>,
+        active_row: Option<RowId>,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_table = table.clone();
+        if row_ids.is_empty() {
+            self.multi_by_table.remove(&table);
+        } else {
+            self.multi_by_table.insert(table.clone(), row_ids);
+        }
+        if let Some(id) = active_row {
+            self.selected_by_table.insert(table.clone(), Some(id));
+            self.anchor_by_table.entry(table.clone()).or_insert(id);
+        }
+        let row_id = self.selected_for(&table);
+        cx.emit(SelectionChanged { table, row_id });
+        cx.notify();
+    }
+
+    /// Clear explicit multi-selection while keeping the active cursor row intact.
+    pub fn clear_multi_selection(&mut self, table: &str, cx: &mut Context<Self>) -> bool {
+        let removed = self
+            .multi_by_table
+            .remove(table)
+            .is_some_and(|s| !s.is_empty());
+        if removed {
+            let row_id = self.selected_for(table);
+            cx.emit(SelectionChanged {
+                table: table.to_string(),
+                row_id,
+            });
+            cx.notify();
+        }
+        removed
+    }
+
+    /// Remove any multi-selected or anchored IDs that no longer exist in `existing_ids`.
+    pub fn prune_missing(&mut self, table: &str, existing_ids: &HashSet<RowId>, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if let Some(set) = self.multi_by_table.get_mut(table) {
+            let before = set.len();
+            set.retain(|id| existing_ids.contains(id));
+            if set.len() != before {
+                changed = true;
+            }
+            if set.is_empty() {
+                self.multi_by_table.remove(table);
+            }
+        }
+        if self
+            .anchor_by_table
+            .get(table)
+            .is_some_and(|id| !existing_ids.contains(id))
+        {
+            self.anchor_by_table.remove(table);
+            changed = true;
+        }
+        if changed {
+            let row_id = self.selected_for(table);
+            cx.emit(SelectionChanged {
+                table: table.to_string(),
+                row_id,
+            });
             cx.notify();
         }
     }
@@ -70,6 +233,27 @@ impl SelectionChannel {
         cx.emit(SelectionChanged { table, row_id });
         cx.notify();
     }
+}
+
+/// Compute the contiguous inclusive set of row IDs between `anchor` and `target` in `visible_ids`.
+pub fn compute_range_selection(
+    visible_ids: &[RowId],
+    anchor: RowId,
+    target: RowId,
+) -> HashSet<RowId> {
+    let Some(target_pos) = visible_ids.iter().position(|&id| id == target) else {
+        return HashSet::from([target]);
+    };
+    let anchor_pos = visible_ids
+        .iter()
+        .position(|&id| id == anchor)
+        .unwrap_or(target_pos);
+    let (start, end) = if anchor_pos <= target_pos {
+        (anchor_pos, target_pos)
+    } else {
+        (target_pos, anchor_pos)
+    };
+    visible_ids[start..=end].iter().copied().collect()
 }
 
 /// Host handles injected into built-in panels and future V0.3 `gpui-shell` widgets.
@@ -135,4 +319,31 @@ impl DockHostRegistry {
 
 pub fn dock_area_entity_id(area: &Entity<DockArea>) -> EntityId {
     area.entity_id()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_range_selection_forward_and_backward() {
+        let visible = vec![10, 20, 30, 40, 50];
+        assert_eq!(
+            compute_range_selection(&visible, 20, 40),
+            HashSet::from([20, 30, 40])
+        );
+        assert_eq!(
+            compute_range_selection(&visible, 40, 20),
+            HashSet::from([20, 30, 40])
+        );
+        assert_eq!(
+            compute_range_selection(&visible, 30, 30),
+            HashSet::from([30])
+        );
+        // Missing anchor falls back to target alone.
+        assert_eq!(
+            compute_range_selection(&visible, 999, 40),
+            HashSet::from([40])
+        );
+    }
 }

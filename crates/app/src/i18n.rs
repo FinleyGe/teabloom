@@ -1429,6 +1429,202 @@ impl Locale {
     pub fn phase_refreshing_short(self) -> &'static str {
         self.pick("Refreshing…", "刷新中…")
     }
+
+    // --- Multi-select, batch operations, context menu & shortcuts ---
+
+    pub fn menu_select_all(self) -> &'static str {
+        self.pick("Select All Rows", "全选可见行")
+    }
+
+    pub fn multi_selected_count(self, n: usize) -> String {
+        match self {
+            Self::En => format!("{n} selected"),
+            Self::ZhCn => format!("已选 {n} 行"),
+        }
+    }
+
+    pub fn btn_select_all_visible(self, n: usize) -> String {
+        match self {
+            Self::En => format!("Select All ({n})"),
+            Self::ZhCn => format!("全选 ({n})"),
+        }
+    }
+
+    pub fn btn_clear_selection(self) -> &'static str {
+        self.pick("Clear", "取消选择")
+    }
+
+    pub fn btn_copy(self) -> &'static str {
+        self.pick("Copy", "复制")
+    }
+
+    pub fn btn_duplicate(self) -> &'static str {
+        self.pick("Duplicate", "复制行")
+    }
+
+    pub fn batch_edit_label(self) -> &'static str {
+        self.pick("Batch Edit", "批量修改")
+    }
+
+    pub fn batch_edit_column_label(self) -> &'static str {
+        self.pick("Field:", "字段：")
+    }
+
+    pub fn batch_edit_value_label(self) -> &'static str {
+        self.pick("Value:", "新值：")
+    }
+
+    pub fn batch_edit_clear_value(self) -> &'static str {
+        self.pick("Clear (NULL)", "置空 (NULL)")
+    }
+
+    pub fn batch_edit_will_clear(self) -> &'static str {
+        self.pick("Will clear field to NULL", "将清空该字段为 NULL")
+    }
+
+    pub fn batch_edit_apply(self, n: usize) -> String {
+        match self {
+            Self::En => format!("Apply to {n} rows"),
+            Self::ZhCn => format!("应用到 {n} 行"),
+        }
+    }
+
+    pub fn status_multi_selected(self, n: usize) -> String {
+        match self {
+            Self::En => format!("{n} rows selected · Esc to clear · ⌘C copy · ⌘D duplicate · ⌘⌫ delete"),
+            Self::ZhCn => format!("已选中 {n} 行 · Esc 取消 · ⌘C 复制 · ⌘D 复制行 · ⌘⌫ 删除"),
+        }
+    }
+
+    pub fn banner_copied_cell(self) -> &'static str {
+        self.pick("Copied cell to clipboard.", "已复制单元格内容。")
+    }
+
+    pub fn banner_copied_rows(self, n: usize) -> String {
+        match self {
+            Self::En => {
+                if n == 1 {
+                    "Copied 1 row to clipboard (TSV).".to_string()
+                } else {
+                    format!("Copied {n} rows to clipboard (TSV).")
+                }
+            }
+            Self::ZhCn => format!("已复制 {n} 行到剪贴板（TSV）。"),
+        }
+    }
+
+    pub fn banner_batch_updated(self, n: usize) -> String {
+        match self {
+            Self::En => format!("Updated {n} row(s)."),
+            Self::ZhCn => format!("已批量更新 {n} 行。"),
+        }
+    }
+
+    pub fn banner_batch_deleted(self, n: usize) -> String {
+        match self {
+            Self::En => format!("Deleted {n} row(s)."),
+            Self::ZhCn => format!("已批量删除 {n} 行。"),
+        }
+    }
+
+    pub fn banner_duplicated_rows(self, n: usize) -> String {
+        match self {
+            Self::En => format!("Duplicated {n} row(s)."),
+            Self::ZhCn => format!("已复制生成 {n} 行。"),
+        }
+    }
+
+    pub fn banner_batch_delete_has_children(self, selected: usize, children: usize) -> String {
+        match self {
+            Self::En => format!(
+                "{selected} selected row(s) have {children} unselected child row(s). Choose how to delete:"
+            ),
+            Self::ZhCn => format!(
+                "选中的 {selected} 行下有 {children} 行未选中的子项，请选择删除方式："
+            ),
+        }
+    }
+
+    pub fn ctx_copy_row(self) -> &'static str {
+        self.pick("Copy Row (TSV)", "复制该行 (TSV)")
+    }
+
+    pub fn ctx_copy_rows(self, n: usize) -> String {
+        match self {
+            Self::En => format!("Copy {n} Rows (TSV)"),
+            Self::ZhCn => format!("复制 {n} 行 (TSV)"),
+        }
+    }
+
+    pub fn ctx_duplicate_row(self) -> &'static str {
+        self.pick("Duplicate Row", "复制该行")
+    }
+
+    pub fn ctx_duplicate_rows(self, n: usize) -> String {
+        match self {
+            Self::En => format!("Duplicate {n} Rows"),
+            Self::ZhCn => format!("复制生成 {n} 行"),
+        }
+    }
+
+    pub fn ctx_indent(self) -> &'static str {
+        self.pick("Indent", "缩进为子项")
+    }
+
+    pub fn ctx_outdent(self) -> &'static str {
+        self.pick("Outdent", "提升层级")
+    }
+
+    pub fn ctx_delete_row(self) -> &'static str {
+        self.pick("Delete Row", "删除该行")
+    }
+
+    pub fn ctx_delete_rows(self, n: usize) -> String {
+        match self {
+            Self::En => format!("Delete {n} Rows"),
+            Self::ZhCn => format!("删除选中的 {n} 行"),
+        }
+    }
+
+    pub fn shortcut_select_rows_click(self) -> &'static str {
+        self.pick("Multi-select / range select rows", "多选 / 连续范围选择行")
+    }
+
+    pub fn shortcut_select_range_keys(self) -> &'static str {
+        self.pick("Extend row selection up / down", "向上 / 向下扩展行选择")
+    }
+
+    pub fn shortcut_toggle_row_select(self) -> &'static str {
+        self.pick("Toggle current row selection", "切换当前行选中状态")
+    }
+
+    pub fn shortcut_select_all(self) -> &'static str {
+        self.pick("Select all visible rows", "全选当前可见行")
+    }
+
+    pub fn shortcut_clear_selection(self) -> &'static str {
+        self.pick("Cancel edit / clear selection", "取消编辑 / 清除多选")
+    }
+
+    pub fn shortcut_copy_selection(self) -> &'static str {
+        self.pick("Copy cell or selected rows (TSV)", "复制单元格或选中行 (TSV)")
+    }
+
+    pub fn shortcut_duplicate_rows(self) -> &'static str {
+        self.pick("Duplicate selected row(s)", "复制当前或选中行")
+    }
+
+    pub fn shortcut_focus_filter(self) -> &'static str {
+        self.pick("Focus search / filter box", "聚焦搜索筛选框")
+    }
+
+    pub fn shortcut_refresh_table(self) -> &'static str {
+        self.pick("Refresh current table", "刷新当前数据表")
+    }
+
+    pub fn shortcut_expand_collapse_all(self) -> &'static str {
+        self.pick("Expand / collapse all tree nodes", "展开 / 折叠全部树节点")
+    }
 }
 
 #[cfg(test)]

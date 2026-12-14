@@ -19,8 +19,10 @@ use gpui_kit::{
 use crate::i18n::current_locale;
 use crate::widgets::{WidgetFactory, WidgetHostContext};
 use crate::workspace::{
-    AddChildRow, AddSiblingRow, CancelEditCell, DeleteSelectedRow, IndentRow, LoadingPhase,
-    MoveRowDown, MoveRowUp, OutdentRow, StartEditCell, ToggleExpandSelected,
+    AddChildRow, AddSiblingRow, CancelEditCell, CollapseAllRows, CopySelection, DeleteSelectedRow,
+    DuplicateSelectedRows, ExpandAllRows, ExtendSelectionDown, ExtendSelectionUp, IndentRow,
+    LoadingPhase, MoveRowDown, MoveRowUp, OutdentRow, SelectAllRows, StartEditCell,
+    ToggleExpandSelected, ToggleRowSelection,
 };
 
 use super::PANEL_TREE_GRID;
@@ -131,6 +133,14 @@ impl Render for TreeGridPanel {
         let ws_down = self.host.workspace.clone();
         let ws_indent = self.host.workspace.clone();
         let ws_outdent = self.host.workspace.clone();
+        let ws_select_all = self.host.workspace.clone();
+        let ws_ext_up = self.host.workspace.clone();
+        let ws_ext_down = self.host.workspace.clone();
+        let ws_toggle_sel = self.host.workspace.clone();
+        let ws_copy = self.host.workspace.clone();
+        let ws_dup = self.host.workspace.clone();
+        let ws_expand_all = self.host.workspace.clone();
+        let ws_collapse_all = self.host.workspace.clone();
 
         v_flex()
             .key_context("TeabloomGrid")
@@ -140,14 +150,10 @@ impl Render for TreeGridPanel {
                 let _ = ws_start.update(cx, |ws, cx| ws.handle_start_edit_cell(window, cx));
             })
             .on_action(move |_: &CancelEditCell, window, cx| {
-                let _ = ws_cancel.update(cx, |ws, cx| ws.cancel_active_edit(window, cx));
+                let _ = ws_cancel.update(cx, |ws, cx| ws.handle_grid_escape(window, cx));
             })
             .on_action(move |_: &gpui_kit::component::input::Escape, window, cx| {
-                let _ = ws_escape.update(cx, |ws, cx| {
-                    if ws.is_grid_editing(cx) {
-                        ws.cancel_active_edit(window, cx);
-                    }
-                });
+                let _ = ws_escape.update(cx, |ws, cx| ws.handle_grid_escape(window, cx));
             })
             .on_action(move |_: &ToggleExpandSelected, window, cx| {
                 let _ = ws_toggle.update(cx, |ws, cx| ws.handle_toggle_expand_selected(window, cx));
@@ -172,6 +178,30 @@ impl Render for TreeGridPanel {
             })
             .on_action(move |_: &OutdentRow, window, cx| {
                 let _ = ws_outdent.update(cx, |ws, cx| ws.outdent_selected_row(window, cx));
+            })
+            .on_action(move |_: &SelectAllRows, _window, cx| {
+                let _ = ws_select_all.update(cx, |ws, cx| ws.select_all_visible_rows(cx));
+            })
+            .on_action(move |_: &ExtendSelectionUp, _window, cx| {
+                let _ = ws_ext_up.update(cx, |ws, cx| ws.extend_selection_vertical(-1, cx));
+            })
+            .on_action(move |_: &ExtendSelectionDown, _window, cx| {
+                let _ = ws_ext_down.update(cx, |ws, cx| ws.extend_selection_vertical(1, cx));
+            })
+            .on_action(move |_: &ToggleRowSelection, _window, cx| {
+                let _ = ws_toggle_sel.update(cx, |ws, cx| ws.toggle_current_row_selection(cx));
+            })
+            .on_action(move |_: &CopySelection, _window, cx| {
+                let _ = ws_copy.update(cx, |ws, cx| ws.copy_selection_to_clipboard(cx));
+            })
+            .on_action(move |_: &DuplicateSelectedRows, window, cx| {
+                let _ = ws_dup.update(cx, |ws, cx| ws.duplicate_selected_rows(window, cx));
+            })
+            .on_action(move |_: &ExpandAllRows, _window, cx| {
+                let _ = ws_expand_all.update(cx, |ws, cx| ws.expand_all_rows(cx));
+            })
+            .on_action(move |_: &CollapseAllRows, _window, cx| {
+                let _ = ws_collapse_all.update(cx, |ws, cx| ws.collapse_all_rows(cx));
             })
             .when(loading_phase.is_busy(), |el| {
                 let status_msg = loading_phase

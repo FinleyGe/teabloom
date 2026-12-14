@@ -6,6 +6,15 @@ pub const MAX_UNDO_DEPTH: usize = 100;
 
 /// Reversible mutation recorded for per-table Undo / Redo.
 #[derive(Debug, Clone)]
+pub struct BatchRowMove {
+    pub row_id: RowId,
+    pub old_parent_id: Option<RowId>,
+    pub old_sort_order: f64,
+    pub new_parent_id: Option<RowId>,
+    pub new_sort_order: f64,
+}
+
+#[derive(Debug, Clone)]
 pub enum UndoEntry {
     CellEdit {
         row_id: RowId,
@@ -30,6 +39,26 @@ pub enum UndoEntry {
         new_parent_id: Option<RowId>,
         new_sort_order: f64,
     },
+    BatchCellEdit {
+        col_name: String,
+        /// `(row_id, old_value, new_value)`
+        changes: Vec<(RowId, CellValue, CellValue)>,
+    },
+    BatchRowsCreated {
+        rows: Vec<RowData>,
+    },
+    BatchRowsDeleted {
+        policy: ChildDeletePolicy,
+        /// Top-level target root IDs deleted in order (used for Redo).
+        root_ids: Vec<RowId>,
+        /// All deleted rows in parent-before-child order (used for Undo restore).
+        deleted_rows: Vec<RowData>,
+        /// For `ChildDeletePolicy::Reparent`: `(child_id, old_parent_id, new_parent_id)`.
+        reparented_children: Vec<(RowId, Option<RowId>, Option<RowId>)>,
+    },
+    BatchRowsMoved {
+        moves: Vec<BatchRowMove>,
+    },
 }
 
 impl UndoEntry {
@@ -39,6 +68,10 @@ impl UndoEntry {
             Self::RowCreated { .. } => "add row",
             Self::RowsDeleted { .. } => "delete row",
             Self::RowMoved { .. } => "move row",
+            Self::BatchCellEdit { .. } => "batch edit",
+            Self::BatchRowsCreated { .. } => "duplicate rows",
+            Self::BatchRowsDeleted { .. } => "batch delete",
+            Self::BatchRowsMoved { .. } => "batch move",
         }
     }
 }

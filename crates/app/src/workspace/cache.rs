@@ -313,9 +313,11 @@ impl WorkspaceView {
                 .map(|v| v.row_id)
         });
         let table_name = self.active_table_name.clone();
+        self.batch_edit_popover = None;
         self.selection.update(cx, |ch, cx| {
             ch.set_selection(table_name, row_id, cx);
         });
+        self.sync_delegate_multi_selection(cx);
     }
 
     pub(super) fn capture_view_state(&self, cx: &App) -> PreservedViewState {
@@ -377,16 +379,28 @@ impl WorkspaceView {
             .filter(|id| snap.rows.contains_key(id))
             .or_else(|| snap.visible_row(0).map(|v| v.row_id));
 
+        let existing_ids: HashSet<RowId> = snap.rows.keys().copied().collect();
         let is_read_only = self.is_read_only();
         self.active_table_name = table_name.clone();
+        self.batch_edit_popover = None;
+        self.selection.update(cx, |ch, cx| {
+            ch.prune_missing(&table_name, &existing_ids, cx);
+        });
+        let multi_for_table = self.selection.read(cx).multi_selected_for(&table_name);
         self.table_state.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
             delegate.set_snapshot(snap, ref_index, ref_schemas);
+            delegate.set_selected_rows(multi_for_table);
             delegate.set_view_projection(&hidden_columns, &column_order, is_read_only);
             table.refresh(cx);
         });
         self.selection.update(cx, |ch, cx| {
-            ch.set_selection(table_name, next_selected, cx);
+            let existing_multi = ch.multi_selected_for(&table_name);
+            if existing_multi.is_empty() {
+                ch.set_selection(table_name, next_selected, cx);
+            } else {
+                ch.set_multi_selection(table_name, existing_multi, next_selected, cx);
+            }
             ch.notify_data_updated(cx);
         });
     }

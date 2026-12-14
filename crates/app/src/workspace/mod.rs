@@ -4,6 +4,7 @@ mod connection;
 mod dock;
 mod editing;
 mod modals;
+mod multi_select;
 mod rows;
 mod schema_ops;
 mod settings;
@@ -38,7 +39,7 @@ use teabloom_core::{
 use crate::delegate::TreeGridDelegate;
 use crate::i18n::{Locale, current_locale};
 use crate::runtime::TokioBridge;
-use crate::sheets::{ActiveSheet, EditColumnForm, QuickAddColumnForm, SettingsForm};
+use crate::sheets::{ActiveSheet, BatchEditForm, EditColumnForm, QuickAddColumnForm, SettingsForm};
 use crate::undo::UndoManager;
 use crate::widgets::{DockHostRegistry, SelectionChannel, WidgetHostContext, dock_area_entity_id};
 
@@ -67,7 +68,17 @@ gpui_kit::actions!(
         MoveRowUp,
         MoveRowDown,
         IndentRow,
-        OutdentRow
+        OutdentRow,
+        SelectAllRows,
+        ExtendSelectionUp,
+        ExtendSelectionDown,
+        ToggleRowSelection,
+        CopySelection,
+        DuplicateSelectedRows,
+        FocusFilter,
+        RefreshTable,
+        ExpandAllRows,
+        CollapseAllRows
     ]
 );
 
@@ -169,6 +180,7 @@ enum BannerKind {
     Error,
     OfflineCached,
     ConfirmDeleteChildren { row_id: RowId },
+    ConfirmBatchDeleteChildren { row_ids: Vec<RowId> },
     ConfirmDeleteTable { table_name: String },
     VersionConflict,
 }
@@ -220,6 +232,7 @@ pub struct WorkspaceView {
     active_sheet: Option<ActiveSheet>,
     quick_add_col_popover: Option<QuickAddColumnForm>,
     edit_col_popover: Option<EditColumnForm>,
+    batch_edit_popover: Option<BatchEditForm>,
     settings_page: Option<SettingsForm>,
     undo: UndoManager,
     views_by_table: HashMap<String, Vec<ViewDef>>,
@@ -230,6 +243,7 @@ pub struct WorkspaceView {
     _view_save_task: Option<Task<()>>,
     url_override: Option<String>,
     rolling_back_audit_id: Option<i64>,
+    suppress_table_select_sync: bool,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -437,6 +451,8 @@ impl WorkspaceView {
             )
             .cell_selectable(true)
             .row_selectable(true)
+            .row_header(false)
+            .select_on_modifier_click(false)
             .col_resizable(true)
             .sortable(true)
         });
@@ -493,17 +509,61 @@ impl WorkspaceView {
         subscriptions.push(cx.subscribe_in(
             &table_state,
             window,
-            |this, _table, event, window, cx| match event {
+            |this, table, event, window, cx| match event {
                 TableEvent::DoubleClickedCell(row_ix, col_ix) => {
+                    if table.read(cx).delegate().is_selection_col(*col_ix) {
+                        return;
+                    }
                     this.sync_selection_from_row_ix(Some(*row_ix), cx);
                     this.begin_edit_at(*row_ix, *col_ix, window, cx);
                 }
-                TableEvent::SelectCell(row_ix, _) | TableEvent::SelectRow(row_ix) => {
+                TableEvent::SelectCell(row_ix, col_ix) => {
+                    if this.suppress_table_select_sync {
+                        return;
+                    }
                     this.close_picker_if_open(window, cx);
-                    this.sync_selection_from_row_ix(Some(*row_ix), cx);
+                    if table.read(cx).delegate().is_selection_col(*col_ix) {
+                        return;
+                    }
+                    let mods = window.modifiers();
+                    let is_secondary = if cfg!(target_os = "macos") {
+                        mods.platform
+                    } else {
+                        mods.control
+                    };
+                    if mods.shift {
+                        this.select_row_range_to(*row_ix, cx);
+                    } else if is_secondary {
+                        this.toggle_row_selection_at(*row_ix, true, cx);
+                    } else {
+                        this.sync_selection_from_row_ix(Some(*row_ix), cx);
+                    }
+                    cx.notify();
+                }
+                TableEvent::SelectRow(row_ix) => {
+                    if this.suppress_table_select_sync {
+                        return;
+                    }
+                    this.close_picker_if_open(window, cx);
+                    let mods = window.modifiers();
+                    let is_secondary = if cfg!(target_os = "macos") {
+                        mods.platform
+                    } else {
+                        mods.control
+                    };
+                    if mods.shift {
+                        this.select_row_range_to(*row_ix, cx);
+                    } else if is_secondary {
+                        this.toggle_row_selection_at(*row_ix, true, cx);
+                    } else {
+                        this.sync_selection_from_row_ix(Some(*row_ix), cx);
+                    }
                     cx.notify();
                 }
                 TableEvent::ClearSelection => {
+                    if this.suppress_table_select_sync {
+                        return;
+                    }
                     this.close_picker_if_open(window, cx);
                     this.sync_selection_from_row_ix(None, cx);
                     cx.notify();
@@ -600,6 +660,7 @@ impl WorkspaceView {
             active_sheet: None,
             quick_add_col_popover: None,
             edit_col_popover: None,
+            batch_edit_popover: None,
             settings_page: None,
             undo: UndoManager::new(),
             views_by_table,
@@ -610,6 +671,7 @@ impl WorkspaceView {
             _view_save_task: None,
             url_override: None,
             rolling_back_audit_id: None,
+            suppress_table_select_sync: false,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
@@ -729,6 +791,12 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &RedoAction, window, cx| {
                 this.perform_redo(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &FocusFilter, window, cx| {
+                this.focus_filter_input(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RefreshTable, window, cx| {
+                this.refresh_current_table(window, cx);
+            }))
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
@@ -747,6 +815,7 @@ impl Render for WorkspaceView {
                             .overflow_hidden()
                             .child(self.render_toolbar(cx))
                             .children(self.render_view_bar(cx))
+                            .children(self.render_multi_select_bar(cx))
                             .children(self.render_banner(cx))
                             .children(self.render_active_sheet(cx))
                             .child(

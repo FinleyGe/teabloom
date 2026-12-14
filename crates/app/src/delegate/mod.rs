@@ -51,6 +51,7 @@ pub struct TreeGridDelegate {
     pub ref_schemas: HashMap<String, TableSchema>,
     pub active_edit: Option<ActiveEdit>,
     pub active_header_edit: Option<ActiveHeaderEdit>,
+    pub selected_rows: HashSet<RowId>,
     hidden_columns: HashSet<String>,
     column_order: Vec<String>,
     visible_col_indices: Vec<usize>,
@@ -72,6 +73,7 @@ impl TreeGridDelegate {
             ref_schemas,
             active_edit: None,
             active_header_edit: None,
+            selected_rows: HashSet::new(),
             hidden_columns: HashSet::new(),
             column_order: Vec::new(),
             visible_col_indices: Vec::new(),
@@ -81,6 +83,10 @@ impl TreeGridDelegate {
         };
         delegate.rebuild_visible_columns();
         delegate
+    }
+
+    pub fn set_selected_rows(&mut self, rows: HashSet<RowId>) {
+        self.selected_rows = rows;
     }
 
     pub fn set_snapshot(
@@ -145,13 +151,30 @@ impl TreeGridDelegate {
         self.show_add_column = !self.read_only && !cols.is_empty();
     }
 
+    pub fn has_selection_col(&self) -> bool {
+        !self.snapshot.schema.columns.is_empty()
+    }
+
+    pub fn data_col_offset(&self) -> usize {
+        usize::from(self.has_selection_col())
+    }
+
+    pub fn is_selection_col(&self, col_ix: usize) -> bool {
+        self.has_selection_col() && col_ix == 0
+    }
+
+    pub fn is_primary_data_col(&self, col_ix: usize) -> bool {
+        self.has_selection_col() && col_ix == self.data_col_offset()
+    }
+
     pub fn visible_column(&self, col_ix: usize) -> Option<&ColumnSchema> {
-        let &schema_ix = self.visible_col_indices.get(col_ix)?;
+        let data_ix = col_ix.checked_sub(self.data_col_offset())?;
+        let &schema_ix = self.visible_col_indices.get(data_ix)?;
         self.snapshot.schema.columns.get(schema_ix)
     }
 
     pub fn is_add_column_slot(&self, col_ix: usize) -> bool {
-        self.show_add_column && col_ix == self.visible_col_indices.len()
+        self.show_add_column && col_ix == self.data_col_offset() + self.visible_col_indices.len()
     }
 
     pub fn is_editing_cell(&self, row_id: RowId, col_name: &str) -> bool {
@@ -618,7 +641,7 @@ impl TreeGridDelegate {
 
 impl TableDelegate for TreeGridDelegate {
     fn columns_count(&self, _cx: &App) -> usize {
-        self.visible_col_indices.len() + usize::from(self.show_add_column)
+        self.data_col_offset() + self.visible_col_indices.len() + usize::from(self.show_add_column)
     }
 
     fn rows_count(&self, _cx: &App) -> usize {
@@ -626,6 +649,15 @@ impl TableDelegate for TreeGridDelegate {
     }
 
     fn column(&self, col_ix: usize, _cx: &App) -> Column {
+        if self.is_selection_col(col_ix) {
+            return Column::new("__select__", "")
+                .width(px(34.0))
+                .min_width(px(34.0))
+                .max_width(px(34.0))
+                .resizable(false)
+                .movable(false)
+                .fixed_left();
+        }
         if self.is_add_column_slot(col_ix) {
             return Column::new("__add_column__", "+")
                 .width(px(44.0))
@@ -634,7 +666,6 @@ impl TableDelegate for TreeGridDelegate {
                 .resizable(false)
                 .movable(false);
         }
-
         let Some(col) = self.visible_column(col_ix) else {
             return Column::new("unknown", "");
         };
@@ -654,7 +685,7 @@ impl TableDelegate for TreeGridDelegate {
             c = c.sortable();
         }
 
-        if col_ix == 0 {
+        if self.is_primary_data_col(col_ix) {
             c = c.fixed_left();
         }
         if col.col_type.is_numeric() || col.is_formula {
@@ -682,6 +713,39 @@ impl TableDelegate for TreeGridDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        if self.is_selection_col(col_ix) {
+            let theme = cx.theme();
+            let total_vis = self.snapshot.visible_count();
+            let selected_vis = self
+                .snapshot
+                .tree
+                .visible_rows
+                .iter()
+                .filter(|v| self.selected_rows.contains(&v.row_id))
+                .count();
+            let all_selected = total_vis > 0 && selected_vis == total_vis;
+            let some_selected = selected_vis > 0 && selected_vis < total_vis;
+            let ws = self.workspace.clone();
+            return h_flex()
+                .id("grid-hdr-select-all")
+                .w_full()
+                .h_full()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let _ = ws.update(cx, |ws, cx| {
+                        ws.toggle_select_all_visible(cx);
+                    });
+                })
+                .child(render_selection_box(all_selected, some_selected, theme))
+                .into_any_element();
+        }
+
         if self.is_add_column_slot(col_ix) {
             let (is_open, focus_handle) = self
                 .workspace
@@ -958,6 +1022,187 @@ impl TableDelegate for TreeGridDelegate {
             .into_any_element()
     }
 
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let is_multi_selected = self
+            .snapshot
+            .visible_row(row_ix)
+            .is_some_and(|v| self.selected_rows.contains(&v.row_id));
+        let mut row = div().id(("row", row_ix));
+        if is_multi_selected {
+            row = row.bg(cx.theme().primary.opacity(0.11));
+        }
+        row
+    }
+
+    fn context_menu(
+        &mut self,
+        row_ix: usize,
+        menu: gpui_kit::component::menu::PopupMenu,
+        _window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> gpui_kit::component::menu::PopupMenu {
+        let Some(visible) = self.snapshot.visible_row(row_ix).cloned() else {
+            return menu;
+        };
+        let row_id = visible.row_id;
+        let locale = current_locale(cx);
+        let is_tree = self.snapshot.is_tree_view();
+        let read_only = self.read_only;
+        let in_multi = self.selected_rows.contains(&row_id) && self.selected_rows.len() > 1;
+        let target_count = if in_multi {
+            self.selected_rows.len()
+        } else {
+            1
+        };
+        let ws = self.workspace.clone();
+
+        let ws_copy = ws.clone();
+        let ws_dup = ws.clone();
+        let ws_batch = ws.clone();
+        let ws_sib = ws.clone();
+        let ws_child = ws.clone();
+        let ws_indent = ws.clone();
+        let ws_outdent = ws.clone();
+        let ws_del = ws.clone();
+
+        let mut m = menu
+            .item(
+                PopupMenuItem::new(if in_multi {
+                    locale.ctx_copy_rows(target_count)
+                } else {
+                    locale.ctx_copy_row().to_string()
+                })
+                .icon(IconName::Copy)
+                .on_click(move |_, _, cx| {
+                    let _ = ws_copy.update(cx, |ws, cx| {
+                        if in_multi {
+                            ws.copy_selection_to_clipboard(cx);
+                        } else {
+                            ws.copy_rows_to_clipboard(&[row_id], cx);
+                        }
+                    });
+                }),
+            )
+            .item(
+                PopupMenuItem::new(if in_multi {
+                    locale.ctx_duplicate_rows(target_count)
+                } else {
+                    locale.ctx_duplicate_row().to_string()
+                })
+                .icon(IconName::CopyPlus)
+                .disabled(read_only)
+                .on_click(move |_, window, cx| {
+                    let _ = ws_dup.update(cx, |ws, cx| {
+                        if in_multi {
+                            ws.duplicate_selected_rows(window, cx);
+                        } else {
+                            ws.duplicate_rows(&[row_id], window, cx);
+                        }
+                    });
+                }),
+            );
+
+        if in_multi {
+            m = m.item(
+                PopupMenuItem::new(locale.batch_edit_label())
+                    .icon(IconName::Pencil)
+                    .disabled(read_only)
+                    .on_click(move |_, window, cx| {
+                        let _ = ws_batch.update(cx, |ws, cx| {
+                            ws.open_batch_edit_popover(window, cx);
+                        });
+                    }),
+            );
+        } else {
+            m = m
+                .separator()
+                .item(
+                    PopupMenuItem::new(locale.menu_new_sibling_row())
+                        .icon(IconName::Plus)
+                        .disabled(read_only)
+                        .on_click(move |_, window, cx| {
+                            let _ = ws_sib.update(cx, |ws, cx| {
+                                ws.select_row_by_id(row_id, cx);
+                                ws.add_row(false, window, cx);
+                            });
+                        }),
+                )
+                .when(is_tree, |m| {
+                    m.item(
+                        PopupMenuItem::new(locale.menu_new_child_row())
+                            .icon(IconName::CornerDownRight)
+                            .disabled(read_only)
+                            .on_click(move |_, window, cx| {
+                                let _ = ws_child.update(cx, |ws, cx| {
+                                    ws.select_row_by_id(row_id, cx);
+                                    ws.add_row(true, window, cx);
+                                });
+                            }),
+                    )
+                });
+        }
+
+        if is_tree {
+            m = m
+                .separator()
+                .item(
+                    PopupMenuItem::new(locale.ctx_indent())
+                        .icon(IconName::ListIndentIncrease)
+                        .disabled(read_only)
+                        .on_click(move |_, window, cx| {
+                            let _ = ws_indent.update(cx, |ws, cx| {
+                                if !in_multi {
+                                    ws.select_row_by_id(row_id, cx);
+                                }
+                                ws.indent_selected_row(window, cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(locale.ctx_outdent())
+                        .icon(IconName::ListIndentDecrease)
+                        .disabled(read_only)
+                        .on_click(move |_, window, cx| {
+                            let _ = ws_outdent.update(cx, |ws, cx| {
+                                if !in_multi {
+                                    ws.select_row_by_id(row_id, cx);
+                                }
+                                ws.outdent_selected_row(window, cx);
+                            });
+                        }),
+                );
+        }
+
+        m.separator().item(
+            PopupMenuItem::new(if in_multi {
+                locale.ctx_delete_rows(target_count)
+            } else {
+                locale.ctx_delete_row().to_string()
+            })
+            .icon(IconName::Trash)
+            .disabled(read_only)
+            .on_click(move |_, window, cx| {
+                let _ = ws_del.update(cx, |ws, cx| {
+                    if in_multi {
+                        ws.handle_delete_selected_row(window, cx);
+                    } else {
+                        ws.delete_row_with_policy(
+                            row_id,
+                            teabloom_core::ChildDeletePolicy::Reject,
+                            window,
+                            cx,
+                        );
+                    }
+                });
+            }),
+        )
+    }
+
     fn perform_sort(
         &mut self,
         col_ix: usize,
@@ -996,6 +1241,38 @@ impl TableDelegate for TreeGridDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        if self.is_selection_col(col_ix) {
+            let Some(visible) = self.snapshot.visible_row(row_ix) else {
+                return div().into_any_element();
+            };
+            let row_id = visible.row_id;
+            let checked = self.selected_rows.contains(&row_id);
+            let theme = cx.theme();
+            let ws = self.workspace.clone();
+            return h_flex()
+                .id(("row-select-cell", row_id as usize))
+                .w_full()
+                .h_full()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |event, _, cx| {
+                    cx.stop_propagation();
+                    let is_shift = event.modifiers().shift;
+                    let _ = ws.update(cx, |ws, cx| {
+                        if is_shift {
+                            ws.select_row_range_to_id(row_id, cx);
+                        } else {
+                            ws.toggle_row_selection_by_id(row_id, false, cx);
+                        }
+                    });
+                })
+                .child(render_selection_box(checked, false, theme))
+                .into_any_element();
+        }
         if self.is_add_column_slot(col_ix) {
             return div().into_any_element();
         }
@@ -1030,7 +1307,7 @@ impl TableDelegate for TreeGridDelegate {
         };
 
         // Column 0 renders tree indentation + fold/unfold chevron when tree mode is enabled.
-        if col_ix == 0 && self.snapshot.is_tree_view() {
+        if self.is_primary_data_col(col_ix) && self.snapshot.is_tree_view() {
             let indent = px((visible.depth as f32) * 18.0);
             let row_id = visible.row_id;
             let chevron_el: AnyElement = if visible.has_children {
@@ -1160,4 +1437,46 @@ pub fn format_formula_display(value: &CellValue, unit: Option<&str>) -> String {
         Some(u) if !u.is_empty() => format!("{raw} {u}"),
         _ => raw,
     }
+}
+
+fn render_selection_box(
+    checked: bool,
+    indeterminate: bool,
+    theme: &gpui_kit::component::theme::Theme,
+) -> impl IntoElement {
+    let active = checked || indeterminate;
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(14.0))
+        .h(px(14.0))
+        .rounded(px(3.5))
+        .border_1()
+        .border_color(if active {
+            theme.primary
+        } else {
+            theme.muted_foreground.opacity(0.42)
+        })
+        .bg(if active {
+            theme.primary
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .when(checked, |el| {
+            el.child(
+                Icon::new(IconName::Check)
+                    .size(px(10.0))
+                    .text_color(theme.primary_foreground),
+            )
+        })
+        .when(indeterminate && !checked, |el| {
+            el.child(
+                div()
+                    .w(px(7.0))
+                    .h(px(1.5))
+                    .rounded(px(1.0))
+                    .bg(theme.primary_foreground),
+            )
+        })
 }

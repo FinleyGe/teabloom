@@ -18,8 +18,9 @@ P0 全部 4 项已完成并合入主线，详见实施记录 [docs/plans/mcp-and
 
 - [ ] **结构化字段筛选与分组汇总（Group By）**
   - 在全文过滤之外补齐字段级条件筛选（等于/包含/范围/为空）与按单选列分组折叠 + 每组小计（计数/求和/均值）。
-- [ ] **多选批量操作与剪贴板 / 导入导出**
-  - `Shift` / `Cmd` 多行选择批量修改或删除；支持 TSV/Excel 直接复制粘贴进表格；支持 CSV/JSON 导入导出。
+- [ ] **多选批量操作与剪贴板 / 导入导出**（多选批量操作、右键菜单、TSV 复制与常用快捷键已交付；剩余粘贴导入与 CSV/JSON 导入导出）
+  - 已交付：勾选列 + `Cmd/Ctrl+Click` / `Shift+Click` / `Shift+↑↓` / `Shift+Space` / `Cmd+A` / `Esc` 多行选择、批量字段编辑 / 批量删除（含子树保护）/ 批量复制行（`Cmd+D`）/ 批量树缩进与上下移动（单事务 `CoreService::batch_write_rows` + 一步 Undo/Redo）、TSV 复制（`Cmd+C`）、行右键菜单，以及 `Cmd+F` / `Cmd+R` / `F2` / `Cmd+Shift+E/C` 常用快捷键。
+  - 待补齐：TSV/Excel 直接粘贴进表格；CSV/JSON 导入导出。
 - [ ] **更多视图类型（复用 `teabloom_meta.views`）**
   - 看板视图（Kanban，按单选列泳道拖拽流转状态）与日历/时间线视图（基于日期列）。
 - [ ] **全局命令面板（`Cmd/Ctrl+K`）与条件格式**

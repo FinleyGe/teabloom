@@ -344,7 +344,19 @@ impl WorkspaceView {
         if self.table_state.read(cx).delegate().is_editing() {
             return;
         }
-        if let Some((row_ix, col_ix)) = self.table_state.read(cx).selected_cell() {
+        let target = {
+            let table = self.table_state.read(cx);
+            let delegate = table.delegate();
+            table.selected_cell().map(|(row_ix, col_ix)| {
+                let edit_col = if delegate.is_selection_col(col_ix) {
+                    delegate.data_col_offset()
+                } else {
+                    col_ix
+                };
+                (row_ix, edit_col)
+            })
+        };
+        if let Some((row_ix, col_ix)) = target {
             self.begin_edit_at(row_ix, col_ix, window, cx);
         }
     }
@@ -355,6 +367,10 @@ impl WorkspaceView {
         }
         let selected = self.table_state.read(cx).selected_cell();
         if let Some((row_ix, col_ix)) = selected {
+            if self.table_state.read(cx).delegate().is_selection_col(col_ix) {
+                self.toggle_row_selection_at(row_ix, false, cx);
+                return;
+            }
             let cell_info = {
                 let table = self.table_state.read(cx);
                 let delegate = table.delegate();
@@ -389,7 +405,10 @@ impl WorkspaceView {
     }
 
     pub fn handle_delete_selected_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(row_id) = self.selected_row_id(cx) {
+        let multi = self.multi_selected_row_ids_in_order(cx);
+        if !multi.is_empty() {
+            self.delete_rows_with_policy(multi, ChildDeletePolicy::Reject, window, cx);
+        } else if let Some(row_id) = self.selected_row_id(cx) {
             self.delete_row_with_policy(row_id, ChildDeletePolicy::Reject, window, cx);
         }
     }
@@ -405,6 +424,10 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if !self.guard_writable(cx) {
+            return;
+        }
+        if self.multi_selected_count(cx) > 1 {
+            self.batch_move_selected_vertical(delta, window, cx);
             return;
         }
         let Some(row_id) = self.selected_row_id(cx) else {
@@ -454,6 +477,10 @@ impl WorkspaceView {
         if !self.guard_writable(cx) {
             return;
         }
+        if self.multi_selected_count(cx) > 1 {
+            self.batch_indent_selected(window, cx);
+            return;
+        }
         let Some(row_id) = self.selected_row_id(cx) else {
             return;
         };
@@ -494,6 +521,10 @@ impl WorkspaceView {
 
     pub fn outdent_selected_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.guard_writable(cx) {
+            return;
+        }
+        if self.multi_selected_count(cx) > 1 {
+            self.batch_outdent_selected(window, cx);
             return;
         }
         let Some(row_id) = self.selected_row_id(cx) else {
@@ -667,7 +698,7 @@ impl WorkspaceView {
         }
     }
 
-    pub(super) fn select_row_by_id(&mut self, row_id: RowId, cx: &mut Context<Self>) {
+    pub fn select_row_by_id(&mut self, row_id: RowId, cx: &mut Context<Self>) {
         let vis_ix = self
             .table_state
             .read(cx)

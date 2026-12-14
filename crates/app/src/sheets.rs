@@ -1,7 +1,7 @@
 use gpui_kit::component::input::InputState;
 use gpui_kit::{App, AppContext as _, Entity, Subscription, Window};
 use teabloom_core::{
-    ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch, NewColumnDef, NewTableDef,
+    ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch, NewColumnDef, NewTableDef, RowId,
     SelectOption, TeabloomConfig, ViewType, validate_column_name, validate_table_name,
 };
 
@@ -848,6 +848,64 @@ impl ConnectionForm {
             status: None,
             env_override_active,
         }
+    }
+}
+
+pub struct BatchEditForm {
+    pub col_name: String,
+    pub value_input: Entity<InputState>,
+    pub bool_value: bool,
+    pub select_value: Option<String>,
+    pub multi_values: Vec<String>,
+    pub ref_value: Option<RowId>,
+    pub clear_to_null: bool,
+    pub error: Option<String>,
+}
+
+impl BatchEditForm {
+    pub fn new(initial_col: &ColumnSchema, window: &mut Window, cx: &mut App) -> Self {
+        let placeholder = match initial_col.col_type {
+            ColType::Date => "YYYY-MM-DD",
+            ColType::Integer => "0",
+            ColType::Number => "0.0",
+            _ => "Value",
+        };
+        let value_input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let select_value = initial_col
+            .options
+            .choices
+            .first()
+            .map(|c| c.value.clone());
+        Self {
+            col_name: initial_col.name.clone(),
+            value_input,
+            bool_value: true,
+            select_value,
+            multi_values: Vec::new(),
+            ref_value: None,
+            clear_to_null: false,
+            error: None,
+        }
+    }
+
+    pub fn switch_column(&mut self, col: &ColumnSchema, window: &mut Window, cx: &mut App) {
+        self.col_name = col.name.clone();
+        self.clear_to_null = false;
+        self.error = None;
+        self.bool_value = true;
+        self.select_value = col.options.choices.first().map(|c| c.value.clone());
+        self.multi_values.clear();
+        self.ref_value = None;
+        let placeholder = match col.col_type {
+            ColType::Date => "YYYY-MM-DD",
+            ColType::Integer => "0",
+            ColType::Number => "0.0",
+            _ => "Value",
+        };
+        self.value_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+            inp.set_placeholder(placeholder, window, cx);
+        });
     }
 }
 

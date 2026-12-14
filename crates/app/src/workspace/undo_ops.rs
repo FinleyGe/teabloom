@@ -1,9 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::Utc;
 use gpui_kit::{Context, Window};
-use teabloom_core::{CellValue, ChildDeletePolicy, RowData, RowId, TableSchema, TableSnapshot};
-
+use teabloom_core::{
+    AuditContext, BatchRowOp, CellValue, ChildDeletePolicy, MAX_BATCH_ROW_OPS, RowData, RowId,
+    TableSchema, TableSnapshot,
+};
 use crate::undo::UndoEntry;
 
 use super::cache::{recompute_table_formulas, summarize_demo_tables};
@@ -151,6 +153,111 @@ impl WorkspaceView {
                     row_id,
                     dest_parent,
                     dest_sort,
+                    recompute_ids,
+                    verb,
+                    label,
+                    window,
+                    cx,
+                );
+            }
+            UndoEntry::BatchCellEdit { col_name, changes } => {
+                let updates: Vec<(RowId, CellValue)> = changes
+                    .into_iter()
+                    .map(|(rid, old_v, new_v)| (rid, if is_undo { old_v } else { new_v }))
+                    .collect();
+                self.apply_undo_batch_cell_edit(
+                    target_table,
+                    col_name,
+                    updates,
+                    verb,
+                    label,
+                    window,
+                    cx,
+                );
+            }
+            UndoEntry::BatchRowsCreated { rows } => {
+                if is_undo {
+                    let root_ids: Vec<RowId> = rows.iter().map(|r| r.id).collect();
+                    let parent_ids: Vec<RowId> = rows.iter().filter_map(|r| r.parent_id).collect();
+                    self.apply_batch_delete_for_undo(
+                        target_table,
+                        root_ids,
+                        parent_ids,
+                        ChildDeletePolicy::Cascade,
+                        verb,
+                        label,
+                        window,
+                        cx,
+                    );
+                } else {
+                    self.apply_restore_rows_for_undo(
+                        target_table,
+                        rows,
+                        Vec::new(),
+                        verb,
+                        label,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            UndoEntry::BatchRowsDeleted {
+                policy,
+                root_ids,
+                deleted_rows,
+                reparented_children,
+            } => {
+                if is_undo {
+                    self.apply_restore_rows_for_undo(
+                        target_table,
+                        deleted_rows,
+                        reparented_children,
+                        verb,
+                        label,
+                        window,
+                        cx,
+                    );
+                } else {
+                    let parent_ids: Vec<RowId> =
+                        deleted_rows.iter().filter_map(|r| r.parent_id).collect();
+                    self.apply_batch_delete_for_undo(
+                        target_table,
+                        root_ids,
+                        parent_ids,
+                        policy,
+                        verb,
+                        label,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            UndoEntry::BatchRowsMoved { moves } => {
+                let ordered_moves: Vec<(RowId, Option<RowId>, f64)> = if is_undo {
+                    moves
+                        .iter()
+                        .rev()
+                        .map(|m| (m.row_id, m.old_parent_id, m.old_sort_order))
+                        .collect()
+                } else {
+                    moves
+                        .iter()
+                        .map(|m| (m.row_id, m.new_parent_id, m.new_sort_order))
+                        .collect()
+                };
+                let mut recompute_ids = Vec::new();
+                for m in &moves {
+                    recompute_ids.push(m.row_id);
+                    if let Some(p) = m.old_parent_id {
+                        recompute_ids.push(p);
+                    }
+                    if let Some(p) = m.new_parent_id {
+                        recompute_ids.push(p);
+                    }
+                }
+                self.apply_undo_batch_moved(
+                    target_table,
+                    ordered_moves,
                     recompute_ids,
                     verb,
                     label,
@@ -522,6 +629,380 @@ impl WorkspaceView {
                                     this.recompute_active_formulas_for(&recompute_ids, cx);
                                     this.mirror_active_snapshot_to_cache(true, cx);
                                     this.select_row_by_id(first_id, cx);
+                                }
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Info,
+                                    text: format!("{verb} {label}."),
+                                });
+                            }
+                            Ok(Err(err)) => {
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Warning,
+                                    text: format!("{verb} {label} failed: {err}"),
+                                });
+                            }
+                            Err(_) => {}
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_undo_batch_cell_edit(
+        &mut self,
+        target_table: String,
+        col_name: String,
+        updates: Vec<(RowId, CellValue)>,
+        verb: &'static str,
+        label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if updates.is_empty() {
+            return;
+        }
+        let changed_ids: Vec<RowId> = updates.iter().map(|(id, _)| *id).collect();
+        match &mut self.db {
+            DbBackend::Connecting { .. } => {}
+            DbBackend::DemoInMemory { tables, .. } => {
+                self.table_state.update(cx, |table, cx| {
+                    let snap = &mut table.delegate_mut().snapshot;
+                    let now = Utc::now();
+                    for (rid, val) in &updates {
+                        if let Some(mut row) = snap.row(*rid).cloned() {
+                            row.values.insert(col_name.clone(), val.clone());
+                            row.row_version += 1;
+                            row.updated_at = now;
+                            snap.upsert_row(row);
+                        }
+                    }
+                    table.refresh(cx);
+                });
+                recompute_table_formulas(
+                    &self.formula,
+                    &self.table_state,
+                    &self.selection,
+                    &changed_ids,
+                    cx,
+                );
+                let snap = self.table_state.read(cx).delegate().snapshot.clone();
+                tables.insert(target_table, snap);
+                self.banner = Some(BannerMessage {
+                    kind: BannerKind::Info,
+                    text: format!("{verb} {label}."),
+                });
+                cx.notify();
+            }
+            DbBackend::Connected { core, .. } => {
+                let core = core.clone();
+                let table_c = target_table.clone();
+                let ops: Vec<BatchRowOp> = updates
+                    .iter()
+                    .map(|(rid, val)| {
+                        let mut patch = serde_json::Map::new();
+                        patch.insert(col_name.clone(), val.to_plain_json());
+                        BatchRowOp::Update {
+                            id: Some(*rid),
+                            client_ref: None,
+                            expected_row_version: None,
+                            patch,
+                        }
+                    })
+                    .collect();
+                let rx = self.tokio.spawn(async move {
+                    let audit = AuditContext::desktop().with_detail("undo_batch_edit");
+                    let mut versions: Vec<(RowId, i64)> = Vec::with_capacity(ops.len());
+                    for chunk in ops.chunks(MAX_BATCH_ROW_OPS) {
+                        let res = core.batch_write_rows(&table_c, chunk, Some(&audit)).await?;
+                        for item in res.results {
+                            if let (Some(rid), Some(ver)) = (item.row_id, item.row_version) {
+                                versions.push((rid, ver));
+                            }
+                        }
+                    }
+                    Ok::<Vec<(RowId, i64)>, teabloom_core::CoreError>(versions)
+                });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let res = rx.await;
+                    let _ = weak.update(cx, |this, cx| {
+                        match res {
+                            Ok(Ok(versions)) => {
+                                let ver_map: HashMap<RowId, i64> = versions.into_iter().collect();
+                                if this.active_table_name == target_table {
+                                    this.table_state.update(cx, |table, cx| {
+                                        let snap = &mut table.delegate_mut().snapshot;
+                                        let now = Utc::now();
+                                        for (rid, val) in &updates {
+                                            if let Some(mut row) = snap.row(*rid).cloned() {
+                                                row.values.insert(col_name.clone(), val.clone());
+                                                if let Some(&v) = ver_map.get(rid) {
+                                                    row.row_version = v;
+                                                } else {
+                                                    row.row_version += 1;
+                                                }
+                                                row.updated_at = now;
+                                                snap.upsert_row(row);
+                                            }
+                                        }
+                                        table.refresh(cx);
+                                    });
+                                    this.recompute_active_formulas_for(&changed_ids, cx);
+                                    this.mirror_active_snapshot_to_cache(false, cx);
+                                }
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Info,
+                                    text: format!("{verb} {label}."),
+                                });
+                            }
+                            Ok(Err(err)) => {
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Warning,
+                                    text: format!("{verb} {label} failed: {err}"),
+                                });
+                            }
+                            Err(_) => {}
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_batch_delete_for_undo(
+        &mut self,
+        target_table: String,
+        root_ids: Vec<RowId>,
+        parent_ids: Vec<RowId>,
+        policy: ChildDeletePolicy,
+        verb: &'static str,
+        label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if root_ids.is_empty() {
+            return;
+        }
+        match &mut self.db {
+            DbBackend::Connecting { .. } => {}
+            DbBackend::DemoInMemory { tables, .. } => {
+                self.table_state.update(cx, |table, cx| {
+                    let snap = &mut table.delegate_mut().snapshot;
+                    for &rid in &root_ids {
+                        let _ = snap.remove_row_local(rid, policy);
+                    }
+                    table.refresh(cx);
+                });
+                if !parent_ids.is_empty() {
+                    recompute_table_formulas(
+                        &self.formula,
+                        &self.table_state,
+                        &self.selection,
+                        &parent_ids,
+                        cx,
+                    );
+                }
+                let snap = self.table_state.read(cx).delegate().snapshot.clone();
+                let next_sel = snap.visible_row(0).map(|v| v.row_id);
+                tables.insert(target_table.clone(), snap);
+                self.tables = summarize_demo_tables(tables);
+                self.selection.update(cx, |ch, cx| {
+                    ch.set_selection(target_table, next_sel, cx);
+                });
+                self.sync_delegate_multi_selection(cx);
+                self.banner = Some(BannerMessage {
+                    kind: BannerKind::Info,
+                    text: format!("{verb} {label}."),
+                });
+                cx.notify();
+            }
+            DbBackend::Connected { core, .. } => {
+                let core = core.clone();
+                let table_c = target_table.clone();
+                let ops: Vec<BatchRowOp> = root_ids
+                    .iter()
+                    .map(|&id| BatchRowOp::Delete {
+                        id,
+                        child_policy: policy,
+                    })
+                    .collect();
+                let rx = self.tokio.spawn(async move {
+                    let audit = AuditContext::desktop().with_detail("undo_batch_delete");
+                    let mut deleted: u64 = 0;
+                    for chunk in ops.chunks(MAX_BATCH_ROW_OPS) {
+                        let res = core.batch_write_rows(&table_c, chunk, Some(&audit)).await?;
+                        for item in res.results {
+                            deleted += item.deleted_count.unwrap_or(0);
+                        }
+                    }
+                    Ok::<u64, teabloom_core::CoreError>(deleted)
+                });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let res = rx.await;
+                    let _ = weak.update(cx, |this, cx| {
+                        match res {
+                            Ok(Ok(deleted)) => {
+                                if let Some(sum) =
+                                    this.tables.iter_mut().find(|t| t.name == target_table)
+                                {
+                                    sum.row_count = (sum.row_count - deleted as i64).max(0);
+                                }
+                                if this.active_table_name == target_table {
+                                    this.table_state.update(cx, |table, cx| {
+                                        let snap = &mut table.delegate_mut().snapshot;
+                                        for &rid in &root_ids {
+                                            let _ = snap.remove_row_local(rid, policy);
+                                        }
+                                        table.refresh(cx);
+                                    });
+                                    if !parent_ids.is_empty() {
+                                        this.recompute_active_formulas_for(&parent_ids, cx);
+                                    }
+                                    let next_sel = this
+                                        .table_state
+                                        .read(cx)
+                                        .delegate()
+                                        .snapshot
+                                        .visible_row(0)
+                                        .map(|v| v.row_id);
+                                    this.selection.update(cx, |ch, cx| {
+                                        ch.set_selection(target_table.clone(), next_sel, cx);
+                                    });
+                                    this.sync_delegate_multi_selection(cx);
+                                    this.mirror_active_snapshot_to_cache(true, cx);
+                                }
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Info,
+                                    text: format!("{verb} {label}."),
+                                });
+                            }
+                            Ok(Err(err)) => {
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Warning,
+                                    text: format!("{verb} {label} failed: {err}"),
+                                });
+                            }
+                            Err(_) => {}
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_undo_batch_moved(
+        &mut self,
+        target_table: String,
+        ordered_moves: Vec<(RowId, Option<RowId>, f64)>,
+        recompute_ids: Vec<RowId>,
+        verb: &'static str,
+        label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if ordered_moves.is_empty() {
+            return;
+        }
+        match &mut self.db {
+            DbBackend::Connecting { .. } => {}
+            DbBackend::DemoInMemory { tables, .. } => {
+                self.table_state.update(cx, |table, cx| {
+                    let snap = &mut table.delegate_mut().snapshot;
+                    let now = Utc::now();
+                    for &(rid, dest_p, dest_sort) in &ordered_moves {
+                        if let Some(row) = snap.rows.get_mut(&rid) {
+                            row.parent_id = dest_p;
+                            row.sort_order = dest_sort;
+                            row.row_version += 1;
+                            row.updated_at = now;
+                        }
+                        if let Some(pid) = dest_p {
+                            snap.tree.expanded.insert(pid);
+                        }
+                    }
+                    snap.rebuild_index();
+                    table.refresh(cx);
+                });
+                recompute_table_formulas(
+                    &self.formula,
+                    &self.table_state,
+                    &self.selection,
+                    &recompute_ids,
+                    cx,
+                );
+                let snap = self.table_state.read(cx).delegate().snapshot.clone();
+                tables.insert(target_table, snap);
+                self.banner = Some(BannerMessage {
+                    kind: BannerKind::Info,
+                    text: format!("{verb} {label}."),
+                });
+                cx.notify();
+            }
+            DbBackend::Connected { core, .. } => {
+                let core = core.clone();
+                let table_c = target_table.clone();
+                let ops: Vec<BatchRowOp> = ordered_moves
+                    .iter()
+                    .map(|&(rid, dest_p, dest_sort)| BatchRowOp::MoveNode {
+                        id: Some(rid),
+                        client_ref: None,
+                        new_parent_id: dest_p,
+                        new_parent_ref: None,
+                        new_sort_order: Some(dest_sort),
+                    })
+                    .collect();
+                let rx = self.tokio.spawn(async move {
+                    let audit = AuditContext::desktop().with_detail("undo_batch_move");
+                    let mut versions: Vec<(RowId, i64)> = Vec::with_capacity(ops.len());
+                    for chunk in ops.chunks(MAX_BATCH_ROW_OPS) {
+                        let res = core.batch_write_rows(&table_c, chunk, Some(&audit)).await?;
+                        for item in res.results {
+                            if let (Some(rid), Some(ver)) = (item.row_id, item.row_version) {
+                                versions.push((rid, ver));
+                            }
+                        }
+                    }
+                    Ok::<Vec<(RowId, i64)>, teabloom_core::CoreError>(versions)
+                });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let res = rx.await;
+                    let _ = weak.update(cx, |this, cx| {
+                        match res {
+                            Ok(Ok(versions)) => {
+                                let ver_map: HashMap<RowId, i64> = versions.into_iter().collect();
+                                if this.active_table_name == target_table {
+                                    this.table_state.update(cx, |table, cx| {
+                                        let snap = &mut table.delegate_mut().snapshot;
+                                        let now = Utc::now();
+                                        for &(rid, dest_p, dest_sort) in &ordered_moves {
+                                            if let Some(row) = snap.rows.get_mut(&rid) {
+                                                row.parent_id = dest_p;
+                                                row.sort_order = dest_sort;
+                                                if let Some(&v) = ver_map.get(&rid) {
+                                                    row.row_version = v;
+                                                } else {
+                                                    row.row_version += 1;
+                                                }
+                                                row.updated_at = now;
+                                            }
+                                            if let Some(pid) = dest_p {
+                                                snap.tree.expanded.insert(pid);
+                                            }
+                                        }
+                                        snap.rebuild_index();
+                                        table.refresh(cx);
+                                    });
+                                    this.recompute_active_formulas_for(&recompute_ids, cx);
+                                    this.mirror_active_snapshot_to_cache(false, cx);
                                 }
                                 this.banner = Some(BannerMessage {
                                     kind: BannerKind::Info,
