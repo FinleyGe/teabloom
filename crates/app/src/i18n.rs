@@ -1814,6 +1814,26 @@ impl Locale {
     pub fn ctx_deselect_row(self) -> &'static str {
         self.pick("Deselect Row", "取消选中该行")
     }
+
+    // --- Excel-style Fill Handle ---
+
+    pub fn banner_filled_rows(self, n: usize) -> String {
+        match self {
+            Self::En => format!("Filled {n} row(s)."),
+            Self::ZhCn => format!("已快速填充 {n} 行。"),
+        }
+    }
+
+    pub fn ctx_fill_down(self) -> &'static str {
+        self.pick("Fill Down to Bottom", "向下填充至底部")
+    }
+
+    pub fn ctx_fill_selected_rows(self, n: usize) -> String {
+        match self {
+            Self::En => format!("Fill {n} Selected Rows"),
+            Self::ZhCn => format!("填充到选中的 {n} 行"),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -141,11 +141,20 @@ impl Render for TreeGridPanel {
         let ws_dup = self.host.workspace.clone();
         let ws_expand_all = self.host.workspace.clone();
         let ws_collapse_all = self.host.workspace.clone();
+        let ws_fill_up = self.host.workspace.clone();
 
         v_flex()
             .key_context("TeabloomGrid")
             .track_focus(&self.focus_handle)
             .size_full()
+            .on_mouse_up(gpui_kit::MouseButton::Left, move |event, window, cx| {
+                let series = event.modifiers.alt;
+                let _ = ws_fill_up.update(cx, |ws, cx| {
+                    if ws.has_active_fill_drag(cx) {
+                        ws.finish_fill_drag(series, window, cx);
+                    }
+                });
+            })
             .on_action(move |_: &StartEditCell, window, cx| {
                 let _ = ws_start.update(cx, |ws, cx| ws.handle_start_edit_cell(window, cx));
             })

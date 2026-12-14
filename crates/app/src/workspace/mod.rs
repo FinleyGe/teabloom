@@ -3,6 +3,7 @@ mod chrome;
 mod connection;
 mod dock;
 mod editing;
+mod fill_handle;
 mod modals;
 mod multi_select;
 mod rows;
@@ -43,6 +44,7 @@ use crate::runtime::TokioBridge;
 use crate::sheets::{ActiveSheet, BatchEditForm, EditColumnForm, QuickAddColumnForm, SettingsForm};
 use crate::undo::UndoManager;
 use crate::widgets::{DockHostRegistry, SelectionChannel, WidgetHostContext, dock_area_entity_id};
+pub use self::fill_handle::FillDragState;
 use self::write_queue::RowWriteCoordinator;
 
 use self::cache::{
@@ -532,10 +534,16 @@ impl WorkspaceView {
                         return;
                     }
                     this.close_picker_if_open(window, cx);
-                    let (is_gutter, is_qa) = {
+                    let (is_gutter, is_qa, cell_key) = {
                         let d = table.read(cx).delegate();
-                        (d.is_gutter_col(*col_ix), d.is_quick_add_row(*row_ix))
+                        let key = d.snapshot.visible_row(*row_ix).and_then(|v| {
+                            d.visible_column(*col_ix).map(|c| (v.row_id, c.name.clone()))
+                        });
+                        (d.is_gutter_col(*col_ix), d.is_quick_add_row(*row_ix), key)
                     };
+                    table.update(cx, |tbl, _| {
+                        tbl.delegate_mut().active_cell = cell_key;
+                    });
                     if is_gutter || is_qa {
                         return;
                     }
@@ -559,6 +567,9 @@ impl WorkspaceView {
                         return;
                     }
                     this.close_picker_if_open(window, cx);
+                    table.update(cx, |tbl, _| {
+                        tbl.delegate_mut().active_cell = None;
+                    });
                     if table.read(cx).delegate().is_quick_add_row(*row_ix) {
                         return;
                     }
@@ -582,6 +593,9 @@ impl WorkspaceView {
                         return;
                     }
                     this.close_picker_if_open(window, cx);
+                    table.update(cx, |tbl, _| {
+                        tbl.delegate_mut().active_cell = None;
+                    });
                     this.sync_selection_from_row_ix(None, cx);
                     cx.notify();
                 }
@@ -818,6 +832,14 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &ToggleRowNumbers, window, cx| {
                 this.toggle_row_numbers(window, cx);
             }))
+            .on_mouse_up(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, event: &gpui_kit::MouseUpEvent, window, cx| {
+                    if this.has_active_fill_drag(cx) {
+                        this.finish_fill_drag(event.modifiers.alt, window, cx);
+                    }
+                }),
+            )
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)

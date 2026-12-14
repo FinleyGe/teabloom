@@ -28,7 +28,7 @@ use teabloom_core::{
 use crate::i18n::current_locale;
 use crate::sheets::EditColumnTab;
 use crate::theme;
-use crate::workspace::WorkspaceView;
+use crate::workspace::{FillDragState, WorkspaceView};
 use column_popovers::{render_edit_col_popover, render_quick_add_col_popover};
 
 pub struct ActiveEdit {
@@ -78,6 +78,8 @@ pub struct TreeGridDelegate {
     pub active_edit: Option<ActiveEdit>,
     pub active_header_edit: Option<ActiveHeaderEdit>,
     pub quick_add_draft: Option<QuickAddRowDraft>,
+    pub active_cell: Option<(RowId, String)>,
+    pub fill_drag: Option<FillDragState>,
     pub selected_rows: HashSet<RowId>,
     hidden_columns: HashSet<String>,
     column_order: Vec<String>,
@@ -102,6 +104,8 @@ impl TreeGridDelegate {
             active_edit: None,
             active_header_edit: None,
             quick_add_draft: None,
+            active_cell: None,
+            fill_drag: None,
             selected_rows: HashSet::new(),
             hidden_columns: HashSet::new(),
             column_order: Vec::new(),
@@ -128,6 +132,7 @@ impl TreeGridDelegate {
         self.active_edit = None;
         self.active_header_edit = None;
         self.quick_add_draft = None;
+        self.fill_drag = None;
         self.snapshot = snapshot;
         self.ref_index = ref_index;
         self.ref_schemas = ref_schemas;
@@ -2124,6 +2129,12 @@ impl TableDelegate for TreeGridDelegate {
             }
             return row;
         }
+        if self.fill_drag.is_some() {
+            let ws_move = self.workspace.clone();
+            row = row.on_mouse_move(move |_, _, cx| {
+                let _ = ws_move.update(cx, |ws, cx| ws.update_fill_drag(row_ix, cx));
+            });
+        }
         let Some(vis) = self.snapshot.visible_row(row_ix) else {
             return row;
         };
@@ -2572,6 +2583,44 @@ impl TableDelegate for TreeGridDelegate {
                 );
             }
 
+            let ws_fill_down = cell_ws.clone();
+            let ws_fill_sel = cell_ws.clone();
+            let col_fill_sel = cell_col_name.clone();
+
+            let d = cell_menu_table.read(cx).delegate();
+            let is_sel = d.selected_rows.contains(&cell_row_id);
+            let in_multi = is_sel && d.selected_rows.len() > 1;
+            let count = if in_multi { d.selected_rows.len() } else { 1 };
+
+            if !cell_read_only && !cell_is_formula {
+                m = m.item(
+                    PopupMenuItem::new(locale.ctx_fill_down())
+                        .icon(IconName::ArrowDown)
+                        .on_click(move |_, window, cx| {
+                            let _ = ws_fill_down.update(cx, |ws, cx| {
+                                ws.fill_down_to_bottom(row_ix, col_ix, false, window, cx);
+                            });
+                        }),
+                );
+                if d.selected_rows.len() > 1 {
+                    let sel_cnt = d.selected_rows.len();
+                    m = m.item(
+                        PopupMenuItem::new(locale.ctx_fill_selected_rows(sel_cnt))
+                            .icon(IconName::ListChecks)
+                            .on_click(move |_, window, cx| {
+                                let _ = ws_fill_sel.update(cx, |ws, cx| {
+                                    ws.fill_selected_rows_from_cell(
+                                        cell_row_id,
+                                        col_fill_sel.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    );
+                }
+            }
+
             m = m
                 .item(
                     PopupMenuItem::new(locale.ctx_style_column(&cell_col_title))
@@ -2589,11 +2638,6 @@ impl TableDelegate for TreeGridDelegate {
                         }),
                 )
                 .separator();
-
-            let d = cell_menu_table.read(cx).delegate();
-            let is_sel = d.selected_rows.contains(&cell_row_id);
-            let in_multi = is_sel && d.selected_rows.len() > 1;
-            let count = if in_multi { d.selected_rows.len() } else { 1 };
             d.append_row_menu_items(
                 m,
                 cell_row_id,
@@ -2608,6 +2652,80 @@ impl TableDelegate for TreeGridDelegate {
                 cx,
             )
         };
+
+        let is_active_cell = !is_editing
+            && !self.read_only
+            && !cell_is_formula
+            && self.fill_drag.is_none()
+            && self
+                .active_cell
+                .as_ref()
+                .is_some_and(|(rid, cn)| *rid == visible.row_id && cn == &col.name);
+
+        let fill_preview_edge: Option<(bool, bool, bool)> = self.fill_drag.as_ref().and_then(|d| {
+            if !d.is_in_range(row_ix, col_ix) {
+                return None;
+            }
+            let (start, end) = d.range();
+            Some((d.is_target_cell(row_ix, col_ix), row_ix == start, row_ix == end))
+        });
+
+        let fill_handle_el = if is_active_cell {
+            let ws_drag = self.workspace.clone();
+            let theme = cx.theme();
+            Some(
+                div()
+                    .id(("fill-handle", (visible.row_id as usize) * 131 + col.id as usize))
+                    .absolute()
+                    .right(px(-3.0))
+                    .bottom(px(-2.0))
+                    .w(px(12.0))
+                    .h(px(12.0))
+                    .flex()
+                    .items_end()
+                    .justify_end()
+                    .cursor(gpui_kit::CursorStyle::Crosshair)
+                    .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                        cx.stop_propagation();
+                        let is_dbl = event.click_count >= 2;
+                        let series = event.modifiers.alt;
+                        let _ = ws_drag.update(cx, |ws, cx| {
+                            if is_dbl {
+                                ws.fill_down_to_bottom(row_ix, col_ix, series, window, cx);
+                            } else {
+                                ws.start_fill_drag(row_ix, col_ix, cx);
+                            }
+                        });
+                    })
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded(px(1.5))
+                            .bg(theme.primary)
+                            .border_1()
+                            .border_color(theme.background),
+                    ),
+            )
+        } else {
+            None
+        };
+
+        let fill_overlay = fill_preview_edge.map(|(is_target, is_top, is_bottom)| {
+            let accent = cx.theme().primary;
+            div()
+                .absolute()
+                .inset_0()
+                .when(is_target, |el| el.bg(accent.opacity(0.14)))
+                .border_l_2()
+                .border_r_2()
+                .when(is_top, |el| el.border_t_2())
+                .when(is_bottom, |el| el.border_b_2())
+                .border_color(accent)
+        });
 
         if self.is_primary_data_col(col_ix) && self.snapshot.is_tree_view() {
             let indent = px((visible.depth as f32) * 18.0);
@@ -2652,6 +2770,7 @@ impl TableDelegate for TreeGridDelegate {
 
             let mut container = h_flex()
                 .id(cell_id)
+                .relative()
                 .w_full()
                 .h_full()
                 .items_center()
@@ -2659,7 +2778,9 @@ impl TableDelegate for TreeGridDelegate {
                 .pl(indent)
                 .when_some(cell_style.bg, |el, bg| el.bg(bg).rounded(px(3.0)).px(px(4.0)))
                 .child(chevron_el)
-                .child(div().flex_1().min_w_0().child(content));
+                .child(div().flex_1().min_w_0().child(content))
+                .children(fill_overlay)
+                .children(fill_handle_el);
 
             if visible.is_context_ancestor && !is_editing {
                 container = container.opacity(0.5);
@@ -2670,11 +2791,14 @@ impl TableDelegate for TreeGridDelegate {
 
         let mut cell = h_flex()
             .id(cell_id)
+            .relative()
             .w_full()
             .h_full()
             .items_center()
             .when_some(cell_style.bg, |el, bg| el.bg(bg).rounded(px(3.0)).px(px(4.0)))
-            .child(content);
+            .child(content)
+            .children(fill_overlay)
+            .children(fill_handle_el);
         if visible.is_context_ancestor && !is_editing {
             cell = cell.opacity(0.5);
         }
