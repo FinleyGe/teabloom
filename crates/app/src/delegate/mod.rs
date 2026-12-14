@@ -2670,6 +2670,7 @@ impl TableDelegate for TreeGridDelegate {
             Some((d.is_target_cell(row_ix, col_ix), row_ix == start, row_ix == end))
         });
 
+        let cell_pad = gpui_kit::component::Size::Small.table_cell_padding();
         let fill_handle_el = if is_active_cell {
             let ws_drag = self.workspace.clone();
             let theme = cx.theme();
@@ -2677,8 +2678,8 @@ impl TableDelegate for TreeGridDelegate {
                 div()
                     .id(("fill-handle", (visible.row_id as usize) * 131 + col.id as usize))
                     .absolute()
-                    .right(px(-3.0))
-                    .bottom(px(-2.0))
+                    .right(-cell_pad.right - px(1.0))
+                    .bottom(-cell_pad.bottom - px(1.0))
                     .w(px(12.0))
                     .h(px(12.0))
                     .flex()
@@ -2704,7 +2705,7 @@ impl TableDelegate for TreeGridDelegate {
                         div()
                             .w(px(7.0))
                             .h(px(7.0))
-                            .rounded(px(1.5))
+                            .rounded(px(1.0))
                             .bg(theme.primary)
                             .border_1()
                             .border_color(theme.background),
@@ -2718,15 +2719,17 @@ impl TableDelegate for TreeGridDelegate {
             let accent = cx.theme().primary;
             div()
                 .absolute()
-                .inset_0()
-                .when(is_target, |el| el.bg(accent.opacity(0.14)))
+                .left(-cell_pad.left)
+                .right(-cell_pad.right)
+                .top(-cell_pad.top - px(0.5))
+                .bottom(-cell_pad.bottom - px(0.5))
+                .when(is_target, |el| el.bg(accent.opacity(0.12)))
                 .border_l_2()
                 .border_r_2()
                 .when(is_top, |el| el.border_t_2())
                 .when(is_bottom, |el| el.border_b_2())
                 .border_color(accent)
         });
-
         if self.is_primary_data_col(col_ix) && self.snapshot.is_tree_view() {
             let indent = px((visible.depth as f32) * 18.0);
             let row_id = visible.row_id;

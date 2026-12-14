@@ -83,7 +83,8 @@ gpui_kit::actions!(
         RefreshTable,
         ExpandAllRows,
         CollapseAllRows,
-        ToggleRowNumbers
+        ToggleRowNumbers,
+        ToggleDarkMode
     ]
 );
 
@@ -831,6 +832,9 @@ impl Render for WorkspaceView {
             }))
             .on_action(cx.listener(|this, _: &ToggleRowNumbers, window, cx| {
                 this.toggle_row_numbers(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleDarkMode, window, cx| {
+                this.toggle_dark_mode(window, cx);
             }))
             .on_mouse_up(
                 gpui_kit::MouseButton::Left,

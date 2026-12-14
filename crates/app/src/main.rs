@@ -47,6 +47,7 @@ assets::icon_assets!(
         ListIndentDecrease,
         ListIndentIncrease,
         ListTree,
+        Moon,
         Pencil,
         Plus,
         Redo2,
@@ -96,9 +97,9 @@ use crate::workspace::{
     AddChildRow, AddSiblingRow, CancelEditCell, CloseSettings, CollapseAllRows, CopySelection,
     DeleteSelectedRow, DuplicateSelectedRows, ExpandAllRows, ExtendSelectionDown,
     ExtendSelectionUp, FocusFilter, IndentRow, MoveRowDown, MoveRowUp, OpenSettings, OutdentRow,
-    QuitApp, RedoAction, RefreshTable, SelectAllRows, StartEditCell, ToggleExpandSelected,
-    ToggleLeftSidebar, ToggleRightDock, ToggleRowNumbers, ToggleRowSelection, UndoAction,
-    WorkspaceView,
+    QuitApp, RedoAction, RefreshTable, SelectAllRows, StartEditCell, ToggleDarkMode,
+    ToggleExpandSelected, ToggleLeftSidebar, ToggleRightDock, ToggleRowNumbers, ToggleRowSelection,
+    UndoAction, WorkspaceView,
 };
 
 pub fn build_app_menus(locale: Locale) -> Vec<Menu> {
@@ -122,6 +123,7 @@ pub fn build_app_menus(locale: Locale) -> Vec<Menu> {
             MenuItem::action(locale.menu_toggle_left_sidebar(), ToggleLeftSidebar),
             MenuItem::action(locale.menu_toggle_right_dock(), ToggleRightDock),
             MenuItem::action(locale.menu_row_numbers(), ToggleRowNumbers),
+            MenuItem::action(locale.menu_toggle_dark_mode(), ToggleDarkMode),
             MenuItem::separator(),
             MenuItem::action(locale.expand_all(), ExpandAllRows),
             MenuItem::action(locale.collapse_all(), CollapseAllRows),
@@ -143,7 +145,10 @@ fn main() {
         .with_assets(TeabloomAssets)
         .run(move |cx| {
             init(cx);
-            theme::apply_teabloom_theme(cx);
+            let initial_theme_pref = theme::ThemePreference::from_config_str(
+                TeabloomConfig::load_theme_preference().as_deref(),
+            );
+            theme::apply_theme_preference(initial_theme_pref, None, cx);
             macos_icon::install_app_icon();
 
             let initial_i18n = I18n::from_config(TeabloomConfig::load_locale_preference().as_deref());
@@ -283,6 +288,18 @@ fn main() {
 
             let bridge = tokio.clone();
             open_window(options, cx, move |window, cx| {
+                theme::apply_theme_preference(initial_theme_pref, Some(window), cx);
+                window
+                    .observe_window_appearance(|window, cx| {
+                        if theme::current_theme_preference(cx) == theme::ThemePreference::System {
+                            theme::apply_theme_preference(
+                                theme::ThemePreference::System,
+                                Some(window),
+                                cx,
+                            );
+                        }
+                    })
+                    .detach();
                 cx.new(|cx| WorkspaceView::new(bridge, window, cx))
             })
             .expect("failed to open Teabloom window");
@@ -325,6 +342,7 @@ mod tests {
             IconName::ListIndentDecrease,
             IconName::ListIndentIncrease,
             IconName::ListTree,
+            IconName::Moon,
             IconName::Pencil,
             IconName::Plus,
             IconName::Redo2,

@@ -16,6 +16,9 @@ pub struct TeabloomConfig {
     /// Optional UI locale override: `"system"` (or omitted), `"en"`, `"zh-CN"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locale: Option<String>,
+    /// Optional UI appearance override: `"system"` (or omitted), `"light"`, `"dark"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,10 +80,15 @@ impl TeabloomConfig {
             CoreError::ConfigMissing("Could not determine user home directory".to_string())
         })?;
         let mut merged = self.clone();
-        if merged.locale.is_none()
-            && let Some(existing) = Self::load_raw_from_path(&path).ok()
+        if (merged.locale.is_none() || merged.theme.is_none())
+            && let Ok(existing) = Self::load_raw_from_path(&path)
         {
-            merged.locale = existing.locale;
+            if merged.locale.is_none() {
+                merged.locale = existing.locale;
+            }
+            if merged.theme.is_none() {
+                merged.theme = existing.theme;
+            }
         }
         merged.save_to_path(&path)?;
         Ok(path)
@@ -93,6 +101,12 @@ impl TeabloomConfig {
             database_url: clean_url,
             locale: self
                 .locale
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            theme: self
+                .theme
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -125,6 +139,29 @@ impl TeabloomConfig {
     /// in the environment or `database_url` is empty.
     pub fn load_locale_preference() -> Option<String> {
         Self::load_preferences().and_then(|c| c.locale)
+    }
+
+    /// Atomically persist only the UI `theme` preference (`"system"`, `"light"`, `"dark"`)
+    /// to `~/.config/teabloom/config.toml` without requiring `database_url`.
+    pub fn save_theme_preference(theme: Option<&str>) -> Result<PathBuf> {
+        let path = Self::default_config_path().ok_or_else(|| {
+            CoreError::ConfigMissing("Could not determine user home directory".to_string())
+        })?;
+        Self::save_theme_preference_to_path(theme, &path)?;
+        Ok(path)
+    }
+
+    pub fn save_theme_preference_to_path(theme: Option<&str>, path: &Path) -> Result<()> {
+        let mut cfg = Self::load_raw_from_path(path).unwrap_or_default();
+        cfg.theme = theme
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Self::write_raw_to_path(&cfg, path)
+    }
+
+    pub fn load_theme_preference() -> Option<String> {
+        Self::load_preferences().and_then(|c| c.theme)
     }
 
     /// Load raw preferences from the config file (ignoring `DATABASE_URL` env var and allowing an
@@ -215,11 +252,13 @@ impl TeabloomConfig {
     /// 3. OS config directory (`teabloom/config.toml`)
     pub fn load() -> Result<(Self, ConfigSource)> {
         let saved_locale = Self::load_locale_preference();
+        let saved_theme = Self::load_theme_preference();
         if let Some(trimmed) = Self::env_database_url() {
             return Ok((
                 Self {
                     database_url: trimmed,
                     locale: saved_locale,
+                    theme: saved_theme,
                 },
                 ConfigSource::EnvVar,
             ));
@@ -272,6 +311,7 @@ mod tests {
         let cfg = TeabloomConfig {
             database_url: "  postgres://postgres:secret@127.0.0.1:5432/teabloom  ".to_string(),
             locale: Some("zh-CN".to_string()),
+            theme: Some("dark".to_string()),
         };
         cfg.save_to_path(&path).expect("save config");
         let loaded = TeabloomConfig::load_from_path(&path).expect("load config");
@@ -280,6 +320,7 @@ mod tests {
             "postgres://postgres:secret@127.0.0.1:5432/teabloom"
         );
         assert_eq!(loaded.locale.as_deref(), Some("zh-CN"));
+        assert_eq!(loaded.theme.as_deref(), Some("dark"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -305,6 +346,7 @@ mod tests {
         let cfg = TeabloomConfig {
             database_url: "postgres://localhost/teabloom".to_string(),
             locale: Some("zh-CN".to_string()),
+            theme: None,
         };
         cfg.save_to_path(&path).expect("save db url");
         TeabloomConfig::save_locale_preference_to_path(Some("en"), &path)
@@ -322,6 +364,7 @@ mod tests {
             TeabloomConfig {
                 database_url: "   ".to_string(),
                 locale: None,
+                theme: None,
             }
             .validate()
             .is_err()
@@ -330,6 +373,7 @@ mod tests {
             TeabloomConfig {
                 database_url: "mysql://localhost/db".to_string(),
                 locale: None,
+                theme: None,
             }
             .validate()
             .is_err()
@@ -338,6 +382,7 @@ mod tests {
             TeabloomConfig {
                 database_url: "postgresql://localhost/teabloom".to_string(),
                 locale: None,
+                theme: None,
             }
             .validate()
             .is_ok()

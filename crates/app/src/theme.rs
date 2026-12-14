@@ -1,9 +1,65 @@
 //! Teabloom visual theme: neutral graphite surfaces paired with a single botanical
 //! deep tea-moss accent derived from the Teabloom app mark.
 
-use gpui_kit::component::theme::Theme;
-use gpui_kit::{App, Hsla, hsla, px};
+use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::{App, Global, Hsla, Window, hsla, px};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    pub fn from_config_str(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("light") => Self::Light,
+            Some("dark") => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    pub fn as_config_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ThemeState {
+    pub preference: ThemePreference,
+}
+
+impl Global for ThemeState {}
+
+pub fn current_theme_preference(cx: &App) -> ThemePreference {
+    cx.try_global::<ThemeState>()
+        .map(|s| s.preference)
+        .unwrap_or(ThemePreference::System)
+}
+
+/// Apply `pref` (`System` / `Light` / `Dark`) to `gpui-component`'s global `Theme`,
+/// then overlay Teabloom's neutral graphite + Deep Tea Moss palette.
+pub fn apply_theme_preference(pref: ThemePreference, window: Option<&mut Window>, cx: &mut App) {
+    cx.set_global(ThemeState { preference: pref });
+    match pref {
+        ThemePreference::System => {
+            Theme::sync_system_appearance(window, cx);
+        }
+        ThemePreference::Light => {
+            Theme::change(ThemeMode::Light, window, cx);
+        }
+        ThemePreference::Dark => {
+            Theme::change(ThemeMode::Dark, window, cx);
+        }
+    }
+    apply_teabloom_theme(cx);
+}
 /// Deep tea-moss accent on light surfaces (> 6.2:1 contrast with white text and light backgrounds).
 pub const TEA_MOSS_LIGHT: Hsla = Hsla {
     h: 158.0 / 360.0,

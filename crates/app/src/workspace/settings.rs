@@ -170,6 +170,35 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    pub(super) fn set_theme_preference(
+        &mut self,
+        pref: crate::theme::ThemePreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::theme::apply_theme_preference(pref, Some(window), cx);
+        let config_val = match pref {
+            crate::theme::ThemePreference::System => None,
+            _ => Some(pref.as_config_str()),
+        };
+        if let Err(err) = TeabloomConfig::save_theme_preference(config_val) {
+            tracing::warn!("Failed to persist theme preference: {err}");
+        }
+        self.table_state.update(cx, |table, cx| table.refresh(cx));
+        self.dock_area.update(cx, |_, cx| cx.notify());
+        window.refresh();
+        cx.notify();
+    }
+
+    pub fn toggle_dark_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = if cx.theme().is_dark() {
+            crate::theme::ThemePreference::Light
+        } else {
+            crate::theme::ThemePreference::Dark
+        };
+        self.set_theme_preference(next, window, cx);
+    }
+
     pub(super) fn submit_connection_settings(
         &mut self,
         window: &mut Window,
@@ -188,6 +217,7 @@ impl WorkspaceView {
         let cfg = TeabloomConfig {
             database_url: raw_url,
             locale: None,
+            theme: None,
         };
         let validated_url = match cfg.validate() {
             Ok(u) => u,
@@ -226,6 +256,7 @@ impl WorkspaceView {
                         let save_cfg = TeabloomConfig {
                             database_url: validated_url.clone(),
                             locale: None,
+                            theme: None,
                         };
                         match save_cfg.save_to_default_path() {
                             Ok(_saved_path) => {
@@ -619,6 +650,13 @@ impl WorkspaceView {
             ]
         };
 
+        let theme_pref = crate::theme::current_theme_preference(cx);
+        let theme_options = [
+            (crate::theme::ThemePreference::System, locale.theme_follow_system()),
+            (crate::theme::ThemePreference::Light, locale.theme_light()),
+            (crate::theme::ThemePreference::Dark, locale.theme_dark()),
+        ];
+
         v_flex()
             .w_full()
             .gap_6()
@@ -629,6 +667,91 @@ impl WorkspaceView {
                     .border_1()
                     .border_color(border_color)
                     .bg(card_bg)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_3()
+                            .gap_4()
+                            .items_center()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(border_color)
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(2.0))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Icon::new(IconName::Moon)
+                                                    .size(px(14.0))
+                                                    .text_color(muted),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(fg)
+                                                    .child(locale.settings_appearance_heading()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(locale.settings_appearance_desc()),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .p(px(2.0))
+                                    .gap(px(2.0))
+                                    .rounded(px(8.0))
+                                    .bg(theme.secondary)
+                                    .border_1()
+                                    .border_color(border_color)
+                                    .children(theme_options.into_iter().enumerate().map(
+                                        |(i, (opt, lbl))| {
+                                            let selected = theme_pref == opt;
+                                            div()
+                                                .id(("settings-theme", i))
+                                                .px(px(10.0))
+                                                .py(px(4.0))
+                                                .rounded(px(6.0))
+                                                .border_1()
+                                                .border_color(if selected {
+                                                    border_color
+                                                } else {
+                                                    gpui_kit::transparent_black()
+                                                })
+                                                .bg(if selected {
+                                                    theme.background
+                                                } else {
+                                                    gpui_kit::transparent_black()
+                                                })
+                                                .text_xs()
+                                                .font_weight(if selected {
+                                                    gpui_kit::FontWeight::MEDIUM
+                                                } else {
+                                                    gpui_kit::FontWeight::NORMAL
+                                                })
+                                                .text_color(if selected { fg } else { muted })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.set_theme_preference(opt, window, cx);
+                                                    },
+                                                ))
+                                                .child(lbl)
+                                        },
+                                    )),
+                            ),
+                    )
                     .child(
                         h_flex()
                             .w_full()

@@ -28,6 +28,7 @@ impl WorkspaceView {
                 TeabloomConfig {
                     database_url: override_url,
                     locale: None,
+                    theme: None,
                 },
                 ConfigSource::File(
                     TeabloomConfig::default_config_path()

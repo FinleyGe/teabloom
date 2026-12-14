@@ -1834,6 +1834,35 @@ impl Locale {
             Self::ZhCn => format!("填充到选中的 {n} 行"),
         }
     }
+
+    // --- Appearance / Dark Mode ---
+
+    pub fn menu_toggle_dark_mode(self) -> &'static str {
+        self.pick("Toggle Dark Mode", "切换深色 / 浅色模式")
+    }
+
+    pub fn settings_appearance_heading(self) -> &'static str {
+        self.pick("Appearance", "外观主题")
+    }
+
+    pub fn settings_appearance_desc(self) -> &'static str {
+        self.pick(
+            "Switch between Light, Dark, or follow your macOS system appearance.",
+            "选择浅色、深色，或自动跟随系统外观切换。",
+        )
+    }
+
+    pub fn theme_follow_system(self) -> &'static str {
+        self.pick("System", "跟随系统")
+    }
+
+    pub fn theme_light(self) -> &'static str {
+        self.pick("Light", "浅色")
+    }
+
+    pub fn theme_dark(self) -> &'static str {
+        self.pick("Dark", "深色")
+    }
 }
 
 #[cfg(test)]
