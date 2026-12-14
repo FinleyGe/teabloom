@@ -862,7 +862,6 @@ impl Render for WorkspaceView {
                             .overflow_hidden()
                             .child(self.render_toolbar(cx))
                             .children(self.render_view_bar(cx))
-                            .children(self.render_multi_select_bar(cx))
                             .children(self.render_banner(cx))
                             .children(self.render_active_sheet(cx))
                             .child(
@@ -871,7 +870,8 @@ impl Render for WorkspaceView {
                                     .min_h_0()
                                     .w_full()
                                     .child(self.dock_area.clone()),
-                            ),
+                            )
+                            .children(self.render_multi_select_bar(cx)),
                     ),
             )
             .child(self.render_status_bar(cx))

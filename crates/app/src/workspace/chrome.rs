@@ -1169,6 +1169,7 @@ impl WorkspaceView {
         Some(
             v_flex()
                 .w_full()
+                .children(batch_editor_panel)
                 .child(
                     h_flex()
                         .w_full()
@@ -1179,7 +1180,7 @@ impl WorkspaceView {
                         .items_center()
                         .justify_between()
                         .bg(theme.primary.opacity(0.08))
-                        .border_b_1()
+                        .border_t_1()
                         .border_color(theme.primary.opacity(0.24))
                         .child(
                             h_flex()
@@ -1335,7 +1336,6 @@ impl WorkspaceView {
                                 ),
                         ),
                 )
-                .children(batch_editor_panel),
         )
     }
 

@@ -9,7 +9,7 @@ use gpui_kit::component::{
     checkbox::Checkbox,
     h_flex,
     input::{Input, InputState},
-    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     popover::Popover,
     table::{Column, ColumnSort, TableDelegate, TableState},
     v_flex,
@@ -1688,20 +1688,11 @@ impl TableDelegate for TreeGridDelegate {
             return Column::new("unknown", "");
         };
 
-        let is_editing_header = self
-            .active_header_edit
-            .as_ref()
-            .is_some_and(|e| e.col_name == col.name);
-
         let mut c = Column::new(col.name.clone(), col.display_name.clone())
             .width(col.width_px)
             .min_width(px(64.0))
             .resizable(true)
             .movable(false);
-
-        if !is_editing_header {
-            c = c.sortable();
-        }
 
         if self.is_primary_data_col(col_ix) {
             c = c.fixed_left();
@@ -1710,16 +1701,6 @@ impl TableDelegate for TreeGridDelegate {
             c = c.text_right();
         } else if col.col_type == ColType::Boolean {
             c = c.text_center();
-        }
-
-        if let Some(sort) = &self.snapshot.sort
-            && sort.column_name == col.name
-        {
-            match sort.direction {
-                SortDirection::Ascending => c = c.ascending(),
-                SortDirection::Descending => c = c.descending(),
-                SortDirection::None => {}
-            }
         }
 
         c
@@ -1944,151 +1925,33 @@ impl TableDelegate for TreeGridDelegate {
                 .into_any_element()
         };
 
-        let right_control = if is_edit_popover_open {
+        let edit_popover_anchor = if is_edit_popover_open {
             let ws_close = ws.clone();
             let ws_content = ws.clone();
-            Popover::new(("col-edit-popover", col.id as usize))
-                .anchor(Anchor::TopRight)
-                .w(px(372.0))
-                .open(true)
-                .when_some(edit_popover_focus, |p, h| p.track_focus(&h))
-                .on_open_change(move |open, _, cx| {
-                    if !*open {
-                        let _ = ws_close.update(cx, |ws, cx| ws.close_edit_column(cx));
-                    }
-                })
-                .trigger(
-                    Button::new(("col-hdr-menu-active", col.id as usize))
-                        .xsmall()
-                        .ghost()
-                        .icon(IconName::Ellipsis),
-                )
-                .content(move |_state, _window, cx| {
-                    render_edit_col_popover(&ws_content, can_delete, cx)
-                })
-                .into_any_element()
+            Some(
+                Popover::new(("col-edit-popover", col.id as usize))
+                    .anchor(Anchor::TopRight)
+                    .w(px(372.0))
+                    .open(true)
+                    .when_some(edit_popover_focus, |p, h| p.track_focus(&h))
+                    .on_open_change(move |open, _, cx| {
+                        if !*open {
+                            let _ = ws_close.update(cx, |ws, cx| ws.close_edit_column(cx));
+                        }
+                    })
+                    .trigger(
+                        Button::new(("col-hdr-menu-active", col.id as usize))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Ellipsis),
+                    )
+                    .content(move |_state, _window, cx| {
+                        render_edit_col_popover(&ws_content, can_delete, cx)
+                    })
+                    .into_any_element(),
+            )
         } else {
-            Button::new(("col-hdr-menu", col.id as usize))
-                .xsmall()
-                .ghost()
-                .icon(IconName::Ellipsis)
-                .dropdown_menu(move |menu, _window, cx| {
-                    let locale = current_locale(cx);
-                    let ws_rename = ws.clone();
-                    let col_rename = col_name.clone();
-                    let ws_edit = ws.clone();
-                    let col_edit = col_name.clone();
-                    let ws_styles = ws.clone();
-                    let col_styles = col_name.clone();
-                    let ws_asc = ws.clone();
-                    let col_asc = col_name.clone();
-                    let ws_desc = ws.clone();
-                    let col_desc = col_name.clone();
-                    let ws_clear = ws.clone();
-                    let ws_hide = ws.clone();
-                    let col_hide = col_name.clone();
-                    let ws_del = ws.clone();
-                    let col_del = col_name.clone();
-
-                    menu.item(
-                        PopupMenuItem::new(locale.pick("Rename", "重命名"))
-                            .icon(IconName::Type)
-                            .disabled(read_only)
-                            .on_click(move |_, window, cx| {
-                                let _ = ws_rename.update(cx, |ws, cx| {
-                                    ws.begin_edit_column_header(col_rename.clone(), window, cx);
-                                });
-                            }),
-                    )
-                    .item(
-                        PopupMenuItem::new(locale.col_menu_edit())
-                            .icon(IconName::Settings2)
-                            .disabled(read_only)
-                            .on_click(move |_, window, cx| {
-                                let _ = ws_edit.update(cx, |ws, cx| {
-                                    ws.open_edit_column(col_edit.clone(), window, cx);
-                                });
-                            }),
-                    )
-                    .item(
-                        PopupMenuItem::new(locale.col_menu_styles())
-                            .icon(IconName::SlidersHorizontal)
-                            .disabled(read_only)
-                            .on_click(move |_, window, cx| {
-                                let _ = ws_styles.update(cx, |ws, cx| {
-                                    ws.open_edit_column_tab(
-                                        col_styles.clone(),
-                                        EditColumnTab::Styles,
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            }),
-                    )
-                    .separator()
-                    .item(
-                        PopupMenuItem::new(locale.col_menu_sort_asc())
-                            .icon(IconName::SortAscending)
-                            .on_click(move |_, window, cx| {
-                                let _ = ws_asc.update(cx, |ws, cx| {
-                                    ws.set_view_sort(
-                                        Some(SortSpec {
-                                            column_name: col_asc.clone(),
-                                            direction: SortDirection::Ascending,
-                                        }),
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            }),
-                    )
-                    .item(
-                        PopupMenuItem::new(locale.col_menu_sort_desc())
-                            .icon(IconName::SortDescending)
-                            .on_click(move |_, window, cx| {
-                                let _ = ws_desc.update(cx, |ws, cx| {
-                                    ws.set_view_sort(
-                                        Some(SortSpec {
-                                            column_name: col_desc.clone(),
-                                            direction: SortDirection::Descending,
-                                        }),
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            }),
-                    )
-                    .item(PopupMenuItem::new(locale.col_menu_clear_sort()).on_click(
-                        move |_, window, cx| {
-                            let _ = ws_clear.update(cx, |ws, cx| {
-                                ws.set_view_sort(None, window, cx);
-                            });
-                        },
-                    ))
-                    .separator()
-                    .item(
-                        PopupMenuItem::new(locale.col_menu_hide())
-                            .icon(IconName::EyeOff)
-                            .disabled(!can_hide)
-                            .on_click(move |_, window, cx| {
-                                let _ = ws_hide.update(cx, |ws, cx| {
-                                    ws.toggle_column_visibility(col_hide.clone(), window, cx);
-                                });
-                            }),
-                    )
-                    .separator()
-                    .item(
-                        PopupMenuItem::new(locale.col_menu_delete())
-                            .icon(IconName::Trash)
-                            .disabled(!can_delete)
-                            .on_click(move |_, window, cx| {
-                                let _ = ws_del.update(cx, |ws, cx| {
-                                    ws.drop_column_from_grid(col_del.clone(), window, cx);
-                                });
-                            }),
-                    )
-                })
-                .into_any_element()
+            None
         };
 
         let col_ctx_name = col.name.clone();
@@ -2112,7 +1975,7 @@ impl TableDelegate for TreeGridDelegate {
                 )
             })
             .child(title_slot)
-            .when(!is_editing_header, |row| row.child(right_control))
+            .when(!is_editing_header, |row| row.children(edit_popover_anchor))
             .into_any_element()
     }
 
