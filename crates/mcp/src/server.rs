@@ -209,10 +209,7 @@ impl TeabloomMcpServer {
             if let Some(choices) = params.choices {
                 opts.choices = choices
                     .into_iter()
-                    .map(|c| SelectOption {
-                        value: c.value,
-                        color: c.color,
-                    })
+                    .map(|c| SelectOption::new(c.value, c.color.as_deref()))
                     .collect();
             }
             if let Some(ref_table) = params.ref_table {

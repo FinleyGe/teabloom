@@ -78,7 +78,8 @@ gpui_kit::actions!(
         FocusFilter,
         RefreshTable,
         ExpandAllRows,
-        CollapseAllRows
+        CollapseAllRows,
+        ToggleRowNumbers
     ]
 );
 
@@ -511,10 +512,16 @@ impl WorkspaceView {
             window,
             |this, table, event, window, cx| match event {
                 TableEvent::DoubleClickedCell(row_ix, col_ix) => {
-                    if table.read(cx).delegate().is_selection_col(*col_ix) {
+                    let (is_gutter, is_qa) = {
+                        let d = table.read(cx).delegate();
+                        (d.is_gutter_col(*col_ix), d.is_quick_add_row(*row_ix))
+                    };
+                    if is_gutter {
                         return;
                     }
-                    this.sync_selection_from_row_ix(Some(*row_ix), cx);
+                    if !is_qa {
+                        this.sync_selection_from_row_ix(Some(*row_ix), cx);
+                    }
                     this.begin_edit_at(*row_ix, *col_ix, window, cx);
                 }
                 TableEvent::SelectCell(row_ix, col_ix) => {
@@ -522,7 +529,11 @@ impl WorkspaceView {
                         return;
                     }
                     this.close_picker_if_open(window, cx);
-                    if table.read(cx).delegate().is_selection_col(*col_ix) {
+                    let (is_gutter, is_qa) = {
+                        let d = table.read(cx).delegate();
+                        (d.is_gutter_col(*col_ix), d.is_quick_add_row(*row_ix))
+                    };
+                    if is_gutter || is_qa {
                         return;
                     }
                     let mods = window.modifiers();
@@ -545,6 +556,9 @@ impl WorkspaceView {
                         return;
                     }
                     this.close_picker_if_open(window, cx);
+                    if table.read(cx).delegate().is_quick_add_row(*row_ix) {
+                        return;
+                    }
                     let mods = window.modifiers();
                     let is_secondary = if cfg!(target_os = "macos") {
                         mods.platform
@@ -796,6 +810,9 @@ impl Render for WorkspaceView {
             }))
             .on_action(cx.listener(|this, _: &RefreshTable, window, cx| {
                 this.refresh_current_table(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleRowNumbers, window, cx| {
+                this.toggle_row_numbers(window, cx);
             }))
             .size_full()
             .bg(theme.background)

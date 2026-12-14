@@ -109,10 +109,21 @@ impl WorkspaceView {
             delegate.set_view_projection(
                 &view.config.hidden_columns,
                 &view.config.column_order,
+                view.config.show_row_numbers,
                 is_read_only,
             );
             table.refresh(cx);
         });
+    }
+
+    pub fn toggle_row_numbers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.active_view_mut() else {
+            return;
+        };
+        view.config.show_row_numbers = !view.config.show_row_numbers;
+        self.apply_active_view_to_grid(cx);
+        self.schedule_active_view_save(window, cx);
+        cx.notify();
     }
 
     pub(super) fn schedule_active_view_save(

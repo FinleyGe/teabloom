@@ -1625,6 +1625,195 @@ impl Locale {
     pub fn shortcut_expand_collapse_all(self) -> &'static str {
         self.pick("Expand / collapse all tree nodes", "展开 / 折叠全部树节点")
     }
+
+    // --- Searchable Select, Option/Conditional Styles, Defaults, Quick-Add Row & Row Numbers ---
+
+    pub fn menu_row_numbers(self) -> &'static str {
+        self.pick("Row Numbers (#)", "显示行号 (#)")
+    }
+
+    pub fn ph_default_value(self) -> &'static str {
+        self.pick("Default value (optional)", "默认值（可选）")
+    }
+
+    pub fn field_default_value(self) -> &'static str {
+        self.pick("Default value", "默认值")
+    }
+
+    pub fn ph_search_or_create_option(self) -> &'static str {
+        self.pick("Search or create option…", "搜索或输入新选项…")
+    }
+
+    pub fn select_no_options_hint(self) -> &'static str {
+        self.pick("Type to create a new option", "输入文字直接创建新选项")
+    }
+
+    pub fn select_create_option(self, label: &str) -> String {
+        match self {
+            Self::En => format!("Create \"{label}\""),
+            Self::ZhCn => format!("创建选项「{label}」"),
+        }
+    }
+
+    pub fn btn_done(self) -> &'static str {
+        self.pick("Done", "完成")
+    }
+
+    pub fn ph_add_option(self) -> &'static str {
+        self.pick("Add option…", "新增选项…")
+    }
+
+    pub fn ph_style_rule_value(self) -> &'static str {
+        self.pick("Match value…", "匹配值…")
+    }
+
+    pub fn col_menu_styles(self) -> &'static str {
+        self.pick("Conditional Styles…", "条件样式…")
+    }
+
+    pub fn col_tab_general(self) -> &'static str {
+        self.pick("General", "基本")
+    }
+
+    pub fn col_tab_options(self, n: usize) -> String {
+        match self {
+            Self::En => format!("Options ({n})"),
+            Self::ZhCn => format!("选项 ({n})"),
+        }
+    }
+
+    pub fn col_tab_styles(self, n: usize) -> String {
+        match self {
+            Self::En => format!("Styles ({n})"),
+            Self::ZhCn => format!("条件样式 ({n})"),
+        }
+    }
+
+    pub fn option_style_heading(self, name: &str) -> String {
+        match self {
+            Self::En => format!("Style for \"{name}\""),
+            Self::ZhCn => format!("选项「{name}」样式"),
+        }
+    }
+
+    pub fn style_bg_label(self) -> &'static str {
+        self.pick("Background", "背景色")
+    }
+
+    pub fn style_text_label(self) -> &'static str {
+        self.pick("Text color", "字体颜色")
+    }
+
+    pub fn style_rules_empty(self) -> &'static str {
+        self.pick("No conditional styles yet.", "暂无条件样式规则。")
+    }
+
+    pub fn style_target_cell(self) -> &'static str {
+        self.pick("Cell", "单元格")
+    }
+
+    pub fn style_target_row(self) -> &'static str {
+        self.pick("Row", "整行")
+    }
+
+    pub fn style_add_rule(self) -> &'static str {
+        self.pick("Add Rule", "添加规则")
+    }
+
+    pub fn style_op_label(self, op: teabloom_core::StyleConditionOp) -> &'static str {
+        use teabloom_core::StyleConditionOp;
+        match op {
+            StyleConditionOp::Equals => "=",
+            StyleConditionOp::NotEquals => "≠",
+            StyleConditionOp::Contains => self.pick("Contains", "包含"),
+            StyleConditionOp::Gt => ">",
+            StyleConditionOp::Gte => "≥",
+            StyleConditionOp::Lt => "<",
+            StyleConditionOp::Lte => "≤",
+            StyleConditionOp::IsTrue => self.pick("Is True", "为真"),
+            StyleConditionOp::IsFalse => self.pick("Is False", "为假"),
+            StyleConditionOp::IsEmpty => self.pick("Empty", "为空"),
+            StyleConditionOp::IsNotEmpty => self.pick("Not Empty", "非空"),
+        }
+    }
+
+    pub fn quick_add_row_placeholder(self) -> &'static str {
+        self.pick("+ New row…", "+ 新增行…")
+    }
+
+    pub fn ph_quick_add_row(self) -> &'static str {
+        self.pick("Type value & press Enter…", "输入后按 Enter 新增…")
+    }
+
+    pub fn btn_adding(self) -> &'static str {
+        self.pick("Adding…", "添加中…")
+    }
+
+    pub fn btn_add_column(self) -> &'static str {
+        self.pick("Add Column", "添加列")
+    }
+
+    pub fn btn_saving(self) -> &'static str {
+        self.pick("Saving…", "保存中…")
+    }
+
+    // --- Row / Column / Cell Context Menus ---
+
+    pub fn ctx_hide_row_numbers(self) -> &'static str {
+        self.pick("Hide Row Numbers", "隐藏行号列")
+    }
+
+    pub fn ctx_edit_cell(self) -> &'static str {
+        self.pick("Edit Cell", "编辑单元格")
+    }
+
+    pub fn ctx_copy_cell(self) -> &'static str {
+        self.pick("Copy Cell", "复制单元格")
+    }
+
+    pub fn ctx_clear_cell(self) -> &'static str {
+        self.pick("Clear Cell", "清空单元格")
+    }
+
+    pub fn ctx_filter_by_value(self, val: &str) -> String {
+        let clipped: String = val.chars().take(24).collect();
+        let suffix = if val.chars().count() > 24 { "…" } else { "" };
+        match self {
+            Self::En => format!("Filter by \"{clipped}{suffix}\""),
+            Self::ZhCn => format!("按「{clipped}{suffix}」筛选"),
+        }
+    }
+
+    pub fn ctx_style_column(self, col_title: &str) -> String {
+        match self {
+            Self::En => format!("Conditional Styles ({col_title})…"),
+            Self::ZhCn => format!("设置「{col_title}」条件样式…"),
+        }
+    }
+
+    pub fn ctx_move_up(self) -> &'static str {
+        self.pick("Move Up", "上移")
+    }
+
+    pub fn ctx_move_down(self) -> &'static str {
+        self.pick("Move Down", "下移")
+    }
+
+    pub fn ctx_expand_node(self) -> &'static str {
+        self.pick("Expand Children", "展开子项")
+    }
+
+    pub fn ctx_collapse_node(self) -> &'static str {
+        self.pick("Collapse Children", "折叠子项")
+    }
+
+    pub fn ctx_select_row(self) -> &'static str {
+        self.pick("Select Row", "选中该行")
+    }
+
+    pub fn ctx_deselect_row(self) -> &'static str {
+        self.pick("Deselect Row", "取消选中该行")
+    }
 }
 
 #[cfg(test)]

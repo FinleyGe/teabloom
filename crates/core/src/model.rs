@@ -82,6 +82,12 @@ pub struct SelectOption {
     pub value: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// Optional custom background color (named preset or `#RRGGBB` hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_color: Option<String>,
+    /// Optional custom text color (named preset or `#RRGGBB` hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_color: Option<String>,
 }
 
 impl SelectOption {
@@ -89,12 +95,182 @@ impl SelectOption {
         Self {
             value: value.into(),
             color: color.map(ToString::to_string),
+            bg_color: None,
+            text_color: None,
         }
+    }
+
+    pub fn with_colors(
+        mut self,
+        bg_color: Option<impl Into<String>>,
+        text_color: Option<impl Into<String>>,
+    ) -> Self {
+        self.bg_color = bg_color.map(Into::into);
+        self.text_color = text_color.map(Into::into);
+        self
     }
 }
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StyleConditionOp {
+    #[default]
+    Equals,
+    NotEquals,
+    Contains,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    IsTrue,
+    IsFalse,
+    IsEmpty,
+    IsNotEmpty,
+}
+
+impl StyleConditionOp {
+    pub const ALL: &'static [Self] = &[
+        Self::Equals,
+        Self::NotEquals,
+        Self::Contains,
+        Self::Gt,
+        Self::Gte,
+        Self::Lt,
+        Self::Lte,
+        Self::IsTrue,
+        Self::IsFalse,
+        Self::IsEmpty,
+        Self::IsNotEmpty,
+    ];
+
+    pub fn needs_value(self) -> bool {
+        !matches!(
+            self,
+            Self::IsTrue | Self::IsFalse | Self::IsEmpty | Self::IsNotEmpty
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StyleTarget {
+    #[default]
+    Cell,
+    Row,
+}
+
+/// Conditional visual styling rule attached to a column.
+/// When `op` matches the cell's value, applies `bg_color` / `text_color` / `bold` / `strikethrough`
+/// to either the cell itself or the entire row.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ConditionalStyleRule {
+    pub op: StyleConditionOp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub target: StyleTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_color: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bold: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub strikethrough: bool,
+}
+
+impl ConditionalStyleRule {
+    pub fn matches(&self, cell: &CellValue) -> bool {
+        let target = self.value.as_deref().unwrap_or("").trim();
+        match self.op {
+            StyleConditionOp::IsEmpty => match cell {
+                CellValue::Null => true,
+                CellValue::Text(s) => s.trim().is_empty(),
+                CellValue::MultiSelect(v) => v.is_empty(),
+                _ => false,
+            },
+            StyleConditionOp::IsNotEmpty => !Self {
+                op: StyleConditionOp::IsEmpty,
+                ..self.clone()
+            }
+            .matches(cell),
+            StyleConditionOp::IsTrue => matches!(cell, CellValue::Boolean(true)),
+            StyleConditionOp::IsFalse => matches!(cell, CellValue::Boolean(false)),
+            StyleConditionOp::Equals => match cell {
+                CellValue::MultiSelect(items) => items.iter().any(|s| s.eq_ignore_ascii_case(target)),
+                CellValue::Null => target.is_empty(),
+                other => {
+                    if let (Some(a), Ok(b)) = (cell_as_f64(other), target.parse::<f64>()) {
+                        (a - b).abs() < 1e-9
+                    } else {
+                        other.display_string().eq_ignore_ascii_case(target)
+                    }
+                }
+            },
+            StyleConditionOp::NotEquals => !Self {
+                op: StyleConditionOp::Equals,
+                ..self.clone()
+            }
+            .matches(cell),
+            StyleConditionOp::Contains => {
+                if target.is_empty() {
+                    return false;
+                }
+                let needle = target.to_lowercase();
+                match cell {
+                    CellValue::MultiSelect(items) => {
+                        items.iter().any(|s| s.to_lowercase().contains(&needle))
+                    }
+                    CellValue::Null => false,
+                    other => other.display_string().to_lowercase().contains(&needle),
+                }
+            }
+            StyleConditionOp::Gt => compare_cell_with_str(cell, target)
+                .is_some_and(|ord| ord == Ordering::Greater),
+            StyleConditionOp::Gte => compare_cell_with_str(cell, target)
+                .is_some_and(|ord| matches!(ord, Ordering::Greater | Ordering::Equal)),
+            StyleConditionOp::Lt => compare_cell_with_str(cell, target)
+                .is_some_and(|ord| ord == Ordering::Less),
+            StyleConditionOp::Lte => compare_cell_with_str(cell, target)
+                .is_some_and(|ord| matches!(ord, Ordering::Less | Ordering::Equal)),
+        }
+    }
+}
+
+fn cell_as_f64(v: &CellValue) -> Option<f64> {
+    match v {
+        CellValue::Integer(i) => Some(*i as f64),
+        CellValue::Number(n) if n.is_finite() => Some(*n),
+        _ => None,
+    }
+}
+
+fn compare_cell_with_str(cell: &CellValue, target: &str) -> Option<Ordering> {
+    if target.is_empty() {
+        return None;
+    }
+    match cell {
+        CellValue::Integer(i) => target
+            .parse::<f64>()
+            .ok()
+            .and_then(|b| (*i as f64).partial_cmp(&b)),
+        CellValue::Number(n) if n.is_finite() => {
+            target.parse::<f64>().ok().and_then(|b| n.partial_cmp(&b))
+        }
+        CellValue::Date(d) => NaiveDate::parse_from_str(target, "%Y-%m-%d")
+            .ok()
+            .map(|b| d.cmp(&b)),
+        CellValue::Text(s) => Some(s.as_str().cmp(target)),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -103,7 +279,7 @@ pub struct ColumnOptions {
     pub choices: Vec<SelectOption>,
     #[serde(default)]
     pub precision: Option<u8>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_value: Option<CellValue>,
     /// Target physical table name for `ColType::Reference`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -117,6 +293,52 @@ pub struct ColumnOptions {
     /// Render inline `- / +` atomic stepper buttons on numeric/integer cells.
     #[serde(default, skip_serializing_if = "is_false")]
     pub stepper: bool,
+    /// Conditional styling rules evaluated against this column's values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub style_rules: Vec<ConditionalStyleRule>,
+}
+
+/// Build default initial physical cell values for a newly created row using each column's
+/// configured `options.default_value` (falling back to type-safe defaults when omitted).
+pub fn build_default_row_values(
+    schema: &TableSchema,
+    primary_fallback_label: Option<&str>,
+) -> BTreeMap<String, CellValue> {
+    let mut values = BTreeMap::new();
+    let primary_name = schema.primary_column().map(|c| c.name.as_str());
+    for col in &schema.columns {
+        if col.is_formula || col.col_type == ColType::Formula {
+            continue;
+        }
+        if let Some(default_val) = &col.options.default_value
+            && !default_val.is_null()
+        {
+            values.insert(col.name.clone(), default_val.clone());
+            continue;
+        }
+        if primary_name == Some(col.name.as_str())
+            && let Some(label) = primary_fallback_label
+            && !label.is_empty()
+        {
+            values.insert(col.name.clone(), CellValue::Text(label.to_string()));
+            continue;
+        }
+        match col.col_type {
+            ColType::Boolean => {
+                values.insert(col.name.clone(), CellValue::Boolean(false));
+            }
+            ColType::SingleSelect => {
+                if let Some(first) = col.options.choices.first() {
+                    values.insert(col.name.clone(), CellValue::Text(first.value.clone()));
+                }
+            }
+            ColType::Integer => {
+                values.insert(col.name.clone(), CellValue::Integer(0));
+            }
+            _ => {}
+        }
+    }
+    values
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -741,7 +963,7 @@ impl ViewType {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewConfig {
     #[serde(default)]
     pub filter_query: String,
@@ -751,8 +973,21 @@ pub struct ViewConfig {
     pub hidden_columns: Vec<String>,
     #[serde(default)]
     pub column_order: Vec<String>,
+    #[serde(default = "default_true")]
+    pub show_row_numbers: bool,
 }
 
+impl Default for ViewConfig {
+    fn default() -> Self {
+        Self {
+            filter_query: String::new(),
+            sort: None,
+            hidden_columns: Vec::new(),
+            column_order: Vec::new(),
+            show_row_numbers: true,
+        }
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewDef {
     pub id: i64,
@@ -986,4 +1221,104 @@ pub struct GetTreeOptions {
     pub include_formulas: bool,
     pub columns: Option<Vec<String>>,
     pub omit_nulls: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conditional_style_rule_matches_common_operators() {
+        let eq_done = ConditionalStyleRule {
+            op: StyleConditionOp::Equals,
+            value: Some("done".to_string()),
+            ..Default::default()
+        };
+        assert!(eq_done.matches(&CellValue::Text("Done".into())));
+        assert!(eq_done.matches(&CellValue::MultiSelect(vec!["Urgent".into(), "Done".into()])));
+        assert!(!eq_done.matches(&CellValue::Text("Todo".into())));
+
+        let lt_ten = ConditionalStyleRule {
+            op: StyleConditionOp::Lt,
+            value: Some("10".to_string()),
+            ..Default::default()
+        };
+        assert!(lt_ten.matches(&CellValue::Integer(5)));
+        assert!(!lt_ten.matches(&CellValue::Integer(10)));
+
+        let is_true = ConditionalStyleRule {
+            op: StyleConditionOp::IsTrue,
+            ..Default::default()
+        };
+        assert!(is_true.matches(&CellValue::Boolean(true)));
+        assert!(!is_true.matches(&CellValue::Boolean(false)));
+
+        let is_empty = ConditionalStyleRule {
+            op: StyleConditionOp::IsEmpty,
+            ..Default::default()
+        };
+        assert!(is_empty.matches(&CellValue::Null));
+        assert!(is_empty.matches(&CellValue::Text("  ".into())));
+        assert!(is_empty.matches(&CellValue::MultiSelect(Vec::new())));
+        assert!(!is_empty.matches(&CellValue::Text("ok".into())));
+    }
+
+    #[test]
+    fn view_config_deserializes_legacy_json_with_row_numbers_enabled() {
+        let cfg: ViewConfig = serde_json::from_str(r#"{"filter_query":"abc"}"#).unwrap();
+        assert!(cfg.show_row_numbers);
+        assert_eq!(cfg.filter_query, "abc");
+    }
+
+    #[test]
+    fn build_default_row_values_honors_column_defaults() {
+        let schema = TableSchema {
+            id: 1,
+            name: "t".into(),
+            display_name: "T".into(),
+            tree_enabled: true,
+            primary_col_id: Some(1),
+            columns: vec![
+                ColumnSchema {
+                    id: 1,
+                    table_id: 1,
+                    name: "title".into(),
+                    display_name: "Title".into(),
+                    col_type: ColType::Text,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 0,
+                    options: ColumnOptions {
+                        default_value: Some(CellValue::Text("Untitled".into())),
+                        ..Default::default()
+                    },
+                    width_px: 200.0,
+                    position: 0,
+                },
+                ColumnSchema {
+                    id: 2,
+                    table_id: 1,
+                    name: "status".into(),
+                    display_name: "Status".into(),
+                    col_type: ColType::SingleSelect,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 0,
+                    options: ColumnOptions {
+                        choices: vec![
+                            SelectOption::new("Todo", Some("slate")),
+                            SelectOption::new("Doing", Some("blue")),
+                        ],
+                        default_value: Some(CellValue::Text("Doing".into())),
+                        ..Default::default()
+                    },
+                    width_px: 120.0,
+                    position: 1,
+                },
+            ],
+        };
+        let vals = build_default_row_values(&schema, Some("Fallback"));
+        assert_eq!(vals.get("title"), Some(&CellValue::Text("Untitled".into())));
+        assert_eq!(vals.get("status"), Some(&CellValue::Text("Doing".into())));
+    }
 }

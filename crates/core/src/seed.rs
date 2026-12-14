@@ -63,11 +63,16 @@ pub fn todos_table_def() -> NewTableDef {
                 formula_expr: None,
                 options: ColumnOptions {
                     choices: vec![
-                        SelectOption::new("Todo", Some("slate")),
-                        SelectOption::new("Doing", Some("blue")),
-                        SelectOption::new("Blocked", Some("red")),
-                        SelectOption::new("Done", Some("green")),
+                        SelectOption::new("Todo", Some("slate"))
+                            .with_colors(Some("slate"), Some("slate")),
+                        SelectOption::new("Doing", Some("blue"))
+                            .with_colors(Some("blue"), Some("blue")),
+                        SelectOption::new("Blocked", Some("red"))
+                            .with_colors(Some("red"), Some("red")),
+                        SelectOption::new("Done", Some("green"))
+                            .with_colors(Some("green"), Some("green")),
                     ],
+                    default_value: Some(CellValue::Text("Todo".to_string())),
                     ..Default::default()
                 },
                 width_px: 110.0,
@@ -80,11 +85,16 @@ pub fn todos_table_def() -> NewTableDef {
                 formula_expr: None,
                 options: ColumnOptions {
                     choices: vec![
-                        SelectOption::new("P0", Some("red")),
-                        SelectOption::new("P1", Some("amber")),
-                        SelectOption::new("P2", Some("blue")),
-                        SelectOption::new("P3", Some("slate")),
+                        SelectOption::new("P0", Some("red"))
+                            .with_colors(Some("red"), Some("red")),
+                        SelectOption::new("P1", Some("amber"))
+                            .with_colors(Some("amber"), Some("amber")),
+                        SelectOption::new("P2", Some("blue"))
+                            .with_colors(Some("blue"), Some("blue")),
+                        SelectOption::new("P3", Some("slate"))
+                            .with_colors(Some("slate"), Some("slate")),
                     ],
+                    default_value: Some(CellValue::Text("P1".to_string())),
                     ..Default::default()
                 },
                 width_px: 90.0,

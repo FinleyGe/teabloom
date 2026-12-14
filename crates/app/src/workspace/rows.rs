@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use chrono::Utc;
 use gpui_kit::{App, Context, Window};
 use teabloom_core::{
-    CellValue, ChildDeletePolicy, ColType, CoreError, RowAuditEntry, RowData, RowId, SortOrderPlan,
+    AuditContext, BatchRowOp, CellValue, ChildDeletePolicy, ColType, CoreError, RowAuditEntry,
+    RowData, RowId, SortOrderPlan, build_default_row_values,
 };
 
 use crate::undo::UndoEntry;
@@ -53,35 +54,46 @@ impl WorkspaceView {
             (snap.schema.clone(), parent_id, sort_order)
         };
 
-        let mut values = BTreeMap::new();
-        if let Some(primary) = schema.primary_column() {
-            let label = if parent_id.is_some() {
-                "New Child Item"
-            } else {
-                "New Item"
-            };
-            values.insert(primary.name.clone(), CellValue::Text(label.to_string()));
-        }
-        for col in &schema.columns {
-            if values.contains_key(&col.name) || col.is_formula {
-                continue;
-            }
-            match col.col_type {
-                ColType::Boolean => {
-                    values.insert(col.name.clone(), CellValue::Boolean(false));
-                }
-                ColType::SingleSelect => {
-                    if let Some(first) = col.options.choices.first() {
-                        values.insert(col.name.clone(), CellValue::Text(first.value.clone()));
-                    }
-                }
-                ColType::Integer => {
-                    values.insert(col.name.clone(), CellValue::Integer(0));
-                }
-                _ => {}
-            }
-        }
+        let fallback_label = if parent_id.is_some() {
+            "New Child Item"
+        } else {
+            "New Item"
+        };
+        let values = build_default_row_values(&schema, Some(fallback_label));
+        let _ = (schema, sort_order);
+        self.create_row_with_values(values, parent_id, window, cx);
+    }
 
+    /// Insert a new row with explicit physical values (used by both toolbar `+ Row` and bottom inline Quick-Add Row).
+    pub fn create_row_with_values(
+        &mut self,
+        mut values: BTreeMap<String, CellValue>,
+        parent_id: Option<RowId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        let (schema, sort_order) = {
+            let table = self.table_state.read(cx);
+            let snap = &table.delegate().snapshot;
+            if snap.schema.name.is_empty() {
+                return;
+            }
+            let sort_order = snap.next_sort_order_for_parent(parent_id);
+            (snap.schema.clone(), sort_order)
+        };
+        // Ensure non-empty fallback title only if primary column is Text and completely missing/empty.
+        if let Some(primary) = schema.primary_column()
+            && primary.col_type == ColType::Text
+            && !primary.is_formula
+            && values
+                .get(&primary.name)
+                .is_none_or(|v| v.display_string().trim().is_empty())
+        {
+            values.insert(primary.name.clone(), CellValue::Text("New Item".to_string()));
+        }
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
             DbBackend::DemoInMemory {
@@ -124,13 +136,43 @@ impl WorkspaceView {
                 cx.notify();
             }
             DbBackend::Connected { core, .. } => {
-                let store = core.store().clone();
+                let core = core.clone();
                 let target_table = schema.name.clone();
+                let values_c = values.clone();
+                let mut json_map = serde_json::Map::new();
+                for (k, v) in &values {
+                    json_map.insert(k.clone(), v.to_plain_json());
+                }
+                let op = BatchRowOp::Create {
+                    client_ref: None,
+                    parent_id,
+                    parent_ref: None,
+                    sort_order: Some(sort_order),
+                    values: json_map,
+                };
                 let rx = self.tokio.spawn(async move {
-                    store
-                        .create_row(&schema, &values, parent_id, sort_order)
-                        .await
+                    let audit = AuditContext::desktop().with_detail("create_row");
+                    let res = core
+                        .batch_write_rows(&target_table, &[op], Some(&audit))
+                        .await?;
+                    let item = res.results.into_iter().next().ok_or_else(|| {
+                        CoreError::ConstraintViolation("create_row returned no result".to_string())
+                    })?;
+                    let id = item.row_id.ok_or_else(|| {
+                        CoreError::ConstraintViolation("create_row returned no row_id".to_string())
+                    })?;
+                    let now = Utc::now();
+                    Ok::<RowData, CoreError>(RowData {
+                        id,
+                        parent_id,
+                        sort_order,
+                        row_version: item.row_version.unwrap_or(1),
+                        values: values_c,
+                        created_at: now,
+                        updated_at: now,
+                    })
                 });
+                let target_table = schema.name.clone();
                 cx.spawn_in(window, async move |weak, cx| {
                     let res = rx.await;
                     let _ = weak.update_in(cx, |this, _window, cx| {
@@ -348,7 +390,7 @@ impl WorkspaceView {
             let table = self.table_state.read(cx);
             let delegate = table.delegate();
             table.selected_cell().map(|(row_ix, col_ix)| {
-                let edit_col = if delegate.is_selection_col(col_ix) {
+                let edit_col = if delegate.is_gutter_col(col_ix) {
                     delegate.data_col_offset()
                 } else {
                     col_ix
@@ -367,7 +409,7 @@ impl WorkspaceView {
         }
         let selected = self.table_state.read(cx).selected_cell();
         if let Some((row_ix, col_ix)) = selected {
-            if self.table_state.read(cx).delegate().is_selection_col(col_ix) {
+            if self.table_state.read(cx).delegate().is_gutter_col(col_ix) {
                 self.toggle_row_selection_at(row_ix, false, cx);
                 return;
             }

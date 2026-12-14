@@ -5,10 +5,10 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{App, Context, EntityInputHandler as _, Focusable, Window};
 use teabloom_core::{
     CellValue, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch, CoreError, RowId,
-    validate_column_name,
+    build_default_row_values, validate_column_name,
 };
 
-use crate::delegate::{ActiveEdit, ActiveHeaderEdit};
+use crate::delegate::{ActiveEdit, ActiveHeaderEdit, QuickAddRowDraft};
 use crate::i18n::current_locale;
 use crate::undo::UndoEntry;
 
@@ -206,6 +206,21 @@ impl WorkspaceView {
             return;
         }
         self.close_column_popovers(cx);
+        // Clicking or pressing Enter on the bottom Quick-Add Row edits the inline draft row.
+        let quick_add_col: Option<Option<String>> = {
+            let table = self.table_state.read(cx);
+            let delegate = table.delegate();
+            if delegate.is_quick_add_row(row_ix) {
+                Some(delegate.visible_column(col_ix).map(|c| c.name.clone()))
+            } else {
+                None
+            }
+        };
+        if let Some(col_opt) = quick_add_col {
+            self.begin_quick_add_row_edit(col_opt, window, cx);
+            return;
+        }
+
         let info = {
             let table = self.table_state.read(cx);
             let delegate = table.delegate();
@@ -234,13 +249,12 @@ impl WorkspaceView {
                 visible.row_id,
                 col.name.clone(),
                 col.col_type,
-                col.options.choices.len(),
                 ref_choice_count,
                 row.get(&col.name).clone(),
             )
         };
 
-        let (row_id, col_name, col_type, choice_count, ref_choice_count, original_value) = info;
+        let (row_id, col_name, col_type, ref_choice_count, original_value) = info;
 
         // Boolean toggles immediately on Enter / double-click.
         if col_type == ColType::Boolean {
@@ -249,13 +263,63 @@ impl WorkspaceView {
             return;
         }
 
-        // SingleSelect or compact Reference columns render inline clickable pills.
-        if (col_type == ColType::SingleSelect && choice_count > 0)
-            || (col_type == ColType::Reference && ref_choice_count > 0 && ref_choice_count <= 6)
-        {
+        // SingleSelect & MultiSelect open a searchable dropdown popover with live filter + create option.
+        if matches!(col_type, ColType::SingleSelect | ColType::MultiSelect) {
+            let is_multi = col_type == ColType::MultiSelect;
+            let placeholder = current_locale(cx).ph_search_or_create_option();
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+            let col_for_sub = col_name.clone();
+            let sub = cx.subscribe_in(&input, window, move |this, state, event, window, cx| {
+                match event {
+                    InputEvent::Change => {
+                        this.table_state.update(cx, |_, cx| cx.notify());
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        let is_composing =
+                            state.update(cx, |s, cx| s.marked_text_range(window, cx).is_some());
+                        if is_composing {
+                            return;
+                        }
+                        let query = state.read(cx).value().trim().to_string();
+                        this.handle_select_editor_enter(
+                            row_id,
+                            col_for_sub.clone(),
+                            query,
+                            is_multi,
+                            window,
+                            cx,
+                        );
+                    }
+                    _ => {}
+                }
+            });
+            let focus_inp = input.clone();
             self.table_state.update(cx, |table, cx| {
-                table.delegate_mut().active_header_edit = None;
-                table.delegate_mut().active_edit = Some(ActiveEdit {
+                let delegate = table.delegate_mut();
+                delegate.active_header_edit = None;
+                delegate.quick_add_draft = None;
+                delegate.active_edit = Some(ActiveEdit {
+                    row_id,
+                    col_name,
+                    original_value,
+                    input: Some(input),
+                    _subscriptions: vec![sub],
+                });
+                cx.notify();
+            });
+            window.defer(cx, move |window, cx| {
+                focus_inp.update(cx, |s, cx| s.focus(window, cx));
+            });
+            return;
+        }
+
+        // Compact Reference columns render inline clickable pills.
+        if col_type == ColType::Reference && ref_choice_count > 0 && ref_choice_count <= 6 {
+            self.table_state.update(cx, |table, cx| {
+                let delegate = table.delegate_mut();
+                delegate.active_header_edit = None;
+                delegate.quick_add_draft = None;
+                delegate.active_edit = Some(ActiveEdit {
                     row_id,
                     col_name,
                     original_value,
@@ -267,11 +331,10 @@ impl WorkspaceView {
             return;
         }
 
-        // Text, Number, Integer, Date, MultiSelect, or large Reference use InputState with IME guard.
+        // Text, Number, Integer, Date, or large Reference use InputState with IME guard.
         let initial_text = original_value.display_string();
         let placeholder = match col_type {
             ColType::Date => "YYYY-MM-DD",
-            ColType::MultiSelect => "tag1, tag2",
             ColType::Integer => "integer",
             ColType::Reference => "row id (e.g. 1)",
             ColType::Number => "number",
@@ -546,12 +609,13 @@ impl WorkspaceView {
             let delegate = table.delegate_mut();
             let had_cell = delegate.active_edit.take().is_some();
             let had_hdr = delegate.active_header_edit.take().is_some();
+            let had_draft = delegate.quick_add_draft.take().is_some();
             if had_hdr {
                 table.refresh(cx);
-            } else if had_cell {
+            } else if had_cell || had_draft {
                 cx.notify();
             }
-            had_cell || had_hdr
+            had_cell || had_hdr || had_draft
         });
         if had_edit {
             let handle = self.table_state.read(cx).focus_handle(cx);
@@ -606,6 +670,78 @@ impl WorkspaceView {
         window.focus(&handle, cx);
     }
 
+    pub fn handle_select_editor_enter(
+        &mut self,
+        row_id: RowId,
+        col_name: String,
+        query: String,
+        is_multi: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if query.is_empty() {
+            if is_multi {
+                self.cancel_active_edit(window, cx);
+            }
+            return;
+        }
+        let exact_or_first: Option<String> = {
+            let table = self.table_state.read(cx);
+            let choices = table
+                .delegate()
+                .snapshot
+                .schema
+                .column_by_name(&col_name)
+                .map(|c| c.options.choices.as_slice())
+                .unwrap_or(&[]);
+            choices
+                .iter()
+                .find(|c| c.value.eq_ignore_ascii_case(&query))
+                .map(|c| c.value.clone())
+        };
+        if let Some(existing) = exact_or_first {
+            if is_multi {
+                self.toggle_multi_select_option(row_id, col_name, existing, window, cx);
+            } else {
+                self.commit_cell_value(row_id, col_name, CellValue::Text(existing), window, cx);
+            }
+        } else {
+            self.create_and_select_option(row_id, col_name, query, is_multi, window, cx);
+        }
+    }
+
+    pub fn toggle_multi_select_option(
+        &mut self,
+        row_id: RowId,
+        col_name: String,
+        option_val: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut current = match self
+            .table_state
+            .read(cx)
+            .delegate()
+            .snapshot
+            .row(row_id)
+            .map(|r| r.get(&col_name))
+        {
+            Some(CellValue::MultiSelect(items)) => items.clone(),
+            _ => Vec::new(),
+        };
+        if let Some(pos) = current.iter().position(|s| s == &option_val) {
+            current.remove(pos);
+        } else {
+            current.push(option_val);
+        }
+        let next = if current.is_empty() {
+            CellValue::Null
+        } else {
+            CellValue::MultiSelect(current)
+        };
+        self.commit_cell_value_keeping_editor(row_id, col_name, next, true, window, cx);
+    }
+
     pub fn commit_cell_value(
         &mut self,
         row_id: RowId,
@@ -614,13 +750,34 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.commit_cell_value_keeping_editor(row_id, col_name, new_value, false, window, cx);
+    }
+
+    pub fn commit_cell_value_keeping_editor(
+        &mut self,
+        row_id: RowId,
+        col_name: String,
+        new_value: CellValue,
+        keep_editor: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.guard_writable(cx) {
             return;
         }
+        let mut input_to_clear: Option<gpui_kit::Entity<InputState>> = None;
         // Capture previous state for rollback + optimistic update + immediate incremental formula recalc.
         let optimistic = self.table_state.update(cx, |table, cx| {
-            table.delegate_mut().active_edit = None;
-            let snap = &mut table.delegate_mut().snapshot;
+            let delegate = table.delegate_mut();
+            if keep_editor {
+                if let Some(edit) = &mut delegate.active_edit {
+                    edit.original_value = new_value.clone();
+                    input_to_clear = edit.input.clone();
+                }
+            } else {
+                delegate.active_edit = None;
+            }
+            let snap = &mut delegate.snapshot;
             let schema = snap.schema.clone();
             let prev_row = snap.row(row_id).cloned()?;
             let mut next_row = prev_row.clone();
@@ -630,6 +787,9 @@ impl WorkspaceView {
             table.refresh(cx);
             Some((schema, prev_row, next_row))
         });
+        if let Some(inp) = input_to_clear {
+            inp.update(cx, |s, cx| s.set_value("", window, cx));
+        }
 
         let Some((schema, prev_row, mut next_row)) = optimistic else {
             return;
@@ -904,5 +1064,270 @@ impl WorkspaceView {
                 .detach();
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Bottom Inline Quick-Add Row (with Column Defaults)
+    // -----------------------------------------------------------------------
+
+    pub fn begin_quick_add_row_edit(
+        &mut self,
+        col_name_opt: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_writable(cx) || self.active_table_name.is_empty() {
+            return;
+        }
+        self.close_column_popovers(cx);
+        self.flush_quick_add_active_input(cx);
+
+        let col_info = {
+            let table = self.table_state.read(cx);
+            let delegate = table.delegate();
+            let snap = &delegate.snapshot;
+            let target_col = col_name_opt
+                .as_deref()
+                .and_then(|n| snap.schema.column_by_name(n))
+                .filter(|c| !c.is_formula && c.col_type != ColType::Formula)
+                .or_else(|| {
+                    snap.schema
+                        .primary_column()
+                        .filter(|c| !c.is_formula && c.col_type != ColType::Formula)
+                })
+                .or_else(|| {
+                    snap.schema
+                        .columns
+                        .iter()
+                        .find(|c| !c.is_formula && c.col_type != ColType::Formula)
+                })
+                .cloned();
+            target_col.map(|col| (snap.schema.clone(), col))
+        };
+        let Some((schema, col)) = col_info else {
+            return;
+        };
+
+        let current_val = self.table_state.update(cx, |table, _| {
+            let delegate = table.delegate_mut();
+            delegate.active_edit = None;
+            delegate.active_header_edit = None;
+            let draft = delegate.quick_add_draft.get_or_insert_with(|| {
+                QuickAddRowDraft::new(build_default_row_values(&schema, None))
+            });
+            draft
+                .values
+                .get(&col.name)
+                .cloned()
+                .unwrap_or(CellValue::Null)
+        });
+
+        if col.col_type == ColType::Boolean {
+            let next = !matches!(current_val, CellValue::Boolean(true));
+            self.set_quick_add_draft_value(col.name, CellValue::Boolean(next), false, window, cx);
+            return;
+        }
+
+        let is_select = matches!(col.col_type, ColType::SingleSelect | ColType::MultiSelect);
+        let is_multi = col.col_type == ColType::MultiSelect;
+        let col_name = col.name.clone();
+
+        let input = if is_select {
+            let ph = current_locale(cx).ph_search_or_create_option();
+            cx.new(|cx| InputState::new(window, cx).placeholder(ph))
+        } else {
+            let init = current_val.display_string();
+            let ph = match col.col_type {
+                ColType::Date => "YYYY-MM-DD",
+                ColType::Integer => "0",
+                ColType::Number => "0.0",
+                ColType::Reference => "row id",
+                _ => current_locale(cx).ph_quick_add_row(),
+            };
+            cx.new(|cx| {
+                let mut s = InputState::new(window, cx).placeholder(ph);
+                if !init.is_empty() {
+                    s.set_value(&init, window, cx);
+                }
+                s
+            })
+        };
+
+        let col_for_sub = col_name.clone();
+        let sub = cx.subscribe_in(&input, window, move |this, state, event, window, cx| {
+            match event {
+                InputEvent::Change if is_select => {
+                    this.table_state.update(cx, |_, cx| cx.notify());
+                }
+                InputEvent::PressEnter { .. } => {
+                    let is_composing =
+                        state.update(cx, |s, cx| s.marked_text_range(window, cx).is_some());
+                    if is_composing {
+                        return;
+                    }
+                    if is_select {
+                        let q = state.read(cx).value().trim().to_string();
+                        if q.is_empty() {
+                            this.commit_quick_add_row(window, cx);
+                        } else {
+                            this.create_and_select_option_for_draft(
+                                col_for_sub.clone(),
+                                q,
+                                is_multi,
+                                window,
+                                cx,
+                            );
+                        }
+                    } else {
+                        this.commit_quick_add_row(window, cx);
+                    }
+                }
+                _ => {}
+            }
+        });
+
+        let focus_inp = input.clone();
+        self.table_state.update(cx, |table, cx| {
+            if let Some(draft) = &mut table.delegate_mut().quick_add_draft {
+                draft.active_col = Some(col_name);
+                draft.input = Some(input);
+                draft._subscriptions = vec![sub];
+            }
+            cx.notify();
+        });
+        window.defer(cx, move |window, cx| {
+            focus_inp.update(cx, |s, cx| {
+                s.focus(window, cx);
+                if !is_select {
+                    s.select_all(window, cx);
+                }
+            });
+        });
+    }
+
+    fn flush_quick_add_active_input(&mut self, cx: &mut Context<Self>) {
+        let pending: Option<(String, ColumnSchema, String)> = {
+            let table = self.table_state.read(cx);
+            let delegate = table.delegate();
+            let draft = delegate.quick_add_draft.as_ref();
+            draft.and_then(|d| {
+                let col_name = d.active_col.as_ref()?;
+                let col = delegate.snapshot.schema.column_by_name(col_name)?;
+                if matches!(col.col_type, ColType::SingleSelect | ColType::MultiSelect) {
+                    return None;
+                }
+                let raw = d.input.as_ref()?.read(cx).value().to_string();
+                Some((col_name.clone(), col.clone(), raw))
+            })
+        };
+        if let Some((col_name, col, raw)) = pending
+            && let Ok(parsed) =
+                CellValue::parse_from_input(&col.name, col.col_type, &raw, &col.options)
+        {
+            self.table_state.update(cx, |table, _| {
+                if let Some(draft) = &mut table.delegate_mut().quick_add_draft {
+                    draft.values.insert(col_name, parsed);
+                }
+            });
+        }
+    }
+
+    pub fn set_quick_add_draft_value(
+        &mut self,
+        col_name: String,
+        value: CellValue,
+        close_active_col: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut input_to_clear = None;
+        self.table_state.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            let schema = delegate.snapshot.schema.clone();
+            let draft = delegate.quick_add_draft.get_or_insert_with(|| {
+                QuickAddRowDraft::new(build_default_row_values(&schema, None))
+            });
+            draft.values.insert(col_name, value);
+            if close_active_col {
+                draft.active_col = None;
+                draft.input = None;
+                draft._subscriptions.clear();
+            } else {
+                input_to_clear = draft.input.clone();
+            }
+            cx.notify();
+        });
+        if let Some(inp) = input_to_clear {
+            inp.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+    }
+
+    pub fn toggle_quick_add_draft_multi_option(
+        &mut self,
+        col_name: String,
+        option_val: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut current = match self
+            .table_state
+            .read(cx)
+            .delegate()
+            .quick_add_draft
+            .as_ref()
+            .and_then(|d| d.values.get(&col_name))
+        {
+            Some(CellValue::MultiSelect(v)) => v.clone(),
+            _ => Vec::new(),
+        };
+        if let Some(pos) = current.iter().position(|s| s == &option_val) {
+            current.remove(pos);
+        } else {
+            current.push(option_val);
+        }
+        let next = if current.is_empty() {
+            CellValue::Null
+        } else {
+            CellValue::MultiSelect(current)
+        };
+        self.set_quick_add_draft_value(col_name, next, false, window, cx);
+    }
+
+    pub fn create_and_select_option_for_draft(
+        &mut self,
+        col_name: String,
+        label: String,
+        is_multi: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(canonical) = self.ensure_select_option_exists(&col_name, &label, cx) else {
+            return;
+        };
+        if is_multi {
+            self.toggle_quick_add_draft_multi_option(col_name, canonical, window, cx);
+        } else {
+            self.set_quick_add_draft_value(col_name, CellValue::Text(canonical), true, window, cx);
+        }
+    }
+
+    pub fn commit_quick_add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        self.flush_quick_add_active_input(cx);
+        let values = self.table_state.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            let vals = delegate
+                .quick_add_draft
+                .take()
+                .map(|d| d.values)
+                .unwrap_or_else(|| {
+                    build_default_row_values(&delegate.snapshot.schema, Some("New Item"))
+                });
+            cx.notify();
+            vals
+        });
+        self.create_row_with_values(values, None, window, cx);
     }
 }

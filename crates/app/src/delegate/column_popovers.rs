@@ -13,11 +13,11 @@ use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, px,
 };
-use teabloom_core::ColType;
+use teabloom_core::{ColType, StyleConditionOp, StyleTarget};
 
 use crate::i18n::{Locale, current_locale};
-use crate::sheets::{PHYSICAL_COL_TYPES, col_type_label};
-use crate::theme;
+use crate::sheets::{EditColumnTab, PHYSICAL_COL_TYPES, col_type_label};
+use crate::theme::{self, STYLE_COLOR_PRESETS};
 use crate::workspace::WorkspaceView;
 
 use super::icon_for_col_type;
@@ -92,6 +92,81 @@ fn render_col_type_grid(
     grid.into_any_element()
 }
 
+fn render_color_swatch_row(
+    id_prefix: &'static str,
+    selected: Option<&str>,
+    is_bg: bool,
+    is_dark: bool,
+    on_pick: impl Fn(Option<String>, &mut Window, &mut Context<PopoverState>) + Clone + 'static,
+    cx: &mut Context<PopoverState>,
+) -> AnyElement {
+    let theme = cx.theme().clone();
+    let on_none = on_pick.clone();
+    let mut row = h_flex().flex_wrap().items_center().gap(px(4.0)).child(
+        div()
+            .id((id_prefix, 999usize))
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(18.0))
+            .h(px(18.0))
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(if selected.is_none() {
+                theme.primary
+            } else {
+                theme.border
+            })
+            .bg(theme.background)
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .cursor_pointer()
+            .on_click(cx.listener(move |_, _, window, cx| {
+                on_none(None, window, cx);
+            }))
+            .child("∅"),
+    );
+
+    for (idx, &preset) in STYLE_COLOR_PRESETS.iter().enumerate() {
+        let is_sel = selected.is_some_and(|s| s.eq_ignore_ascii_case(preset));
+        let swatch_color = if is_bg {
+            theme::resolve_style_bg(preset, is_dark).unwrap_or(theme.secondary)
+        } else {
+            theme::resolve_style_text(preset, is_dark).unwrap_or(theme.foreground)
+        };
+        let on_pick_c = on_pick.clone();
+        row = row.child(
+            div()
+                .id((id_prefix, idx))
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(18.0))
+                .h(px(18.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(if is_sel { theme.primary } else { theme.border })
+                .bg(swatch_color)
+                .cursor_pointer()
+                .on_click(cx.listener(move |_, _, window, cx| {
+                    on_pick_c(Some(preset.to_string()), window, cx);
+                }))
+                .when(is_sel, |el| {
+                    el.child(
+                        Icon::new(IconName::Check)
+                            .size(px(10.0))
+                            .text_color(if is_bg && !is_dark {
+                                theme.foreground
+                            } else {
+                                theme.primary_foreground
+                            }),
+                    )
+                }),
+        );
+    }
+    row.into_any_element()
+}
+
 pub(super) fn render_quick_add_col_popover(
     ws: &WeakEntity<WorkspaceView>,
     cx: &mut Context<PopoverState>,
@@ -103,6 +178,7 @@ pub(super) fn render_quick_add_col_popover(
         display_name_input,
         choices_input,
         unit_input,
+        default_value_input,
         cur_type,
         cur_ref,
         cur_stepper,
@@ -118,6 +194,7 @@ pub(super) fn render_quick_add_col_popover(
             form.display_name_input.clone(),
             form.choices_input.clone(),
             form.unit_input.clone(),
+            form.default_value_input.clone(),
             form.col_type,
             form.ref_table.clone(),
             form.stepper,
@@ -262,6 +339,18 @@ pub(super) fn render_quick_add_col_popover(
                     ),
             )
         })
+        .child(
+            v_flex()
+                .w_full()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(locale.field_default_value()),
+                )
+                .child(Input::new(&default_value_input).small()),
+        )
         .when_some(error_text, |el, msg| {
             el.child(div().text_xs().text_color(err_color).child(msg))
         })
@@ -275,8 +364,8 @@ pub(super) fn render_quick_add_col_popover(
                 .justify_end()
                 .gap(px(6.0))
                 .child(
-                    Button::new("btn-cancel-qac-pop")
-                        .xsmall()
+                    Button::new("btn-cancel-add-col-pop")
+                        .small()
                         .ghost()
                         .label(locale.btn_cancel())
                         .on_click(cx.listener(|state, _, window, cx| {
@@ -284,17 +373,19 @@ pub(super) fn render_quick_add_col_popover(
                         })),
                 )
                 .child(
-                    Button::new("btn-submit-qac-pop")
-                        .xsmall()
+                    Button::new("btn-submit-add-col-pop")
+                        .small()
                         .primary()
-                        .loading(submitting)
                         .disabled(submitting)
-                        .label(locale.pick("Add", "添加"))
+                        .label(if submitting {
+                            locale.btn_adding()
+                        } else {
+                            locale.btn_add_column()
+                        })
                         .on_click(cx.listener(move |_state, _, window, cx| {
                             let _ = ws_submit.update(cx, |ws, cx| {
                                 ws.submit_quick_add_column(window, cx);
                             });
-                            cx.notify();
                         })),
                 ),
         )
@@ -313,12 +404,24 @@ pub(super) fn render_edit_col_popover(
         col_name,
         original_type,
         is_formula,
+        active_tab,
         display_name_input,
-        choices_input,
+        choices,
+        new_choice_input,
+        selected_choice_idx,
         unit_input,
+        default_value_input,
         cur_type,
         cur_ref,
         cur_stepper,
+        style_rules,
+        draft_rule_op,
+        draft_rule_value_input,
+        draft_rule_target,
+        draft_rule_bg,
+        draft_rule_text,
+        draft_rule_bold,
+        draft_rule_strike,
         confirm_delete,
         submitting,
         error_text,
@@ -332,12 +435,24 @@ pub(super) fn render_edit_col_popover(
             form.col_name.clone(),
             form.original_type,
             form.is_formula,
+            form.active_tab,
             form.display_name_input.clone(),
-            form.choices_input.clone(),
+            form.choices.clone(),
+            form.new_choice_input.clone(),
+            form.selected_choice_idx,
             form.unit_input.clone(),
+            form.default_value_input.clone(),
             form.col_type,
             form.ref_table.clone(),
             form.stepper,
+            form.style_rules.clone(),
+            form.draft_rule_op,
+            form.draft_rule_value_input.clone(),
+            form.draft_rule_target,
+            form.draft_rule_bg.clone(),
+            form.draft_rule_text.clone(),
+            form.draft_rule_bold,
+            form.draft_rule_strike,
             form.confirm_delete,
             form.submitting,
             form.error.clone(),
@@ -351,24 +466,656 @@ pub(super) fn render_edit_col_popover(
     let err_color = theme::error_color(is_dark);
     let warn_color = theme::warning_color(is_dark);
     let type_changed = !is_formula && cur_type != original_type;
+    let is_select_type = !is_formula && matches!(cur_type, ColType::SingleSelect | ColType::MultiSelect);
 
-    let ws_type = ws.clone();
-    let type_grid = if !is_formula {
-        Some(render_col_type_grid(
-            "ec-pop-type",
-            cur_type,
-            locale,
-            move |ty, _window, cx| {
-                let _ = ws_type.update(cx, |ws, cx| ws.set_edit_col_type(ty, cx));
-                cx.notify();
-            },
-            cx,
-        ))
-    } else {
-        None
+    // Tab strip: General | Options (select only) | Styles
+    let mut tab_strip = h_flex().w_full().gap(px(4.0));
+    let mut tabs: Vec<(EditColumnTab, String)> = vec![(
+        EditColumnTab::General,
+        locale.col_tab_general().to_string(),
+    )];
+    if is_select_type {
+        tabs.push((
+            EditColumnTab::Options,
+            locale.col_tab_options(choices.len()),
+        ));
+    }
+    tabs.push((
+        EditColumnTab::Styles,
+        locale.col_tab_styles(style_rules.len()),
+    ));
+    for (idx, (tab, label)) in tabs.into_iter().enumerate() {
+        let is_active = active_tab == tab;
+        let ws_tab = ws.clone();
+        let mut btn = Button::new(("ec-tab", idx)).xsmall().label(label);
+        btn = if is_active { btn.primary() } else { btn.ghost() };
+        tab_strip = tab_strip.child(btn.on_click(cx.listener(move |_, _, _, cx| {
+            let _ = ws_tab.update(cx, |ws, cx| ws.set_edit_col_tab(tab, cx));
+            cx.notify();
+        })));
+    }
+
+    let body: AnyElement = match active_tab {
+        EditColumnTab::General => {
+            let ws_type = ws.clone();
+            let type_grid = if !is_formula {
+                Some(render_col_type_grid(
+                    "ec-pop-type",
+                    cur_type,
+                    locale,
+                    move |ty, _window, cx| {
+                        let _ = ws_type.update(cx, |ws, cx| ws.set_edit_col_type(ty, cx));
+                        cx.notify();
+                    },
+                    cx,
+                ))
+            } else {
+                None
+            };
+            let ws_stepper = ws.clone();
+
+            v_flex()
+                .w_full()
+                .gap(px(9.0))
+                .child(Input::new(&display_name_input).small())
+                .when_some(type_grid, |el, grid| {
+                    el.child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(locale.pick("Field type", "列类型")),
+                            )
+                            .child(grid),
+                    )
+                })
+                .when(type_changed, |el| {
+                    let from_ty = col_type_label(original_type, locale);
+                    let to_ty = col_type_label(cur_type, locale);
+                    let msg = match locale {
+                        Locale::En => format!(
+                            "Converting {from_ty} → {to_ty}: unparseable values will become empty."
+                        ),
+                        Locale::ZhCn => {
+                            format!("将 {from_ty} 转换为 {to_ty}：无法解析的已有值将被清空。")
+                        }
+                    };
+                    el.child(div().text_xs().text_color(warn_color).child(msg))
+                })
+                .when(is_formula, |el| {
+                    el.child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(locale.pick(
+                                        "Formula column: edit JS expression in Formulas; display name, unit & styles can be updated here.",
+                                        "公式列：请在「公式」面板编辑表达式，此处可修改列名、单位和条件样式。",
+                                    )),
+                            )
+                            .child(Input::new(&unit_input).small()),
+                    )
+                })
+                .when(!is_formula && cur_type == ColType::Reference, |el| {
+                    let mut ref_pills = h_flex().w_full().flex_wrap().items_center().gap(px(5.0));
+                    for (t_idx, tname) in available_tables.iter().enumerate() {
+                        let selected = cur_ref.as_deref() == Some(tname.as_str());
+                        let t_c = tname.clone();
+                        let ws_ref = ws.clone();
+                        ref_pills = ref_pills.child(
+                            div()
+                                .id(("ec-pop-ref", t_idx))
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .border_1()
+                                .border_color(if selected {
+                                    theme.primary
+                                } else {
+                                    theme.border
+                                })
+                                .bg(if selected {
+                                    theme.primary.opacity(0.10)
+                                } else {
+                                    theme.background
+                                })
+                                .text_xs()
+                                .text_color(if selected {
+                                    theme.primary
+                                } else {
+                                    theme.foreground
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |_state, _, _, cx| {
+                                    let _ = ws_ref.update(cx, |ws, cx| {
+                                        ws.set_edit_col_ref_table(t_c.clone(), cx);
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(tname.clone()),
+                        );
+                    }
+                    el.child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(locale.field_reference_target()),
+                            )
+                            .child(ref_pills),
+                    )
+                })
+                .when(!is_formula && cur_type.is_numeric(), |el| {
+                    el.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().w(px(110.0)).child(Input::new(&unit_input).small()))
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(Checkbox::new("ec-pop-stepper").checked(cur_stepper).on_click(
+                                        cx.listener(move |_state, next, _, cx| {
+                                            let _ = ws_stepper.update(cx, |ws, cx| {
+                                                ws.set_edit_col_stepper(*next, cx);
+                                            });
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(locale.field_stepper()),
+                                    ),
+                            ),
+                    )
+                })
+                .when(!is_formula, |el| {
+                    el.child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(locale.field_default_value()),
+                            )
+                            .child(Input::new(&default_value_input).small()),
+                    )
+                })
+                .into_any_element()
+        }
+        EditColumnTab::Options => {
+            let ws_add = ws.clone();
+            let mut list = v_flex().w_full().gap(px(4.0));
+            for (idx, opt) in choices.iter().enumerate() {
+                let is_sel = selected_choice_idx == Some(idx);
+                let (dot, bg, fg) = theme::resolve_option_colors(Some(opt), is_dark);
+                let ws_sel = ws.clone();
+                let ws_rm = ws.clone();
+                list = list.child(
+                    h_flex()
+                        .id(("ec-choice-row", idx))
+                        .w_full()
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(if is_sel {
+                            theme.primary
+                        } else {
+                            theme.border.opacity(0.5)
+                        })
+                        .bg(if is_sel {
+                            theme.primary.opacity(0.06)
+                        } else {
+                            theme.background
+                        })
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            let _ = ws_sel.update(cx, |ws, cx| ws.select_edit_col_choice(idx, cx));
+                            cx.notify();
+                        }))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(bg)
+                                .text_color(fg)
+                                .text_xs()
+                                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot))
+                                .child(opt.value.clone()),
+                        )
+                        .child(
+                            Button::new(("ec-choice-rm", idx))
+                                .xsmall()
+                                .ghost()
+                                .compact()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ =
+                                        ws_rm.update(cx, |ws, cx| ws.remove_edit_col_choice(idx, cx));
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+
+            let color_editor = selected_choice_idx.and_then(|idx| {
+                let opt = choices.get(idx)?;
+                let ws_bg = ws.clone();
+                let ws_fg = ws.clone();
+                let bg_swatches = render_color_swatch_row(
+                    "ec-opt-bg",
+                    opt.bg_color.as_deref().or(opt.color.as_deref()),
+                    true,
+                    is_dark,
+                    move |color, _, cx| {
+                        let _ = ws_bg.update(cx, |ws, cx| {
+                            ws.set_edit_col_choice_bg(idx, color.clone(), cx);
+                        });
+                        cx.notify();
+                    },
+                    cx,
+                );
+                let fg_swatches = render_color_swatch_row(
+                    "ec-opt-fg",
+                    opt.text_color.as_deref(),
+                    false,
+                    is_dark,
+                    move |color, _, cx| {
+                        let _ = ws_fg.update(cx, |ws, cx| {
+                            ws.set_edit_col_choice_text(idx, color.clone(), cx);
+                        });
+                        cx.notify();
+                    },
+                    cx,
+                );
+                Some(
+                    v_flex()
+                        .w_full()
+                        .p(px(8.0))
+                        .gap(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(theme.sidebar)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
+                                .child(locale.option_style_heading(&opt.value)),
+                        )
+                        .child(
+                            v_flex()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(locale.style_bg_label()),
+                                )
+                                .child(bg_swatches),
+                        )
+                        .child(
+                            v_flex()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(locale.style_text_label()),
+                                )
+                                .child(fg_swatches),
+                        ),
+                )
+            });
+
+            v_flex()
+                .w_full()
+                .gap(px(8.0))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(div().flex_1().min_w_0().child(Input::new(&new_choice_input).small()))
+                        .child(
+                            Button::new("ec-add-choice-btn")
+                                .small()
+                                .outline()
+                                .icon(IconName::Plus)
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    let _ = ws_add.update(cx, |ws, cx| {
+                                        ws.add_edit_col_choice(window, cx);
+                                    });
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(list)
+                .children(color_editor)
+                .into_any_element()
+        }
+        EditColumnTab::Styles => {
+            let mut rules_list = v_flex().w_full().gap(px(4.0));
+            if style_rules.is_empty() {
+                rules_list = rules_list.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(locale.style_rules_empty()),
+                );
+            } else {
+                for (idx, rule) in style_rules.iter().enumerate() {
+                    let ws_rm = ws.clone();
+                    let preview_bg = rule
+                        .bg_color
+                        .as_deref()
+                        .and_then(|s| theme::resolve_style_bg(s, is_dark))
+                        .unwrap_or(theme.secondary);
+                    let preview_fg = rule
+                        .text_color
+                        .as_deref()
+                        .and_then(|s| theme::resolve_style_text(s, is_dark))
+                        .unwrap_or(theme.foreground);
+                    let cond_text = format!(
+                        "{} {}",
+                        locale.style_op_label(rule.op),
+                        rule.value.as_deref().unwrap_or("")
+                    );
+                    let scope_label = match rule.target {
+                        StyleTarget::Cell => locale.style_target_cell(),
+                        StyleTarget::Row => locale.style_target_row(),
+                    };
+                    rules_list = rules_list.child(
+                        h_flex()
+                            .w_full()
+                            .px(px(6.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(preview_bg)
+                                            .text_color(preview_fg)
+                                            .text_xs()
+                                            .when(rule.bold, |el| el.font_weight(FontWeight::SEMIBOLD))
+                                            .when(rule.strikethrough, |el| el.line_through())
+                                            .child(cond_text.trim().to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(scope_label),
+                                    ),
+                            )
+                            .child(
+                                Button::new(("ec-rule-rm", idx))
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        let _ = ws_rm.update(cx, |ws, cx| {
+                                            ws.remove_edit_col_style_rule(idx, cx);
+                                        });
+                                        cx.notify();
+                                    })),
+                            ),
+                    );
+                }
+            }
+
+            let op_pills = h_flex().w_full().flex_wrap().gap(px(3.0)).children(
+                StyleConditionOp::ALL
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, &op)| {
+                        let active = op == draft_rule_op;
+                        let ws_op = ws.clone();
+                        let mut b = Button::new(("ec-rule-op", idx))
+                            .xsmall()
+                            .label(locale.style_op_label(op));
+                        b = if active { b.primary() } else { b.outline() };
+                        b.on_click(cx.listener(move |_, _, _, cx| {
+                            let _ = ws_op.update(cx, |ws, cx| ws.set_edit_col_rule_op(op, cx));
+                            cx.notify();
+                        }))
+                    }),
+            );
+
+            let quick_choice_chips = if is_select_type && draft_rule_op.needs_value() && !choices.is_empty() {
+                Some(h_flex().w_full().flex_wrap().gap(px(4.0)).children(
+                    choices.iter().enumerate().map(|(idx, opt)| {
+                        let val = opt.value.clone();
+                        let ws_v = ws.clone();
+                        let (_, bg, fg) = theme::resolve_option_colors(Some(opt), is_dark);
+                        div()
+                            .id(("ec-rule-chip", idx))
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(bg)
+                            .text_color(fg)
+                            .text_xs()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                let _ = ws_v.update(cx, |ws, cx| {
+                                    ws.set_edit_col_rule_value(val.clone(), window, cx);
+                                });
+                                cx.notify();
+                            }))
+                            .child(opt.value.clone())
+                    }),
+                ))
+            } else {
+                None
+            };
+
+            let ws_bg = ws.clone();
+            let ws_fg = ws.clone();
+            let bg_swatches = render_color_swatch_row(
+                "ec-rule-bg",
+                draft_rule_bg.as_deref(),
+                true,
+                is_dark,
+                move |color, _, cx| {
+                    let _ = ws_bg.update(cx, |ws, cx| ws.set_edit_col_rule_bg(color.clone(), cx));
+                    cx.notify();
+                },
+                cx,
+            );
+            let fg_swatches = render_color_swatch_row(
+                "ec-rule-fg",
+                draft_rule_text.as_deref(),
+                false,
+                is_dark,
+                move |color, _, cx| {
+                    let _ = ws_fg.update(cx, |ws, cx| ws.set_edit_col_rule_text(color.clone(), cx));
+                    cx.notify();
+                },
+                cx,
+            );
+
+            let ws_t_cell = ws.clone();
+            let ws_t_row = ws.clone();
+            let ws_bold = ws.clone();
+            let ws_strike = ws.clone();
+            let ws_add_rule = ws.clone();
+
+            v_flex()
+                .w_full()
+                .gap(px(8.0))
+                .child(rules_list)
+                .child(
+                    v_flex()
+                        .w_full()
+                        .p(px(8.0))
+                        .gap(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(theme.sidebar)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(op_pills)
+                        .when(draft_rule_op.needs_value(), |el| {
+                            el.child(Input::new(&draft_rule_value_input).xsmall())
+                                .children(quick_choice_chips)
+                        })
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child({
+                                            let mut b = Button::new("ec-rule-t-cell")
+                                                .xsmall()
+                                                .label(locale.style_target_cell());
+                                            b = if draft_rule_target == StyleTarget::Cell {
+                                                b.primary()
+                                            } else {
+                                                b.outline()
+                                            };
+                                            b.on_click(cx.listener(move |_, _, _, cx| {
+                                                let _ = ws_t_cell.update(cx, |ws, cx| {
+                                                    ws.set_edit_col_rule_target(StyleTarget::Cell, cx);
+                                                });
+                                                cx.notify();
+                                            }))
+                                        })
+                                        .child({
+                                            let mut b = Button::new("ec-rule-t-row")
+                                                .xsmall()
+                                                .label(locale.style_target_row());
+                                            b = if draft_rule_target == StyleTarget::Row {
+                                                b.primary()
+                                            } else {
+                                                b.outline()
+                                            };
+                                            b.on_click(cx.listener(move |_, _, _, cx| {
+                                                let _ = ws_t_row.update(cx, |ws, cx| {
+                                                    ws.set_edit_col_rule_target(StyleTarget::Row, cx);
+                                                });
+                                                cx.notify();
+                                            }))
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child({
+                                            let mut b = Button::new("ec-rule-bold")
+                                                .xsmall()
+                                                .label("B");
+                                            b = if draft_rule_bold { b.primary() } else { b.outline() };
+                                            b.on_click(cx.listener(move |_, _, _, cx| {
+                                                let _ = ws_bold
+                                                    .update(cx, |ws, cx| ws.toggle_edit_col_rule_bold(cx));
+                                                cx.notify();
+                                            }))
+                                        })
+                                        .child({
+                                            let mut b = Button::new("ec-rule-strike")
+                                                .xsmall()
+                                                .label("S");
+                                            b = if draft_rule_strike {
+                                                b.primary()
+                                            } else {
+                                                b.outline()
+                                            };
+                                            b.on_click(cx.listener(move |_, _, _, cx| {
+                                                let _ = ws_strike.update(cx, |ws, cx| {
+                                                    ws.toggle_edit_col_rule_strike(cx);
+                                                });
+                                                cx.notify();
+                                            }))
+                                        }),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(locale.style_bg_label()),
+                                )
+                                .child(bg_swatches),
+                        )
+                        .child(
+                            v_flex()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(locale.style_text_label()),
+                                )
+                                .child(fg_swatches),
+                        )
+                        .child(
+                            h_flex().w_full().justify_end().child(
+                                Button::new("ec-add-style-rule-btn")
+                                    .xsmall()
+                                    .outline()
+                                    .icon(IconName::Plus)
+                                    .label(locale.style_add_rule())
+                                    .on_click(cx.listener(move |_, _, window, cx| {
+                                        let _ = ws_add_rule.update(cx, |ws, cx| {
+                                            ws.add_edit_col_style_rule(window, cx);
+                                        });
+                                        cx.notify();
+                                    })),
+                            ),
+                        ),
+                )
+                .into_any_element()
+        }
     };
 
-    let ws_stepper = ws.clone();
     let ws_submit = ws.clone();
     let ws_drop = ws.clone();
     let ws_ask_drop = ws.clone();
@@ -410,136 +1157,8 @@ pub(super) fn render_edit_col_popover(
                         .child(locale.sheet_edit_column_title(&col_name)),
                 ),
         )
-        .child(Input::new(&display_name_input).small())
-        .when_some(type_grid, |el, grid| {
-            el.child(
-                v_flex()
-                    .w_full()
-                    .gap(px(5.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(locale.pick("Field type", "列类型")),
-                    )
-                    .child(grid),
-            )
-        })
-        .when(type_changed, |el| {
-            let from_ty = col_type_label(original_type, locale);
-            let to_ty = col_type_label(cur_type, locale);
-            let msg = match locale {
-                Locale::En => format!(
-                    "Converting {from_ty} → {to_ty}: unparseable values will become empty."
-                ),
-                Locale::ZhCn => {
-                    format!("将 {from_ty} 转换为 {to_ty}：无法解析的已有值将被清空。")
-                }
-            };
-            el.child(div().text_xs().text_color(warn_color).child(msg))
-        })
-        .when(is_formula, |el| {
-            el.child(
-                v_flex()
-                    .w_full()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(locale.pick(
-                                "Formula column: edit the JS expression in Formulas; display name and unit can be updated here.",
-                                "公式列：请在「公式」面板编辑表达式，此处可修改列名与单位。",
-                            )),
-                    )
-                    .child(Input::new(&unit_input).small()),
-            )
-        })
-        .when(
-            !is_formula && matches!(cur_type, ColType::SingleSelect | ColType::MultiSelect),
-            |el| el.child(Input::new(&choices_input).small()),
-        )
-        .when(!is_formula && cur_type == ColType::Reference, |el| {
-            let mut ref_pills = h_flex().w_full().flex_wrap().items_center().gap(px(5.0));
-            for (t_idx, tname) in available_tables.iter().enumerate() {
-                let selected = cur_ref.as_deref() == Some(tname.as_str());
-                let t_c = tname.clone();
-                let ws_ref = ws.clone();
-                ref_pills = ref_pills.child(
-                    div()
-                        .id(("ec-pop-ref", t_idx))
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(5.0))
-                        .border_1()
-                        .border_color(if selected {
-                            theme.primary
-                        } else {
-                            theme.border
-                        })
-                        .bg(if selected {
-                            theme.primary.opacity(0.10)
-                        } else {
-                            theme.background
-                        })
-                        .text_xs()
-                        .text_color(if selected {
-                            theme.primary
-                        } else {
-                            theme.foreground
-                        })
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |_state, _, _, cx| {
-                            let _ = ws_ref.update(cx, |ws, cx| {
-                                ws.set_edit_col_ref_table(t_c.clone(), cx);
-                            });
-                            cx.notify();
-                        }))
-                        .child(tname.clone()),
-                );
-            }
-            el.child(
-                v_flex()
-                    .w_full()
-                    .gap(px(5.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(locale.field_reference_target()),
-                    )
-                    .child(ref_pills),
-            )
-        })
-        .when(!is_formula && cur_type.is_numeric(), |el| {
-            el.child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(div().w(px(110.0)).child(Input::new(&unit_input).small()))
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(Checkbox::new("ec-pop-stepper").checked(cur_stepper).on_click(
-                                cx.listener(move |_state, next, _, cx| {
-                                    let _ = ws_stepper.update(cx, |ws, cx| {
-                                        ws.set_edit_col_stepper(*next, cx);
-                                    });
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(locale.field_stepper()),
-                            ),
-                    ),
-            )
-        })
+        .child(tab_strip)
+        .child(body)
         .when_some(error_text, |el, msg| {
             el.child(div().text_xs().text_color(err_color).child(msg))
         })
@@ -562,15 +1181,15 @@ pub(super) fn render_edit_col_popover(
                                     .xsmall()
                                     .danger()
                                     .label(locale.btn_confirm_delete())
-                                    .on_click(cx.listener(move |_state, _, window, cx| {
+                                    .on_click(cx.listener(move |state, _, window, cx| {
                                         let _ = ws_drop.update(cx, |ws, cx| {
-                                            let _ = ws.drop_column(
+                                            ws.drop_column_from_grid(
                                                 drop_col_name.clone(),
                                                 window,
                                                 cx,
                                             );
                                         });
-                                        cx.notify();
+                                        state.dismiss(window, cx);
                                     })),
                             )
                             .child(
@@ -578,7 +1197,7 @@ pub(super) fn render_edit_col_popover(
                                     .xsmall()
                                     .ghost()
                                     .label(locale.btn_cancel())
-                                    .on_click(cx.listener(move |_state, _, _, cx| {
+                                    .on_click(cx.listener(move |_, _, _, cx| {
                                         let _ = ws_cancel_drop.update(cx, |ws, cx| {
                                             ws.set_edit_col_confirm_delete(false, cx);
                                         });
@@ -591,8 +1210,7 @@ pub(super) fn render_edit_col_popover(
                             .xsmall()
                             .ghost()
                             .icon(IconName::Trash)
-                            .label(locale.col_menu_delete())
-                            .on_click(cx.listener(move |_state, _, _, cx| {
+                            .on_click(cx.listener(move |_, _, _, cx| {
                                 let _ = ws_ask_drop.update(cx, |ws, cx| {
                                     ws.set_edit_col_confirm_delete(true, cx);
                                 });
@@ -609,7 +1227,7 @@ pub(super) fn render_edit_col_popover(
                         .gap(px(6.0))
                         .child(
                             Button::new("btn-cancel-edit-col-pop")
-                                .xsmall()
+                                .small()
                                 .ghost()
                                 .label(locale.btn_cancel())
                                 .on_click(cx.listener(|state, _, window, cx| {
@@ -618,16 +1236,18 @@ pub(super) fn render_edit_col_popover(
                         )
                         .child(
                             Button::new("btn-submit-edit-col-pop")
-                                .xsmall()
+                                .small()
                                 .primary()
-                                .loading(submitting)
                                 .disabled(submitting)
-                                .label(locale.btn_save())
+                                .label(if submitting {
+                                    locale.btn_saving()
+                                } else {
+                                    locale.btn_save()
+                                })
                                 .on_click(cx.listener(move |_state, _, window, cx| {
                                     let _ = ws_submit.update(cx, |ws, cx| {
                                         ws.submit_edit_column(window, cx);
                                     });
-                                    cx.notify();
                                 })),
                         ),
                 ),

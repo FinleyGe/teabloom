@@ -1366,6 +1366,7 @@ async fn pg_batch_write_rows_and_enhanced_queries() {
                     sort: None,
                     hidden_columns: vec!["notes".into()],
                     column_order: Vec::new(),
+                    ..Default::default()
                 },
             )
             .await

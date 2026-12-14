@@ -1,6 +1,6 @@
 mod column_popovers;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -9,9 +9,10 @@ use gpui_kit::component::{
     checkbox::Checkbox,
     h_flex,
     input::{Input, InputState},
-    menu::{DropdownMenu as _, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     popover::Popover,
     table::{Column, ColumnSort, TableDelegate, TableState},
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -20,14 +21,14 @@ use gpui_kit::{
     Styled as _, Subscription, WeakEntity, Window, div, px,
 };
 use teabloom_core::{
-    CellValue, ColType, ColumnSchema, RefTableIndex, RowId, SortDirection, SortSpec, TableSchema,
-    TableSnapshot,
+    CellValue, ColType, ColumnSchema, RefTableIndex, RowId, SortDirection, SortSpec, StyleTarget,
+    TableSchema, TableSnapshot, build_default_row_values,
 };
 
 use crate::i18n::current_locale;
+use crate::sheets::EditColumnTab;
 use crate::theme;
 use crate::workspace::WorkspaceView;
-
 use column_popovers::{render_edit_col_popover, render_quick_add_col_popover};
 
 pub struct ActiveEdit {
@@ -44,6 +45,31 @@ pub struct ActiveHeaderEdit {
     pub input: Entity<InputState>,
     pub _subscriptions: Vec<Subscription>,
 }
+pub struct QuickAddRowDraft {
+    pub values: BTreeMap<String, CellValue>,
+    pub active_col: Option<String>,
+    pub input: Option<Entity<InputState>>,
+    pub _subscriptions: Vec<Subscription>,
+}
+
+impl QuickAddRowDraft {
+    pub fn new(values: BTreeMap<String, CellValue>) -> Self {
+        Self {
+            values,
+            active_col: None,
+            input: None,
+            _subscriptions: Vec::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ResolvedStyle {
+    bg: Option<gpui_kit::Hsla>,
+    text: Option<gpui_kit::Hsla>,
+    bold: bool,
+    strikethrough: bool,
+}
 
 pub struct TreeGridDelegate {
     pub snapshot: TableSnapshot,
@@ -51,10 +77,12 @@ pub struct TreeGridDelegate {
     pub ref_schemas: HashMap<String, TableSchema>,
     pub active_edit: Option<ActiveEdit>,
     pub active_header_edit: Option<ActiveHeaderEdit>,
+    pub quick_add_draft: Option<QuickAddRowDraft>,
     pub selected_rows: HashSet<RowId>,
     hidden_columns: HashSet<String>,
     column_order: Vec<String>,
     visible_col_indices: Vec<usize>,
+    show_row_numbers: bool,
     read_only: bool,
     show_add_column: bool,
     workspace: WeakEntity<WorkspaceView>,
@@ -73,10 +101,12 @@ impl TreeGridDelegate {
             ref_schemas,
             active_edit: None,
             active_header_edit: None,
+            quick_add_draft: None,
             selected_rows: HashSet::new(),
             hidden_columns: HashSet::new(),
             column_order: Vec::new(),
             visible_col_indices: Vec::new(),
+            show_row_numbers: true,
             read_only: false,
             show_add_column: false,
             workspace,
@@ -97,6 +127,7 @@ impl TreeGridDelegate {
     ) {
         self.active_edit = None;
         self.active_header_edit = None;
+        self.quick_add_draft = None;
         self.snapshot = snapshot;
         self.ref_index = ref_index;
         self.ref_schemas = ref_schemas;
@@ -107,10 +138,12 @@ impl TreeGridDelegate {
         &mut self,
         hidden_columns: &[String],
         column_order: &[String],
+        show_row_numbers: bool,
         read_only: bool,
     ) {
         self.hidden_columns = hidden_columns.iter().cloned().collect();
         self.column_order = column_order.to_vec();
+        self.show_row_numbers = show_row_numbers;
         self.read_only = read_only;
         self.rebuild_visible_columns();
     }
@@ -155,16 +188,36 @@ impl TreeGridDelegate {
         !self.snapshot.schema.columns.is_empty()
     }
 
+    pub fn has_row_num_col(&self) -> bool {
+        self.show_row_numbers && !self.snapshot.schema.columns.is_empty()
+    }
+
     pub fn data_col_offset(&self) -> usize {
-        usize::from(self.has_selection_col())
+        usize::from(self.has_selection_col()) + usize::from(self.has_row_num_col())
     }
 
     pub fn is_selection_col(&self, col_ix: usize) -> bool {
         self.has_selection_col() && col_ix == 0
     }
 
+    pub fn is_row_num_col(&self, col_ix: usize) -> bool {
+        self.has_row_num_col() && col_ix == usize::from(self.has_selection_col())
+    }
+
+    pub fn is_gutter_col(&self, col_ix: usize) -> bool {
+        self.is_selection_col(col_ix) || self.is_row_num_col(col_ix)
+    }
+
     pub fn is_primary_data_col(&self, col_ix: usize) -> bool {
-        self.has_selection_col() && col_ix == self.data_col_offset()
+        !self.visible_col_indices.is_empty() && col_ix == self.data_col_offset()
+    }
+
+    pub fn show_quick_add_row(&self) -> bool {
+        !self.read_only && !self.snapshot.schema.columns.is_empty()
+    }
+
+    pub fn is_quick_add_row(&self, row_ix: usize) -> bool {
+        self.show_quick_add_row() && row_ix == self.snapshot.visible_count()
     }
 
     pub fn visible_column(&self, col_ix: usize) -> Option<&ColumnSchema> {
@@ -184,7 +237,69 @@ impl TreeGridDelegate {
     }
 
     pub fn is_editing(&self) -> bool {
-        self.active_edit.is_some() || self.active_header_edit.is_some()
+        self.active_edit.is_some()
+            || self.active_header_edit.is_some()
+            || self.quick_add_draft.is_some()
+    }
+
+    fn resolve_row_style(&self, row_id: RowId, is_dark: bool) -> ResolvedStyle {
+        let mut resolved = ResolvedStyle::default();
+        for col in &self.snapshot.schema.columns {
+            if col.options.style_rules.is_empty() {
+                continue;
+            }
+            let val = self.snapshot.cell_value(row_id, col);
+            for rule in &col.options.style_rules {
+                if rule.target == StyleTarget::Row && rule.matches(val) {
+                    if resolved.bg.is_none()
+                        && let Some(spec) = rule.bg_color.as_deref()
+                    {
+                        resolved.bg = theme::resolve_style_bg(spec, is_dark);
+                    }
+                    if resolved.text.is_none()
+                        && let Some(spec) = rule.text_color.as_deref()
+                    {
+                        resolved.text = theme::resolve_style_text(spec, is_dark);
+                    }
+                    resolved.bold |= rule.bold;
+                    resolved.strikethrough |= rule.strikethrough;
+                }
+            }
+        }
+        resolved
+    }
+
+    fn resolve_cell_style(
+        &self,
+        row_id: RowId,
+        col: &ColumnSchema,
+        value: &CellValue,
+        is_dark: bool,
+    ) -> ResolvedStyle {
+        let mut resolved = self.resolve_row_style(row_id, is_dark);
+        let mut cell_bg = None;
+        let mut cell_text = None;
+        for rule in &col.options.style_rules {
+            if rule.target == StyleTarget::Cell && rule.matches(value) {
+                if cell_bg.is_none()
+                    && let Some(spec) = rule.bg_color.as_deref()
+                {
+                    cell_bg = theme::resolve_style_bg(spec, is_dark);
+                }
+                if cell_text.is_none()
+                    && let Some(spec) = rule.text_color.as_deref()
+                {
+                    cell_text = theme::resolve_style_text(spec, is_dark);
+                }
+                resolved.bold |= rule.bold;
+                resolved.strikethrough |= rule.strikethrough;
+            }
+        }
+        resolved.bg = cell_bg;
+        if cell_text.is_some() {
+            resolved.text = cell_text;
+        }
+        resolved
     }
 
     /// Resolve a `ColType::Reference` row ID to its display label using `RefTableIndex`.
@@ -339,13 +454,8 @@ impl TreeGridDelegate {
                         .child("—")
                         .into_any_element();
                 }
-                let color_name = col
-                    .options
-                    .choices
-                    .iter()
-                    .find(|c| c.value == text)
-                    .and_then(|c| c.color.as_deref());
-                let (dot, bg, fg) = theme::tag_colors(color_name, is_dark);
+                let opt = col.options.choices.iter().find(|c| c.value == text);
+                let (dot, bg, fg) = theme::resolve_option_colors(opt, is_dark);
                 h_flex()
                     .items_center()
                     .gap(px(6.0))
@@ -374,15 +484,20 @@ impl TreeGridDelegate {
                 }
                 let mut row = h_flex().gap_1().overflow_hidden();
                 for tag in items.iter().take(4) {
+                    let opt = col.options.choices.iter().find(|c| &c.value == tag);
+                    let (dot, bg, fg) = theme::resolve_option_colors(opt, is_dark);
                     row = row.child(
-                        div()
+                        h_flex()
+                            .items_center()
+                            .gap(px(4.0))
                             .px(px(6.0))
                             .py(px(1.0))
                             .rounded(px(4.0))
-                            .bg(theme.secondary)
-                            .text_color(theme.secondary_foreground)
+                            .bg(bg)
+                            .text_color(fg)
                             .text_xs()
                             .line_height(px(15.0))
+                            .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(dot))
                             .child(tag.clone()),
                     );
                 }
@@ -512,48 +627,20 @@ impl TreeGridDelegate {
         col: &ColumnSchema,
         cx: &mut Context<TableState<Self>>,
     ) -> AnyElement {
-        if col.col_type == ColType::SingleSelect && !col.options.choices.is_empty() {
-            let row_id = edit.row_id;
-            let col_name = edit.col_name.clone();
-            let current = edit.original_value.display_string();
-            let is_dark = cx.theme().is_dark();
-            let ring = cx.theme().ring;
-            let border_base = cx.theme().border;
-            let mut bar = h_flex().w_full().items_center().gap_1().overflow_hidden();
-            for (idx, opt) in col.options.choices.iter().enumerate() {
-                let val_str = opt.value.clone();
-                let is_curr = val_str == current;
-                let (dot, bg, fg) = theme::tag_colors(opt.color.as_deref(), is_dark);
-                let ws = self.workspace.clone();
-                let col_c = col_name.clone();
-                bar = bar.child(
-                    h_flex()
-                        .id(("choice-pick", (row_id as usize) * 31 + idx))
-                        .items_center()
-                        .gap(px(4.0))
-                        .px(px(6.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .border_1()
-                        .border_color(if is_curr { ring } else { border_base })
-                        .bg(bg)
-                        .text_color(fg)
-                        .text_xs()
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            cx.stop_propagation();
-                            let next = CellValue::Text(val_str.clone());
-                            let _ = ws.update(cx, |ws, cx| {
-                                ws.commit_cell_value(row_id, col_c.clone(), next, window, cx);
-                            });
-                        })
-                        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot))
-                        .child(opt.value.clone()),
-                );
-            }
-            return bar.into_any_element();
+        if matches!(col.col_type, ColType::SingleSelect | ColType::MultiSelect)
+            && let Some(search_input) = &edit.input
+        {
+            let is_multi = col.col_type == ColType::MultiSelect;
+            return self.render_select_dropdown_popover(
+                ("cell-select-popover", (edit.row_id as usize) * 31 + col.id as usize),
+                col,
+                &edit.original_value,
+                search_input.clone(),
+                is_multi,
+                Some(edit.row_id),
+                cx,
+            );
         }
-
         // Reference picker pills for compact referenced tables when `edit.input` is None.
         if col.col_type == ColType::Reference && edit.input.is_none() {
             let row_id = edit.row_id;
@@ -637,6 +724,915 @@ impl TreeGridDelegate {
 
         div().into_any_element()
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_select_dropdown_popover(
+        &self,
+        popover_id: (&'static str, usize),
+        col: &ColumnSchema,
+        current_value: &CellValue,
+        search_input: Entity<InputState>,
+        is_multi: bool,
+        row_id_opt: Option<RowId>,
+        cx: &mut Context<TableState<Self>>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let is_dark = theme.is_dark();
+        let locale = current_locale(cx);
+        let col_name = col.name.clone();
+        let choices = col.options.choices.clone();
+        let current_single = current_value.display_string();
+        let current_multi: Vec<String> = match current_value {
+            CellValue::MultiSelect(v) => v.clone(),
+            _ => Vec::new(),
+        };
+        let focus_handle = search_input.focus_handle(cx);
+        let ws_close = self.workspace.clone();
+        let ws_content = self.workspace.clone();
+        let trigger_text = if current_single.is_empty() {
+            locale.ph_search_or_create_option().to_string()
+        } else {
+            current_single.clone()
+        };
+        let search_for_content = search_input.clone();
+
+        Popover::new(popover_id)
+            .anchor(Anchor::TopLeft)
+            .w(px(244.0))
+            .open(true)
+            .track_focus(&focus_handle)
+            .on_open_change(move |open, window, cx| {
+                if !*open {
+                    let _ = ws_close.update(cx, |ws, cx| {
+                        if row_id_opt.is_some() {
+                            ws.cancel_active_edit(window, cx);
+                        }
+                    });
+                }
+            })
+            .trigger(
+                Button::new(("sel-dd-trigger", popover_id.1))
+                    .xsmall()
+                    .outline()
+                    .w_full()
+                    .label(trigger_text),
+            )
+            .content(move |state, _window, cx| {
+                let theme = cx.theme().clone();
+                let locale = current_locale(cx);
+                let query = search_for_content.read(cx).value().trim().to_string();
+                let q_lower = query.to_lowercase();
+                let filtered: Vec<_> = choices
+                    .iter()
+                    .filter(|opt| {
+                        q_lower.is_empty() || opt.value.to_lowercase().contains(&q_lower)
+                    })
+                    .cloned()
+                    .collect();
+                let exact_exists = !query.is_empty()
+                    && choices
+                        .iter()
+                        .any(|opt| opt.value.eq_ignore_ascii_case(&query));
+
+                let mut list = v_flex().w_full().gap(px(2.0)).max_h(px(200.0));
+                for (idx, opt) in filtered.iter().enumerate() {
+                    let is_selected = if is_multi {
+                        current_multi.iter().any(|v| v == &opt.value)
+                    } else {
+                        current_single == opt.value
+                    };
+                    let (dot, bg, fg) = theme::resolve_option_colors(Some(opt), is_dark);
+                    let val_str = opt.value.clone();
+                    let col_c = col_name.clone();
+                    let ws_pick = ws_content.clone();
+                    list = list.child(
+                        h_flex()
+                            .id(("sel-dd-opt", idx))
+                            .w_full()
+                            .px(px(6.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .cursor_pointer()
+                            .bg(if is_selected {
+                                theme.secondary
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .hover(|s| s.bg(theme.secondary))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |pop_state, _, window, cx| {
+                                cx.stop_propagation();
+                                let _ = ws_pick.update(cx, |ws, cx| {
+                                    if let Some(rid) = row_id_opt {
+                                        if is_multi {
+                                            ws.toggle_multi_select_option(
+                                                rid,
+                                                col_c.clone(),
+                                                val_str.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        } else {
+                                            ws.commit_cell_value(
+                                                rid,
+                                                col_c.clone(),
+                                                CellValue::Text(val_str.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    } else if is_multi {
+                                        ws.toggle_quick_add_draft_multi_option(
+                                            col_c.clone(),
+                                            val_str.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        ws.set_quick_add_draft_value(
+                                            col_c.clone(),
+                                            CellValue::Text(val_str.clone()),
+                                            true,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                });
+                                if !is_multi {
+                                    pop_state.dismiss(window, cx);
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .px(px(7.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(bg)
+                                    .text_color(fg)
+                                    .text_xs()
+                                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot))
+                                    .child(opt.value.clone()),
+                            )
+                            .when(is_selected, |el| {
+                                el.child(
+                                    Icon::new(IconName::Check)
+                                        .size(px(12.0))
+                                        .text_color(theme.primary),
+                                )
+                            }),
+                    );
+                }
+
+                if filtered.is_empty() && query.is_empty() {
+                    list = list.child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(locale.select_no_options_hint()),
+                    );
+                }
+
+                let create_row = if !query.is_empty() && !exact_exists {
+                    let q_create = query.clone();
+                    let col_c = col_name.clone();
+                    let ws_create = ws_content.clone();
+                    Some(
+                        h_flex()
+                            .id("sel-dd-create-opt")
+                            .w_full()
+                            .px(px(6.0))
+                            .py(px(5.0))
+                            .rounded(px(5.0))
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .bg(theme.primary.opacity(0.08))
+                            .hover(|s| s.bg(theme.primary.opacity(0.15)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |pop_state, _, window, cx| {
+                                cx.stop_propagation();
+                                let _ = ws_create.update(cx, |ws, cx| {
+                                    if let Some(rid) = row_id_opt {
+                                        ws.create_and_select_option(
+                                            rid,
+                                            col_c.clone(),
+                                            q_create.clone(),
+                                            is_multi,
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        ws.create_and_select_option_for_draft(
+                                            col_c.clone(),
+                                            q_create.clone(),
+                                            is_multi,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                });
+                                if !is_multi {
+                                    pop_state.dismiss(window, cx);
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(IconName::Plus)
+                                    .size(px(12.0))
+                                    .text_color(theme.primary),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_xs()
+                                    .text_color(theme.primary)
+                                    .child(locale.select_create_option(&query)),
+                            ),
+                    )
+                } else {
+                    None
+                };
+
+                let ws_clear = ws_content.clone();
+                let col_clear = col_name.clone();
+                let _ = state;
+
+                v_flex()
+                    .w_full()
+                    .gap(px(6.0))
+                    .on_action(cx.listener(
+                        |pop_state, _: &gpui_kit::component::input::Escape, window, cx| {
+                            pop_state.dismiss(window, cx);
+                        },
+                    ))
+                    .child(Input::new(&search_for_content).xsmall())
+                    .child(list)
+                    .children(create_row)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .pt(px(4.0))
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                Button::new("sel-dd-clear")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(locale.btn_clear_selection())
+                                    .on_click(cx.listener(move |pop_state, _, window, cx| {
+                                        let _ = ws_clear.update(cx, |ws, cx| {
+                                            if let Some(rid) = row_id_opt {
+                                                ws.commit_cell_value(
+                                                    rid,
+                                                    col_clear.clone(),
+                                                    CellValue::Null,
+                                                    window,
+                                                    cx,
+                                                );
+                                            } else {
+                                                ws.set_quick_add_draft_value(
+                                                    col_clear.clone(),
+                                                    CellValue::Null,
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        });
+                                        pop_state.dismiss(window, cx);
+                                    })),
+                            )
+                            .when(is_multi, |el| {
+                                el.child(
+                                    Button::new("sel-dd-done")
+                                        .xsmall()
+                                        .primary()
+                                        .label(locale.btn_done())
+                                        .on_click(cx.listener(|pop_state, _, window, cx| {
+                                            pop_state.dismiss(window, cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            })
+            .into_any_element()
+    }
+
+    fn render_quick_add_row_td(
+        &self,
+        col_ix: usize,
+        cx: &mut Context<TableState<Self>>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let is_dark = theme.is_dark();
+        let locale = current_locale(cx);
+        let ws = self.workspace.clone();
+        let is_draft_active = self.quick_add_draft.is_some();
+
+        if self.is_selection_col(col_ix) {
+            if is_draft_active {
+                return h_flex()
+                    .id("qa-row-commit-btn")
+                    .w_full()
+                    .h_full()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        let _ = ws.update(cx, |ws, cx| ws.commit_quick_add_row(window, cx));
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .rounded(px(4.0))
+                            .bg(theme.primary)
+                            .child(
+                                Icon::new(IconName::Check)
+                                    .size(px(11.0))
+                                    .text_color(theme.primary_foreground),
+                            ),
+                    )
+                    .into_any_element();
+            }
+            return h_flex()
+                .id("qa-row-start-btn")
+                .w_full()
+                .h_full()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    let _ = ws.update(cx, |ws, cx| ws.begin_quick_add_row_edit(None, window, cx));
+                })
+                .child(
+                    Icon::new(IconName::Plus)
+                        .size(px(13.0))
+                        .text_color(theme.muted_foreground),
+                )
+                .into_any_element();
+        }
+
+        if self.is_row_num_col(col_ix) {
+            return h_flex()
+                .w_full()
+                .h_full()
+                .items_center()
+                .justify_end()
+                .pr(px(4.0))
+                .text_xs()
+                .text_color(theme.muted_foreground.opacity(0.6))
+                .child("+")
+                .into_any_element();
+        }
+
+        if self.is_add_column_slot(col_ix) {
+            return div().into_any_element();
+        }
+
+        let Some(col) = self.visible_column(col_ix).cloned() else {
+            return div().into_any_element();
+        };
+
+        if col.is_formula || col.col_type == ColType::Formula {
+            return div()
+                .w_full()
+                .text_right()
+                .text_xs()
+                .text_color(theme.muted_foreground.opacity(0.4))
+                .child("fx")
+                .into_any_element();
+        }
+
+        if let Some(draft) = &self.quick_add_draft {
+            let cur_val = draft
+                .values
+                .get(&col.name)
+                .cloned()
+                .unwrap_or(CellValue::Null);
+            if draft.active_col.as_deref() == Some(col.name.as_str())
+                && let Some(inp) = &draft.input
+            {
+                if matches!(col.col_type, ColType::SingleSelect | ColType::MultiSelect) {
+                    return self.render_select_dropdown_popover(
+                        ("qa-select-popover", col.id as usize),
+                        &col,
+                        &cur_val,
+                        inp.clone(),
+                        col.col_type == ColType::MultiSelect,
+                        None,
+                        cx,
+                    );
+                }
+                return div()
+                    .w_full()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(Input::new(inp).small().appearance(false).w_full())
+                    .into_any_element();
+            }
+
+            let col_click = col.name.clone();
+            let ws_cell = ws.clone();
+            let display = match col.col_type {
+                ColType::Boolean => {
+                    let checked = matches!(cur_val, CellValue::Boolean(true));
+                    h_flex()
+                        .w_full()
+                        .h_full()
+                        .items_center()
+                        .justify_center()
+                        .child(render_selection_box(checked, false, &theme))
+                        .into_any_element()
+                }
+                ColType::SingleSelect => {
+                    let text = cur_val.display_string();
+                    if text.is_empty() {
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground.opacity(0.6))
+                            .child("—")
+                            .into_any_element()
+                    } else {
+                        let opt = col.options.choices.iter().find(|c| c.value == text);
+                        let (dot, bg, fg) = theme::resolve_option_colors(opt, is_dark);
+                        h_flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .px(px(7.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(bg)
+                            .text_color(fg)
+                            .text_xs()
+                            .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(dot))
+                            .child(text)
+                            .into_any_element()
+                    }
+                }
+                _ => {
+                    let text = cur_val.display_string();
+                    div()
+                        .w_full()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_xs()
+                        .text_color(if text.is_empty() {
+                            theme.muted_foreground.opacity(0.6)
+                        } else {
+                            theme.foreground
+                        })
+                        .child(if text.is_empty() && self.is_primary_data_col(col_ix) {
+                            locale.ph_quick_add_row().to_string()
+                        } else {
+                            text
+                        })
+                        .into_any_element()
+                }
+            };
+
+            return h_flex()
+                .id(("qa-draft-cell", col.id as usize))
+                .w_full()
+                .h_full()
+                .items_center()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    let _ = ws_cell.update(cx, |ws, cx| {
+                        ws.begin_quick_add_row_edit(Some(col_click.clone()), window, cx);
+                    });
+                })
+                .child(display)
+                .into_any_element();
+        }
+
+        let col_click = col.name.clone();
+        let ws_cell = ws;
+        let defaults = build_default_row_values(&self.snapshot.schema, None);
+        let preview_text = if self.is_primary_data_col(col_ix) {
+            defaults
+                .get(&col.name)
+                .map(CellValue::display_string)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| locale.quick_add_row_placeholder().to_string())
+        } else {
+            defaults
+                .get(&col.name)
+                .map(CellValue::display_string)
+                .unwrap_or_default()
+        };
+
+        h_flex()
+            .id(("qa-idle-cell", col.id as usize))
+            .w_full()
+            .h_full()
+            .items_center()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                let _ = ws_cell.update(cx, |ws, cx| {
+                    ws.begin_quick_add_row_edit(Some(col_click.clone()), window, cx);
+                });
+            })
+            .child(
+                div()
+                    .w_full()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_xs()
+                    .text_color(theme.muted_foreground.opacity(if self.is_primary_data_col(col_ix) {
+                        0.75
+                    } else {
+                        0.45
+                    }))
+                    .child(preview_text),
+            )
+            .into_any_element()
+    }
+
+    fn build_column_menu(
+        &self,
+        menu: PopupMenu,
+        col_name: String,
+        read_only: bool,
+        can_hide: bool,
+        can_delete: bool,
+        cx: &App,
+    ) -> PopupMenu {
+        let locale = current_locale(cx);
+        let ws = self.workspace.clone();
+        let ws_rename = ws.clone();
+        let col_rename = col_name.clone();
+        let ws_edit = ws.clone();
+        let col_edit = col_name.clone();
+        let ws_styles = ws.clone();
+        let col_styles = col_name.clone();
+        let ws_asc = ws.clone();
+        let col_asc = col_name.clone();
+        let ws_desc = ws.clone();
+        let col_desc = col_name.clone();
+        let ws_clear = ws.clone();
+        let ws_hide = ws.clone();
+        let col_hide = col_name.clone();
+        let ws_del = ws.clone();
+        let col_del = col_name;
+
+        menu.item(
+            PopupMenuItem::new(locale.pick("Rename", "重命名"))
+                .icon(IconName::Type)
+                .disabled(read_only)
+                .on_click(move |_, window, cx| {
+                    let _ = ws_rename.update(cx, |ws, cx| {
+                        ws.begin_edit_column_header(col_rename.clone(), window, cx);
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new(locale.col_menu_edit())
+                .icon(IconName::Settings2)
+                .disabled(read_only)
+                .on_click(move |_, window, cx| {
+                    let _ = ws_edit.update(cx, |ws, cx| {
+                        ws.open_edit_column(col_edit.clone(), window, cx);
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new(locale.col_menu_styles())
+                .icon(IconName::SlidersHorizontal)
+                .disabled(read_only)
+                .on_click(move |_, window, cx| {
+                    let _ = ws_styles.update(cx, |ws, cx| {
+                        ws.open_edit_column_tab(
+                            col_styles.clone(),
+                            EditColumnTab::Styles,
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(locale.col_menu_sort_asc())
+                .icon(IconName::SortAscending)
+                .on_click(move |_, window, cx| {
+                    let _ = ws_asc.update(cx, |ws, cx| {
+                        ws.set_view_sort(
+                            Some(SortSpec {
+                                column_name: col_asc.clone(),
+                                direction: SortDirection::Ascending,
+                            }),
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new(locale.col_menu_sort_desc())
+                .icon(IconName::SortDescending)
+                .on_click(move |_, window, cx| {
+                    let _ = ws_desc.update(cx, |ws, cx| {
+                        ws.set_view_sort(
+                            Some(SortSpec {
+                                column_name: col_desc.clone(),
+                                direction: SortDirection::Descending,
+                            }),
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+        )
+        .item(PopupMenuItem::new(locale.col_menu_clear_sort()).on_click(
+            move |_, window, cx| {
+                let _ = ws_clear.update(cx, |ws, cx| {
+                    ws.set_view_sort(None, window, cx);
+                });
+            },
+        ))
+        .separator()
+        .item(
+            PopupMenuItem::new(locale.col_menu_hide())
+                .icon(IconName::EyeOff)
+                .disabled(!can_hide)
+                .on_click(move |_, window, cx| {
+                    let _ = ws_hide.update(cx, |ws, cx| {
+                        ws.toggle_column_visibility(col_hide.clone(), window, cx);
+                    });
+                }),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(locale.col_menu_delete())
+                .icon(IconName::Trash)
+                .disabled(!can_delete)
+                .on_click(move |_, window, cx| {
+                    let _ = ws_del.update(cx, |ws, cx| {
+                        ws.drop_column_from_grid(col_del.clone(), window, cx);
+                    });
+                }),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_row_menu_items(
+        &self,
+        menu: PopupMenu,
+        row_id: RowId,
+        has_children: bool,
+        is_expanded: bool,
+        is_tree: bool,
+        read_only: bool,
+        in_multi: bool,
+        is_row_selected: bool,
+        target_count: usize,
+        include_move_and_select: bool,
+        cx: &App,
+    ) -> PopupMenu {
+        let locale = current_locale(cx);
+        let ws = self.workspace.clone();
+        let ws_copy = ws.clone();
+        let ws_dup = ws.clone();
+        let ws_batch = ws.clone();
+        let ws_sib = ws.clone();
+        let ws_child = ws.clone();
+        let ws_up = ws.clone();
+        let ws_down = ws.clone();
+        let ws_indent = ws.clone();
+        let ws_outdent = ws.clone();
+        let ws_fold = ws.clone();
+        let ws_sel = ws.clone();
+        let ws_del = ws.clone();
+
+        let mut m = menu
+            .item(
+                PopupMenuItem::new(if in_multi {
+                    locale.ctx_copy_rows(target_count)
+                } else {
+                    locale.ctx_copy_row().to_string()
+                })
+                .icon(IconName::Copy)
+                .on_click(move |_, _, cx| {
+                    let _ = ws_copy.update(cx, |ws, cx| {
+                        if in_multi {
+                            ws.copy_selection_to_clipboard(cx);
+                        } else {
+                            ws.copy_rows_to_clipboard(&[row_id], cx);
+                        }
+                    });
+                }),
+            )
+            .item(
+                PopupMenuItem::new(if in_multi {
+                    locale.ctx_duplicate_rows(target_count)
+                } else {
+                    locale.ctx_duplicate_row().to_string()
+                })
+                .icon(IconName::CopyPlus)
+                .disabled(read_only)
+                .on_click(move |_, window, cx| {
+                    let _ = ws_dup.update(cx, |ws, cx| {
+                        if in_multi {
+                            ws.duplicate_selected_rows(window, cx);
+                        } else {
+                            ws.duplicate_rows(&[row_id], window, cx);
+                        }
+                    });
+                }),
+            );
+
+        if in_multi {
+            m = m.item(
+                PopupMenuItem::new(locale.batch_edit_label())
+                    .icon(IconName::Pencil)
+                    .disabled(read_only)
+                    .on_click(move |_, window, cx| {
+                        let _ = ws_batch.update(cx, |ws, cx| {
+                            ws.open_batch_edit_popover(window, cx);
+                        });
+                    }),
+            );
+        } else {
+            m = m
+                .separator()
+                .item(
+                    PopupMenuItem::new(locale.menu_new_sibling_row())
+                        .icon(IconName::Plus)
+                        .disabled(read_only)
+                        .on_click(move |_, window, cx| {
+                            let _ = ws_sib.update(cx, |ws, cx| {
+                                ws.select_row_by_id(row_id, cx);
+                                ws.add_row(false, window, cx);
+                            });
+                        }),
+                )
+                .when(is_tree, |m| {
+                    m.item(
+                        PopupMenuItem::new(locale.menu_new_child_row())
+                            .icon(IconName::CornerDownRight)
+                            .disabled(read_only)
+                            .on_click(move |_, window, cx| {
+                                let _ = ws_child.update(cx, |ws, cx| {
+                                    ws.select_row_by_id(row_id, cx);
+                                    ws.add_row(true, window, cx);
+                                });
+                            }),
+                    )
+                });
+        }
+
+        if is_tree {
+            m = m.separator();
+            if include_move_and_select {
+                m = m
+                    .item(
+                        PopupMenuItem::new(locale.ctx_move_up())
+                            .icon(IconName::ArrowUp)
+                            .disabled(read_only)
+                            .on_click(move |_, window, cx| {
+                                let _ = ws_up.update(cx, |ws, cx| {
+                                    if !in_multi {
+                                        ws.select_row_by_id(row_id, cx);
+                                    }
+                                    ws.move_selected_row_vertical(-1, window, cx);
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(locale.ctx_move_down())
+                            .icon(IconName::ArrowDown)
+                            .disabled(read_only)
+                            .on_click(move |_, window, cx| {
+                                let _ = ws_down.update(cx, |ws, cx| {
+                                    if !in_multi {
+                                        ws.select_row_by_id(row_id, cx);
+                                    }
+                                    ws.move_selected_row_vertical(1, window, cx);
+                                });
+                            }),
+                    );
+            }
+            m = m
+                .item(
+                    PopupMenuItem::new(locale.ctx_indent())
+                        .icon(IconName::ListIndentIncrease)
+                        .disabled(read_only)
+                        .on_click(move |_, window, cx| {
+                            let _ = ws_indent.update(cx, |ws, cx| {
+                                if !in_multi {
+                                    ws.select_row_by_id(row_id, cx);
+                                }
+                                ws.indent_selected_row(window, cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(locale.ctx_outdent())
+                        .icon(IconName::ListIndentDecrease)
+                        .disabled(read_only)
+                        .on_click(move |_, window, cx| {
+                            let _ = ws_outdent.update(cx, |ws, cx| {
+                                if !in_multi {
+                                    ws.select_row_by_id(row_id, cx);
+                                }
+                                ws.outdent_selected_row(window, cx);
+                            });
+                        }),
+                );
+            if include_move_and_select && has_children {
+                m = m.item(
+                    PopupMenuItem::new(if is_expanded {
+                        locale.ctx_collapse_node()
+                    } else {
+                        locale.ctx_expand_node()
+                    })
+                    .icon(if is_expanded {
+                        IconName::FoldVertical
+                    } else {
+                        IconName::UnfoldVertical
+                    })
+                    .on_click(move |_, window, cx| {
+                        let _ = ws_fold.update(cx, |ws, cx| {
+                            ws.select_row_by_id(row_id, cx);
+                            ws.handle_toggle_expand_selected(window, cx);
+                        });
+                    }),
+                );
+            }
+        }
+
+        if include_move_and_select {
+            m = m.separator().item(
+                PopupMenuItem::new(if is_row_selected {
+                    locale.ctx_deselect_row()
+                } else {
+                    locale.ctx_select_row()
+                })
+                .icon(IconName::ListChecks)
+                .on_click(move |_, _, cx| {
+                    let _ = ws_sel.update(cx, |ws, cx| {
+                        ws.toggle_row_selection_by_id(row_id, false, cx);
+                    });
+                }),
+            );
+        }
+
+        m.separator().item(
+            PopupMenuItem::new(if in_multi {
+                locale.ctx_delete_rows(target_count)
+            } else {
+                locale.ctx_delete_row().to_string()
+            })
+            .icon(IconName::Trash)
+            .disabled(read_only)
+            .on_click(move |_, window, cx| {
+                let _ = ws_del.update(cx, |ws, cx| {
+                    if in_multi {
+                        ws.handle_delete_selected_row(window, cx);
+                    } else {
+                        ws.delete_row_with_policy(
+                            row_id,
+                            teabloom_core::ChildDeletePolicy::Reject,
+                            window,
+                            cx,
+                        );
+                    }
+                });
+            }),
+        )
+    }
 }
 
 impl TableDelegate for TreeGridDelegate {
@@ -645,7 +1641,7 @@ impl TableDelegate for TreeGridDelegate {
     }
 
     fn rows_count(&self, _cx: &App) -> usize {
-        self.snapshot.visible_count()
+        self.snapshot.visible_count() + usize::from(self.show_quick_add_row())
     }
 
     fn column(&self, col_ix: usize, _cx: &App) -> Column {
@@ -654,6 +1650,15 @@ impl TableDelegate for TreeGridDelegate {
                 .width(px(34.0))
                 .min_width(px(34.0))
                 .max_width(px(34.0))
+                .resizable(false)
+                .movable(false)
+                .fixed_left();
+        }
+        if self.is_row_num_col(col_ix) {
+            return Column::new("__row_num__", "#")
+                .width(px(40.0))
+                .min_width(px(40.0))
+                .max_width(px(40.0))
                 .resizable(false)
                 .movable(false)
                 .fixed_left();
@@ -726,6 +1731,7 @@ impl TableDelegate for TreeGridDelegate {
             let all_selected = total_vis > 0 && selected_vis == total_vis;
             let some_selected = selected_vis > 0 && selected_vis < total_vis;
             let ws = self.workspace.clone();
+            let ws_ctx = ws.clone();
             return h_flex()
                 .id("grid-hdr-select-all")
                 .w_full()
@@ -742,9 +1748,54 @@ impl TableDelegate for TreeGridDelegate {
                         ws.toggle_select_all_visible(cx);
                     });
                 })
+                .context_menu(move |menu, _, cx| {
+                    let locale = current_locale(cx);
+                    let ws_all = ws_ctx.clone();
+                    let ws_clr = ws_ctx.clone();
+                    menu.item(
+                        PopupMenuItem::new(locale.menu_select_all())
+                            .icon(IconName::ListChecks)
+                            .on_click(move |_, _, cx| {
+                                let _ = ws_all.update(cx, |ws, cx| ws.select_all_visible_rows(cx));
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(locale.btn_clear_selection()).on_click(move |_, _, cx| {
+                            let _ = ws_clr.update(cx, |ws, cx| {
+                                ws.clear_multi_selection(cx);
+                            });
+                        }),
+                    )
+                })
                 .child(render_selection_box(all_selected, some_selected, theme))
                 .into_any_element();
         }
+        if self.is_row_num_col(col_ix) {
+            let ws_rn = self.workspace.clone();
+            return h_flex()
+                .id("grid-hdr-row-num")
+                .w_full()
+                .h_full()
+                .items_center()
+                .justify_end()
+                .pr(px(4.0))
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .context_menu(move |menu, _, cx| {
+                    let locale = current_locale(cx);
+                    let ws_t = ws_rn.clone();
+                    menu.item(
+                        PopupMenuItem::new(locale.ctx_hide_row_numbers())
+                            .icon(IconName::EyeOff)
+                            .on_click(move |_, window, cx| {
+                                let _ = ws_t.update(cx, |ws, cx| ws.toggle_row_numbers(window, cx));
+                            }),
+                    )
+                })
+                .child("#")
+                .into_any_element();
+        }
+
 
         if self.is_add_column_slot(col_ix) {
             let (is_open, focus_handle) = self
@@ -885,7 +1936,7 @@ impl TableDelegate for TreeGridDelegate {
             let ws_content = ws.clone();
             Popover::new(("col-edit-popover", col.id as usize))
                 .anchor(Anchor::TopRight)
-                .w(px(312.0))
+                .w(px(372.0))
                 .open(true)
                 .when_some(edit_popover_focus, |p, h| p.track_focus(&h))
                 .on_open_change(move |open, _, cx| {
@@ -914,6 +1965,8 @@ impl TableDelegate for TreeGridDelegate {
                     let col_rename = col_name.clone();
                     let ws_edit = ws.clone();
                     let col_edit = col_name.clone();
+                    let ws_styles = ws.clone();
+                    let col_styles = col_name.clone();
                     let ws_asc = ws.clone();
                     let col_asc = col_name.clone();
                     let ws_desc = ws.clone();
@@ -941,6 +1994,21 @@ impl TableDelegate for TreeGridDelegate {
                             .on_click(move |_, window, cx| {
                                 let _ = ws_edit.update(cx, |ws, cx| {
                                     ws.open_edit_column(col_edit.clone(), window, cx);
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(locale.col_menu_styles())
+                            .icon(IconName::SlidersHorizontal)
+                            .disabled(read_only)
+                            .on_click(move |_, window, cx| {
+                                let _ = ws_styles.update(cx, |ws, cx| {
+                                    ws.open_edit_column_tab(
+                                        col_styles.clone(),
+                                        EditColumnTab::Styles,
+                                        window,
+                                        cx,
+                                    );
                                 });
                             }),
                     )
@@ -1010,13 +2078,26 @@ impl TableDelegate for TreeGridDelegate {
                 .into_any_element()
         };
 
+        let col_ctx_name = col.name.clone();
+        let table_ent = cx.entity();
         h_flex()
+            .id(("col-hdr-wrap", col.id as usize))
             .w_full()
             .h_full()
             .items_center()
             .justify_between()
             .gap(px(4.0))
             .overflow_hidden()
+            .context_menu(move |menu, _, cx| {
+                table_ent.read(cx).delegate().build_column_menu(
+                    menu,
+                    col_ctx_name.clone(),
+                    read_only,
+                    can_hide,
+                    can_delete,
+                    cx,
+                )
+            })
             .child(title_slot)
             .when(!is_editing_header, |row| row.child(right_control))
             .into_any_element()
@@ -1028,17 +2109,26 @@ impl TableDelegate for TreeGridDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
-        let is_multi_selected = self
-            .snapshot
-            .visible_row(row_ix)
-            .is_some_and(|v| self.selected_rows.contains(&v.row_id));
         let mut row = div().id(("row", row_ix));
-        if is_multi_selected {
+        if self.is_quick_add_row(row_ix) {
+            if self.quick_add_draft.is_some() {
+                row = row.bg(cx.theme().primary.opacity(0.06));
+            }
+            return row;
+        }
+        let Some(vis) = self.snapshot.visible_row(row_ix) else {
+            return row;
+        };
+        if self.selected_rows.contains(&vis.row_id) {
             row = row.bg(cx.theme().primary.opacity(0.11));
+        } else {
+            let row_style = self.resolve_row_style(vis.row_id, cx.theme().is_dark());
+            if let Some(bg) = row_style.bg {
+                row = row.bg(bg);
+            }
         }
         row
     }
-
     fn context_menu(
         &mut self,
         row_ix: usize,
@@ -1241,14 +2331,20 @@ impl TableDelegate for TreeGridDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        if self.is_quick_add_row(row_ix) {
+            return self.render_quick_add_row_td(col_ix, cx);
+        }
         if self.is_selection_col(col_ix) {
-            let Some(visible) = self.snapshot.visible_row(row_ix) else {
+            let Some(visible) = self.snapshot.visible_row(row_ix).cloned() else {
                 return div().into_any_element();
             };
             let row_id = visible.row_id;
             let checked = self.selected_rows.contains(&row_id);
             let theme = cx.theme();
             let ws = self.workspace.clone();
+            let table_ent = cx.entity();
+            let is_tree = self.snapshot.is_tree_view();
+            let read_only = self.read_only;
             return h_flex()
                 .id(("row-select-cell", row_id as usize))
                 .w_full()
@@ -1270,7 +2366,66 @@ impl TableDelegate for TreeGridDelegate {
                         }
                     });
                 })
+                .context_menu(move |menu, _, cx| {
+                    let d = table_ent.read(cx).delegate();
+                    let is_sel = d.selected_rows.contains(&row_id);
+                    let in_multi = is_sel && d.selected_rows.len() > 1;
+                    let count = if in_multi { d.selected_rows.len() } else { 1 };
+                    d.append_row_menu_items(
+                        menu,
+                        row_id,
+                        visible.has_children,
+                        visible.is_expanded,
+                        is_tree,
+                        read_only,
+                        in_multi,
+                        is_sel,
+                        count,
+                        true,
+                        cx,
+                    )
+                })
                 .child(render_selection_box(checked, false, theme))
+                .into_any_element();
+        }
+        if self.is_row_num_col(col_ix) {
+            let Some(visible) = self.snapshot.visible_row(row_ix).cloned() else {
+                return div().into_any_element();
+            };
+            let row_id = visible.row_id;
+            let table_ent = cx.entity();
+            let is_tree = self.snapshot.is_tree_view();
+            let read_only = self.read_only;
+            return h_flex()
+                .id(("row-num-cell", row_id as usize))
+                .w_full()
+                .h_full()
+                .items_center()
+                .justify_end()
+                .pr(px(4.0))
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_xs()
+                .text_color(cx.theme().muted_foreground.opacity(0.8))
+                .context_menu(move |menu, _, cx| {
+                    let d = table_ent.read(cx).delegate();
+                    let is_sel = d.selected_rows.contains(&row_id);
+                    let in_multi = is_sel && d.selected_rows.len() > 1;
+                    let count = if in_multi { d.selected_rows.len() } else { 1 };
+                    d.append_row_menu_items(
+                        menu,
+                        row_id,
+                        visible.has_children,
+                        visible.is_expanded,
+                        is_tree,
+                        read_only,
+                        in_multi,
+                        is_sel,
+                        count,
+                        true,
+                        cx,
+                    )
+                })
+                .child(format!("{}", row_ix + 1))
                 .into_any_element();
         }
         if self.is_add_column_slot(col_ix) {
@@ -1289,6 +2444,12 @@ impl TableDelegate for TreeGridDelegate {
         // Read via `snapshot.cell_value` so QuickJS computed formula cells resolve properly.
         let value = self.snapshot.cell_value(visible.row_id, &col).clone();
         let is_editing = self.is_editing_cell(visible.row_id, &col.name);
+        let is_dark = cx.theme().is_dark();
+        let cell_style = if is_editing {
+            ResolvedStyle::default()
+        } else {
+            self.resolve_cell_style(visible.row_id, &col, &value, is_dark)
+        };
 
         let content: AnyElement = if is_editing {
             if let Some(edit) = &self.active_edit {
@@ -1297,16 +2458,149 @@ impl TableDelegate for TreeGridDelegate {
                 div().into_any_element()
             }
         } else {
-            self.render_cell_display(
+            let inner = self.render_cell_display(
                 visible.row_id,
                 &col,
                 &value,
                 visible.is_context_ancestor,
                 cx,
+            );
+            if cell_style.text.is_some() || cell_style.bold || cell_style.strikethrough {
+                div()
+                    .w_full()
+                    .when_some(cell_style.text, |el, fg| el.text_color(fg))
+                    .when(cell_style.bold, |el| el.font_weight(gpui_kit::FontWeight::SEMIBOLD))
+                    .when(cell_style.strikethrough, |el| el.line_through())
+                    .child(inner)
+                    .into_any_element()
+            } else {
+                inner
+            }
+        };
+
+        let cell_menu_table = cx.entity();
+        let cell_ws = self.workspace.clone();
+        let cell_row_id = visible.row_id;
+        let cell_col_name = col.name.clone();
+        let cell_col_title = col.display_name.clone();
+        let cell_is_formula = col.is_formula || col.col_type == ColType::Formula;
+        let cell_read_only = self.read_only;
+        let cell_is_tree = self.snapshot.is_tree_view();
+        let cell_has_children = visible.has_children;
+        let cell_is_expanded = visible.is_expanded;
+        let cell_display_text = if col.col_type == ColType::Reference {
+            value
+                .as_row_id()
+                .map(|id| self.reference_display_label(&col, id))
+                .unwrap_or_default()
+        } else if cell_is_formula {
+            format_formula_display(&value, col.options.unit.as_deref())
+        } else {
+            value.display_string()
+        };
+        let cell_is_empty = value.is_null() || cell_display_text.is_empty();
+        let cell_id = ("grid-data-cell", (cell_row_id as usize) * 131 + col.id as usize);
+
+        let attach_cell_ctx = move |menu: PopupMenu, _window: &mut Window, cx: &mut Context<PopupMenu>| {
+            let locale = current_locale(cx);
+            let ws_edit = cell_ws.clone();
+            let ws_copy = cell_ws.clone();
+            let ws_clear = cell_ws.clone();
+            let ws_filter = cell_ws.clone();
+            let ws_style = cell_ws.clone();
+            let text_copy = cell_display_text.clone();
+            let text_filter = cell_display_text.clone();
+            let col_clear = cell_col_name.clone();
+            let col_style = cell_col_name.clone();
+
+            let mut m = menu
+                .item(
+                    PopupMenuItem::new(locale.ctx_edit_cell())
+                        .icon(IconName::Pencil)
+                        .disabled(cell_read_only || cell_is_formula)
+                        .on_click(move |_, window, cx| {
+                            let _ = ws_edit.update(cx, |ws, cx| {
+                                ws.begin_edit_at(row_ix, col_ix, window, cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(locale.ctx_copy_cell())
+                        .icon(IconName::Copy)
+                        .disabled(cell_is_empty)
+                        .on_click(move |_, _, cx| {
+                            let _ = ws_copy.update(cx, |ws, cx| {
+                                ws.copy_text_to_clipboard(text_copy.clone(), cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(locale.ctx_clear_cell())
+                        .icon(IconName::Close)
+                        .disabled(cell_read_only || cell_is_formula || cell_is_empty)
+                        .on_click(move |_, window, cx| {
+                            let _ = ws_clear.update(cx, |ws, cx| {
+                                ws.commit_cell_value(
+                                    cell_row_id,
+                                    col_clear.clone(),
+                                    CellValue::Null,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                );
+
+            if !cell_is_empty {
+                let filter_label = locale.ctx_filter_by_value(&text_filter);
+                m = m.item(
+                    PopupMenuItem::new(filter_label)
+                        .icon(IconName::Search)
+                        .on_click(move |_, window, cx| {
+                            let _ = ws_filter.update(cx, |ws, cx| {
+                                ws.set_filter_query(text_filter.clone(), window, cx);
+                            });
+                        }),
+                );
+            }
+
+            m = m
+                .item(
+                    PopupMenuItem::new(locale.ctx_style_column(&cell_col_title))
+                        .icon(IconName::SlidersHorizontal)
+                        .disabled(cell_read_only)
+                        .on_click(move |_, window, cx| {
+                            let _ = ws_style.update(cx, |ws, cx| {
+                                ws.open_edit_column_tab(
+                                    col_style.clone(),
+                                    EditColumnTab::Styles,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+                .separator();
+
+            let d = cell_menu_table.read(cx).delegate();
+            let is_sel = d.selected_rows.contains(&cell_row_id);
+            let in_multi = is_sel && d.selected_rows.len() > 1;
+            let count = if in_multi { d.selected_rows.len() } else { 1 };
+            d.append_row_menu_items(
+                m,
+                cell_row_id,
+                cell_has_children,
+                cell_is_expanded,
+                cell_is_tree,
+                cell_read_only,
+                in_multi,
+                is_sel,
+                count,
+                false,
+                cx,
             )
         };
 
-        // Column 0 renders tree indentation + fold/unfold chevron when tree mode is enabled.
         if self.is_primary_data_col(col_ix) && self.snapshot.is_tree_view() {
             let indent = px((visible.depth as f32) * 18.0);
             let row_id = visible.row_id;
@@ -1349,11 +2643,13 @@ impl TableDelegate for TreeGridDelegate {
             };
 
             let mut container = h_flex()
+                .id(cell_id)
                 .w_full()
                 .h_full()
                 .items_center()
                 .gap_1()
                 .pl(indent)
+                .when_some(cell_style.bg, |el, bg| el.bg(bg).rounded(px(3.0)).px(px(4.0)))
                 .child(chevron_el)
                 .child(div().flex_1().min_w_0().child(content));
 
@@ -1361,14 +2657,20 @@ impl TableDelegate for TreeGridDelegate {
                 container = container.opacity(0.5);
             }
 
-            return container.into_any_element();
+            return container.context_menu(attach_cell_ctx).into_any_element();
         }
 
-        let mut cell = h_flex().w_full().h_full().items_center().child(content);
+        let mut cell = h_flex()
+            .id(cell_id)
+            .w_full()
+            .h_full()
+            .items_center()
+            .when_some(cell_style.bg, |el, bg| el.bg(bg).rounded(px(3.0)).px(px(4.0)))
+            .child(content);
         if visible.is_context_ancestor && !is_editing {
             cell = cell.opacity(0.5);
         }
-        cell.into_any_element()
+        cell.context_menu(attach_cell_ctx).into_any_element()
     }
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, _cx: &App) -> Option<SharedString> {

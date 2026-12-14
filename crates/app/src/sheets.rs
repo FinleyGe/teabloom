@@ -1,8 +1,9 @@
 use gpui_kit::component::input::InputState;
 use gpui_kit::{App, AppContext as _, Entity, Subscription, Window};
 use teabloom_core::{
-    ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch, NewColumnDef, NewTableDef, RowId,
-    SelectOption, TeabloomConfig, ViewType, validate_column_name, validate_table_name,
+    CellValue, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch, ConditionalStyleRule,
+    NewColumnDef, NewTableDef, RowId, SelectOption, StyleConditionOp, StyleTarget, TeabloomConfig,
+    ViewType, validate_column_name, validate_table_name,
 };
 
 use crate::i18n::{Locale, current_locale};
@@ -505,6 +506,7 @@ pub struct QuickAddColumnForm {
     pub col_type: ColType,
     pub choices_input: Entity<InputState>,
     pub unit_input: Entity<InputState>,
+    pub default_value_input: Entity<InputState>,
     pub ref_table: Option<String>,
     pub stepper: bool,
     pub error: Option<String>,
@@ -523,11 +525,15 @@ impl QuickAddColumnForm {
         let unit_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale.formula_unit_placeholder())
         });
+        let default_value_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale.ph_default_value())
+        });
         Self {
             display_name_input,
             col_type: ColType::Text,
             choices_input,
             unit_input,
+            default_value_input,
             ref_table: default_ref,
             stepper: false,
             error: None,
@@ -589,6 +595,15 @@ impl QuickAddColumnForm {
             _ => {}
         }
 
+        let raw_default = self.default_value_input.read(cx).value().trim().to_string();
+        if !raw_default.is_empty() {
+            let parsed = CellValue::parse_from_input(&name, self.col_type, &raw_default, &options)
+                .map_err(|e| e.to_string())?;
+            if !parsed.is_null() {
+                options.default_value = Some(parsed);
+            }
+        }
+
         let width_px = match self.col_type {
             ColType::Text => 200.0,
             ColType::Boolean => 80.0,
@@ -610,16 +625,36 @@ impl QuickAddColumnForm {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EditColumnTab {
+    #[default]
+    General,
+    Options,
+    Styles,
+}
+
 pub struct EditColumnForm {
     pub col_name: String,
     pub original_type: ColType,
     pub is_formula: bool,
+    pub active_tab: EditColumnTab,
     pub display_name_input: Entity<InputState>,
     pub col_type: ColType,
-    pub choices_input: Entity<InputState>,
+    pub choices: Vec<SelectOption>,
+    pub new_choice_input: Entity<InputState>,
+    pub selected_choice_idx: Option<usize>,
     pub unit_input: Entity<InputState>,
+    pub default_value_input: Entity<InputState>,
     pub ref_table: Option<String>,
     pub stepper: bool,
+    pub style_rules: Vec<ConditionalStyleRule>,
+    pub draft_rule_op: StyleConditionOp,
+    pub draft_rule_value_input: Entity<InputState>,
+    pub draft_rule_target: StyleTarget,
+    pub draft_rule_bg: Option<String>,
+    pub draft_rule_text: Option<String>,
+    pub draft_rule_bold: bool,
+    pub draft_rule_strike: bool,
     pub confirm_delete: bool,
     pub error: Option<String>,
     pub submitting: bool,
@@ -630,6 +665,7 @@ impl EditColumnForm {
     pub fn from_schema(
         col: &ColumnSchema,
         default_ref: Option<String>,
+        initial_tab: EditColumnTab,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
@@ -639,42 +675,132 @@ impl EditColumnForm {
             s.set_value(&col.display_name, window, cx);
             s
         });
-        let choices_csv = col
-            .options
-            .choices
-            .iter()
-            .map(|c| c.value.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let choices_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder(locale.ph_choices());
-            if !choices_csv.is_empty() {
-                s.set_value(&choices_csv, window, cx);
-            }
-            s
+        let new_choice_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale.ph_add_option())
         });
         let unit_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder(locale.formula_unit_placeholder());
-            if let Some(ref u) = col.options.unit {
+            if let Some(u) = &col.options.unit {
                 s.set_value(u, window, cx);
             }
             s
         });
+        let default_value_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(locale.ph_default_value());
+            if let Some(dv) = &col.options.default_value {
+                let text = dv.display_string();
+                if !text.is_empty() {
+                    s.set_value(&text, window, cx);
+                }
+            }
+            s
+        });
+        let draft_rule_value_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale.ph_style_rule_value())
+        });
+        let is_select = matches!(col.col_type, ColType::SingleSelect | ColType::MultiSelect);
+        let active_tab = if initial_tab == EditColumnTab::Options && !is_select {
+            EditColumnTab::General
+        } else {
+            initial_tab
+        };
+        let selected_choice_idx = if col.options.choices.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
         Self {
             col_name: col.name.clone(),
             original_type: col.col_type,
             is_formula: col.is_formula || col.col_type == ColType::Formula,
+            active_tab,
             display_name_input,
             col_type: col.col_type,
-            choices_input,
+            choices: col.options.choices.clone(),
+            new_choice_input,
+            selected_choice_idx,
             unit_input,
+            default_value_input,
             ref_table: col.options.ref_table.clone().or(default_ref),
             stepper: col.options.stepper,
+            style_rules: col.options.style_rules.clone(),
+            draft_rule_op: if col.col_type == ColType::Boolean {
+                StyleConditionOp::IsTrue
+            } else {
+                StyleConditionOp::Equals
+            },
+            draft_rule_value_input,
+            draft_rule_target: StyleTarget::Cell,
+            draft_rule_bg: Some("green".to_string()),
+            draft_rule_text: Some("green".to_string()),
+            draft_rule_bold: false,
+            draft_rule_strike: false,
             confirm_delete: false,
             error: None,
             submitting: false,
             _subscriptions: Vec::new(),
         }
+    }
+
+    pub fn add_choice_from_input(&mut self, window: &mut Window, cx: &mut App) {
+        const PALETTE: &[&str] = &["blue", "green", "amber", "purple", "red", "slate", "teal", "pink"];
+        let raw = self.new_choice_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        if self.choices.iter().any(|c| c.value.eq_ignore_ascii_case(&raw)) {
+            self.new_choice_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            return;
+        }
+        let color = PALETTE[self.choices.len() % PALETTE.len()];
+        self.choices.push(SelectOption::new(raw, Some(color)));
+        self.selected_choice_idx = Some(self.choices.len() - 1);
+        self.new_choice_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+    }
+
+    pub fn add_style_rule_from_draft(&mut self, window: &mut Window, cx: &mut App) {
+        let val = self.draft_rule_value_input.read(cx).value().trim().to_string();
+        if self.draft_rule_op.needs_value() && val.is_empty() {
+            self.error = Some(
+                current_locale(cx)
+                    .pick("Enter a value for this style condition.", "请输入条件匹配值。")
+                    .to_string(),
+            );
+            return;
+        }
+        if self.draft_rule_bg.is_none()
+            && self.draft_rule_text.is_none()
+            && !self.draft_rule_bold
+            && !self.draft_rule_strike
+        {
+            self.error = Some(
+                current_locale(cx)
+                    .pick(
+                        "Pick at least one style (background, text color, bold, or strikethrough).",
+                        "请至少选择一种样式（背景色、字体色、加粗或删除线）。",
+                    )
+                    .to_string(),
+            );
+            return;
+        }
+        self.style_rules.push(ConditionalStyleRule {
+            op: self.draft_rule_op,
+            value: if self.draft_rule_op.needs_value() {
+                Some(val)
+            } else {
+                None
+            },
+            target: self.draft_rule_target,
+            bg_color: self.draft_rule_bg.clone(),
+            text_color: self.draft_rule_text.clone(),
+            bold: self.draft_rule_bold,
+            strikethrough: self.draft_rule_strike,
+        });
+        self.draft_rule_value_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.error = None;
     }
 
     pub fn build_patch(&self, cx: &App) -> Result<ColumnUpdatePatch, String> {
@@ -691,12 +817,13 @@ impl EditColumnForm {
         };
         let mut options = ColumnOptions {
             unit,
+            style_rules: self.style_rules.clone(),
             ..Default::default()
         };
         if !self.is_formula {
             match self.col_type {
                 ColType::SingleSelect | ColType::MultiSelect => {
-                    options.choices = parse_choices_csv(&self.choices_input.read(cx).value());
+                    options.choices = self.choices.clone();
                 }
                 ColType::Reference => {
                     let target = self
@@ -718,6 +845,20 @@ impl EditColumnForm {
                     options.stepper = self.stepper;
                 }
                 _ => {}
+            }
+
+            let raw_default = self.default_value_input.read(cx).value().trim().to_string();
+            if !raw_default.is_empty() {
+                let parsed = CellValue::parse_from_input(
+                    &self.col_name,
+                    self.col_type,
+                    &raw_default,
+                    &options,
+                )
+                .map_err(|e| e.to_string())?;
+                if !parsed.is_null() {
+                    options.default_value = Some(parsed);
+                }
             }
         }
         Ok(ColumnUpdatePatch {

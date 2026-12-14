@@ -24,9 +24,11 @@ pub use ident::{qualified_data_table, quote_ident, validate_column_name, validat
 pub use model::{
     ActorSource, AuditContext, BatchOpResult, BatchRowOp, BatchWriteResult, CellValue,
     ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch,
-    FormulaError, GetTreeOptions, MAX_BATCH_ROW_OPS, NewColumnDef, NewTableDef, PageLayout,
-    QueryRowsOptions, RollbackResult, RowAuditEntry, RowData, RowId, SelectOption, SortDirection,
-    SortSpec, TableSchema, TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink, WidgetLinkKind,
+    ConditionalStyleRule, FormulaError, GetTreeOptions, MAX_BATCH_ROW_OPS, NewColumnDef,
+    NewTableDef, PageLayout, QueryRowsOptions, RollbackResult, RowAuditEntry, RowData, RowId,
+    SelectOption, SortDirection, SortSpec, StyleConditionOp, StyleTarget, TableSchema,
+    TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink, WidgetLinkKind,
+    build_default_row_values,
 };
 pub use pg::{PgStore, validate_batch_ops_structure};
 pub use realtime::{

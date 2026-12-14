@@ -10,15 +10,16 @@ use gpui_kit::component::{
     dock::{BasePanel, BasePanelView, Panel, PanelEvent, panel_handle},
     h_flex,
     input::{Input, InputEvent, InputState},
+    popover::Popover,
     spinner::Spinner,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, EntityInputHandler as _, EventEmitter,
-    FocusHandle, Focusable, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
-    div, px,
+    Anchor, AnyElement, App, AppContext as _, Context, Entity, EntityInputHandler as _,
+    EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window, div, px,
 };
 use teabloom_core::{ActorSource, CellValue, ChildDeletePolicy, ColType, RowAuditEntry, RowId};
 
@@ -52,6 +53,8 @@ pub struct DetailCardPanel {
     /// entities are never recreated during render, while schema DDL or language changes refresh.
     cached_key: Option<(String, RowId, i64, String, Locale)>,
     field_inputs: BTreeMap<String, CachedFieldInput>,
+    select_search_inputs: BTreeMap<String, CachedFieldInput>,
+    open_select_col: Option<String>,
     parent_picker_open: bool,
     active_tab: DetailTab,
     history_key: Option<(String, RowId, i64, bool)>,
@@ -83,6 +86,8 @@ impl DetailCardPanel {
             focus_handle: cx.focus_handle(),
             cached_key: None,
             field_inputs: BTreeMap::new(),
+            select_search_inputs: BTreeMap::new(),
+            open_select_col: None,
             parent_picker_open: false,
             active_tab: DetailTab::Fields,
             history_key: None,
@@ -475,10 +480,11 @@ impl DetailCardPanel {
             self.cached_key.as_ref().map(|k| (&k.0, k.1)) != next_key.as_ref().map(|k| (&k.0, k.1));
         if row_changed {
             self.parent_picker_open = false;
+            self.open_select_col = None;
         }
         self.cached_key = next_key.clone();
         self.field_inputs.clear();
-
+        self.select_search_inputs.clear();
         let Some((_, row_id, _, _, _)) = next_key else {
             return;
         };
@@ -498,6 +504,7 @@ impl DetailCardPanel {
                             c.col_type,
                             ColType::Boolean
                                 | ColType::SingleSelect
+                                | ColType::MultiSelect
                                 | ColType::Reference
                                 | ColType::Formula
                         )
@@ -581,6 +588,61 @@ impl DetailCardPanel {
             });
 
             self.field_inputs
+                .insert(col_name, CachedFieldInput { input, _sub: sub });
+        }
+
+        let select_cols: Vec<(String, bool)> = {
+            let table = self.host.table_state.read(cx);
+            table
+                .delegate()
+                .snapshot
+                .schema
+                .columns
+                .iter()
+                .filter(|c| {
+                    !c.is_formula
+                        && matches!(c.col_type, ColType::SingleSelect | ColType::MultiSelect)
+                })
+                .map(|c| (c.name.clone(), c.col_type == ColType::MultiSelect))
+                .collect()
+        };
+        for (col_name, is_multi) in select_cols {
+            let ph = locale.ph_search_or_create_option();
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
+            let ws = self.host.workspace.clone();
+            let col_for_cb = col_name.clone();
+            let sub = cx.subscribe_in(&input, window, move |this, state, event, window, cx| {
+                match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. } => {
+                        let is_composing =
+                            state.update(cx, |s, cx| s.marked_text_range(window, cx).is_some());
+                        if is_composing {
+                            return;
+                        }
+                        let q = state.read(cx).value().trim().to_string();
+                        if !q.is_empty() {
+                            let _ = ws.update(cx, |ws, cx| {
+                                ws.create_and_select_option(
+                                    row_id,
+                                    col_for_cb.clone(),
+                                    q,
+                                    is_multi,
+                                    window,
+                                    cx,
+                                );
+                            });
+                            state.update(cx, |s, cx| s.set_value("", window, cx));
+                            if !is_multi {
+                                this.open_select_col = None;
+                            }
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                }
+            });
+            self.select_search_inputs
                 .insert(col_name, CachedFieldInput { input, _sub: sub });
         }
     }
@@ -894,50 +956,357 @@ impl Render for DetailCardPanel {
                             )
                             .into_any_element()
                     }
-                    ColType::SingleSelect => {
-                        let current = val.display_string();
-                        let mut pills = h_flex().flex_wrap().gap_1();
-                        for (idx, opt) in col.options.choices.iter().enumerate() {
-                            let val_str = opt.value.clone();
-                            let is_curr = val_str == current;
-                            let (dot, bg, fg) = theme::tag_colors(opt.color.as_deref(), is_dark);
-                            let ws = self.host.workspace.clone();
-                            let col_c = col_name.clone();
-                            pills = pills.child(
-                                h_flex()
-                                    .id(("detail-opt", (col.id as usize) * 31 + idx))
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .border_1()
-                                    .border_color(if is_curr { theme.ring } else { theme.border })
-                                    .bg(bg)
-                                    .text_color(fg)
+                    ColType::SingleSelect | ColType::MultiSelect => {
+                        let is_multi = col.col_type == ColType::MultiSelect;
+                        let current_single = val.display_string();
+                        let current_multi: Vec<String> = match &val {
+                            CellValue::MultiSelect(v) => v.clone(),
+                            _ => Vec::new(),
+                        };
+                        let is_open = self.open_select_col.as_deref() == Some(col.name.as_str());
+                        let search_inp = self
+                            .select_search_inputs
+                            .get(&col.name)
+                            .map(|c| c.input.clone());
+                        let focus_h = search_inp.as_ref().map(|i| i.focus_handle(cx));
+
+                        let trigger_inner: AnyElement = if is_multi {
+                            if current_multi.is_empty() {
+                                div()
                                     .text_xs()
-                                    .when(is_read_only, |el| el.opacity(0.65))
-                                    .when(!is_read_only, |el| {
-                                        el.cursor_pointer().on_mouse_down(
-                                            MouseButton::Left,
-                                            move |_, window, cx| {
-                                                let _ = ws.update(cx, |ws, cx| {
-                                                    ws.commit_cell_value(
-                                                        row_id,
-                                                        col_c.clone(),
-                                                        CellValue::Text(val_str.clone()),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                });
-                                            },
+                                    .text_color(theme.muted_foreground)
+                                    .child(locale.ph_search_or_create_option())
+                                    .into_any_element()
+                            } else {
+                                let mut row = h_flex().flex_wrap().gap_1();
+                                for tag in &current_multi {
+                                    let opt = col.options.choices.iter().find(|c| &c.value == tag);
+                                    let (dot, bg, fg) = theme::resolve_option_colors(opt, is_dark);
+                                    row = row.child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(bg)
+                                            .text_color(fg)
+                                            .text_xs()
+                                            .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(dot))
+                                            .child(tag.clone()),
+                                    );
+                                }
+                                row.into_any_element()
+                            }
+                        } else if current_single.is_empty() {
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(locale.ph_search_or_create_option())
+                                .into_any_element()
+                        } else {
+                            let opt = col.options.choices.iter().find(|c| c.value == current_single);
+                            let (dot, bg, fg) = theme::resolve_option_colors(opt, is_dark);
+                            h_flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .px(px(8.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(bg)
+                                .text_color(fg)
+                                .text_xs()
+                                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot))
+                                .child(current_single.clone())
+                                .into_any_element()
+                        };
+
+                        match search_inp.filter(|_| !is_read_only) {
+                            None => h_flex()
+                                .w_full()
+                                .min_h(px(28.0))
+                                .px_2()
+                                .py_1()
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(theme.border)
+                                .opacity(0.65)
+                                .child(trigger_inner)
+                                .into_any_element(),
+                            Some(search_inp) => {
+                            let col_for_open = col_name.clone();
+                            let col_for_content = col_name.clone();
+                            let choices = col.options.choices.clone();
+                            let ws_content = self.host.workspace.clone();
+                            let panel_weak = cx.entity().downgrade();
+                            let panel_weak_content = panel_weak.clone();
+
+                            Popover::new(("detail-sel-pop", col.id as usize))
+                                .anchor(Anchor::TopLeft)
+                                .w(px(260.0))
+                                .open(is_open)
+                                .when_some(focus_h, |p, h| p.track_focus(&h))
+                                .on_open_change(move |open, _, cx| {
+                                    let _ = panel_weak.update(cx, |panel, cx| {
+                                        if *open {
+                                            panel.open_select_col = Some(col_for_open.clone());
+                                        } else if panel.open_select_col.as_deref()
+                                            == Some(col_for_open.as_str())
+                                        {
+                                            panel.open_select_col = None;
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .trigger(
+                                    Button::new(("detail-sel-trigger", col.id as usize))
+                                        .small()
+                                        .outline()
+                                        .w_full()
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(div().flex_1().min_w_0().child(trigger_inner))
+                                                .child(
+                                                    Icon::new(IconName::ChevronDown)
+                                                        .size(px(12.0))
+                                                        .text_color(theme.muted_foreground),
+                                                ),
+                                        ),
+                                )
+                                .content(move |_state, _window, cx| {
+                                    let theme = cx.theme().clone();
+                                    let locale = current_locale(cx);
+                                    let query = search_inp.read(cx).value().trim().to_string();
+                                    let q_lower = query.to_lowercase();
+                                    let filtered: Vec<_> = choices
+                                        .iter()
+                                        .filter(|opt| {
+                                            q_lower.is_empty()
+                                                || opt.value.to_lowercase().contains(&q_lower)
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    let exact_exists = !query.is_empty()
+                                        && choices
+                                            .iter()
+                                            .any(|opt| opt.value.eq_ignore_ascii_case(&query));
+
+                                    let mut list = v_flex().w_full().gap(px(2.0)).max_h(px(200.0));
+                                    for (idx, opt) in filtered.iter().enumerate() {
+                                        let is_sel = if is_multi {
+                                            current_multi.iter().any(|v| v == &opt.value)
+                                        } else {
+                                            current_single == opt.value
+                                        };
+                                        let (dot, bg, fg) =
+                                            theme::resolve_option_colors(Some(opt), is_dark);
+                                        let val_str = opt.value.clone();
+                                        let col_c = col_for_content.clone();
+                                        let ws_p = ws_content.clone();
+                                        let pw = panel_weak_content.clone();
+                                        list = list.child(
+                                            h_flex()
+                                                .id(("detail-dd-opt", idx))
+                                                .w_full()
+                                                .px(px(6.0))
+                                                .py(px(4.0))
+                                                .rounded(px(5.0))
+                                                .items_center()
+                                                .justify_between()
+                                                .cursor_pointer()
+                                                .bg(if is_sel {
+                                                    theme.secondary
+                                                } else {
+                                                    gpui_kit::transparent_black()
+                                                })
+                                                .hover(|s| s.bg(theme.secondary))
+                                                .on_click(cx.listener(move |pop, _, window, cx| {
+                                                    let _ = ws_p.update(cx, |ws, cx| {
+                                                        if is_multi {
+                                                            ws.toggle_multi_select_option(
+                                                                row_id,
+                                                                col_c.clone(),
+                                                                val_str.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        } else {
+                                                            ws.commit_cell_value(
+                                                                row_id,
+                                                                col_c.clone(),
+                                                                CellValue::Text(val_str.clone()),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    });
+                                                    if !is_multi {
+                                                        let _ = pw.update(cx, |p, cx| {
+                                                            p.open_select_col = None;
+                                                            cx.notify();
+                                                        });
+                                                        pop.dismiss(window, cx);
+                                                    }
+                                                }))
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .px(px(7.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(bg)
+                                                        .text_color(fg)
+                                                        .text_xs()
+                                                        .child(
+                                                            div()
+                                                                .w(px(6.0))
+                                                                .h(px(6.0))
+                                                                .rounded_full()
+                                                                .bg(dot),
+                                                        )
+                                                        .child(opt.value.clone()),
+                                                )
+                                                .when(is_sel, |el| {
+                                                    el.child(
+                                                        Icon::new(IconName::Check)
+                                                            .size(px(12.0))
+                                                            .text_color(theme.primary),
+                                                    )
+                                                }),
+                                        );
+                                    }
+
+                                    let create_row = if !query.is_empty() && !exact_exists {
+                                        let q_c = query.clone();
+                                        let col_c = col_for_content.clone();
+                                        let ws_c = ws_content.clone();
+                                        let pw = panel_weak_content.clone();
+                                        let inp_c = search_inp.clone();
+                                        Some(
+                                            h_flex()
+                                                .id("detail-dd-create")
+                                                .w_full()
+                                                .px(px(6.0))
+                                                .py(px(5.0))
+                                                .rounded(px(5.0))
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .cursor_pointer()
+                                                .bg(theme.primary.opacity(0.08))
+                                                .hover(|s| s.bg(theme.primary.opacity(0.15)))
+                                                .on_click(cx.listener(move |pop, _, window, cx| {
+                                                    let _ = ws_c.update(cx, |ws, cx| {
+                                                        ws.create_and_select_option(
+                                                            row_id,
+                                                            col_c.clone(),
+                                                            q_c.clone(),
+                                                            is_multi,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                    inp_c.update(cx, |s, cx| {
+                                                        s.set_value("", window, cx);
+                                                    });
+                                                    if !is_multi {
+                                                        let _ = pw.update(cx, |p, cx| {
+                                                            p.open_select_col = None;
+                                                            cx.notify();
+                                                        });
+                                                        pop.dismiss(window, cx);
+                                                    }
+                                                }))
+                                                .child(
+                                                    Icon::new(IconName::Plus)
+                                                        .size(px(12.0))
+                                                        .text_color(theme.primary),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.primary)
+                                                        .child(locale.select_create_option(&query)),
+                                                ),
                                         )
-                                    })
-                                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot))
-                                    .child(opt.value.clone()),
-                            );
+                                    } else {
+                                        None
+                                    };
+
+                                    let ws_clr = ws_content.clone();
+                                    let col_clr = col_for_content.clone();
+                                    let pw_clr = panel_weak_content.clone();
+
+                                    v_flex()
+                                        .w_full()
+                                        .gap(px(6.0))
+                                        .child(Input::new(&search_inp).xsmall())
+                                        .child(list)
+                                        .children(create_row)
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .pt(px(4.0))
+                                                .border_t_1()
+                                                .border_color(theme.border)
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    Button::new("detail-dd-clear")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .label(locale.btn_clear())
+                                                        .on_click(cx.listener(
+                                                            move |pop, _, window, cx| {
+                                                                let _ = ws_clr.update(cx, |ws, cx| {
+                                                                    ws.commit_cell_value(
+                                                                        row_id,
+                                                                        col_clr.clone(),
+                                                                        CellValue::Null,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                                let _ = pw_clr.update(cx, |p, cx| {
+                                                                    p.open_select_col = None;
+                                                                    cx.notify();
+                                                                });
+                                                                pop.dismiss(window, cx);
+                                                            },
+                                                        )),
+                                                )
+                                                .when(is_multi, |el| {
+                                                    let pw_done = panel_weak_content.clone();
+                                                    el.child(
+                                                        Button::new("detail-dd-done")
+                                                            .xsmall()
+                                                            .primary()
+                                                            .label(locale.btn_done())
+                                                            .on_click(cx.listener(
+                                                                move |pop, _, window, cx| {
+                                                                    let _ = pw_done.update(
+                                                                        cx,
+                                                                        |p, cx| {
+                                                                            p.open_select_col =
+                                                                                None;
+                                                                            cx.notify();
+                                                                        },
+                                                                    );
+                                                                    pop.dismiss(window, cx);
+                                                                },
+                                                            )),
+                                                    )
+                                                }),
+                                        )
+                                        .into_any_element()
+                                })
+                                .into_any_element()
+                            }
                         }
-                        pills.into_any_element()
                     }
                     ColType::Reference => {
                         let current_id = val.as_row_id();

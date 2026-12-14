@@ -277,6 +277,32 @@ impl WorkspaceView {
         });
     }
 
+    pub fn set_filter_query(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.suppress_filter_sync = true;
+        self.filter_input.update(cx, |inp, cx| {
+            inp.set_value(&query, window, cx);
+        });
+        self.suppress_filter_sync = false;
+        self.table_state.update(cx, |table, cx| {
+            table.delegate_mut().snapshot.set_filter(query.clone());
+            table.refresh(cx);
+        });
+        if let Some(view) = self.active_view_mut() {
+            view.config.filter_query = query;
+        }
+        self.schedule_active_view_save(window, cx);
+        cx.notify();
+    }
+
+    pub fn copy_text_to_clipboard(&mut self, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.banner = Some(BannerMessage {
+            kind: BannerKind::Info,
+            text: current_locale(cx).banner_copied_cell().to_string(),
+        });
+        cx.notify();
+    }
+
     pub fn expand_all_rows(&mut self, cx: &mut Context<Self>) {
         self.table_state.update(cx, |table, cx| {
             table.delegate_mut().snapshot.expand_all();

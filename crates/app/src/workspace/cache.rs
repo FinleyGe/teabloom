@@ -346,7 +346,7 @@ impl WorkspaceView {
             );
         }
         let active_view = self.active_view_for(&table_name).cloned();
-        let (flat_mode, view_filter, view_sort, hidden_columns, column_order) =
+        let (flat_mode, view_filter, view_sort, hidden_columns, column_order, show_row_numbers) =
             if let Some(view) = active_view {
                 (
                     view.view_type == ViewType::Grid,
@@ -354,9 +354,10 @@ impl WorkspaceView {
                     view.config.sort,
                     view.config.hidden_columns,
                     view.config.column_order,
+                    view.config.show_row_numbers,
                 )
             } else {
-                (false, String::new(), None, Vec::new(), Vec::new())
+                (false, String::new(), None, Vec::new(), Vec::new(), true)
             };
 
         snap.set_flat_mode(flat_mode);
@@ -391,7 +392,12 @@ impl WorkspaceView {
             let delegate = table.delegate_mut();
             delegate.set_snapshot(snap, ref_index, ref_schemas);
             delegate.set_selected_rows(multi_for_table);
-            delegate.set_view_projection(&hidden_columns, &column_order, is_read_only);
+            delegate.set_view_projection(
+                &hidden_columns,
+                &column_order,
+                show_row_numbers,
+                is_read_only,
+            );
             table.refresh(cx);
         });
         self.selection.update(cx, |ch, cx| {

@@ -1,14 +1,14 @@
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::{Context, EntityInputHandler as _, Focusable, Window};
 use teabloom_core::{
-    ColType, ColumnSchema, CoreError, NewColumnDef, NewTableDef, TableSchema, TableSnapshot,
+    CellValue, ColType, ColumnSchema, ColumnUpdatePatch, CoreError, NewColumnDef, NewTableDef,
+    RowId, SelectOption, StyleConditionOp, StyleTarget, TableSchema, TableSnapshot,
 };
 
 use crate::sheets::{
-    ActiveSheet, CreateTableForm, EditColumnForm, QuickAddColumnForm, RenameTableForm,
-    deduplicate_column_name,
+    ActiveSheet, CreateTableForm, EditColumnForm, EditColumnTab, QuickAddColumnForm,
+    RenameTableForm, deduplicate_column_name,
 };
-
 use super::*;
 
 use super::cache::{build_demo_refs_for, summarize_demo_tables};
@@ -148,6 +148,269 @@ impl WorkspaceView {
         }
     }
 
+    pub fn set_edit_col_tab(&mut self, tab: EditColumnTab, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.edit_col_popover {
+            form.active_tab = tab;
+            form.error = None;
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn select_edit_col_choice(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.edit_col_popover {
+            form.selected_choice_idx = Some(idx);
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn add_edit_col_choice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.edit_col_popover {
+            form.add_choice_from_input(window, cx);
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn remove_edit_col_choice(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.edit_col_popover
+            && idx < form.choices.len()
+        {
+            form.choices.remove(idx);
+            form.selected_choice_idx = if form.choices.is_empty() {
+                None
+            } else {
+                Some(idx.min(form.choices.len() - 1))
+            };
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn set_edit_col_choice_bg(
+        &mut self,
+        idx: usize,
+        bg: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(form) = &mut self.edit_col_popover
+            && let Some(opt) = form.choices.get_mut(idx)
+        {
+            opt.bg_color = bg.clone();
+            if bg.is_some() {
+                opt.color = bg;
+            }
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn set_edit_col_choice_text(
+        &mut self,
+        idx: usize,
+        fg: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(form) = &mut self.edit_col_popover
+            && let Some(opt) = form.choices.get_mut(idx)
+        {
+            opt.text_color = fg;
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn set_edit_col_rule_op(&mut self, op: StyleConditionOp, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.edit_col_popover {
+            form.draft_rule_op = op;
+            form.error = None;
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn set_edit_col_rule_value(
+        &mut self,
+        val: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(form) = &mut self.edit_col_popover {
+            form.draft_rule_value_input
+                .update(cx, |s, cx| s.set_value(&val, window, cx));
+            form.error = None;
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn set_edit_col_rule_target(&mut self, target: StyleTarget, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.edit_col_popover {
+            form.draft_rule_target = target;
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn set_edit_col_rule_bg(&mut self, bg: Option<String>, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.edit_col_popover {
+            form.draft_rule_bg = bg;
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn set_edit_col_rule_text(&mut self, fg: Option<String>, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.edit_col_popover {
+            form.draft_rule_text = fg;
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_edit_col_rule_bold(&mut self, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.edit_col_popover {
+            form.draft_rule_bold = !form.draft_rule_bold;
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_edit_col_rule_strike(&mut self, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.edit_col_popover {
+            form.draft_rule_strike = !form.draft_rule_strike;
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn add_edit_col_style_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.edit_col_popover {
+            form.add_style_rule_from_draft(window, cx);
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn remove_edit_col_style_rule(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.edit_col_popover
+            && idx < form.style_rules.len()
+        {
+            form.style_rules.remove(idx);
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    /// Ensure `label` exists in `col_name`'s select choices (persisting to PG/Demo if new),
+    /// and return the canonical option value string.
+    pub fn ensure_select_option_exists(
+        &mut self,
+        col_name: &str,
+        label: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        const PALETTE: &[&str] = &["blue", "green", "amber", "purple", "red", "slate", "teal", "pink"];
+        let trimmed = label.trim();
+        if trimmed.is_empty() || !self.guard_writable(cx) {
+            return None;
+        }
+        let existing_or_patch = {
+            let table = self.table_state.read(cx);
+            let col = table.delegate().snapshot.schema.column_by_name(col_name)?;
+            if let Some(existing) = col
+                .options
+                .choices
+                .iter()
+                .find(|c| c.value.eq_ignore_ascii_case(trimmed))
+            {
+                return Some(existing.value.clone());
+            }
+            let mut next_opts = col.options.clone();
+            let color = PALETTE[next_opts.choices.len() % PALETTE.len()];
+            next_opts
+                .choices
+                .push(SelectOption::new(trimmed.to_string(), Some(color)));
+            ColumnUpdatePatch {
+                display_name: None,
+                col_type: None,
+                options: Some(next_opts),
+                width_px: None,
+            }
+        };
+
+        let target_table = self.active_table_name.clone();
+        let col_name_owned = col_name.to_string();
+        // Optimistic local schema update so UI reflects the new choice immediately.
+        self.table_state.update(cx, |table, cx| {
+            let _ = table
+                .delegate_mut()
+                .snapshot
+                .update_column_local(&col_name_owned, &existing_or_patch);
+            cx.notify();
+        });
+        match &mut self.db {
+            DbBackend::Connecting { .. } => {}
+            DbBackend::DemoInMemory { tables, .. } => {
+                let snap = self.table_state.read(cx).delegate().snapshot.clone();
+                tables.insert(target_table, snap);
+            }
+            DbBackend::Connected { core, .. } => {
+                let core = core.clone();
+                let table_c = target_table.clone();
+                let col_c = col_name_owned;
+                let patch_c = existing_or_patch;
+                drop(self.tokio.spawn(async move {
+                    let _ = core.update_column(&table_c, &col_c, &patch_c).await;
+                }));
+                self.mirror_active_snapshot_to_cache(false, cx);
+            }
+        }
+        Some(trimmed.to_string())
+    }
+
+    /// Create (if needed) a new select option on `col_name` and immediately select/toggle it on `row_id`.
+    pub fn create_and_select_option(
+        &mut self,
+        row_id: RowId,
+        col_name: String,
+        label: String,
+        is_multi: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(canonical) = self.ensure_select_option_exists(&col_name, &label, cx) else {
+            return;
+        };
+        if is_multi {
+            let mut current = match self
+                .table_state
+                .read(cx)
+                .delegate()
+                .snapshot
+                .row(row_id)
+                .map(|r| r.get(&col_name))
+            {
+                Some(CellValue::MultiSelect(items)) => items.clone(),
+                _ => Vec::new(),
+            };
+            if !current.iter().any(|s| s == &canonical) {
+                current.push(canonical);
+            }
+            self.commit_cell_value_keeping_editor(
+                row_id,
+                col_name,
+                CellValue::MultiSelect(current),
+                true,
+                window,
+                cx,
+            );
+        } else {
+            self.commit_cell_value(row_id, col_name, CellValue::Text(canonical), window, cx);
+        }
+    }
+
     pub fn open_quick_add_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.guard_writable(cx) || self.active_table_name.is_empty() {
             return;
@@ -165,6 +428,7 @@ impl WorkspaceView {
             &form.display_name_input,
             &form.choices_input,
             &form.unit_input,
+            &form.default_value_input,
         ] {
             let sub = cx.subscribe_in(input, window, |this, state, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
@@ -192,6 +456,16 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_edit_column_tab(col_name, EditColumnTab::General, window, cx);
+    }
+
+    pub fn open_edit_column_tab(
+        &mut self,
+        col_name: String,
+        initial_tab: EditColumnTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.guard_writable(cx) || self.active_table_name.is_empty() {
             return;
         }
@@ -214,11 +488,11 @@ impl WorkspaceView {
             .find(|t| t.name != self.active_table_name)
             .or_else(|| self.tables.first())
             .map(|t| t.name.clone());
-        let mut form = EditColumnForm::from_schema(&col, default_ref, window, cx);
+        let mut form = EditColumnForm::from_schema(&col, default_ref, initial_tab, window, cx);
         for input in [
             &form.display_name_input,
-            &form.choices_input,
             &form.unit_input,
+            &form.default_value_input,
         ] {
             let sub = cx.subscribe_in(input, window, |this, state, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
@@ -231,6 +505,34 @@ impl WorkspaceView {
             });
             form._subscriptions.push(sub);
         }
+        let sub_choice = cx.subscribe_in(
+            &form.new_choice_input,
+            window,
+            |this, state, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let is_composing =
+                        state.update(cx, |s, cx| s.marked_text_range(window, cx).is_some());
+                    if !is_composing {
+                        this.add_edit_col_choice(window, cx);
+                    }
+                }
+            },
+        );
+        form._subscriptions.push(sub_choice);
+        let sub_rule = cx.subscribe_in(
+            &form.draft_rule_value_input,
+            window,
+            |this, state, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let is_composing =
+                        state.update(cx, |s, cx| s.marked_text_range(window, cx).is_some());
+                    if !is_composing {
+                        this.add_edit_col_style_rule(window, cx);
+                    }
+                }
+            },
+        );
+        form._subscriptions.push(sub_rule);
         // Ensure PopoverState records the grid as previous_focus_handle before
         // syncing open(true) and moving focus into display_name_input via track_focus.
         let table_handle = self.table_state.read(cx).focus_handle(cx);

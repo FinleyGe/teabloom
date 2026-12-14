@@ -517,6 +517,9 @@ impl WorkspaceView {
                                 let fields_label = locale.fields_label(hidden_count);
                                 let cols_for_menu = all_cols.clone();
                                 let hidden_for_menu = hidden_cols.clone();
+                                let show_row_nums = self
+                                    .active_view()
+                                    .is_none_or(|v| v.config.show_row_numbers);
                                 let ws_fields = ws_weak.clone();
                                 el.child(
                                     Button::new("btn-fields-visibility")
@@ -529,6 +532,18 @@ impl WorkspaceView {
                                         })
                                         .label(fields_label)
                                         .dropdown_menu(move |mut menu, _window, _cx| {
+                                            let ws_rn = ws_fields.clone();
+                                            menu = menu
+                                                .item(
+                                                    PopupMenuItem::new(locale.menu_row_numbers())
+                                                        .checked(show_row_nums)
+                                                        .on_click(move |_, window, cx| {
+                                                            let _ = ws_rn.update(cx, |ws, cx| {
+                                                                ws.toggle_row_numbers(window, cx);
+                                                            });
+                                                        }),
+                                                )
+                                                .separator();
                                             for (col_name, col_title) in &cols_for_menu {
                                                 let is_vis = !hidden_for_menu.contains(col_name);
                                                 let ws_t = ws_fields.clone();
@@ -1540,6 +1555,8 @@ impl WorkspaceView {
                     let ver = snap.row(vis.row_id).map(|row| row.row_version).unwrap_or(0);
                     let col_name = if delegate.is_selection_col(c) {
                         "✓"
+                    } else if delegate.is_row_num_col(c) {
+                        "#"
                     } else if delegate.is_add_column_slot(c) {
                         "+"
                     } else {

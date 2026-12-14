@@ -78,10 +78,7 @@ impl McpColumnDefParam {
         let choices = self
             .choices
             .into_iter()
-            .map(|c| SelectOption {
-                value: c.value,
-                color: c.color,
-            })
+            .map(|c| SelectOption::new(c.value, c.color.as_deref()))
             .collect();
         Ok(NewColumnDef {
             name: self.name,
@@ -521,6 +518,7 @@ impl McpViewConfigParam {
             sort,
             hidden_columns: self.hidden_columns,
             column_order: self.column_order,
+            ..Default::default()
         })
     }
 }

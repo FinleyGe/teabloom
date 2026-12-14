@@ -97,7 +97,8 @@ use crate::workspace::{
     DeleteSelectedRow, DuplicateSelectedRows, ExpandAllRows, ExtendSelectionDown,
     ExtendSelectionUp, FocusFilter, IndentRow, MoveRowDown, MoveRowUp, OpenSettings, OutdentRow,
     QuitApp, RedoAction, RefreshTable, SelectAllRows, StartEditCell, ToggleExpandSelected,
-    ToggleLeftSidebar, ToggleRightDock, ToggleRowSelection, UndoAction, WorkspaceView,
+    ToggleLeftSidebar, ToggleRightDock, ToggleRowNumbers, ToggleRowSelection, UndoAction,
+    WorkspaceView,
 };
 
 pub fn build_app_menus(locale: Locale) -> Vec<Menu> {
@@ -120,6 +121,7 @@ pub fn build_app_menus(locale: Locale) -> Vec<Menu> {
         Menu::new(locale.menu_view()).items(vec![
             MenuItem::action(locale.menu_toggle_left_sidebar(), ToggleLeftSidebar),
             MenuItem::action(locale.menu_toggle_right_dock(), ToggleRightDock),
+            MenuItem::action(locale.menu_row_numbers(), ToggleRowNumbers),
             MenuItem::separator(),
             MenuItem::action(locale.expand_all(), ExpandAllRows),
             MenuItem::action(locale.collapse_all(), CollapseAllRows),

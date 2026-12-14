@@ -272,3 +272,120 @@ pub fn error_color(is_dark: bool) -> Hsla {
         hsla(358.0 / 360.0, 0.68, 0.46, 1.0)
     }
 }
+
+/// Curated preset names for option badges and conditional style swatches.
+pub const STYLE_COLOR_PRESETS: &[&str] = &[
+    "slate", "green", "blue", "amber", "red", "purple", "teal", "pink",
+];
+
+/// Parse `#RGB` or `#RRGGBB` hex colors into `Hsla`.
+pub fn parse_hex_color(raw: &str) -> Option<Hsla> {
+    let hex = raw.trim().strip_prefix('#')?;
+    let (r, g, b) = match hex.len() {
+        3 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            (r, g, b)
+        }
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            (r, g, b)
+        }
+        _ => return None,
+    };
+    let rgba = gpui_kit::Rgba {
+        r: f32::from(r) / 255.0,
+        g: f32::from(g) / 255.0,
+        b: f32::from(b) / 255.0,
+        a: 1.0,
+    };
+    Some(rgba.into())
+}
+
+/// Resolve a named preset or `#RRGGBB` hex into a soft background tint suitable for cells/rows/pills.
+pub fn resolve_style_bg(spec: &str, is_dark: bool) -> Option<Hsla> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(hex) = parse_hex_color(trimmed) {
+        return Some(hex);
+    }
+    let (h, s) = match trimmed.to_ascii_lowercase().as_str() {
+        "green" => (152.0 / 360.0, 0.46),
+        "blue" => (212.0 / 360.0, 0.56),
+        "amber" | "orange" => (36.0 / 360.0, 0.72),
+        "red" => (358.0 / 360.0, 0.64),
+        "purple" => (266.0 / 360.0, 0.44),
+        "teal" => (174.0 / 360.0, 0.48),
+        "pink" => (330.0 / 360.0, 0.56),
+        "slate" | "gray" => (220.0 / 360.0, 0.10),
+        _ => return None,
+    };
+    if is_dark {
+        Some(hsla(h, s, 0.30, 0.28))
+    } else {
+        Some(hsla(h, s, 0.92, 1.0))
+    }
+}
+
+/// Resolve a named preset or `#RRGGBB` hex into a high-contrast foreground text color.
+pub fn resolve_style_text(spec: &str, is_dark: bool) -> Option<Hsla> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(hex) = parse_hex_color(trimmed) {
+        return Some(hex);
+    }
+    let (h, s, l_light, l_dark) = match trimmed.to_ascii_lowercase().as_str() {
+        "green" => (154.0 / 360.0, 0.56, 0.28, 0.62),
+        "blue" => (214.0 / 360.0, 0.62, 0.38, 0.68),
+        "amber" | "orange" => (32.0 / 360.0, 0.78, 0.36, 0.66),
+        "red" => (356.0 / 360.0, 0.68, 0.42, 0.68),
+        "purple" => (266.0 / 360.0, 0.48, 0.42, 0.72),
+        "teal" => (174.0 / 360.0, 0.56, 0.30, 0.62),
+        "pink" => (330.0 / 360.0, 0.62, 0.40, 0.70),
+        "slate" | "gray" => (220.0 / 360.0, 0.10, 0.42, 0.66),
+        _ => return None,
+    };
+    Some(hsla(h, s, if is_dark { l_dark } else { l_light }, 1.0))
+}
+
+/// Resolve `(dot, bg, fg)` for a `SelectOption`, honoring custom `bg_color` / `text_color` overrides.
+pub fn resolve_option_colors(
+    opt: Option<&teabloom_core::SelectOption>,
+    is_dark: bool,
+) -> (Hsla, Hsla, Hsla) {
+    let base_color = opt.and_then(|o| o.color.as_deref());
+    let (mut dot, mut bg, mut fg) = tag_colors(base_color, is_dark);
+    if let Some(opt) = opt {
+        if let Some(bg_spec) = opt.bg_color.as_deref()
+            && let Some(resolved_bg) = resolve_style_bg(bg_spec, is_dark)
+        {
+            bg = resolved_bg;
+        }
+        if let Some(fg_spec) = opt.text_color.as_deref()
+            && let Some(resolved_fg) = resolve_style_text(fg_spec, is_dark)
+        {
+            fg = resolved_fg;
+            dot = resolved_fg;
+        }
+    }
+    (dot, bg, fg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_hex_color_accepts_3_and_6_digit_hex() {
+        assert!(parse_hex_color("#fff").is_some());
+        assert!(parse_hex_color("#1a2b3c").is_some());
+        assert!(parse_hex_color("invalid").is_none());
+    }
+}
