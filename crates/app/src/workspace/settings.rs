@@ -1007,8 +1007,7 @@ impl WorkspaceView {
             UpdaterPhase::UpdateAvailable { manifest } => {
                 let size_label = manifest
                     .assets
-                    .macos_arm64
-                    .as_ref()
+                    .current_platform()
                     .map(|a| format_bytes(a.size_bytes));
                 let notes = manifest.notes_summary.trim().to_string();
                 let ver = manifest.version.clone();

@@ -120,6 +120,24 @@ pub struct ReleaseManifest {
 pub struct ReleaseAssets {
     #[serde(default)]
     pub macos_arm64: Option<ReleaseAsset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_x86_64: Option<ReleaseAsset>,
+}
+
+impl ReleaseAssets {
+    /// Return the release asset for a given `(os, arch)` pair (`std::env::consts::{OS, ARCH}`).
+    pub fn for_platform(&self, os: &str, arch: &str) -> Option<&ReleaseAsset> {
+        match (os, arch) {
+            ("macos", "aarch64") => self.macos_arm64.as_ref(),
+            ("linux", "x86_64") => self.linux_x86_64.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Return the release asset matching the currently running platform, if available.
+    pub fn current_platform(&self) -> Option<&ReleaseAsset> {
+        self.for_platform(std::env::consts::OS, std::env::consts::ARCH)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -381,39 +399,60 @@ pub fn validate_manifest(
     validate_update_url_with_policy(&manifest.release_url, policy)?;
 
     if let Some(asset) = &manifest.assets.macos_arm64 {
-        validate_safe_asset_filename(&asset.name)?;
-        validate_update_url_with_policy(&asset.url, policy)?;
-        if !is_valid_sha256_hex(&asset.sha256) {
-            return Err(UpdateError::new(
-                UpdateErrorKind::InvalidManifest,
-                "Manifest macos_arm64 asset has an invalid SHA-256 digest",
-            ));
-        }
-        if asset.size_bytes == 0 || asset.size_bytes > MAX_ASSET_BYTES {
-            return Err(UpdateError::new(
-                UpdateErrorKind::InvalidManifest,
-                "Manifest macos_arm64 asset size is out of allowed bounds",
-            ));
-        }
+        validate_platform_asset("macos_arm64", asset, ".zip", policy)?;
+    }
+    if let Some(asset) = &manifest.assets.linux_x86_64 {
+        validate_platform_asset("linux_x86_64", asset, ".tar.gz", policy)?;
     }
 
     Ok(())
 }
 
-fn validate_safe_asset_filename(name: &str) -> Result<(), UpdateError> {
-    let trimmed = name.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains("..")
-        || !trimmed.ends_with(".zip")
-    {
+fn validate_platform_asset(
+    platform_label: &str,
+    asset: &ReleaseAsset,
+    expected_ext: &str,
+    policy: UrlPolicy,
+) -> Result<(), UpdateError> {
+    validate_safe_asset_filename_with_ext(&asset.name, expected_ext)?;
+    validate_update_url_with_policy(&asset.url, policy)?;
+    if !is_valid_sha256_hex(&asset.sha256) {
         return Err(UpdateError::new(
             UpdateErrorKind::InvalidManifest,
-            format!("Unsafe asset filename `{name}`"),
+            format!("Manifest {platform_label} asset has an invalid SHA-256 digest"),
+        ));
+    }
+    if asset.size_bytes == 0 || asset.size_bytes > MAX_ASSET_BYTES {
+        return Err(UpdateError::new(
+            UpdateErrorKind::InvalidManifest,
+            format!("Manifest {platform_label} asset size is out of allowed bounds"),
         ));
     }
     Ok(())
+}
+
+fn validate_safe_asset_filename_with_ext(name: &str, expected_ext: &str) -> Result<(), UpdateError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.len() <= expected_ext.len()
+        || trimmed.starts_with('.')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+        || !trimmed.ends_with(expected_ext)
+    {
+        return Err(UpdateError::new(
+            UpdateErrorKind::InvalidManifest,
+            format!("Unsafe asset filename `{name}` (expected `*{expected_ext}`)"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_safe_asset_filename(name: &str) -> Result<(), UpdateError> {
+    validate_safe_asset_filename_with_ext(name, ".zip")
+        .or_else(|_| validate_safe_asset_filename_with_ext(name, ".tar.gz"))
 }
 
 pub fn is_valid_sha256_hex(raw: &str) -> bool {
@@ -1304,6 +1343,7 @@ impl UpdaterClient {
                 "Release manifest has no macOS arm64 asset",
             )
         })?;
+        validate_safe_asset_filename_with_ext(&asset.name, ".zip")?;
 
         let version_dir = updates_cache_dir.join(sanitize_version_dir_name(&manifest.version));
         let _ = fs::remove_dir_all(&version_dir);
@@ -2062,5 +2102,167 @@ exec {real_mv} "$@"
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir_bad);
         let _ = fs::remove_dir_all(&dir_cancel);
+    }
+
+    #[test]
+    fn manifest_supports_dual_platform_assets_and_legacy_compatibility() {
+        let macos_sha = "a".repeat(64);
+        let linux_sha = "b".repeat(64);
+
+        // 1) Dual-platform manifest (macos_arm64 .zip + linux_x86_64 .tar.gz) parses and validates.
+        let dual_json = serde_json::json!({
+            "schema_version": 1,
+            "version": "0.2.0",
+            "tag": "v0.2.0",
+            "channel": "stable",
+            "published_at": "2026-12-15T00:00:00Z",
+            "min_macos": "13.0",
+            "release_url": "https://github.com/FinleyGe/teabloom/releases/tag/v0.2.0",
+            "notes_summary": "Dual-platform release",
+            "assets": {
+                "macos_arm64": {
+                    "name": "Teabloom-v0.2.0-macos-arm64.zip",
+                    "url": "https://github.com/FinleyGe/teabloom/releases/download/v0.2.0/Teabloom-v0.2.0-macos-arm64.zip",
+                    "sha256": macos_sha,
+                    "size_bytes": 12_345_678
+                },
+                "linux_x86_64": {
+                    "name": "Teabloom-v0.2.0-linux-x86_64.tar.gz",
+                    "url": "https://github.com/FinleyGe/teabloom/releases/download/v0.2.0/Teabloom-v0.2.0-linux-x86_64.tar.gz",
+                    "sha256": linux_sha,
+                    "size_bytes": 11_223_344
+                }
+            }
+        });
+        let dual: ReleaseManifest =
+            serde_json::from_value(dual_json).expect("deserialize dual-platform manifest");
+        assert!(validate_manifest(&dual, UpdateChannel::Stable, UrlPolicy::Production).is_ok());
+        assert_eq!(
+            dual.assets.for_platform("macos", "aarch64").map(|a| a.name.as_str()),
+            Some("Teabloom-v0.2.0-macos-arm64.zip")
+        );
+        assert_eq!(
+            dual.assets.for_platform("linux", "x86_64").map(|a| a.name.as_str()),
+            Some("Teabloom-v0.2.0-linux-x86_64.tar.gz")
+        );
+        assert!(dual.assets.for_platform("linux", "aarch64").is_none());
+
+        // 2) Legacy manifest without linux_x86_64 remains completely compatible.
+        let legacy_json = serde_json::json!({
+            "schema_version": 1,
+            "version": "0.1.1-nightly.20261215.10",
+            "tag": "nightly",
+            "channel": "nightly",
+            "published_at": "2026-12-15T00:00:00Z",
+            "min_macos": "13.0",
+            "release_url": "https://github.com/FinleyGe/teabloom/releases/tag/nightly",
+            "notes_summary": "Legacy macOS-only manifest",
+            "assets": {
+                "macos_arm64": {
+                    "name": "Teabloom-v0.1.1-nightly.20261215.10-macos-arm64.zip",
+                    "url": "https://github.com/FinleyGe/teabloom/releases/download/nightly/Teabloom-v0.1.1-nightly.20261215.10-macos-arm64.zip",
+                    "sha256": macos_sha,
+                    "size_bytes": 10_000_000
+                }
+            }
+        });
+        let legacy: ReleaseManifest =
+            serde_json::from_value(legacy_json).expect("deserialize legacy manifest");
+        assert!(legacy.assets.linux_x86_64.is_none());
+        assert!(validate_manifest(&legacy, UpdateChannel::Nightly, UrlPolicy::Production).is_ok());
+    }
+
+    #[test]
+    fn manifest_validation_enforces_linux_and_macos_asset_security_rules() {
+        let valid_sha = "c".repeat(64);
+        let base_manifest = || ReleaseManifest {
+            schema_version: 1,
+            version: "0.2.0".to_string(),
+            tag: "v0.2.0".to_string(),
+            channel: UpdateChannel::Stable,
+            published_at: "2026-12-15T00:00:00Z".to_string(),
+            min_macos: "13.0".to_string(),
+            release_url: "https://github.com/FinleyGe/teabloom/releases/tag/v0.2.0".to_string(),
+            notes_summary: "Security validation test".to_string(),
+            assets: ReleaseAssets {
+                macos_arm64: Some(ReleaseAsset {
+                    name: "Teabloom-v0.2.0-macos-arm64.zip".to_string(),
+                    url: "https://github.com/FinleyGe/teabloom/releases/download/v0.2.0/Teabloom-v0.2.0-macos-arm64.zip".to_string(),
+                    sha256: valid_sha.clone(),
+                    size_bytes: 1024,
+                }),
+                linux_x86_64: Some(ReleaseAsset {
+                    name: "Teabloom-v0.2.0-linux-x86_64.tar.gz".to_string(),
+                    url: "https://github.com/FinleyGe/teabloom/releases/download/v0.2.0/Teabloom-v0.2.0-linux-x86_64.tar.gz".to_string(),
+                    sha256: valid_sha.clone(),
+                    size_bytes: 2048,
+                }),
+            },
+        };
+
+        assert!(
+            validate_manifest(&base_manifest(), UpdateChannel::Stable, UrlPolicy::Production)
+                .is_ok()
+        );
+
+        // Invalid Linux filenames: wrong extension, path traversal, hidden/bare suffix.
+        for bad_name in [
+            "Teabloom-v0.2.0-linux-x86_64.zip",
+            "Teabloom-v0.2.0-linux-x86_64.deb",
+            "Teabloom-v0.2.0-linux-x86_64.sh",
+            ".tar.gz",
+            ".hidden.tar.gz",
+            "../Teabloom-v0.2.0-linux-x86_64.tar.gz",
+            "sub/Teabloom-v0.2.0-linux-x86_64.tar.gz",
+            "sub\\Teabloom-v0.2.0-linux-x86_64.tar.gz",
+            "Teabloom..v0.2.0.tar.gz",
+            "Teabloom\0.tar.gz",
+        ] {
+            let mut m = base_manifest();
+            m.assets.linux_x86_64.as_mut().unwrap().name = bad_name.to_string();
+            let err = validate_manifest(&m, UpdateChannel::Stable, UrlPolicy::Production)
+                .expect_err(&format!("must reject linux asset name `{bad_name}`"));
+            assert_eq!(err.kind, UpdateErrorKind::InvalidManifest);
+        }
+
+        // macOS asset with .tar.gz must also be rejected (strict per-platform extension).
+        {
+            let mut m = base_manifest();
+            m.assets.macos_arm64.as_mut().unwrap().name =
+                "Teabloom-v0.2.0-macos-arm64.tar.gz".to_string();
+            let err = validate_manifest(&m, UpdateChannel::Stable, UrlPolicy::Production)
+                .expect_err("must reject .tar.gz for macos_arm64");
+            assert_eq!(err.kind, UpdateErrorKind::InvalidManifest);
+        }
+
+        // Untrusted / non-HTTPS Linux asset URL rejected.
+        for bad_url in [
+            "http://github.com/FinleyGe/teabloom/releases/download/v0.2.0/Teabloom.tar.gz",
+            "https://evil.example.com/Teabloom-v0.2.0-linux-x86_64.tar.gz",
+        ] {
+            let mut m = base_manifest();
+            m.assets.linux_x86_64.as_mut().unwrap().url = bad_url.to_string();
+            let err = validate_manifest(&m, UpdateChannel::Stable, UrlPolicy::Production)
+                .expect_err(&format!("must reject linux url `{bad_url}`"));
+            assert_eq!(err.kind, UpdateErrorKind::UntrustedUrl);
+        }
+
+        // Invalid SHA-256 rejected.
+        for bad_sha in ["deadbeef", &"z".repeat(64), ""] {
+            let mut m = base_manifest();
+            m.assets.linux_x86_64.as_mut().unwrap().sha256 = bad_sha.to_string();
+            let err = validate_manifest(&m, UpdateChannel::Stable, UrlPolicy::Production)
+                .expect_err(&format!("must reject sha `{bad_sha}`"));
+            assert_eq!(err.kind, UpdateErrorKind::InvalidManifest);
+        }
+
+        // Out-of-bounds size rejected.
+        for bad_size in [0, MAX_ASSET_BYTES + 1] {
+            let mut m = base_manifest();
+            m.assets.linux_x86_64.as_mut().unwrap().size_bytes = bad_size;
+            let err = validate_manifest(&m, UpdateChannel::Stable, UrlPolicy::Production)
+                .expect_err(&format!("must reject size {bad_size}"));
+            assert_eq!(err.kind, UpdateErrorKind::InvalidManifest);
+        }
     }
 }

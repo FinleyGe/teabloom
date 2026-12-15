@@ -16,7 +16,10 @@ if [[ -n "${TEABLOOM_BUILD_VERSION:-}" ]]; then
     export TEABLOOM_BUILD_VERSION
 fi
 
-echo "Building release binaries (teabloom + teabloom-mcp) v${VERSION}..."
+MIN_MACOS="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+export MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS"
+
+echo "Building release binaries (teabloom + teabloom-mcp) v${VERSION} (macOS ${MIN_MACOS}+)..."
 cargo build --release -p teabloom-app -p teabloom-mcp
 
 APP_DIR="target/release/Teabloom.app"
@@ -49,7 +52,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>LSMinimumSystemVersion</key>
-    <string>13.0</string>
+    <string>${MIN_MACOS}</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>
