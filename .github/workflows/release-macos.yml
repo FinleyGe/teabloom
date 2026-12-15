@@ -2,6 +2,8 @@ name: Release macOS (arm64)
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*.*.*'
   schedule:
@@ -83,7 +85,7 @@ jobs:
             RELEASE_VERSION="${CARGO_VERSION}"
             RELEASE_TAG="v${CARGO_VERSION}"
             IS_PRERELEASE="false"
-          elif [[ "${EVENT_NAME}" == "schedule" || "${INPUT_CHANNEL}" == "nightly" ]]; then
+          elif [[ "${EVENT_NAME}" == "schedule" || ( "${EVENT_NAME}" == "push" && "${REF_TYPE}" == "branch" ) || "${INPUT_CHANNEL}" == "nightly" ]]; then
             # Compute <major>.<minor>.<patch+1>-nightly.<YYYYMMDD>.<run_number> so SemVer ordering satisfies:
             # current stable (0.1.0) < nightly (0.1.1-nightly.*) < next stable (0.1.1 / 0.2.0)
             IFS='.' read -r V_MAJOR V_MINOR V_PATCH_RAW <<< "${CARGO_VERSION}"
