@@ -9,7 +9,14 @@ if [[ ! -f "assets/AppIcon.icns" || ! -f "assets/icon.png" ]]; then
     swift scripts/generate-icon.swift
 fi
 
-echo "Building release binaries (teabloom + teabloom-mcp)..."
+CARGO_VERSION="$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"
+CARGO_VERSION="${CARGO_VERSION:-0.1.0}"
+VERSION="${TEABLOOM_BUILD_VERSION:-$CARGO_VERSION}"
+if [[ -n "${TEABLOOM_BUILD_VERSION:-}" ]]; then
+    export TEABLOOM_BUILD_VERSION
+fi
+
+echo "Building release binaries (teabloom + teabloom-mcp) v${VERSION}..."
 cargo build --release -p teabloom-app -p teabloom-mcp
 
 APP_DIR="target/release/Teabloom.app"
@@ -19,9 +26,6 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "target/release/teabloom" "$APP_DIR/Contents/MacOS/teabloom"
 cp "target/release/teabloom-mcp" "$APP_DIR/Contents/MacOS/teabloom-mcp"
 cp "assets/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
-
-VERSION="$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"
-VERSION="${VERSION:-0.1.0}"
 
 cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

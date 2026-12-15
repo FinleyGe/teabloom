@@ -12,6 +12,7 @@ mod schema_ops;
 mod settings;
 mod tables;
 mod undo_ops;
+mod updater;
 mod views;
 mod write_queue;
 
@@ -46,6 +47,7 @@ use crate::sheets::{ActiveSheet, BatchEditForm, EditColumnForm, QuickAddColumnFo
 use crate::undo::UndoManager;
 use crate::widgets::{DockHostRegistry, SelectionChannel, WidgetHostContext, dock_area_entity_id};
 pub use self::fill_handle::FillDragState;
+use self::updater::{UpdaterPhase, UpdaterState, download_percentage};
 use self::write_queue::RowWriteCoordinator;
 
 use self::cache::{
@@ -60,6 +62,7 @@ gpui_kit::actions!(
         QuitApp,
         OpenSettings,
         CloseSettings,
+        CheckForUpdates,
         ToggleLeftSidebar,
         ToggleRightDock,
         UndoAction,
@@ -251,6 +254,7 @@ pub struct WorkspaceView {
     url_override: Option<String>,
     rolling_back_audit_id: Option<i64>,
     row_writes: RowWriteCoordinator,
+    updater: UpdaterState,
     suppress_table_select_sync: bool,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -705,6 +709,7 @@ impl WorkspaceView {
             url_override: None,
             rolling_back_audit_id: None,
             row_writes: RowWriteCoordinator::new(),
+            updater: UpdaterState::from_config(),
             suppress_table_select_sync: false,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
@@ -729,6 +734,8 @@ impl WorkspaceView {
             })
             .detach();
         }
+
+        view.init_updater_background_tasks(window, cx);
 
         view
     }
@@ -812,6 +819,9 @@ impl Render for WorkspaceView {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.toggle_settings_page(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CheckForUpdates, window, cx| {
+                this.open_updater_and_check(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleLeftSidebar, window, cx| {
                 this.toggle_left_sidebar(window, cx);

@@ -15,7 +15,9 @@ use std::sync::Arc;
 
 use rmcp::ServiceExt;
 use rmcp::transport::io::stdio;
-use teabloom_core::{AuditContext, CoreService, FormulaEngine, PgStore, TeabloomConfig};
+use teabloom_core::{
+    AuditContext, CoreService, FormulaEngine, PgStore, TeabloomConfig, current_app_version,
+};
 
 use crate::http::run_http_server;
 use crate::server::TeabloomMcpServer;
@@ -76,7 +78,7 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, St
 }
 
 fn version_text() -> String {
-    format!("teabloom-mcp {}", env!("CARGO_PKG_VERSION"))
+    format!("teabloom-mcp {}", current_app_version())
 }
 
 fn help_text() -> String {
@@ -92,7 +94,7 @@ fn help_text() -> String {
          ENVIRONMENT:\n  \
            DATABASE_URL          PostgreSQL connection string\n  \
            TEABLOOM_MCP_TOKEN    Bearer token required by --http mode\n",
-        env!("CARGO_PKG_VERSION")
+        current_app_version()
     )
 }
 
@@ -214,7 +216,7 @@ mod tests {
 
         let ver = parse_cli_args(["teabloom-mcp".to_string(), "--version".to_string()])
             .unwrap_err();
-        assert_eq!(ver, format!("teabloom-mcp {}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(ver, format!("teabloom-mcp {}", current_app_version()));
         let short_ver =
             parse_cli_args(["teabloom-mcp".to_string(), "-V".to_string()]).unwrap_err();
         assert_eq!(short_ver, ver);

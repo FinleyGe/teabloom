@@ -1,0 +1,331 @@
+name: Release macOS (arm64)
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  schedule:
+    # Daily Nightly prerelease build from main at 02:00 UTC (10:00 CST)
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Release channel (stable publishes v<Cargo.toml>; nightly updates rolling nightly prerelease)'
+        required: true
+        default: 'nightly'
+        type: choice
+        options:
+          - stable
+          - nightly
+      dry_run:
+        description: 'Build & upload Actions Artifacts only (skip creating/updating GitHub Release)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build & Package macOS arm64
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify Apple Silicon runner architecture
+        run: |
+          ARCH="$(uname -m)"
+          echo "Runner architecture: ${ARCH}"
+          if [[ "${ARCH}" != "arm64" ]]; then
+            echo "::error::Expected Apple Silicon (arm64) runner, got ${ARCH}"
+            exit 1
+          fi
+
+      - name: Resolve release metadata & enforce version gate
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_CHANNEL: ${{ github.event.inputs.channel }}
+          INPUT_DRY_RUN: ${{ github.event.inputs.dry_run }}
+          RUN_NUMBER: ${{ github.run_number }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          CARGO_VERSION="$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"
+          if [[ -z "${CARGO_VERSION}" ]]; then
+            echo "::error::Failed to parse [workspace.package].version from Cargo.toml"
+            exit 1
+          fi
+
+          DRY_RUN="false"
+          if [[ "${INPUT_DRY_RUN}" == "true" ]]; then
+            DRY_RUN="true"
+          fi
+
+          if [[ "${EVENT_NAME}" == "push" && "${REF_TYPE}" == "tag" ]]; then
+            TAG_VERSION="${REF_NAME#v}"
+            if [[ "${TAG_VERSION}" != "${CARGO_VERSION}" ]]; then
+              echo "::error::Tag version (${TAG_VERSION}) does not match Cargo.toml workspace version (${CARGO_VERSION}). Aborting release."
+              exit 1
+            fi
+            CHANNEL="stable"
+            RELEASE_VERSION="${CARGO_VERSION}"
+            RELEASE_TAG="v${CARGO_VERSION}"
+            IS_PRERELEASE="false"
+          elif [[ "${EVENT_NAME}" == "schedule" || "${INPUT_CHANNEL}" == "nightly" ]]; then
+            # Compute <major>.<minor>.<patch+1>-nightly.<YYYYMMDD>.<run_number> so SemVer ordering satisfies:
+            # current stable (0.1.0) < nightly (0.1.1-nightly.*) < next stable (0.1.1 / 0.2.0)
+            IFS='.' read -r V_MAJOR V_MINOR V_PATCH_RAW <<< "${CARGO_VERSION}"
+            V_PATCH="${V_PATCH_RAW%%-*}"
+            NEXT_PATCH=$((V_PATCH + 1))
+            DATE_UTC="$(date -u +%Y%m%d)"
+            CHANNEL="nightly"
+            RELEASE_VERSION="${V_MAJOR}.${V_MINOR}.${NEXT_PATCH}-nightly.${DATE_UTC}.${RUN_NUMBER}"
+            RELEASE_TAG="nightly"
+            IS_PRERELEASE="true"
+          else
+            CHANNEL="stable"
+            RELEASE_VERSION="${CARGO_VERSION}"
+            RELEASE_TAG="v${CARGO_VERSION}"
+            IS_PRERELEASE="false"
+          fi
+
+          PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          ASSET_NAME="Teabloom-v${RELEASE_VERSION}-macos-arm64.zip"
+          RELEASE_URL="https://github.com/${REPOSITORY}/releases/tag/${RELEASE_TAG}"
+          ASSET_URL="https://github.com/${REPOSITORY}/releases/download/${RELEASE_TAG}/${ASSET_NAME}"
+
+          {
+            echo "cargo_version=${CARGO_VERSION}"
+            echo "channel=${CHANNEL}"
+            echo "version=${RELEASE_VERSION}"
+            echo "tag=${RELEASE_TAG}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "dry_run=${DRY_RUN}"
+            echo "published_at=${PUBLISHED_AT}"
+            echo "asset_name=${ASSET_NAME}"
+            echo "release_url=${RELEASE_URL}"
+            echo "asset_url=${ASSET_URL}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Resolved release: channel=${CHANNEL} version=${RELEASE_VERSION} tag=${RELEASE_TAG} prerelease=${IS_PRERELEASE} dry_run=${DRY_RUN}"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build and bundle Teabloom.app (teabloom + teabloom-mcp)
+        env:
+          TEABLOOM_BUILD_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash scripts/bundle-macos.sh
+
+          APP_DIR="target/release/Teabloom.app"
+          for required in \
+            "${APP_DIR}/Contents/Info.plist" \
+            "${APP_DIR}/Contents/MacOS/teabloom" \
+            "${APP_DIR}/Contents/MacOS/teabloom-mcp" \
+            "${APP_DIR}/Contents/Resources/AppIcon.icns"; do
+            if [[ ! -f "${required}" ]]; then
+              echo "::error::Missing required bundle artifact: ${required}"
+              exit 1
+            fi
+          done
+
+          MCP_VER="$("${APP_DIR}/Contents/MacOS/teabloom-mcp" --version)"
+          echo "Bundled MCP binary reports: ${MCP_VER}"
+
+      - name: Ad-hoc codesign Teabloom.app
+        run: |
+          set -euo pipefail
+          APP_DIR="target/release/Teabloom.app"
+          # Reserved extension point: when Developer ID signing & Apple notarization are enabled,
+          # replace `--sign -` with Developer ID Application certificate + `xcrun notarytool submit`.
+          codesign --force --deep --sign - "${APP_DIR}"
+          codesign --verify --deep --strict "${APP_DIR}"
+
+      - name: Package .zip, SHA256SUMS.txt, and release-manifest.json
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
+          PUBLISHED_AT: ${{ steps.meta.outputs.published_at }}
+          ASSET_NAME: ${{ steps.meta.outputs.asset_name }}
+          RELEASE_URL: ${{ steps.meta.outputs.release_url }}
+          ASSET_URL: ${{ steps.meta.outputs.asset_url }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+
+          ditto -c -k --sequesterRsrc --keepParent "target/release/Teabloom.app" "dist/${ASSET_NAME}"
+
+          (
+            cd dist
+            shasum -a 256 "${ASSET_NAME}" > SHA256SUMS.txt
+          )
+
+          SHA256="$(awk '{print $1}' dist/SHA256SUMS.txt)"
+          SIZE_BYTES="$(stat -f%z "dist/${ASSET_NAME}")"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          COMMIT_SUBJ="$(git log -1 --pretty=%s)"
+          NOTES_SUMMARY="Teabloom v${RELEASE_VERSION} (${RELEASE_CHANNEL}, ${SHORT_SHA}): ${COMMIT_SUBJ}"
+
+          python3 - <<'PY' "${RELEASE_VERSION}" "${RELEASE_TAG}" "${RELEASE_CHANNEL}" "${PUBLISHED_AT}" "${RELEASE_URL}" "${NOTES_SUMMARY}" "${ASSET_NAME}" "${ASSET_URL}" "${SHA256}" "${SIZE_BYTES}"
+          import json, sys
+
+          (
+              version,
+              tag,
+              channel,
+              published_at,
+              release_url,
+              notes_summary,
+              asset_name,
+              asset_url,
+              sha256,
+              size_bytes,
+          ) = sys.argv[1:]
+
+          manifest = {
+              "schema_version": 1,
+              "version": version,
+              "tag": tag,
+              "channel": channel,
+              "published_at": published_at,
+              "min_macos": "13.0",
+              "release_url": release_url,
+              "notes_summary": notes_summary,
+              "assets": {
+                  "macos_arm64": {
+                      "name": asset_name,
+                      "url": asset_url,
+                      "sha256": sha256,
+                      "size_bytes": int(size_bytes),
+                  }
+              },
+          }
+          with open("dist/release-manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2, ensure_ascii=False)
+              f.write("\n")
+          PY
+
+          echo "Packaged release artifacts:"
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+          cat dist/release-manifest.json
+
+      - name: Upload Actions build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: teabloom-macos-arm64-${{ steps.meta.outputs.version }}
+          path: dist/*
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          ASSET_NAME: ${{ steps.meta.outputs.asset_name }}
+        run: |
+          set -euo pipefail
+
+          SHA256="$(awk '{print $1}' dist/SHA256SUMS.txt)"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+
+          cat > dist/RELEASE_NOTES.md <<EOF
+          ## Teabloom v${RELEASE_VERSION} (${RELEASE_CHANNEL})
+
+          Built from commit \`${SHORT_SHA}\` for **macOS Apple Silicon (arm64, macOS 13.0+)**.
+          Includes both \`Teabloom.app\` and the bundled \`teabloom-mcp\` binary.
+
+          ### Artifacts & Verification
+          - \`${ASSET_NAME}\`
+          - \`SHA256SUMS.txt\`
+          - \`release-manifest.json\`
+
+          \`\`\`bash
+          shasum -a 256 -c SHA256SUMS.txt
+          # Expected: ${SHA256}
+          \`\`\`
+
+          ### First-Time Manual Install Note (Ad-hoc Signed Build)
+          This build is ad-hoc signed (not yet Apple notarized). On first manual download from a browser, macOS Gatekeeper may block launching until you allow it:
+          - Right-click \`Teabloom.app\` → **Open**, or run:
+          \`\`\`bash
+          xattr -dr com.apple.quarantine /Applications/Teabloom.app
+          \`\`\`
+          *(In-app updates automatically verify SHA-256 and clear quarantine on the verified bundle.)*
+          EOF
+
+          if [[ "${RELEASE_CHANNEL}" == "nightly" ]]; then
+            # Keep `nightly` tag pointing at current HEAD and update the rolling nightly prerelease
+            # with `--latest=false` so `/releases/latest` always resolves to the newest Stable release.
+            git tag -f nightly "${GITHUB_SHA}"
+            git push -f origin refs/tags/nightly
+            if gh release view nightly >/dev/null 2>&1; then
+              # Upload the new zip first, then atomically clobber checksums & manifest so clients
+              # never observe a broken manifest pointing at an unuploaded zip.
+              gh release upload nightly "dist/${ASSET_NAME}" --clobber
+              gh release upload nightly "dist/SHA256SUMS.txt" "dist/release-manifest.json" --clobber
+              gh release edit nightly \
+                --title "Teabloom Nightly (v${RELEASE_VERSION})" \
+                --notes-file dist/RELEASE_NOTES.md \
+                --prerelease \
+                --latest=false
+              # Prune older nightly zip assets to keep the rolling release clean.
+              for old_asset in $(gh release view nightly --json assets --jq '.assets[].name'); do
+                if [[ "${old_asset}" == Teabloom-v*-macos-arm64.zip && "${old_asset}" != "${ASSET_NAME}" ]]; then
+                  gh release delete-asset nightly "${old_asset}" --yes || true
+                fi
+              done
+            else
+              gh release create nightly \
+                "dist/${ASSET_NAME}" \
+                "dist/SHA256SUMS.txt" \
+                "dist/release-manifest.json" \
+                --title "Teabloom Nightly (v${RELEASE_VERSION})" \
+                --notes-file dist/RELEASE_NOTES.md \
+                --prerelease \
+                --latest=false
+            fi
+          else
+            if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+              gh release upload "${RELEASE_TAG}" \
+                "dist/${ASSET_NAME}" \
+                "dist/SHA256SUMS.txt" \
+                "dist/release-manifest.json" \
+                --clobber
+              gh release edit "${RELEASE_TAG}" \
+                --title "Teabloom ${RELEASE_TAG}" \
+                --notes-file dist/RELEASE_NOTES.md \
+                --latest
+            else
+              gh release create "${RELEASE_TAG}" \
+                "dist/${ASSET_NAME}" \
+                "dist/SHA256SUMS.txt" \
+                "dist/release-manifest.json" \
+                --title "Teabloom ${RELEASE_TAG}" \
+                --notes-file dist/RELEASE_NOTES.md \
+                --generate-notes \
+                --latest
+            fi
+          fi

@@ -14,12 +14,20 @@ license = "Apache-2.0"
 [workspace.dependencies]
 teabloom-core = { path = "crates/core" }
 async-trait = "0.1"
+bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
 gpui-kit = "0.11.0"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["native-tokio", "http1", "http2", "ring", "tls12"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
 rmcp = { version = "3.12.1", features = ["transport-io", "transport-streamable-http-server", "schemars"] }
 rquickjs = { version = "0.15.0", default-features = false, features = ["std"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 schemars = "1"
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -29,6 +37,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
 
 [profile.dev.package.gpui-pre]
 opt-level = 2

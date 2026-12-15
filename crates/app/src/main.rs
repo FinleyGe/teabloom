@@ -99,8 +99,8 @@ use crate::i18n::{I18n, Locale};
 use crate::panels::register_builtin_panels;
 use crate::runtime::TokioBridge;
 use crate::workspace::{
-    AddChildRow, AddSiblingRow, CancelEditCell, CloseSettings, CollapseAllRows, CopySelection,
-    DeleteSelectedRow, DuplicateSelectedRows, ExpandAllRows, ExtendSelectionDown,
+    AddChildRow, AddSiblingRow, CancelEditCell, CheckForUpdates, CloseSettings, CollapseAllRows,
+    CopySelection, DeleteSelectedRow, DuplicateSelectedRows, ExpandAllRows, ExtendSelectionDown,
     ExtendSelectionUp, FocusFilter, IndentRow, MoveRowDown, MoveRowUp, OpenSettings, OutdentRow,
     QuitApp, RedoAction, RefreshTable, SelectAllRows, StartEditCell, ToggleDarkMode,
     ToggleExpandSelected, ToggleLeftSidebar, ToggleRightDock, ToggleRowNumbers, ToggleRowSelection,
@@ -111,6 +111,7 @@ pub fn build_app_menus(locale: Locale) -> Vec<Menu> {
     vec![
         Menu::new("Teabloom").items(vec![
             MenuItem::action(locale.menu_settings(), OpenSettings),
+            MenuItem::action(locale.menu_check_updates(), CheckForUpdates),
             MenuItem::separator(),
             MenuItem::action(locale.menu_quit(), QuitApp),
         ]),

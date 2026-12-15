@@ -57,6 +57,11 @@ impl RowWriteCoordinator {
         self.in_flight.contains_key(&key) || self.queued.contains_key(&key)
     }
 
+    /// True if any table/row currently has an in-flight DB write or queued follow-up edits.
+    pub fn has_any_pending(&self) -> bool {
+        !self.in_flight.is_empty() || !self.queued.is_empty()
+    }
+
     /// Columns currently buffered in the queue for `(table, row_id)` (not yet sent to PG).
     pub fn queued_columns(&self, table: &str, row_id: RowId) -> Option<&BTreeMap<String, CellValue>> {
         self.queued

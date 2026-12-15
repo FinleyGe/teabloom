@@ -2,7 +2,10 @@
 //! auto-detection and runtime switching via a GPUI `Global`.
 
 use gpui_kit::{App, Global};
-use teabloom_core::{ColType, ImportErrorKind, ImportRowError};
+use teabloom_core::{
+    ColType, ImportErrorKind, ImportRowError, RuntimeInstallCapability, UpdateChannel,
+    UpdateErrorKind,
+};
 
 /// User-selected language preference persisted in `config.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -156,6 +159,10 @@ impl Locale {
 
     pub fn menu_settings(self) -> &'static str {
         self.pick("Settings…", "设置…")
+    }
+
+    pub fn menu_check_updates(self) -> &'static str {
+        self.pick("Check for Updates…", "检查更新…")
     }
 
     pub fn menu_quit(self) -> &'static str {
@@ -2186,6 +2193,313 @@ impl Locale {
         };
         format!("{line_prefix}{col_prefix}{raw_part}{body}")
     }
+
+    // --- Software Updates ---
+
+    pub fn settings_update_heading(self) -> &'static str {
+        self.pick("Software Update", "应用更新")
+    }
+
+    pub fn settings_update_desc(self) -> &'static str {
+        self.pick(
+            "Check GitHub Releases, verify SHA-256 checksums, and apply macOS updates in place.",
+            "从 GitHub Releases 检查更新、执行 SHA-256 强校验并完成 macOS 应用原地替换。",
+        )
+    }
+
+    pub fn settings_update_current_version(self, ver: &str) -> String {
+        match self {
+            Self::En => format!("Current version: v{ver}"),
+            Self::ZhCn => format!("当前版本：v{ver}"),
+        }
+    }
+
+    pub fn settings_update_last_checked(self, when: &str) -> String {
+        match self {
+            Self::En => format!("Last checked: {when}"),
+            Self::ZhCn => format!("上次检查：{when}"),
+        }
+    }
+
+    pub fn settings_update_never_checked(self) -> &'static str {
+        self.pick("Never checked", "尚未检查")
+    }
+
+    pub fn settings_update_channel_label(self) -> &'static str {
+        self.pick("Update channel", "更新频道")
+    }
+
+    pub fn settings_update_channel_desc(self) -> &'static str {
+        self.pick(
+            "Stable tracks tagged releases; Nightly includes latest prerelease builds from main.",
+            "Stable 跟踪正式版本标签；Nightly 包含 main 分支最新每日预览构建。",
+        )
+    }
+
+    pub fn update_channel_name(self, channel: UpdateChannel) -> &'static str {
+        match channel {
+            UpdateChannel::Stable => self.pick("Stable", "Stable 正式版"),
+            UpdateChannel::Nightly => self.pick("Nightly", "Nightly 预览版"),
+        }
+    }
+
+    pub fn settings_update_auto_check_label(self) -> &'static str {
+        self.pick("Check automatically on launch", "启动时自动静默检查")
+    }
+
+    pub fn settings_update_auto_check_desc(self) -> &'static str {
+        self.pick(
+            "Checks once every 24 hours (~5s after startup). Never downloads automatically.",
+            "启动约 5 秒后静默检查（24 小时内最多一次，失败不打扰，绝不自动下载）。",
+        )
+    }
+
+    pub fn settings_update_toggle_on(self) -> &'static str {
+        self.pick("On", "开启")
+    }
+
+    pub fn settings_update_toggle_off(self) -> &'static str {
+        self.pick("Off", "关闭")
+    }
+
+    pub fn btn_check_updates(self) -> &'static str {
+        self.pick("Check for Updates", "检查更新")
+    }
+
+    pub fn btn_download_update(self) -> &'static str {
+        self.pick("Download Update", "下载更新")
+    }
+
+    pub fn btn_cancel_download(self) -> &'static str {
+        self.pick("Cancel", "取消下载")
+    }
+
+    pub fn btn_restart_to_update(self) -> &'static str {
+        self.pick("Restart & Update", "重启并更新")
+    }
+
+    pub fn btn_open_github_releases(self) -> &'static str {
+        self.pick("View on GitHub", "在 GitHub 查看")
+    }
+
+    pub fn btn_retry_update(self) -> &'static str {
+        self.pick("Retry", "重试")
+    }
+
+    pub fn update_status_checking(self) -> &'static str {
+        self.pick("Checking for updates…", "正在检查更新…")
+    }
+
+    pub fn update_status_up_to_date(self, ver: &str) -> String {
+        match self {
+            Self::En => format!("Teabloom v{ver} is up to date."),
+            Self::ZhCn => format!("当前已是最新版本（v{ver}）。"),
+        }
+    }
+
+    pub fn update_status_available(self, ver: &str) -> String {
+        match self {
+            Self::En => format!("New version v{ver} is available."),
+            Self::ZhCn => format!("发现新版本 v{ver}。"),
+        }
+    }
+
+    pub fn update_status_downloading(
+        self,
+        received: &str,
+        total: Option<&str>,
+        percent: Option<u8>,
+    ) -> String {
+        match (self, total, percent) {
+            (Self::En, Some(t), Some(pct)) => format!("Downloading… {pct}% ({received} / {t})"),
+            (Self::ZhCn, Some(t), Some(pct)) => format!("正在下载… {pct}%（{received} / {t}）"),
+            (Self::En, Some(t), None) => format!("Downloading… ({received} / {t})"),
+            (Self::ZhCn, Some(t), None) => format!("正在下载…（{received} / {t}）"),
+            (Self::En, None, _) => format!("Downloading… ({received})"),
+            (Self::ZhCn, None, _) => format!("正在下载…（{received}）"),
+        }
+    }
+
+    pub fn update_status_verifying(self) -> &'static str {
+        self.pick(
+            "Verifying SHA-256 checksum & app bundle…",
+            "正在校验 SHA-256 与安装包完整性…",
+        )
+    }
+
+    pub fn update_status_ready_to_restart(self, ver: &str) -> String {
+        match self {
+            Self::En => format!("v{ver} verified and ready. Restart Teabloom to apply."),
+            Self::ZhCn => format!("v{ver} 校验通过已就绪，点击「重启并更新」完成替换。"),
+        }
+    }
+
+    pub fn update_status_installing(self, ver: &str) -> String {
+        match self {
+            Self::En => format!("Flushing pending writes and applying v{ver}…"),
+            Self::ZhCn => format!("正在同步待保存数据并应用 v{ver}…"),
+        }
+    }
+
+    pub fn update_status_pending_writes_wait(self) -> &'static str {
+        self.pick(
+            "Pending database edits are still saving. Please try restarting again in a moment.",
+            "仍有数据修改正在写入数据库，请稍等片刻后再点击重启更新。",
+        )
+    }
+
+    pub fn update_badge_available(self, ver: &str) -> String {
+        match self {
+            Self::En => format!("↑ v{ver}"),
+            Self::ZhCn => format!("↑ v{ver}"),
+        }
+    }
+
+    pub fn update_badge_ready(self) -> &'static str {
+        self.pick("Restart to update", "重启更新")
+    }
+
+    pub fn update_badge_downloading(self, pct: Option<u8>) -> String {
+        match (self, pct) {
+            (Self::En, Some(p)) => format!("Downloading {p}%"),
+            (Self::ZhCn, Some(p)) => format!("下载中 {p}%"),
+            (Self::En, None) => "Downloading…".to_string(),
+            (Self::ZhCn, None) => "下载中…".to_string(),
+        }
+    }
+
+    pub fn update_badge_tooltip(self) -> &'static str {
+        self.pick("Open Software Update settings", "打开应用更新设置")
+    }
+
+    pub fn update_capability_hint(self, cap: &RuntimeInstallCapability) -> Option<String> {
+        match cap {
+            RuntimeInstallCapability::Supported { .. } => None,
+            RuntimeInstallCapability::UnsupportedPlatform { os, arch } => Some(match self {
+                Self::En => format!(
+                    "In-place self-update is only available for macOS arm64 .app bundles (current: {os}/{arch}). Download manually from GitHub Releases."
+                ),
+                Self::ZhCn => format!(
+                    "原地自更新仅支持 macOS arm64 .app 安装包（当前运行环境：{os}/{arch}），请前往 GitHub Releases 手动下载。"
+                ),
+            }),
+            RuntimeInstallCapability::NotAppBundle { .. } => Some(
+                self.pick(
+                    "Running outside a Teabloom.app bundle (development/standalone binary). In-place replacement is disabled; use GitHub Releases to download.",
+                    "当前未以 Teabloom.app 应用包形态运行（开发态或裸二进制），已禁用原地覆盖；可前往 GitHub Releases 查看下载。",
+                )
+                .to_string(),
+            ),
+            RuntimeInstallCapability::AppTranslocation { .. } => Some(
+                self.pick(
+                    "Teabloom.app is running from a macOS App Translocation sandbox. Move Teabloom.app to /Applications or ~/Applications to enable in-place updates.",
+                    "检测到 Teabloom.app 正运行在 macOS App Translocation 只读隔离路径中，请先将其移至 /Applications 或 ~/Applications 后再执行应用内更新。",
+                )
+                .to_string(),
+            ),
+            RuntimeInstallCapability::ReadOnlyVolume { .. } => Some(
+                self.pick(
+                    "Teabloom.app is located on a read-only volume (/Volumes/...). Move it to /Applications or ~/Applications to update in place.",
+                    "检测到 Teabloom.app 位于只读挂载卷（/Volumes/...），请先移至 /Applications 或 ~/Applications 后再执行原地更新。",
+                )
+                .to_string(),
+            ),
+            RuntimeInstallCapability::NotWritable { .. } => Some(
+                self.pick(
+                    "Current Teabloom.app directory is not writable. Move Teabloom.app to a writable folder (e.g. /Applications or ~/Applications) or download manually from GitHub Releases.",
+                    "当前 Teabloom.app 所在目录无写权限，请将应用移至有写权限的目录（如 /Applications 或 ~/Applications），或前往 GitHub Releases 手动更新。",
+                )
+                .to_string(),
+            ),
+        }
+    }
+
+    pub fn format_update_error(self, kind: UpdateErrorKind, status_code: Option<u16>) -> String {
+        match kind {
+            UpdateErrorKind::OfflineOrDns => self
+                .pick(
+                    "Unable to reach GitHub. Check your network connection and retry.",
+                    "无法连接 GitHub，请检查网络连接后重试。",
+                )
+                .to_string(),
+            UpdateErrorKind::Timeout => self
+                .pick(
+                    "The update request timed out. Please retry or download manually from GitHub.",
+                    "检查或下载更新超时，请重试或前往 GitHub Releases 手动下载。",
+                )
+                .to_string(),
+            UpdateErrorKind::RateLimited => self
+                .pick(
+                    "GitHub temporarily rate-limited or denied the request (HTTP 403/429). Please retry later or open GitHub Releases.",
+                    "GitHub 暂时限制了访问请求（HTTP 403/429），请稍后重试或直接打开 GitHub Releases。",
+                )
+                .to_string(),
+            UpdateErrorKind::HttpStatus => match (self, status_code) {
+                (Self::En, Some(404)) => {
+                    "No published release manifest was found for this channel yet (HTTP 404)."
+                        .to_string()
+                }
+                (Self::ZhCn, Some(404)) => {
+                    "当前更新频道尚未找到已发布的版本清单（HTTP 404）。".to_string()
+                }
+                (Self::En, Some(code)) => format!("GitHub returned an unexpected status (HTTP {code})."),
+                (Self::ZhCn, Some(code)) => format!("服务器返回异常状态码（HTTP {code}）。"),
+                (Self::En, None) => "GitHub returned an unexpected HTTP error.".to_string(),
+                (Self::ZhCn, None) => "请求更新服务时发生 HTTP 错误。".to_string(),
+            },
+            UpdateErrorKind::UntrustedUrl => self
+                .pick(
+                    "Blocked an untrusted update URL outside the official GitHub HTTPS allowlist.",
+                    "已拦截非官方 GitHub HTTPS 白名单域名的更新地址，更新已中止。",
+                )
+                .to_string(),
+            UpdateErrorKind::InvalidManifest => self
+                .pick(
+                    "The release manifest is invalid or incompatible with this version of Teabloom.",
+                    "发布清单格式无效或与当前客户端不兼容，请前往 GitHub Releases 查看。",
+                )
+                .to_string(),
+            UpdateErrorKind::ChecksumMismatch => self
+                .pick(
+                    "Package integrity check (SHA-256) failed. Corrupted files were deleted and update was aborted.",
+                    "安装包完整性校验（SHA-256）失败，已自动清理临时文件并中止更新。",
+                )
+                .to_string(),
+            UpdateErrorKind::ArchiveExtractionFailed => self
+                .pick(
+                    "Failed to extract the downloaded macOS archive. Existing app was not modified.",
+                    "解压更新包失败，已中止更新且未改动现有应用。",
+                )
+                .to_string(),
+            UpdateErrorKind::InvalidAppBundle => self
+                .pick(
+                    "Downloaded Teabloom.app bundle is incomplete (missing binary or mismatched version). Update aborted.",
+                    "下载的 Teabloom.app 结构不完整（缺少可执行文件或版本不匹配），已中止更新。",
+                )
+                .to_string(),
+            UpdateErrorKind::Cancelled => self
+                .pick("Update download was cancelled.", "已取消更新下载。")
+                .to_string(),
+            UpdateErrorKind::PermissionDenied => self
+                .pick(
+                    "No write permission for the current Teabloom.app directory. Move Teabloom.app to /Applications or ~/Applications and retry.",
+                    "当前 Teabloom.app 目录无写权限，请将其移至 /Applications 或 ~/Applications 后重试。",
+                )
+                .to_string(),
+            UpdateErrorKind::InstallLaunchFailed => self
+                .pick(
+                    "Failed to launch the update swap helper. Existing app was left untouched.",
+                    "启动替换助手失败，现有应用保持不变，请重试或手动下载。",
+                )
+                .to_string(),
+            UpdateErrorKind::Io => self
+                .pick(
+                    "Local filesystem error while preparing the update. Please check disk space and permissions.",
+                    "准备更新时发生本地文件读写错误，请检查磁盘空间与目录权限。",
+                )
+                .to_string(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2252,6 +2566,32 @@ mod tests {
             let zh = Locale::ZhCn.format_import_error(&err);
             assert!(en.contains("Line 7"), "missing EN line prefix: {en}");
             assert!(zh.contains("第 7 行"), "missing ZH line prefix: {zh}");
+            assert_ne!(en, zh, "EN and ZH should differ for {kind:?}");
+        }
+    }
+
+    #[test]
+    fn update_error_formatting_is_localized_in_en_and_zh() {
+        let kinds = [
+            UpdateErrorKind::OfflineOrDns,
+            UpdateErrorKind::Timeout,
+            UpdateErrorKind::RateLimited,
+            UpdateErrorKind::HttpStatus,
+            UpdateErrorKind::UntrustedUrl,
+            UpdateErrorKind::InvalidManifest,
+            UpdateErrorKind::ChecksumMismatch,
+            UpdateErrorKind::ArchiveExtractionFailed,
+            UpdateErrorKind::InvalidAppBundle,
+            UpdateErrorKind::Cancelled,
+            UpdateErrorKind::PermissionDenied,
+            UpdateErrorKind::InstallLaunchFailed,
+            UpdateErrorKind::Io,
+        ];
+        for kind in kinds {
+            let en = Locale::En.format_update_error(kind, Some(404));
+            let zh = Locale::ZhCn.format_update_error(kind, Some(404));
+            assert!(!en.is_empty(), "empty EN message for {kind:?}");
+            assert!(!zh.is_empty(), "empty ZH message for {kind:?}");
             assert_ne!(en, zh, "EN and ZH should differ for {kind:?}");
         }
     }

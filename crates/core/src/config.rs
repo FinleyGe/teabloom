@@ -19,6 +19,33 @@ pub struct TeabloomConfig {
     /// Optional UI appearance override: `"system"` (or omitted), `"light"`, `"dark"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    /// Optional release update channel: `"stable"` (default) or `"nightly"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_channel: Option<String>,
+    /// Whether to silently check for updates on startup (~5s delay, 24h throttle). Defaults to `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_check_updates: Option<bool>,
+    /// RFC 3339 UTC timestamp of the last completed update check (used for 24h startup throttling).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_update_check_at: Option<String>,
+}
+
+/// Persisted software-update preferences loaded from `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdatePreferences {
+    pub channel: Option<String>,
+    pub auto_check: bool,
+    pub last_checked_at: Option<String>,
+}
+
+impl Default for UpdatePreferences {
+    fn default() -> Self {
+        Self {
+            channel: None,
+            auto_check: true,
+            last_checked_at: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -74,13 +101,17 @@ impl TeabloomConfig {
 
     /// Atomically persist this config (requiring a valid `database_url`) to
     /// `~/.config/teabloom/config.toml` with restrictive permissions (`0600` on Unix).
-    /// Preserves an existing `locale` preference if `self.locale` is `None`.
+    /// Preserves existing optional preferences (`locale`, `theme`, updater settings) when `None`.
     pub fn save_to_default_path(&self) -> Result<PathBuf> {
         let path = Self::default_config_path().ok_or_else(|| {
             CoreError::ConfigMissing("Could not determine user home directory".to_string())
         })?;
         let mut merged = self.clone();
-        if (merged.locale.is_none() || merged.theme.is_none())
+        if (merged.locale.is_none()
+            || merged.theme.is_none()
+            || merged.update_channel.is_none()
+            || merged.auto_check_updates.is_none()
+            || merged.last_update_check_at.is_none())
             && let Ok(existing) = Self::load_raw_from_path(&path)
         {
             if merged.locale.is_none() {
@@ -88,6 +119,15 @@ impl TeabloomConfig {
             }
             if merged.theme.is_none() {
                 merged.theme = existing.theme;
+            }
+            if merged.update_channel.is_none() {
+                merged.update_channel = existing.update_channel;
+            }
+            if merged.auto_check_updates.is_none() {
+                merged.auto_check_updates = existing.auto_check_updates;
+            }
+            if merged.last_update_check_at.is_none() {
+                merged.last_update_check_at = existing.last_update_check_at;
             }
         }
         merged.save_to_path(&path)?;
@@ -107,6 +147,19 @@ impl TeabloomConfig {
                 .map(str::to_string),
             theme: self
                 .theme
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            update_channel: self
+                .update_channel
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            auto_check_updates: self.auto_check_updates,
+            last_update_check_at: self
+                .last_update_check_at
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -162,6 +215,51 @@ impl TeabloomConfig {
 
     pub fn load_theme_preference() -> Option<String> {
         Self::load_preferences().and_then(|c| c.theme)
+    }
+
+    /// Atomically persist software-update preferences to `~/.config/teabloom/config.toml`
+    /// without requiring `database_url` (safe in Demo Mode too).
+    pub fn save_update_preferences(
+        channel: Option<&str>,
+        auto_check: Option<bool>,
+        last_checked_at: Option<&str>,
+    ) -> Result<PathBuf> {
+        let path = Self::default_config_path().ok_or_else(|| {
+            CoreError::ConfigMissing("Could not determine user home directory".to_string())
+        })?;
+        Self::save_update_preferences_to_path(channel, auto_check, last_checked_at, &path)?;
+        Ok(path)
+    }
+
+    pub fn save_update_preferences_to_path(
+        channel: Option<&str>,
+        auto_check: Option<bool>,
+        last_checked_at: Option<&str>,
+        path: &Path,
+    ) -> Result<()> {
+        let mut cfg = Self::load_raw_from_path(path).unwrap_or_default();
+        if let Some(ch) = channel {
+            cfg.update_channel = Some(ch.trim().to_string()).filter(|s| !s.is_empty());
+        }
+        if let Some(enabled) = auto_check {
+            cfg.auto_check_updates = Some(enabled);
+        }
+        if let Some(ts) = last_checked_at {
+            cfg.last_update_check_at = Some(ts.trim().to_string()).filter(|s| !s.is_empty());
+        }
+        Self::write_raw_to_path(&cfg, path)
+    }
+
+    /// Load software-update preferences from `config.toml`, falling back to defaults
+    /// (`stable` channel, `auto_check = true`).
+    pub fn load_update_preferences() -> UpdatePreferences {
+        Self::load_preferences()
+            .map(|c| UpdatePreferences {
+                channel: c.update_channel,
+                auto_check: c.auto_check_updates.unwrap_or(true),
+                last_checked_at: c.last_update_check_at,
+            })
+            .unwrap_or_default()
     }
 
     /// Load raw preferences from the config file (ignoring `DATABASE_URL` env var and allowing an
@@ -251,14 +349,23 @@ impl TeabloomConfig {
     /// 2. `~/.config/teabloom/config.toml`
     /// 3. OS config directory (`teabloom/config.toml`)
     pub fn load() -> Result<(Self, ConfigSource)> {
-        let saved_locale = Self::load_locale_preference();
-        let saved_theme = Self::load_theme_preference();
+        let saved_prefs = Self::load_preferences();
+        let saved_locale = saved_prefs.as_ref().and_then(|c| c.locale.clone());
+        let saved_theme = saved_prefs.as_ref().and_then(|c| c.theme.clone());
+        let saved_channel = saved_prefs.as_ref().and_then(|c| c.update_channel.clone());
+        let saved_auto_check = saved_prefs.as_ref().and_then(|c| c.auto_check_updates);
+        let saved_last_check = saved_prefs
+            .as_ref()
+            .and_then(|c| c.last_update_check_at.clone());
         if let Some(trimmed) = Self::env_database_url() {
             return Ok((
                 Self {
                     database_url: trimmed,
                     locale: saved_locale,
                     theme: saved_theme,
+                    update_channel: saved_channel,
+                    auto_check_updates: saved_auto_check,
+                    last_update_check_at: saved_last_check,
                 },
                 ConfigSource::EnvVar,
             ));
@@ -309,18 +416,70 @@ mod tests {
         ));
         let path = dir.join("config.toml");
         let cfg = TeabloomConfig {
-            database_url: "  postgres://postgres:secret@127.0.0.1:5432/teabloom  ".to_string(),
+            database_url: "  postgres://postgres:***@127.0.0.1:5432/teabloom  ".to_string(),
             locale: Some("zh-CN".to_string()),
             theme: Some("dark".to_string()),
+            update_channel: Some("nightly".to_string()),
+            auto_check_updates: Some(false),
+            last_update_check_at: Some("2026-12-15T06:00:00Z".to_string()),
         };
         cfg.save_to_path(&path).expect("save config");
         let loaded = TeabloomConfig::load_from_path(&path).expect("load config");
         assert_eq!(
             loaded.database_url,
-            "postgres://postgres:secret@127.0.0.1:5432/teabloom"
+            "postgres://postgres:***@127.0.0.1:5432/teabloom"
         );
         assert_eq!(loaded.locale.as_deref(), Some("zh-CN"));
         assert_eq!(loaded.theme.as_deref(), Some("dark"));
+        assert_eq!(loaded.update_channel.as_deref(), Some("nightly"));
+        assert_eq!(loaded.auto_check_updates, Some(false));
+        assert_eq!(
+            loaded.last_update_check_at.as_deref(),
+            Some("2026-12-15T06:00:00Z")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_preferences_save_without_database_url_and_preserve_existing_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "teabloom-upd-prefs-test-{}-{}",
+            std::process::id(),
+            CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = dir.join("config.toml");
+
+        TeabloomConfig::save_update_preferences_to_path(
+            Some("nightly"),
+            Some(false),
+            Some("2026-12-15T06:00:00Z"),
+            &path,
+        )
+        .expect("save update prefs without db");
+        let raw = TeabloomConfig::load_raw_from_path(&path).expect("read raw");
+        assert_eq!(raw.update_channel.as_deref(), Some("nightly"));
+        assert_eq!(raw.auto_check_updates, Some(false));
+        assert_eq!(
+            raw.last_update_check_at.as_deref(),
+            Some("2026-12-15T06:00:00Z")
+        );
+        assert!(raw.database_url.is_empty());
+
+        // Partial update of only last_checked_at preserves channel and auto_check.
+        TeabloomConfig::save_update_preferences_to_path(
+            None,
+            None,
+            Some("2026-12-16T06:00:00Z"),
+            &path,
+        )
+        .expect("update timestamp only");
+        let raw2 = TeabloomConfig::load_raw_from_path(&path).expect("read raw2");
+        assert_eq!(raw2.update_channel.as_deref(), Some("nightly"));
+        assert_eq!(raw2.auto_check_updates, Some(false));
+        assert_eq!(
+            raw2.last_update_check_at.as_deref(),
+            Some("2026-12-16T06:00:00Z")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -346,7 +505,7 @@ mod tests {
         let cfg = TeabloomConfig {
             database_url: "postgres://localhost/teabloom".to_string(),
             locale: Some("zh-CN".to_string()),
-            theme: None,
+            ..Default::default()
         };
         cfg.save_to_path(&path).expect("save db url");
         TeabloomConfig::save_locale_preference_to_path(Some("en"), &path)
@@ -363,8 +522,7 @@ mod tests {
         assert!(
             TeabloomConfig {
                 database_url: "   ".to_string(),
-                locale: None,
-                theme: None,
+                ..Default::default()
             }
             .validate()
             .is_err()
@@ -372,8 +530,7 @@ mod tests {
         assert!(
             TeabloomConfig {
                 database_url: "mysql://localhost/db".to_string(),
-                locale: None,
-                theme: None,
+                ..Default::default()
             }
             .validate()
             .is_err()
@@ -381,8 +538,7 @@ mod tests {
         assert!(
             TeabloomConfig {
                 database_url: "postgresql://localhost/teabloom".to_string(),
-                locale: None,
-                theme: None,
+                ..Default::default()
             }
             .validate()
             .is_ok()

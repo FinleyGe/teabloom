@@ -12,7 +12,9 @@ use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
-use teabloom_core::{CoreError, PgStore, TeabloomConfig};
+use teabloom_core::{
+    CoreError, PgStore, TeabloomConfig, UpdateChannel, current_app_version, format_bytes,
+};
 
 use crate::build_app_menus;
 use crate::i18n::{I18n, Locale, LocalePreference, current_locale, current_preference};
@@ -23,7 +25,10 @@ use crate::sheets::{
 };
 use crate::theme;
 
-use super::{CloseSettings, DbBackend, LoadingPhase, OpenSettings, WorkspaceView};
+use super::{
+    CheckForUpdates, CloseSettings, DbBackend, LoadingPhase, OpenSettings, UpdaterPhase,
+    WorkspaceView, download_percentage,
+};
 
 impl WorkspaceView {
     pub fn open_settings_page(
@@ -216,8 +221,7 @@ impl WorkspaceView {
         };
         let cfg = TeabloomConfig {
             database_url: raw_url,
-            locale: None,
-            theme: None,
+            ..Default::default()
         };
         let validated_url = match cfg.validate() {
             Ok(u) => u,
@@ -255,8 +259,7 @@ impl WorkspaceView {
                     Ok(Ok(())) => {
                         let save_cfg = TeabloomConfig {
                             database_url: validated_url.clone(),
-                            locale: None,
-                            theme: None,
+                            ..Default::default()
                         };
                         match save_cfg.save_to_default_path() {
                             Ok(_saved_path) => {
@@ -405,6 +408,9 @@ impl WorkspaceView {
             .on_action(cx.listener(|this, _: &CloseSettings, window, cx| {
                 this.close_settings_page(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &CheckForUpdates, window, cx| {
+                this.open_updater_and_check(window, cx);
+            }))
             .size_full()
             .bg(theme.background)
             .text_color(fg)
@@ -517,6 +523,19 @@ impl WorkspaceView {
                                                         .child(label),
                                                 ),
                                         )
+                                        .when(
+                                            item_section == SettingsSection::General
+                                                && self.updater.has_attention_badge(),
+                                            |el| {
+                                                el.child(
+                                                    div()
+                                                        .w(px(6.0))
+                                                        .h(px(6.0))
+                                                        .rounded(px(3.0))
+                                                        .bg(theme.primary),
+                                                )
+                                            },
+                                        )
                                         .when(item_section == SettingsSection::Database, |el| {
                                             el.child(
                                                 div()
@@ -547,7 +566,7 @@ impl WorkspaceView {
                                 div()
                                     .text_xs()
                                     .text_color(muted)
-                                    .child(format!("Teabloom v{}", env!("CARGO_PKG_VERSION"))),
+                                    .child(format!("Teabloom v{}", current_app_version())),
                             ),
                     ),
             )
@@ -660,6 +679,7 @@ impl WorkspaceView {
         v_flex()
             .w_full()
             .gap_6()
+            .child(self.render_settings_update_card(locale, cx))
             .child(
                 v_flex()
                     .w_full()
@@ -901,6 +921,609 @@ impl WorkspaceView {
                                                 .text_color(muted)
                                                 .child(keys),
                                         )
+                                },
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_settings_update_card(&self, locale: Locale, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let is_dark = theme.is_dark();
+        let card_bg = theme.sidebar.opacity(0.42);
+        let border_color = theme.border;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let live_color = theme::live_accent(is_dark);
+        let warn_color = theme::warning_color(is_dark);
+        let err_color = theme::error_color(is_dark);
+
+        let cur_ver = current_app_version();
+        let last_checked_str = self.updater.formatted_last_checked(locale);
+        let channel = self.updater.channel;
+        let auto_check = self.updater.auto_check_enabled;
+        let busy_transfer = self.updater.is_busy_transfer();
+        let is_checking = matches!(self.updater.phase, UpdaterPhase::Checking);
+
+        let can_install = self
+            .updater
+            .capability
+            .as_ref()
+            .is_some_and(|c| c.can_install_in_place());
+        let cap_hint = self
+            .updater
+            .capability
+            .as_ref()
+            .and_then(|c| locale.update_capability_hint(c));
+
+        let release_url = match &self.updater.phase {
+            UpdaterPhase::UpdateAvailable { manifest }
+            | UpdaterPhase::Downloading { manifest, .. }
+            | UpdaterPhase::Verifying { manifest }
+            | UpdaterPhase::ReadyToRestart { manifest, .. } => manifest.release_url.clone(),
+            UpdaterPhase::Error { release_url, .. } => release_url.clone(),
+            _ => channel.default_releases_url().to_string(),
+        };
+        let release_url_for_btn = release_url.clone();
+
+        let status_body: Option<AnyElement> = match &self.updater.phase {
+            UpdaterPhase::Idle => None,
+            UpdaterPhase::Checking => Some(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .child(Spinner::new().xsmall().color(theme.primary))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(locale.update_status_checking()),
+                    )
+                    .into_any_element(),
+            ),
+            UpdaterPhase::UpToDate {
+                current_version, ..
+            } => Some(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .size(px(7.0))
+                            .rounded(px(4.0))
+                            .bg(live_color),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(live_color)
+                            .child(locale.update_status_up_to_date(current_version)),
+                    )
+                    .into_any_element(),
+            ),
+            UpdaterPhase::UpdateAvailable { manifest } => {
+                let size_label = manifest
+                    .assets
+                    .macos_arm64
+                    .as_ref()
+                    .map(|a| format_bytes(a.size_bytes));
+                let notes = manifest.notes_summary.trim().to_string();
+                let ver = manifest.version.clone();
+                Some(
+                    v_flex()
+                        .w_full()
+                        .gap_2()
+                        .p_3()
+                        .rounded(px(8.0))
+                        .bg(theme.primary.opacity(0.08))
+                        .border_1()
+                        .border_color(theme.primary.opacity(0.28))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Icon::new(IconName::ArrowUp)
+                                                .size(px(13.0))
+                                                .text_color(theme.primary),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(fg)
+                                                .child(locale.update_status_available(&ver)),
+                                        ),
+                                )
+                                .when_some(size_label, |el, sz| {
+                                    el.child(div().text_xs().text_color(muted).child(sz))
+                                }),
+                        )
+                        .when(!notes.is_empty(), |el| {
+                            el.child(div().text_xs().text_color(muted).child(notes))
+                        })
+                        .into_any_element(),
+                )
+            }
+            UpdaterPhase::Downloading {
+                received_bytes,
+                total_bytes,
+                ..
+            } => {
+                let pct = download_percentage(*received_bytes, *total_bytes);
+                let rec_s = format_bytes(*received_bytes);
+                let tot_s = total_bytes.map(format_bytes);
+                let label = locale.update_status_downloading(&rec_s, tot_s.as_deref(), pct);
+                let fill_ratio = pct.unwrap_or(0) as f32 / 100.0;
+                Some(
+                    v_flex()
+                        .w_full()
+                        .gap_2()
+                        .p_3()
+                        .rounded(px(8.0))
+                        .bg(theme.secondary.opacity(0.5))
+                        .border_1()
+                        .border_color(border_color)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(Spinner::new().xsmall().color(theme.primary))
+                                        .child(div().text_xs().text_color(fg).child(label)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(6.0))
+                                .rounded(px(3.0))
+                                .bg(theme.border)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui_kit::relative(fill_ratio))
+                                        .rounded(px(3.0))
+                                        .bg(theme.primary),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            UpdaterPhase::Verifying { .. } => Some(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .child(Spinner::new().xsmall().color(theme.primary))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(fg)
+                            .child(locale.update_status_verifying()),
+                    )
+                    .into_any_element(),
+            ),
+            UpdaterPhase::ReadyToRestart { manifest, .. } => Some(
+                h_flex()
+                    .w_full()
+                    .p_3()
+                    .gap_2()
+                    .items_center()
+                    .rounded(px(8.0))
+                    .bg(live_color.opacity(0.10))
+                    .border_1()
+                    .border_color(live_color.opacity(0.32))
+                    .child(
+                        Icon::new(IconName::Check)
+                            .size(px(14.0))
+                            .text_color(live_color),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(fg)
+                            .child(locale.update_status_ready_to_restart(&manifest.version)),
+                    )
+                    .into_any_element(),
+            ),
+            UpdaterPhase::Installing { version } => Some(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .child(Spinner::new().xsmall().color(theme.primary))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(fg)
+                            .child(locale.update_status_installing(version)),
+                    )
+                    .into_any_element(),
+            ),
+            UpdaterPhase::Error {
+                kind, status_code, ..
+            } => Some(
+                div()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.0))
+                    .bg(err_color.opacity(0.10))
+                    .border_1()
+                    .border_color(err_color.opacity(0.28))
+                    .text_xs()
+                    .text_color(err_color)
+                    .child(locale.format_update_error(*kind, *status_code))
+                    .into_any_element(),
+            ),
+        };
+
+        let primary_action: AnyElement = match &self.updater.phase {
+            UpdaterPhase::UpdateAvailable { .. } => {
+                if can_install {
+                    Button::new("btn-settings-update-download")
+                        .small()
+                        .primary()
+                        .icon(IconName::Download)
+                        .label(locale.btn_download_update())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.start_update_download(window, cx);
+                        }))
+                        .into_any_element()
+                } else {
+                    Button::new("btn-settings-update-recheck-avail")
+                        .small()
+                        .outline()
+                        .icon(IconName::RefreshCw)
+                        .label(locale.btn_check_updates())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.check_for_updates(true, window, cx);
+                        }))
+                        .into_any_element()
+                }
+            }
+            UpdaterPhase::Downloading { .. } => Button::new("btn-settings-update-cancel")
+                .small()
+                .outline()
+                .icon(IconName::Close)
+                .label(locale.btn_cancel_download())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.cancel_update_download(cx);
+                }))
+                .into_any_element(),
+            UpdaterPhase::Verifying { .. } | UpdaterPhase::Installing { .. } => {
+                Button::new("btn-settings-update-busy")
+                    .small()
+                    .outline()
+                    .loading(true)
+                    .disabled(true)
+                    .label(locale.btn_check_updates())
+                    .into_any_element()
+            }
+            UpdaterPhase::ReadyToRestart { .. } => Button::new("btn-settings-update-restart")
+                .small()
+                .primary()
+                .icon(IconName::RefreshCw)
+                .label(locale.btn_restart_to_update())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.restart_and_apply_update(window, cx);
+                }))
+                .into_any_element(),
+            UpdaterPhase::Error { .. } => Button::new("btn-settings-update-retry")
+                .small()
+                .outline()
+                .icon(IconName::RefreshCw)
+                .label(locale.btn_retry_update())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.check_for_updates(true, window, cx);
+                }))
+                .into_any_element(),
+            UpdaterPhase::Idle | UpdaterPhase::Checking | UpdaterPhase::UpToDate { .. } => {
+                Button::new("btn-settings-update-check")
+                    .small()
+                    .outline()
+                    .icon(IconName::RefreshCw)
+                    .loading(is_checking)
+                    .disabled(is_checking)
+                    .label(locale.btn_check_updates())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.check_for_updates(true, window, cx);
+                    }))
+                    .into_any_element()
+            }
+        };
+
+        let channel_options = [
+            (
+                UpdateChannel::Stable,
+                locale.update_channel_name(UpdateChannel::Stable),
+            ),
+            (
+                UpdateChannel::Nightly,
+                locale.update_channel_name(UpdateChannel::Nightly),
+            ),
+        ];
+        let auto_options = [
+            (true, locale.settings_update_toggle_on()),
+            (false, locale.settings_update_toggle_off()),
+        ];
+        let notice = self.updater.notice.clone();
+
+        v_flex()
+            .w_full()
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(border_color)
+            .bg(card_bg)
+            // Header + status + actions
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_4()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_4()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(2.0))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Icon::new(IconName::Download)
+                                                    .size(px(14.0))
+                                                    .text_color(muted),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(fg)
+                                                    .child(locale.settings_update_heading()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(locale.settings_update_desc()),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .pt(px(2.0))
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(locale.settings_update_current_version(cur_ver))
+                                            .child("·")
+                                            .child(
+                                                locale
+                                                    .settings_update_last_checked(&last_checked_str),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(primary_action)
+                                    .child(
+                                        Button::new("btn-settings-update-open-github")
+                                            .small()
+                                            .ghost()
+                                            .icon(IconName::ArrowUpRight)
+                                            .label(locale.btn_open_github_releases())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_update_release_url(
+                                                    &release_url_for_btn,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .children(status_body)
+                    .when_some(notice, |el, msg| {
+                        el.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(6.0))
+                                .bg(warn_color.opacity(0.10))
+                                .border_1()
+                                .border_color(warn_color.opacity(0.28))
+                                .text_xs()
+                                .text_color(warn_color)
+                                .child(msg),
+                        )
+                    })
+                    .when_some(cap_hint, |el, hint| {
+                        el.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(6.0))
+                                .bg(theme.secondary.opacity(0.55))
+                                .border_1()
+                                .border_color(border_color)
+                                .text_xs()
+                                .text_color(muted)
+                                .child(hint),
+                        )
+                    }),
+            )
+            // Channel switcher (1B: Stable / Nightly)
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .gap_4()
+                    .items_center()
+                    .justify_between()
+                    .border_t_1()
+                    .border_color(border_color)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(fg)
+                                    .child(locale.settings_update_channel_label()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(locale.settings_update_channel_desc()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .p(px(2.0))
+                            .gap(px(2.0))
+                            .rounded(px(8.0))
+                            .bg(theme.secondary)
+                            .border_1()
+                            .border_color(border_color)
+                            .children(channel_options.into_iter().enumerate().map(
+                                |(i, (opt, lbl))| {
+                                    let selected = channel == opt;
+                                    div()
+                                        .id(("settings-update-channel", i))
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(if selected {
+                                            border_color
+                                        } else {
+                                            gpui_kit::transparent_black()
+                                        })
+                                        .bg(if selected {
+                                            theme.background
+                                        } else {
+                                            gpui_kit::transparent_black()
+                                        })
+                                        .text_xs()
+                                        .font_weight(if selected {
+                                            gpui_kit::FontWeight::MEDIUM
+                                        } else {
+                                            gpui_kit::FontWeight::NORMAL
+                                        })
+                                        .text_color(if selected { fg } else { muted })
+                                        .when(!busy_transfer, |el| el.cursor_pointer())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.set_update_channel(opt, window, cx);
+                                        }))
+                                        .child(lbl)
+                                },
+                            )),
+                    ),
+            )
+            // Startup auto-check toggle (2A: 5s delay, 24h throttle)
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .gap_4()
+                    .items_center()
+                    .justify_between()
+                    .border_t_1()
+                    .border_color(border_color)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(fg)
+                                    .child(locale.settings_update_auto_check_label()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(locale.settings_update_auto_check_desc()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .p(px(2.0))
+                            .gap(px(2.0))
+                            .rounded(px(8.0))
+                            .bg(theme.secondary)
+                            .border_1()
+                            .border_color(border_color)
+                            .children(auto_options.into_iter().enumerate().map(
+                                |(i, (opt, lbl))| {
+                                    let selected = auto_check == opt;
+                                    div()
+                                        .id(("settings-update-auto", i))
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(if selected {
+                                            border_color
+                                        } else {
+                                            gpui_kit::transparent_black()
+                                        })
+                                        .bg(if selected {
+                                            theme.background
+                                        } else {
+                                            gpui_kit::transparent_black()
+                                        })
+                                        .text_xs()
+                                        .font_weight(if selected {
+                                            gpui_kit::FontWeight::MEDIUM
+                                        } else {
+                                            gpui_kit::FontWeight::NORMAL
+                                        })
+                                        .text_color(if selected { fg } else { muted })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_auto_check_updates(opt, cx);
+                                        }))
+                                        .child(lbl)
                                 },
                             )),
                     ),

@@ -10,12 +10,13 @@ pub mod realtime;
 pub mod seed;
 pub mod service;
 pub mod tree;
+pub mod updater;
 
 pub use cache::{
     CACHE_SCHEMA_VERSION, CachedManifest, CachedTableSnapshot, DiskCache,
     cache_key_for_database_url,
 };
-pub use config::{ConfigSource, TeabloomConfig};
+pub use config::{ConfigSource, TeabloomConfig, UpdatePreferences};
 pub use error::{CoreError, Result};
 pub use formula::{
     DEFAULT_BATCH_TIMEOUT_MS, DEFAULT_CELL_TIMEOUT_MS, FormulaColPlan, FormulaDeps, FormulaEngine,
@@ -54,6 +55,18 @@ pub use service::{
     TreeNodeResult, UpsertFormulaResult,
 };
 pub use tree::{SortOrderPlan, TableSnapshot, TreeIndex, VisibleRow};
+pub use updater::{
+    ALLOWED_UPDATE_HOSTS, AUTO_CHECK_INTERVAL_SECS, DEFAULT_STARTUP_CHECK_DELAY_SECS,
+    DownloadProgress, MANIFEST_SCHEMA_VERSION, REPO_NAME, REPO_OWNER, ReleaseAsset, ReleaseAssets,
+    ReleaseManifest, RuntimeInstallCapability, StagedUpdate, SwapScriptConfig, UpdateAvailability,
+    UpdateChannel, UpdateError, UpdateErrorKind, UpdaterClient, UrlPolicy,
+    cleanup_stale_update_artifacts, compute_file_sha256, current_app_version,
+    default_updates_cache_dir, detect_current_install_capability, detect_install_capability,
+    extract_plist_string, format_bytes, generate_swap_script, is_remote_newer,
+    is_valid_sha256_hex, launch_detached_swap_helper, parse_version, resolve_app_bundle_from_exe,
+    shell_single_quote, should_auto_check, validate_manifest, validate_staged_app_bundle,
+    validate_update_url, verify_file_sha256,
+};
 
 #[cfg(test)]
 mod tests {

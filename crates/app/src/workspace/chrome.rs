@@ -1641,6 +1641,32 @@ impl WorkspaceView {
         let right_dock_open = self.is_right_dock_open(cx);
         let active_icon_color = theme.primary;
         let inactive_icon_color = theme.muted_foreground;
+        let is_dark = theme.is_dark();
+        let live_color = theme::live_accent(is_dark);
+
+        let update_badge: Option<(String, gpui_kit::Hsla, bool)> = match &self.updater.phase {
+            UpdaterPhase::UpdateAvailable { manifest } => Some((
+                locale.update_badge_available(&manifest.version),
+                theme.primary,
+                false,
+            )),
+            UpdaterPhase::Downloading {
+                received_bytes,
+                total_bytes,
+                ..
+            } => Some((
+                locale.update_badge_downloading(download_percentage(*received_bytes, *total_bytes)),
+                theme.primary,
+                true,
+            )),
+            UpdaterPhase::Verifying { .. } => {
+                Some((locale.update_badge_downloading(None), theme.primary, true))
+            }
+            UpdaterPhase::ReadyToRestart { .. } => {
+                Some((locale.update_badge_ready().to_string(), live_color, false))
+            }
+            _ => None,
+        };
 
         h_flex()
             .w_full()
@@ -1710,7 +1736,33 @@ impl WorkspaceView {
                             })
                             .child(div().min_w_0().truncate().child(selected_info)),
                     )
-                    .child(div().flex_shrink_0().child(right_hint)),
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_2()
+                            .when_some(update_badge, |el, (badge_label, accent, spinning)| {
+                                el.child(
+                                    Button::new("status-update-badge")
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .loading(spinning)
+                                        .label(badge_label)
+                                        .tooltip(locale.update_badge_tooltip())
+                                        .tooltip_placement(Placement::Top)
+                                        .text_color(accent)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_settings_page(
+                                                SettingsSection::General,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .child(div().flex_shrink_0().child(right_hint)),
+                    ),
             )
             .child(
                 h_flex()

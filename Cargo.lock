@@ -7216,9 +7216,17 @@ name = "teabloom-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "chrono",
  "dirs 6.0.0",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
  "rquickjs",
+ "rustls",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -7227,6 +7235,7 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "tracing",
+ "url",
 ]
 
 [[package]]
