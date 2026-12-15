@@ -3,6 +3,7 @@ pub mod config;
 pub mod error;
 pub mod formula;
 pub mod ident;
+pub mod import_export;
 pub mod model;
 pub mod pg;
 pub mod realtime;
@@ -21,6 +22,14 @@ pub use formula::{
     FormulaPlan, RefTableIndex, analyze_formula_deps,
 };
 pub use ident::{qualified_data_table, quote_ident, validate_column_name, validate_table_name};
+pub use import_export::{
+    DataFileFormat, ExportOptions, ExportOutput, ExportScope, IMPORT_MAX_COLLECTED_ERRORS,
+    IMPORT_MAX_DISPLAY_ERRORS, IMPORT_PREVIEW_SAMPLE_ROWS, ImportColumnMapping, ImportColumnTarget,
+    ImportCommitPlan, ImportCommitResult, ImportErrorKind, ImportMappingConfig, ImportRawCell,
+    ImportRowError, ImportValidationReport, MAX_IMPORT_BYTES, MAX_IMPORT_ROWS, ParsedImportRow,
+    ParsedImportTable, PlannedImportRow, UTF8_BOM, apply_import_plan_local, auto_map_columns,
+    export_snapshot_to_bytes, parse_import_bytes, validate_and_plan_import,
+};
 pub use model::{
     ActorSource, AuditContext, BatchOpResult, BatchRowOp, BatchWriteResult, CellValue,
     ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch,

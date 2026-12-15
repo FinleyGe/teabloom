@@ -2,7 +2,7 @@
 //! auto-detection and runtime switching via a GPUI `Global`.
 
 use gpui_kit::{App, Global};
-use teabloom_core::ColType;
+use teabloom_core::{ColType, ImportErrorKind, ImportRowError};
 
 /// User-selected language preference persisted in `config.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1863,6 +1863,329 @@ impl Locale {
     pub fn theme_dark(self) -> &'static str {
         self.pick("Dark", "深色")
     }
+
+    // --- CSV / JSON Import & Export ---
+
+    pub fn menu_import_export(self) -> &'static str {
+        self.pick("Import / Export", "导入 / 导出")
+    }
+
+    pub fn menu_export_data(self) -> &'static str {
+        self.pick("Export CSV / JSON…", "导出 CSV / JSON…")
+    }
+
+    pub fn menu_import_data(self) -> &'static str {
+        self.pick("Import CSV / JSON…", "导入 CSV / JSON…")
+    }
+
+    pub fn sheet_export_title(self, table_display: &str) -> String {
+        match self {
+            Self::En => format!("Export “{table_display}”"),
+            Self::ZhCn => format!("导出「{table_display}」"),
+        }
+    }
+
+    pub fn export_format_label(self) -> &'static str {
+        self.pick("Format", "文件格式")
+    }
+
+    pub fn export_format_csv(self) -> &'static str {
+        self.pick("CSV (.csv · UTF-8 BOM)", "CSV (.csv · UTF-8 BOM)")
+    }
+
+    pub fn export_format_json(self) -> &'static str {
+        self.pick("JSON (.json)", "JSON (.json)")
+    }
+
+    pub fn export_scope_label(self) -> &'static str {
+        self.pick("Rows", "导出范围")
+    }
+
+    pub fn export_scope_current_view(self, n: usize) -> String {
+        let count = format_usize(n);
+        match self {
+            Self::En => format!("Current view ({count} rows)"),
+            Self::ZhCn => format!("当前视图结果（{count} 行）"),
+        }
+    }
+
+    pub fn export_scope_all_rows(self, n: usize) -> String {
+        let count = format_usize(n);
+        match self {
+            Self::En => format!("All rows ({count} rows)"),
+            Self::ZhCn => format!("整表全部行（{count} 行）"),
+        }
+    }
+
+    pub fn export_options_label(self) -> &'static str {
+        self.pick("Options", "导出选项")
+    }
+
+    pub fn export_include_formulas(self) -> &'static str {
+        self.pick("Include evaluated formula columns", "包含公式列计算值")
+    }
+
+    pub fn export_include_hierarchy(self) -> &'static str {
+        self.pick(
+            "Include hierarchy columns (id, parent_id)",
+            "包含层级列（id, parent_id）",
+        )
+    }
+
+    pub fn export_exclude_hidden_cols(self) -> &'static str {
+        self.pick("Exclude hidden columns", "排除隐藏列")
+    }
+
+    pub fn btn_export_file(self) -> &'static str {
+        self.pick("Export…", "导出…")
+    }
+
+    pub fn btn_exporting(self) -> &'static str {
+        self.pick("Exporting…", "正在导出…")
+    }
+
+    pub fn banner_exported_rows(self, n: usize, filename: &str) -> String {
+        let count = format_usize(n);
+        match self {
+            Self::En => format!("Exported {count} row(s) to {filename}."),
+            Self::ZhCn => format!("已导出 {count} 行到 {filename}。"),
+        }
+    }
+
+    pub fn banner_export_failed(self, err: &str) -> String {
+        match self {
+            Self::En => format!("Export failed: {err}"),
+            Self::ZhCn => format!("导出失败：{err}"),
+        }
+    }
+
+    pub fn import_picker_prompt(self) -> &'static str {
+        self.pick(
+            "Choose a CSV or JSON file to import",
+            "选择要导入的 CSV 或 JSON 文件",
+        )
+    }
+
+    pub fn import_unsupported_extension(self) -> &'static str {
+        self.pick(
+            "Unsupported file type. Choose a .csv or .json file.",
+            "不支持的文件类型，请选择 .csv 或 .json 文件。",
+        )
+    }
+
+    pub fn sheet_import_title(self, table_display: &str) -> String {
+        match self {
+            Self::En => format!("Import into “{table_display}”"),
+            Self::ZhCn => format!("导入数据到「{table_display}」"),
+        }
+    }
+
+    pub fn import_source_summary(self, file: &str, fmt: &str, rows: usize) -> String {
+        let count = format_usize(rows);
+        match self {
+            Self::En => format!("{file} · {fmt} · {count} row(s)"),
+            Self::ZhCn => format!("{file} · {fmt} · 共 {count} 行"),
+        }
+    }
+
+    pub fn import_choose_another_file(self) -> &'static str {
+        self.pick("Choose another file…", "重新选择文件…")
+    }
+
+    pub fn import_restore_hierarchy(self) -> &'static str {
+        self.pick(
+            "Restore tree hierarchy by source id / parent_id",
+            "按源 ID / 父 ID 还原树形层级",
+        )
+    }
+
+    pub fn import_mapping_heading(self) -> &'static str {
+        self.pick("Column Mapping", "列映射配置")
+    }
+
+    pub fn import_source_col(self) -> &'static str {
+        self.pick("Source Column", "源列名")
+    }
+
+    pub fn import_sample_value(self) -> &'static str {
+        self.pick("Sample", "首行样本")
+    }
+
+    pub fn import_target_col(self) -> &'static str {
+        self.pick("Target Column", "目标列")
+    }
+
+    pub fn import_target_ignore(self) -> &'static str {
+        self.pick("Ignore", "忽略")
+    }
+
+    pub fn import_target_source_id(self) -> &'static str {
+        self.pick("Source ID (id)", "源 ID (id)")
+    }
+
+    pub fn import_target_source_parent_id(self) -> &'static str {
+        self.pick("Source Parent ID (parent_id)", "源父 ID (parent_id)")
+    }
+
+    pub fn import_preview_heading(self, shown: usize, total: usize) -> String {
+        let total_s = format_usize(total);
+        match self {
+            Self::En => format!("Preview (first {shown} of {total_s} rows)"),
+            Self::ZhCn => format!("数据预览（前 {shown} 行 / 共 {total_s} 行）"),
+        }
+    }
+
+    pub fn import_preview_line_col(self) -> &'static str {
+        self.pick("Line", "行号")
+    }
+
+    pub fn import_validation_ready(self, n: usize) -> String {
+        let count = format_usize(n);
+        match self {
+            Self::En => {
+                format!("Validation passed. Ready to import {count} row(s) atomically.")
+            }
+            Self::ZhCn => {
+                format!("预校验通过，准备在单事务中原子导入 {count} 行。")
+            }
+        }
+    }
+
+    pub fn import_validation_blocked(self, err_count: usize) -> String {
+        let count = format_usize(err_count);
+        match self {
+            Self::En => format!(
+                "Import blocked: {count} error(s) detected. Fix the file or column mapping to continue."
+            ),
+            Self::ZhCn => format!(
+                "已阻断导入：共发现 {count} 处错误，请修正源文件或列映射后重试。"
+            ),
+        }
+    }
+
+    pub fn import_errors_more(self, remaining: usize) -> String {
+        let rem = format_usize(remaining);
+        match self {
+            Self::En => format!("… and {rem} more error(s) omitted."),
+            Self::ZhCn => format!("……其余 {rem} 条错误已省略。"),
+        }
+    }
+
+    pub fn btn_import_rows(self, n: usize) -> String {
+        let count = format_usize(n);
+        match self {
+            Self::En => format!("Import {count} row(s)"),
+            Self::ZhCn => format!("导入 {count} 行"),
+        }
+    }
+
+    pub fn btn_importing(self) -> &'static str {
+        self.pick("Importing…", "正在导入…")
+    }
+
+    pub fn banner_imported_rows(self, n: usize) -> String {
+        let count = format_usize(n);
+        match self {
+            Self::En => format!("Imported {count} row(s)."),
+            Self::ZhCn => format!("已导入 {count} 行。"),
+        }
+    }
+
+    pub fn banner_import_failed(self, err: &str) -> String {
+        match self {
+            Self::En => format!("Import failed: {err}"),
+            Self::ZhCn => format!("导入失败：{err}"),
+        }
+    }
+
+    pub fn format_import_error(self, err: &ImportRowError) -> String {
+        let line_prefix = match (self, err.source_line) {
+            (Self::En, Some(line)) => format!("Line {line} · "),
+            (Self::ZhCn, Some(line)) => format!("第 {line} 行 · "),
+            (_, None) => String::new(),
+        };
+        let col_prefix = match &err.column {
+            Some(c) => format!("{c} · "),
+            None => String::new(),
+        };
+        let raw_part = match (&err.raw_value, self) {
+            (Some(raw), Self::En) if !raw.is_empty() => format!("`{raw}` — "),
+            (Some(raw), Self::ZhCn) if !raw.is_empty() => format!("「{raw}」— "),
+            _ => String::new(),
+        };
+        let body = match err.kind {
+            ImportErrorKind::FileTooLarge => self
+                .pick(
+                    "File exceeds the 10 MiB import limit.",
+                    "文件大小超过 10 MiB 导入上限。",
+                )
+                .to_string(),
+            ImportErrorKind::RowLimitExceeded => self
+                .pick(
+                    "File exceeds the 5,000-row import limit.",
+                    "文件行数超过 5,000 行导入上限。",
+                )
+                .to_string(),
+            ImportErrorKind::InvalidUtf8 => self
+                .pick(
+                    "File is not valid UTF-8. Re-save it as UTF-8 and retry.",
+                    "文件不是有效的 UTF-8 编码，请转存为 UTF-8 后重试。",
+                )
+                .to_string(),
+            ImportErrorKind::EmptyFile => self
+                .pick(
+                    "File contains no data rows to import.",
+                    "文件为空或不包含任何数据行。",
+                )
+                .to_string(),
+            ImportErrorKind::DuplicateTargetMapping => match self {
+                Self::En => format!("Duplicate mapping to the same target ({}).", err.message),
+                Self::ZhCn => format!("多个源列重复映射到同一目标列（{}）。", err.message),
+            },
+            ImportErrorKind::ReadOnlyOrReservedTarget => match self {
+                Self::En => format!("Target column is read-only or reserved ({}).", err.message),
+                Self::ZhCn => format!("目标列为公式列或系统保留列，不可写入（{}）。", err.message),
+            },
+            ImportErrorKind::NoMappedColumns => self
+                .pick(
+                    "Map at least one source column to a writable table column.",
+                    "请至少将一个源列映射到可写物理列。",
+                )
+                .to_string(),
+            ImportErrorKind::MissingHierarchyColumn => self
+                .pick(
+                    "Hierarchy restore requires mapping both Source ID (id) and Source Parent ID (parent_id).",
+                    "开启层级还原时，必须同时映射「源 ID (id)」与「源父 ID (parent_id)」。",
+                )
+                .to_string(),
+            ImportErrorKind::DuplicateSourceId => match self {
+                Self::En => format!("Duplicate source ID: {}", err.message),
+                Self::ZhCn => format!("源 ID 重复：{}", err.message),
+            },
+            ImportErrorKind::DanglingParentId => match self {
+                Self::En => format!("Parent ID not found in file: {}", err.message),
+                Self::ZhCn => format!("父 ID 在当前文件中不存在（悬空引用）：{}", err.message),
+            },
+            ImportErrorKind::HierarchyCycle => match self {
+                Self::En => format!("Hierarchy cycle detected: {}", err.message),
+                Self::ZhCn => format!("检测到父子层级循环引用：{}", err.message),
+            },
+            ImportErrorKind::InvalidSourceId => match self {
+                Self::En => format!("Invalid source ID: {}", err.message),
+                Self::ZhCn => format!("无效的源 ID：{}", err.message),
+            },
+            ImportErrorKind::ParseSyntax => match self {
+                Self::En => format!("Syntax error: {}", err.message),
+                Self::ZhCn => format!("文件格式语法错误：{}", err.message),
+            },
+            ImportErrorKind::InvalidCellValue => match (&err.expected, self) {
+                (Some(exp), Self::En) => format!("{} (expected: {exp})", err.message),
+                (Some(exp), Self::ZhCn) => format!("{}（期望：{exp}）", err.message),
+                (None, _) => err.message.clone(),
+            },
+        };
+        format!("{line_prefix}{col_prefix}{raw_part}{body}")
+    }
 }
 
 #[cfg(test)]
@@ -1896,5 +2219,40 @@ mod tests {
             LocalePreference::from_config_str(None),
             LocalePreference::System
         );
+    }
+
+    #[test]
+    fn import_error_formatting_is_localized_in_en_and_zh() {
+        let kinds = [
+            ImportErrorKind::FileTooLarge,
+            ImportErrorKind::RowLimitExceeded,
+            ImportErrorKind::InvalidUtf8,
+            ImportErrorKind::ParseSyntax,
+            ImportErrorKind::EmptyFile,
+            ImportErrorKind::DuplicateTargetMapping,
+            ImportErrorKind::ReadOnlyOrReservedTarget,
+            ImportErrorKind::NoMappedColumns,
+            ImportErrorKind::MissingHierarchyColumn,
+            ImportErrorKind::InvalidCellValue,
+            ImportErrorKind::InvalidSourceId,
+            ImportErrorKind::DuplicateSourceId,
+            ImportErrorKind::DanglingParentId,
+            ImportErrorKind::HierarchyCycle,
+        ];
+        for kind in kinds {
+            let err = ImportRowError {
+                kind,
+                source_line: Some(7),
+                column: Some("status".into()),
+                raw_value: Some("BadVal".into()),
+                expected: Some("Todo, Done".into()),
+                message: "invalid value".into(),
+            };
+            let en = Locale::En.format_import_error(&err);
+            let zh = Locale::ZhCn.format_import_error(&err);
+            assert!(en.contains("Line 7"), "missing EN line prefix: {en}");
+            assert!(zh.contains("第 7 行"), "missing ZH line prefix: {zh}");
+            assert_ne!(en, zh, "EN and ZH should differ for {kind:?}");
+        }
     }
 }

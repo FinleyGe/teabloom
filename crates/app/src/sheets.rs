@@ -2,8 +2,9 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::{App, AppContext as _, Entity, Subscription, Window};
 use teabloom_core::{
     CellValue, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch, ConditionalStyleRule,
-    NewColumnDef, NewTableDef, RowId, SelectOption, StyleConditionOp, StyleTarget, TeabloomConfig,
-    ViewType, validate_column_name, validate_table_name,
+    DataFileFormat, ExportScope, ImportMappingConfig, ImportValidationReport, NewColumnDef,
+    NewTableDef, ParsedImportTable, RowId, SelectOption, StyleConditionOp, StyleTarget,
+    TeabloomConfig, ViewType, validate_column_name, validate_table_name,
 };
 
 use crate::i18n::{Locale, current_locale};
@@ -85,6 +86,44 @@ pub enum ActiveSheet {
     CreateTable(CreateTableForm),
     RenameTable(RenameTableForm),
     ViewForm(ViewForm),
+    ExportTable(ExportTableForm),
+    ImportTable(ImportTableForm),
+}
+
+pub struct ExportTableForm {
+    pub table_name: String,
+    pub format: DataFileFormat,
+    pub scope: ExportScope,
+    pub include_formulas: bool,
+    pub include_hierarchy: bool,
+    pub exclude_hidden_columns: bool,
+    pub submitting: bool,
+    pub error: Option<String>,
+}
+
+impl ExportTableForm {
+    pub fn new(table_name: String, tree_enabled: bool) -> Self {
+        Self {
+            table_name,
+            format: DataFileFormat::Csv,
+            scope: ExportScope::CurrentView,
+            include_formulas: true,
+            include_hierarchy: tree_enabled,
+            exclude_hidden_columns: true,
+            submitting: false,
+            error: None,
+        }
+    }
+}
+
+pub struct ImportTableForm {
+    pub table_name: String,
+    pub file_name: String,
+    pub parsed: ParsedImportTable,
+    pub mapping: ImportMappingConfig,
+    pub report: ImportValidationReport,
+    pub submitting: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

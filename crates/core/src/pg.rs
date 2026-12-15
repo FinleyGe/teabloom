@@ -6,6 +6,7 @@ use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 
 use crate::error::{CoreError, Result};
 use crate::ident::{qualified_data_table, quote_ident, validate_column_name, validate_table_name};
+use crate::import_export::{ImportCommitPlan, ImportCommitResult, MAX_IMPORT_ROWS};
 use crate::model::{
     ActorSource, AuditContext, BatchOpResult, BatchRowOp, BatchWriteResult, CellValue,
     ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch,
@@ -1956,6 +1957,219 @@ impl PgStore {
             ref_map,
             results,
         })
+    }
+
+    /// Atomically import 1..=5,000 pre-validated rows inside a single PostgreSQL transaction.
+    ///
+    /// Rows are inserted depth-by-depth using multi-row `INSERT ... VALUES (...), (...) RETURNING`
+    /// chunks so parent `RowId`s are always materialized before children while keeping bound
+    /// parameter counts well below PostgreSQL's 65,535 limit. Any SQL or constraint failure drops
+    /// the transaction and rolls back all rows and audit entries together.
+    pub async fn import_rows_atomic(
+        &self,
+        schema: &TableSchema,
+        plan: &ImportCommitPlan,
+        audit_override: Option<&AuditContext>,
+    ) -> Result<ImportCommitResult> {
+        if plan.rows.is_empty() {
+            return Err(CoreError::InvalidValue {
+                column: "rows".to_string(),
+                expected: format!("1..={MAX_IMPORT_ROWS} rows"),
+                detail: "import plan contains no rows".to_string(),
+            });
+        }
+        if plan.rows.len() > MAX_IMPORT_ROWS {
+            return Err(CoreError::InvalidValue {
+                column: "rows".to_string(),
+                expected: format!("at most {MAX_IMPORT_ROWS} rows"),
+                detail: format!("import plan has {} rows", plan.rows.len()),
+            });
+        }
+
+        let fq_table = qualified_data_table(&schema.name)?;
+        let select_cols = build_select_list(schema)?;
+        let phys_cols: Vec<&ColumnSchema> = schema
+            .columns
+            .iter()
+            .filter(|c| !c.is_formula && c.col_type != ColType::Formula)
+            .collect();
+
+        let mut insert_col_names = Vec::with_capacity(2 + phys_cols.len());
+        insert_col_names.push("parent_id".to_string());
+        insert_col_names.push("sort_order".to_string());
+        for col in &phys_cols {
+            insert_col_names.push(quote_ident(&col.name)?);
+        }
+        let insert_cols_sql = insert_col_names.join(", ");
+
+        let params_per_row = (2 + phys_cols.len()).max(1);
+        let chunk_size = (60_000 / params_per_row).clamp(1, 100);
+
+        let audit = audit_override
+            .cloned()
+            .unwrap_or_else(|| self.default_audit.clone());
+        let (mut tx, batch_id) = self.begin_audited_batch_tx(&audit).await?;
+
+        let mut source_to_db_id: HashMap<String, RowId> = HashMap::with_capacity(plan.rows.len());
+        let mut created_ids: std::collections::HashSet<RowId> =
+            std::collections::HashSet::with_capacity(plan.rows.len());
+        let mut sort_cache: HashMap<Option<RowId>, f64> = HashMap::new();
+        let mut inserted_rows: Vec<RowData> = Vec::with_capacity(plan.rows.len());
+
+        // Iterate contiguous slices grouped by `depth` so all parents from earlier depths are
+        // already resolved in `source_to_db_id`.
+        let mut idx = 0usize;
+        while idx < plan.rows.len() {
+            let layer_depth = plan.rows[idx].depth;
+            let mut layer_end = idx + 1;
+            while layer_end < plan.rows.len() && plan.rows[layer_end].depth == layer_depth {
+                layer_end += 1;
+            }
+            let layer = &plan.rows[idx..layer_end];
+
+            for chunk in layer.chunks(chunk_size) {
+                let mut resolved_meta: Vec<(Option<RowId>, f64)> = Vec::with_capacity(chunk.len());
+                for planned in chunk {
+                    let parent_id = if plan.restore_hierarchy {
+                        match planned.parent_source_key.as_deref() {
+                            Some(pk) => {
+                                let pid = source_to_db_id.get(pk).copied().ok_or_else(|| {
+                                    CoreError::ConstraintViolation(format!(
+                                        "parent source ID `{pk}` was not materialized before child on line {}",
+                                        planned.source_line
+                                    ))
+                                })?;
+                                Some(pid)
+                            }
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+
+                    let sort_order = if let Some(pid) = parent_id
+                        && created_ids.contains(&pid)
+                    {
+                        let entry = sort_cache.entry(Some(pid)).or_insert(0.0);
+                        *entry += SORT_ORDER_STEP;
+                        *entry
+                    } else {
+                        next_sort_order_in_tx(&mut tx, &fq_table, parent_id, &mut sort_cache)
+                            .await?
+                    };
+                    resolved_meta.push((parent_id, sort_order));
+                }
+
+                let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!(
+                    "INSERT INTO {fq_table} ({insert_cols_sql}) VALUES "
+                ));
+                for (row_pos, (planned, &(parent_id, sort_order))) in
+                    chunk.iter().zip(resolved_meta.iter()).enumerate()
+                {
+                    if row_pos > 0 {
+                        qb.push(", ");
+                    }
+                    qb.push("(");
+                    qb.push_bind(parent_id);
+                    qb.push(", ");
+                    qb.push_bind(sort_order);
+                    for col in &phys_cols {
+                        qb.push(", ");
+                        let val = planned
+                            .values
+                            .get(&col.name)
+                            .cloned()
+                            .unwrap_or(CellValue::Null);
+                        push_cell_bind(&mut qb, col, val)?;
+                    }
+                    qb.push(")");
+                }
+                qb.push(format!(" RETURNING {select_cols}"));
+
+                let pg_rows = qb.build().fetch_all(&mut *tx).await?;
+                if pg_rows.len() != chunk.len() {
+                    return Err(CoreError::ConstraintViolation(format!(
+                        "expected {} inserted rows from RETURNING, got {}",
+                        chunk.len(),
+                        pg_rows.len()
+                    )));
+                }
+
+                for (planned, pg_row) in chunk.iter().zip(pg_rows.iter()) {
+                    let row = decode_row(pg_row, schema)?;
+                    created_ids.insert(row.id);
+                    if plan.restore_hierarchy
+                        && let Some(ref sk) = planned.source_key
+                    {
+                        source_to_db_id.insert(sk.clone(), row.id);
+                    }
+                    inserted_rows.push(row);
+                }
+            }
+
+            idx = layer_end;
+        }
+
+        tx.commit().await?;
+
+        Ok(ImportCommitResult {
+            table: schema.name.clone(),
+            batch_id,
+            inserted_count: inserted_rows.len(),
+            inserted_rows,
+        })
+    }
+
+    /// Delete an arbitrary number of root rows inside a single audited PostgreSQL transaction.
+    ///
+    /// Used for atomic single-transaction Undo of >200-row imports without splitting across
+    /// `MAX_BATCH_ROW_OPS` chunks.
+    pub async fn delete_rows_by_ids(
+        &self,
+        schema: &TableSchema,
+        root_ids: &[RowId],
+        policy: ChildDeletePolicy,
+        audit_override: Option<&AuditContext>,
+    ) -> Result<u64> {
+        if root_ids.is_empty() {
+            return Ok(0);
+        }
+
+        let fq_table = qualified_data_table(&schema.name)?;
+        let audit = audit_override
+            .cloned()
+            .unwrap_or_else(|| self.default_audit.clone());
+        let (mut tx, _) = self.begin_audited_batch_tx(&audit).await?;
+
+        let deleted = match policy {
+            ChildDeletePolicy::Cascade => {
+                let del_sql = format!(
+                    r#"
+                    WITH RECURSIVE sub(id) AS (
+                        SELECT id FROM {fq_table} WHERE id = ANY($1)
+                        UNION ALL
+                        SELECT t.id FROM {fq_table} t JOIN sub s ON t.parent_id = s.id
+                    )
+                    DELETE FROM {fq_table} WHERE id IN (SELECT id FROM sub)
+                    "#
+                );
+                sqlx::query(&del_sql)
+                    .bind(root_ids)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected()
+            }
+            ChildDeletePolicy::Reject | ChildDeletePolicy::Reparent => {
+                let mut total = 0u64;
+                for &rid in root_ids {
+                    total += delete_row_in_tx(&mut tx, schema, rid, policy).await?;
+                }
+                total
+            }
+        };
+
+        tx.commit().await?;
+        Ok(deleted)
     }
 
     // -----------------------------------------------------------------------

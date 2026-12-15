@@ -663,6 +663,41 @@ impl WorkspaceView {
                                             })),
                                     ),
                             )
+                            .when(!self.active_table_name.is_empty() && !is_blocking, |el| {
+                                let ws_io = ws_weak.clone();
+                                el.child(
+                                    Button::new("btn-import-export")
+                                        .small()
+                                        .ghost()
+                                        .icon(IconName::ArrowDownUp)
+                                        .tooltip(locale.menu_import_export())
+                                        .dropdown_menu(move |menu, _window, _cx| {
+                                            let ws_exp = ws_io.clone();
+                                            let ws_imp = ws_io.clone();
+                                            menu.item(
+                                                PopupMenuItem::new(locale.menu_export_data())
+                                                    .icon(IconName::FileDown)
+                                                    .on_click(move |_, _window, cx| {
+                                                        let _ = ws_exp.update(cx, |ws, cx| {
+                                                            ws.open_export_sheet(cx);
+                                                        });
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new(locale.menu_import_data())
+                                                    .icon(IconName::FileUp)
+                                                    .disabled(write_disabled)
+                                                    .on_click(move |_, window, cx| {
+                                                        let _ = ws_imp.update(cx, |ws, cx| {
+                                                            ws.trigger_import_file_picker(
+                                                                window, cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            )
+                                        }),
+                                )
+                            })
                             .child(
                                 h_flex()
                                     .items_center()

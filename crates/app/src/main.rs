@@ -22,6 +22,7 @@ assets::icon_assets!(
     AppIconAssets,
     [
         ArrowDown,
+        ArrowDownUp,
         ArrowLeft,
         ArrowUp,
         ArrowUpRight,
@@ -34,9 +35,12 @@ assets::icon_assets!(
         CopyPlus,
         CornerDownRight,
         Database,
+        Download,
         Ellipsis,
         Eye,
         EyeOff,
+        FileDown,
+        FileUp,
         FoldVertical,
         HardDrive,
         Hash,
@@ -66,6 +70,7 @@ assets::icon_assets!(
         Type,
         Undo2,
         UnfoldVertical,
+        Upload,
     ]
 );
 
@@ -317,6 +322,7 @@ mod tests {
     fn teabloom_assets_resolve_all_app_and_default_icons() {
         let icons = [
             IconName::ArrowDown,
+            IconName::ArrowDownUp,
             IconName::ArrowLeft,
             IconName::ArrowUp,
             IconName::ArrowUpRight,
@@ -329,9 +335,12 @@ mod tests {
             IconName::CopyPlus,
             IconName::CornerDownRight,
             IconName::Database,
+            IconName::Download,
             IconName::Ellipsis,
             IconName::Eye,
             IconName::EyeOff,
+            IconName::FileDown,
+            IconName::FileUp,
             IconName::FoldVertical,
             IconName::HardDrive,
             IconName::Hash,
@@ -361,6 +370,7 @@ mod tests {
             IconName::Type,
             IconName::Undo2,
             IconName::UnfoldVertical,
+            IconName::Upload,
             // Also verify default gpui-component icons used by Teabloom resolve via fallback
             IconName::Search,
             IconName::Check,

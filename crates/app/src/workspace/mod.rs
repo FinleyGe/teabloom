@@ -4,6 +4,7 @@ mod connection;
 mod dock;
 mod editing;
 mod fill_handle;
+mod import_export;
 mod modals;
 mod multi_select;
 mod rows;

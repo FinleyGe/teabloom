@@ -175,10 +175,20 @@ impl WorkspaceView {
                     cx,
                 );
             }
-            UndoEntry::BatchRowsCreated { rows } => {
+            UndoEntry::BatchRowsCreated { rows, .. } => {
                 if is_undo {
-                    let root_ids: Vec<RowId> = rows.iter().map(|r| r.id).collect();
-                    let parent_ids: Vec<RowId> = rows.iter().filter_map(|r| r.parent_id).collect();
+                    let inserted_set: std::collections::HashSet<RowId> =
+                        rows.iter().map(|r| r.id).collect();
+                    let root_ids: Vec<RowId> = rows
+                        .iter()
+                        .filter(|r| r.parent_id.is_none_or(|pid| !inserted_set.contains(&pid)))
+                        .map(|r| r.id)
+                        .collect();
+                    let parent_ids: Vec<RowId> = rows
+                        .iter()
+                        .filter_map(|r| r.parent_id)
+                        .filter(|pid| !inserted_set.contains(pid))
+                        .collect();
                     self.apply_batch_delete_for_undo(
                         target_table,
                         root_ids,
@@ -825,23 +835,10 @@ impl WorkspaceView {
             DbBackend::Connected { core, .. } => {
                 let core = core.clone();
                 let table_c = target_table.clone();
-                let ops: Vec<BatchRowOp> = root_ids
-                    .iter()
-                    .map(|&id| BatchRowOp::Delete {
-                        id,
-                        child_policy: policy,
-                    })
-                    .collect();
+                let root_ids_for_pg = root_ids.clone();
                 let rx = self.tokio.spawn(async move {
-                    let audit = AuditContext::desktop().with_detail("undo_batch_delete");
-                    let mut deleted: u64 = 0;
-                    for chunk in ops.chunks(MAX_BATCH_ROW_OPS) {
-                        let res = core.batch_write_rows(&table_c, chunk, Some(&audit)).await?;
-                        for item in res.results {
-                            deleted += item.deleted_count.unwrap_or(0);
-                        }
-                    }
-                    Ok::<u64, teabloom_core::CoreError>(deleted)
+                    core.delete_rows_atomic(&table_c, &root_ids_for_pg, policy, "undo_batch_delete")
+                        .await
                 });
                 cx.spawn_in(window, async move |weak, cx| {
                     let res = rx.await;

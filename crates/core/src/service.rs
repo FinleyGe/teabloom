@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
 use crate::formula::{FormulaEngine, RefTableIndex};
+use crate::import_export::{DataFileFormat, ImportCommitPlan, ImportCommitResult};
 use crate::model::{
     ActorSource, AuditContext, BatchRowOp, BatchWriteResult, CellValue, ChildDeletePolicy, ColType,
     ColumnOptions, ColumnSchema, ColumnUpdatePatch, GetTreeOptions, NewColumnDef, NewTableDef,
@@ -171,6 +172,64 @@ impl CoreService {
     ) -> Result<BatchWriteResult> {
         self.store
             .batch_write_rows(table, ops, audit_override)
+            .await
+    }
+
+    /// Atomically import 1..=5,000 pre-validated rows inside a single PostgreSQL transaction,
+    /// reloading the latest schema first to guard against concurrent schema drift.
+    pub async fn import_rows(
+        &self,
+        table: &str,
+        plan: &ImportCommitPlan,
+        format: DataFileFormat,
+    ) -> Result<ImportCommitResult> {
+        let schema = self.store.load_table_schema(table).await?;
+        for row in &plan.rows {
+            for col_name in row.values.keys() {
+                match schema.column_by_name(col_name) {
+                    Some(col) if !col.is_formula && col.col_type != ColType::Formula => {}
+                    Some(_) => {
+                        return Err(CoreError::InvalidValue {
+                            column: col_name.clone(),
+                            expected: "writable physical column".to_string(),
+                            detail: format!("formula column `{col_name}` is read-only"),
+                        });
+                    }
+                    None => {
+                        return Err(CoreError::UnknownColumn {
+                            table: table.to_string(),
+                            column: col_name.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        let audit = self
+            .store
+            .audit_context()
+            .clone()
+            .with_detail(format.audit_detail());
+        self.store
+            .import_rows_atomic(&schema, plan, Some(&audit))
+            .await
+    }
+
+    /// Delete an arbitrary set of root rows atomically inside a single PostgreSQL transaction.
+    pub async fn delete_rows_atomic(
+        &self,
+        table: &str,
+        root_ids: &[RowId],
+        policy: ChildDeletePolicy,
+        audit_detail: &str,
+    ) -> Result<u64> {
+        let schema = self.store.load_table_schema(table).await?;
+        let audit = self
+            .store
+            .audit_context()
+            .clone()
+            .with_detail(audit_detail);
+        self.store
+            .delete_rows_by_ids(&schema, root_ids, policy, Some(&audit))
             .await
     }
 

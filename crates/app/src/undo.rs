@@ -46,6 +46,7 @@ pub enum UndoEntry {
     },
     BatchRowsCreated {
         rows: Vec<RowData>,
+        is_import: bool,
     },
     BatchRowsDeleted {
         policy: ChildDeletePolicy,
@@ -69,7 +70,13 @@ impl UndoEntry {
             Self::RowsDeleted { .. } => "delete row",
             Self::RowMoved { .. } => "move row",
             Self::BatchCellEdit { .. } => "batch edit",
-            Self::BatchRowsCreated { .. } => "duplicate rows",
+            Self::BatchRowsCreated { is_import, .. } => {
+                if *is_import {
+                    "import rows"
+                } else {
+                    "duplicate rows"
+                }
+            }
             Self::BatchRowsDeleted { .. } => "batch delete",
             Self::BatchRowsMoved { .. } => "batch move",
         }

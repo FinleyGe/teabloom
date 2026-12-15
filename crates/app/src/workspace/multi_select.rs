@@ -982,6 +982,7 @@ impl WorkspaceView {
                     &target_table,
                     UndoEntry::BatchRowsCreated {
                         rows: created_rows,
+                        is_import: false,
                     },
                 );
                 if created_ids.len() == 1 {
@@ -1069,6 +1070,7 @@ impl WorkspaceView {
                                     &target_table,
                                     UndoEntry::BatchRowsCreated {
                                         rows: created_rows.clone(),
+                                        is_import: false,
                                     },
                                 );
                                 if this.active_table_name == target_table {

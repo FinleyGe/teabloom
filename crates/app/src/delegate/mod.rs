@@ -231,6 +231,14 @@ impl TreeGridDelegate {
         self.snapshot.schema.columns.get(schema_ix)
     }
 
+    /// Physical names of all currently visible columns in their displayed left-to-right order.
+    pub fn visible_column_names(&self) -> Vec<String> {
+        self.visible_col_indices
+            .iter()
+            .filter_map(|&idx| self.snapshot.schema.columns.get(idx).map(|c| c.name.clone()))
+            .collect()
+    }
+
     pub fn is_add_column_slot(&self, col_ix: usize) -> bool {
         self.show_add_column && col_ix == self.data_col_offset() + self.visible_col_indices.len()
     }

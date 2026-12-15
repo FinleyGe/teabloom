@@ -9,10 +9,11 @@ use sqlx::postgres::PgPoolOptions;
 
 use teabloom_core::{
     ActorSource, AuditContext, BatchRowOp, CachedManifest, CellValue, ChildDeletePolicy, ColType,
-    ColumnOptions, CoreError, CoreService, DiskCache, FormulaEngine, GetTreeOptions, NewColumnDef,
-    NewTableDef, PgStore, QueryRowsOptions, RealtimeEvent, ViewConfig, ViewType, WidgetLink,
-    WidgetLinkKind, cache_key_for_database_url, quote_ident, spawn_change_listener,
-    validate_table_name,
+    ColumnOptions, CoreError, CoreService, DataFileFormat, DiskCache, ExportOptions, ExportScope,
+    FormulaEngine, GetTreeOptions, NewColumnDef, NewTableDef, PgStore, QueryRowsOptions,
+    RealtimeEvent, ViewConfig, ViewType, WidgetLink, WidgetLinkKind, auto_map_columns,
+    cache_key_for_database_url, export_snapshot_to_bytes, parse_import_bytes, quote_ident,
+    spawn_change_listener, validate_and_plan_import, validate_table_name,
 };
 
 static DB_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1430,6 +1431,350 @@ async fn pg_batch_write_rows_and_enhanced_queries() {
         assert_eq!(tree[0].children[0].children.len(), 1);
         assert!(tree[0].values.contains_key("title"));
         assert!(!tree[0].values.contains_key("notes"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "Requires TEABLOOM_TEST_ADMIN_URL"]
+async fn pg_import_rows_over_200_atomic_audit_and_undo_redo() {
+    with_temp_db("import_300_undo", |db_url| async move {
+        let store = PgStore::connect(&db_url)
+            .await
+            .expect("connect")
+            .with_audit_context(AuditContext::desktop());
+        store.run_migrations().await.expect("migrations");
+        let core = CoreService::new(store, FormulaEngine::new());
+
+        let schema = core
+            .create_table(&NewTableDef {
+                name: "import_bulk".into(),
+                display_name: "Import Bulk".into(),
+                tree_enabled: false,
+                primary_column_name: Some("title".into()),
+                columns: vec![
+                    NewColumnDef {
+                        name: "title".into(),
+                        display_name: "Title".into(),
+                        col_type: ColType::Text,
+                        is_formula: false,
+                        formula_expr: None,
+                        options: ColumnOptions::default(),
+                        width_px: 200.0,
+                    },
+                    NewColumnDef {
+                        name: "qty".into(),
+                        display_name: "Qty".into(),
+                        col_type: ColType::Integer,
+                        is_formula: false,
+                        formula_expr: None,
+                        options: ColumnOptions::default(),
+                        width_px: 100.0,
+                    },
+                ],
+            })
+            .await
+            .expect("create_table");
+
+        let mut csv = String::from("title,qty\r\n");
+        for i in 1..=300 {
+            csv.push_str(&format!("Item {i},{i}\r\n"));
+        }
+        let parsed = parse_import_bytes(csv.as_bytes(), DataFileFormat::Csv).expect("parse csv");
+        let mapping = auto_map_columns(&schema, &parsed.headers, false);
+        let report = validate_and_plan_import(&schema, &parsed, &mapping);
+        assert_eq!(report.total_error_count, 0);
+        let plan = report.plan.expect("plan");
+
+        let committed = core
+            .import_rows("import_bulk", &plan, DataFileFormat::Csv)
+            .await
+            .expect("import 300 rows");
+        assert_eq!(committed.inserted_count, 300);
+        assert_eq!(committed.inserted_rows.len(), 300);
+
+        // Verify all 300 audit entries share the exact same batch_id and desktop/import_csv provenance.
+        let (batch_count, distinct_batches, desktop_csv_count): (i64, i64, i64) = sqlx::query_as(
+            r#"
+            SELECT
+                COUNT(*)::BIGINT,
+                COUNT(DISTINCT batch_id)::BIGINT,
+                COUNT(*) FILTER (WHERE actor_source = 'desktop' AND actor_detail = 'import_csv')::BIGINT
+            FROM teabloom_meta.row_audit_log
+            WHERE table_name = 'import_bulk' AND op = 'insert'
+            "#,
+        )
+        .fetch_one(core.store().pool())
+        .await
+        .expect("query audit log");
+        assert_eq!(batch_count, 300);
+        assert_eq!(distinct_batches, 1);
+        assert_eq!(desktop_csv_count, 300);
+
+        // Single-transaction Undo via delete_rows_atomic.
+        let ids: Vec<i64> = committed.inserted_rows.iter().map(|r| r.id).collect();
+        let deleted = core
+            .delete_rows_atomic(
+                "import_bulk",
+                &ids,
+                ChildDeletePolicy::Cascade,
+                "undo_batch_delete",
+            )
+            .await
+            .expect("undo delete 300 rows");
+        assert_eq!(deleted, 300);
+        let (snap_after_undo, _, _) = core
+            .load_evaluated_snapshot("import_bulk")
+            .await
+            .expect("load after undo");
+        assert_eq!(snap_after_undo.total_rows(), 0);
+
+        // Single-transaction Redo via restore_rows preserves original IDs.
+        let restored = core
+            .restore_rows("import_bulk", &committed.inserted_rows, &[])
+            .await
+            .expect("redo restore 300 rows");
+        assert_eq!(restored.len(), 300);
+        assert_eq!(restored[0].id, committed.inserted_rows[0].id);
+        assert_eq!(restored[299].id, committed.inserted_rows[299].id);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "Requires TEABLOOM_TEST_ADMIN_URL"]
+async fn pg_import_rows_over_200_rolls_back_on_final_row_failure() {
+    with_temp_db("import_300_rollback", |db_url| async move {
+        let store = PgStore::connect(&db_url)
+            .await
+            .expect("connect")
+            .with_audit_context(AuditContext::desktop());
+        store.run_migrations().await.expect("migrations");
+        let core = CoreService::new(store, FormulaEngine::new());
+
+        let schema = core
+            .create_table(&NewTableDef {
+                name: "import_rollback".into(),
+                display_name: "Import Rollback".into(),
+                tree_enabled: false,
+                primary_column_name: Some("title".into()),
+                columns: vec![
+                    NewColumnDef {
+                        name: "title".into(),
+                        display_name: "Title".into(),
+                        col_type: ColType::Text,
+                        is_formula: false,
+                        formula_expr: None,
+                        options: ColumnOptions::default(),
+                        width_px: 200.0,
+                    },
+                    NewColumnDef {
+                        name: "qty".into(),
+                        display_name: "Qty".into(),
+                        col_type: ColType::Integer,
+                        is_formula: false,
+                        formula_expr: None,
+                        options: ColumnOptions::default(),
+                        width_px: 100.0,
+                    },
+                ],
+            })
+            .await
+            .expect("create_table");
+
+        // Enforce a DB-level CHECK constraint so row #300 fails inside PostgreSQL after earlier
+        // 100-row multi-value INSERT chunks have already executed in the same transaction.
+        sqlx::query("ALTER TABLE teabloom_data.\"import_rollback\" ADD CONSTRAINT chk_qty_nonneg CHECK (qty >= 0)")
+            .execute(core.store().pool())
+            .await
+            .expect("add check constraint");
+
+        let mut csv = String::from("title,qty\r\n");
+        for i in 1..300 {
+            csv.push_str(&format!("Row {i},{i}\r\n"));
+        }
+        csv.push_str("Final Failing Row,-1\r\n");
+
+        let parsed = parse_import_bytes(csv.as_bytes(), DataFileFormat::Csv).expect("parse csv");
+        let mapping = auto_map_columns(&schema, &parsed.headers, false);
+        let plan = validate_and_plan_import(&schema, &parsed, &mapping)
+            .plan
+            .expect("valid pre-DB plan");
+
+        let err = core
+            .import_rows("import_rollback", &plan, DataFileFormat::Csv)
+            .await;
+        assert!(err.is_err(), "row #300 constraint violation must abort import");
+
+        // Strict atomic rollback: 0 business rows AND 0 audit rows committed.
+        let (snap, _, _) = core
+            .load_evaluated_snapshot("import_rollback")
+            .await
+            .expect("load snapshot");
+        assert_eq!(snap.total_rows(), 0);
+
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM teabloom_meta.row_audit_log WHERE table_name = 'import_rollback'",
+        )
+        .fetch_one(core.store().pool())
+        .await
+        .expect("query audit count");
+        assert_eq!(audit_count, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "Requires TEABLOOM_TEST_ADMIN_URL"]
+async fn pg_import_three_level_tree_out_of_order_and_rollup_formulas() {
+    with_temp_db("import_tree_3lvl", |db_url| async move {
+        let store = PgStore::connect(&db_url)
+            .await
+            .expect("connect")
+            .with_audit_context(AuditContext::desktop());
+        store.run_migrations().await.expect("migrations");
+        let core = CoreService::new(store, FormulaEngine::new());
+
+        let schema = core
+            .create_table(&NewTableDef {
+                name: "wbs_tree".into(),
+                display_name: "WBS Tree".into(),
+                tree_enabled: true,
+                primary_column_name: Some("title".into()),
+                columns: vec![
+                    NewColumnDef {
+                        name: "title".into(),
+                        display_name: "Title".into(),
+                        col_type: ColType::Text,
+                        is_formula: false,
+                        formula_expr: None,
+                        options: ColumnOptions::default(),
+                        width_px: 220.0,
+                    },
+                    NewColumnDef {
+                        name: "hours".into(),
+                        display_name: "Hours".into(),
+                        col_type: ColType::Integer,
+                        is_formula: false,
+                        formula_expr: None,
+                        options: ColumnOptions::default(),
+                        width_px: 100.0,
+                    },
+                    NewColumnDef {
+                        name: "total_hours".into(),
+                        display_name: "Total Hours".into(),
+                        col_type: ColType::Formula,
+                        is_formula: true,
+                        formula_expr: Some(
+                            "children.length > 0 ? children.reduce((s, c) => s + (c.total_hours || 0), 0) : (row.hours || 0)".into(),
+                        ),
+                        options: ColumnOptions::default(),
+                        width_px: 110.0,
+                    },
+                ],
+            })
+            .await
+            .expect("create tree table");
+
+        // Seed 3-level tree: Root -> (Phase A -> [Task A1=3, Task A2=7], Phase B=5)
+        let root = core
+            .create_row_json("wbs_tree", json!({"title": "Root", "hours": 0}).as_object().unwrap(), None, Some(1000.0))
+            .await
+            .expect("root");
+        let phase_a = core
+            .create_row_json("wbs_tree", json!({"title": "Phase A", "hours": 0}).as_object().unwrap(), Some(root.id), Some(1000.0))
+            .await
+            .expect("phase a");
+        let _phase_b = core
+            .create_row_json("wbs_tree", json!({"title": "Phase B", "hours": 5}).as_object().unwrap(), Some(root.id), Some(2000.0))
+            .await
+            .expect("phase b");
+        let _task_a1 = core
+            .create_row_json("wbs_tree", json!({"title": "Task A1", "hours": 3}).as_object().unwrap(), Some(phase_a.id), Some(1000.0))
+            .await
+            .expect("task a1");
+        let _task_a2 = core
+            .create_row_json("wbs_tree", json!({"title": "Task A2", "hours": 7}).as_object().unwrap(), Some(phase_a.id), Some(2000.0))
+            .await
+            .expect("task a2");
+
+        let (orig_snap, _, _) = core
+            .load_evaluated_snapshot("wbs_tree")
+            .await
+            .expect("load evaluated tree");
+        assert_eq!(
+            orig_snap.cell_value_by_name(root.id, "total_hours"),
+            &CellValue::Integer(15)
+        );
+
+        // Export JSON with hierarchy, then reorder so grandchildren & children appear before parents
+        // while keeping sibling pairs (Task A1 before Task A2, Phase A before Phase B).
+        let exported = export_snapshot_to_bytes(
+            &orig_snap,
+            &ExportOptions {
+                format: DataFileFormat::Json,
+                scope: ExportScope::AllRows,
+                include_formulas: true,
+                include_hierarchy: true,
+                exclude_hidden_columns: false,
+                visible_columns: Vec::new(),
+                utf8_bom: false,
+            },
+        )
+        .expect("export json");
+        let arr: Vec<serde_json::Value> = serde_json::from_slice(&exported.bytes).unwrap();
+        // Pre-order DFS: [0]=Root, [1]=Phase A, [2]=Task A1, [3]=Task A2, [4]=Phase B
+        let shuffled = vec![
+            arr[2].clone(),
+            arr[3].clone(),
+            arr[1].clone(),
+            arr[4].clone(),
+            arr[0].clone(),
+        ];
+        let parsed = parse_import_bytes(&serde_json::to_vec(&shuffled).unwrap(), DataFileFormat::Json)
+            .expect("parse shuffled json");
+        let mapping = auto_map_columns(&schema, &parsed.headers, true);
+        let plan = validate_and_plan_import(&schema, &parsed, &mapping)
+            .plan
+            .expect("valid tree plan");
+
+        let imported = core
+            .import_rows("wbs_tree", &plan, DataFileFormat::Json)
+            .await
+            .expect("import out-of-order tree");
+        assert_eq!(imported.inserted_count, 5);
+
+        let (reloaded, _, _) = core
+            .load_evaluated_snapshot("wbs_tree")
+            .await
+            .expect("reload tree");
+        assert_eq!(reloaded.total_rows(), 10);
+
+        let new_root = &imported.inserted_rows[0];
+        let new_phase_a = &imported.inserted_rows[1];
+        let new_phase_b = &imported.inserted_rows[2];
+        let new_task_a1 = &imported.inserted_rows[3];
+        let new_task_a2 = &imported.inserted_rows[4];
+
+        // Non-colliding IDs & 100% preserved hierarchy + sibling order.
+        assert_ne!(new_root.id, root.id);
+        assert_eq!(new_root.parent_id, None);
+        assert_eq!(new_phase_a.parent_id, Some(new_root.id));
+        assert_eq!(new_phase_b.parent_id, Some(new_root.id));
+        assert!(new_phase_a.sort_order < new_phase_b.sort_order);
+        assert_eq!(new_task_a1.parent_id, Some(new_phase_a.id));
+        assert_eq!(new_task_a2.parent_id, Some(new_phase_a.id));
+        assert!(new_task_a1.sort_order < new_task_a2.sort_order);
+
+        // QuickJS tree rollup formula matches original subtree identically.
+        assert_eq!(
+            reloaded.cell_value_by_name(new_phase_a.id, "total_hours"),
+            &CellValue::Integer(10)
+        );
+        assert_eq!(
+            reloaded.cell_value_by_name(new_root.id, "total_hours"),
+            &CellValue::Integer(15)
+        );
     })
     .await;
 }
