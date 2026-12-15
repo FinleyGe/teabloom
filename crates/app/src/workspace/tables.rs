@@ -48,6 +48,12 @@ impl WorkspaceView {
 
         self.cancel_active_edit(window, cx);
         self.close_column_popovers(cx);
+        if matches!(
+            self.active_sheet,
+            Some(ActiveSheet::ExportTable(_) | ActiveSheet::ImportTable(_))
+        ) {
+            self.active_sheet = None;
+        }
         self.table_load_seq = self.table_load_seq.wrapping_add(1);
         let load_seq = self.table_load_seq;
 

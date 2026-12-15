@@ -53,6 +53,14 @@ impl WorkspaceView {
     }
 
     pub fn submit_export_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(
+            &self.active_sheet,
+            Some(ActiveSheet::ExportTable(f)) if f.table_name != self.active_table_name
+        ) {
+            self.active_sheet = None;
+            cx.notify();
+            return;
+        }
         let Some(ActiveSheet::ExportTable(form)) = &mut self.active_sheet else {
             return;
         };
@@ -70,6 +78,11 @@ impl WorkspaceView {
 
         let (snapshot, visible_columns) = {
             let delegate = self.table_state.read(cx).delegate();
+            if delegate.snapshot.schema.name != table_name {
+                self.active_sheet = None;
+                cx.notify();
+                return;
+            }
             (delegate.snapshot.clone(), delegate.visible_column_names())
         };
 
@@ -95,7 +108,9 @@ impl WorkspaceView {
                     let msg = err.to_string();
                     let _ = weak.update(cx, |this, cx| {
                         let locale = current_locale(cx);
-                        if let Some(ActiveSheet::ExportTable(f)) = &mut this.active_sheet {
+                        if let Some(ActiveSheet::ExportTable(f)) = &mut this.active_sheet
+                            && f.table_name == table_name
+                        {
                             f.error = Some(locale.banner_export_failed(&msg));
                         }
                         cx.notify();
@@ -106,7 +121,9 @@ impl WorkspaceView {
             };
 
             let tokio = match weak.update(cx, |this, cx| {
-                if let Some(ActiveSheet::ExportTable(f)) = &mut this.active_sheet {
+                if let Some(ActiveSheet::ExportTable(f)) = &mut this.active_sheet
+                    && f.table_name == table_name
+                {
                     f.submitting = true;
                     f.error = None;
                 }
@@ -138,14 +155,21 @@ impl WorkspaceView {
                 let locale = current_locale(cx);
                 match result {
                     Ok(Ok(row_count)) => {
-                        this.active_sheet = None;
+                        if matches!(
+                            &this.active_sheet,
+                            Some(ActiveSheet::ExportTable(f)) if f.table_name == table_name
+                        ) {
+                            this.active_sheet = None;
+                        }
                         this.banner = Some(BannerMessage {
                             kind: BannerKind::Info,
                             text: locale.banner_exported_rows(row_count, &file_label),
                         });
                     }
                     Ok(Err(err)) => {
-                        if let Some(ActiveSheet::ExportTable(f)) = &mut this.active_sheet {
+                        if let Some(ActiveSheet::ExportTable(f)) = &mut this.active_sheet
+                            && f.table_name == table_name
+                        {
                             f.submitting = false;
                             f.error = Some(locale.banner_export_failed(&err));
                         } else {
@@ -156,7 +180,9 @@ impl WorkspaceView {
                         }
                     }
                     Err(_) => {
-                        if let Some(ActiveSheet::ExportTable(f)) = &mut this.active_sheet {
+                        if let Some(ActiveSheet::ExportTable(f)) = &mut this.active_sheet
+                            && f.table_name == table_name
+                        {
                             f.submitting = false;
                         }
                     }
@@ -322,8 +348,21 @@ impl WorkspaceView {
     }
 
     pub fn set_import_restore_hierarchy(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if matches!(
+            &self.active_sheet,
+            Some(ActiveSheet::ImportTable(f)) if f.table_name != self.active_table_name
+        ) {
+            self.active_sheet = None;
+            cx.notify();
+            return;
+        }
         let schema = self.table_state.read(cx).delegate().snapshot.schema.clone();
         if let Some(ActiveSheet::ImportTable(form)) = &mut self.active_sheet {
+            if schema.name != form.table_name {
+                self.active_sheet = None;
+                cx.notify();
+                return;
+            }
             let effective = schema.tree_enabled && enabled;
             form.mapping.restore_hierarchy = effective;
             if effective {
@@ -375,18 +414,32 @@ impl WorkspaceView {
         target: ImportColumnTarget,
         cx: &mut Context<Self>,
     ) {
+        if matches!(
+            &self.active_sheet,
+            Some(ActiveSheet::ImportTable(f)) if f.table_name != self.active_table_name
+        ) {
+            self.active_sheet = None;
+            cx.notify();
+            return;
+        }
         let schema = self.table_state.read(cx).delegate().snapshot.schema.clone();
-        if let Some(ActiveSheet::ImportTable(form)) = &mut self.active_sheet
-            && let Some(entry) = form
+        if let Some(ActiveSheet::ImportTable(form)) = &mut self.active_sheet {
+            if schema.name != form.table_name {
+                self.active_sheet = None;
+                cx.notify();
+                return;
+            }
+            if let Some(entry) = form
                 .mapping
                 .mappings
                 .iter_mut()
                 .find(|m| m.source_index == source_index)
-        {
-            entry.target = target;
-            form.error = None;
-            form.report = validate_and_plan_import(&schema, &form.parsed, &form.mapping);
-            cx.notify();
+            {
+                entry.target = target;
+                form.error = None;
+                form.report = validate_and_plan_import(&schema, &form.parsed, &form.mapping);
+                cx.notify();
+            }
         }
     }
 
@@ -394,8 +447,22 @@ impl WorkspaceView {
         if !self.guard_writable(cx) {
             return;
         }
+        if matches!(
+            &self.active_sheet,
+            Some(ActiveSheet::ImportTable(f)) if f.table_name != self.active_table_name
+        ) {
+            self.active_sheet = None;
+            cx.notify();
+            return;
+        }
+        let active_schema_name = self.table_state.read(cx).delegate().snapshot.schema.name.clone();
         let (target_table, format, plan) = match &mut self.active_sheet {
             Some(ActiveSheet::ImportTable(form)) => {
+                if form.table_name != active_schema_name {
+                    self.active_sheet = None;
+                    cx.notify();
+                    return;
+                }
                 if form.submitting {
                     return;
                 }
@@ -518,8 +585,16 @@ impl WorkspaceView {
                                         ch.notify_data_updated(cx);
                                     });
                                     this.mirror_active_snapshot_to_cache(true, cx);
+                                } else if let Some(entry) = this.table_cache.get_mut(&target_table)
+                                {
+                                    entry.dirty = true;
                                 }
-                                this.active_sheet = None;
+                                if matches!(
+                                    &this.active_sheet,
+                                    Some(ActiveSheet::ImportTable(form)) if form.table_name == target_table
+                                ) {
+                                    this.active_sheet = None;
+                                }
                                 this.banner = Some(BannerMessage {
                                     kind: BannerKind::Info,
                                     text: locale.banner_imported_rows(count),
@@ -528,6 +603,7 @@ impl WorkspaceView {
                             Ok(Err(err)) => {
                                 let err_str = err.to_string();
                                 if let Some(ActiveSheet::ImportTable(form)) = &mut this.active_sheet
+                                    && form.table_name == target_table
                                 {
                                     form.submitting = false;
                                     form.error = Some(locale.banner_import_failed(&err_str));
@@ -540,6 +616,7 @@ impl WorkspaceView {
                             }
                             Err(_) => {
                                 if let Some(ActiveSheet::ImportTable(form)) = &mut this.active_sheet
+                                    && form.table_name == target_table
                                 {
                                     form.submitting = false;
                                 }

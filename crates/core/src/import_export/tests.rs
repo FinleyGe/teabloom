@@ -807,3 +807,103 @@ fn json_import_rejects_unlisted_select_choices_and_supports_over_200_rows_locall
     assert_eq!(inserted[0].id, 10);
     assert_eq!(inserted[299].id, 309);
 }
+
+#[test]
+fn dangling_parent_descendants_are_not_misreported_as_cycles() {
+    let schema = full_schema(true);
+
+    // Acyclic subtree rooted at a dangling parent (`1 -> 999`, `2 -> 1`, `3 -> 2`):
+    // only row `id=1` should report `DanglingParentId`; its descendants must NOT report `HierarchyCycle`.
+    let csv = concat!(
+        "id,parent_id,title\n",
+        "1,999,OrphanParent\n",
+        "2,1,ChildOfOrphan\n",
+        "3,2,GrandchildOfOrphan\n",
+    );
+    let parsed = parse_import_bytes(csv.as_bytes(), DataFileFormat::Csv).unwrap();
+    let mapping = auto_map_columns(&schema, &parsed.headers, true);
+    let report = validate_and_plan_import(&schema, &parsed, &mapping);
+
+    assert!(report.plan.is_none(), "1A must still block the commit");
+    assert_eq!(report.total_error_count, 1);
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].kind, ImportErrorKind::DanglingParentId);
+    assert_eq!(report.errors[0].source_line, Some(2));
+    assert!(
+        !report
+            .errors
+            .iter()
+            .any(|e| e.kind == ImportErrorKind::HierarchyCycle),
+        "non-cyclic descendants of a dangling parent must not be flagged as HierarchyCycle: {:?}",
+        report.errors
+    );
+
+    // Combining a dangling subtree with a real 2-node cycle in the same file:
+    // dangling descendants stay clean while the real cycle is still detected accurately.
+    let mixed = concat!(
+        "id,parent_id,title\n",
+        "1,999,OrphanParent\n",
+        "2,1,ChildOfOrphan\n",
+        "10,11,CycleA\n",
+        "11,10,CycleB\n",
+    );
+    let parsed_mixed = parse_import_bytes(mixed.as_bytes(), DataFileFormat::Csv).unwrap();
+    let map_mixed = auto_map_columns(&schema, &parsed_mixed.headers, true);
+    let rep_mixed = validate_and_plan_import(&schema, &parsed_mixed, &map_mixed);
+    assert!(rep_mixed.plan.is_none());
+    let dangling_lines: Vec<usize> = rep_mixed
+        .errors
+        .iter()
+        .filter(|e| e.kind == ImportErrorKind::DanglingParentId)
+        .filter_map(|e| e.source_line)
+        .collect();
+    let cycle_lines: Vec<usize> = rep_mixed
+        .errors
+        .iter()
+        .filter(|e| e.kind == ImportErrorKind::HierarchyCycle)
+        .filter_map(|e| e.source_line)
+        .collect();
+    assert_eq!(dangling_lines, vec![2]);
+    assert_eq!(cycle_lines, vec![4, 5]);
+}
+
+#[test]
+fn csv_trailing_comma_at_eof_without_newline_preserves_empty_field() {
+    // Trailing comma at EOF with 2 headers means 3 fields on line 2 -> ParseSyntax,
+    // matching the behavior with a trailing newline.
+    let err_no_nl = parse_import_bytes(b"a,b\n1,2,", DataFileFormat::Csv).unwrap_err();
+    assert_eq!(err_no_nl.kind, ImportErrorKind::ParseSyntax);
+    assert_eq!(err_no_nl.source_line, Some(2));
+
+    let err_with_nl = parse_import_bytes(b"a,b\n1,2,\n", DataFileFormat::Csv).unwrap_err();
+    assert_eq!(err_with_nl.kind, ImportErrorKind::ParseSyntax);
+    assert_eq!(err_with_nl.source_line, Some(2));
+
+    // Quoted field followed by trailing comma at EOF also produces 3 fields -> ParseSyntax.
+    let err_quoted = parse_import_bytes(b"a,b\n\"1\",\"2\",", DataFileFormat::Csv).unwrap_err();
+    assert_eq!(err_quoted.kind, ImportErrorKind::ParseSyntax);
+    assert_eq!(err_quoted.source_line, Some(2));
+
+    // When the trailing empty field matches the header column count, it is preserved as empty.
+    let parsed_valid = parse_import_bytes(b"a,b,c\n1,2,", DataFileFormat::Csv).unwrap();
+    assert_eq!(parsed_valid.rows.len(), 1);
+    assert_eq!(
+        parsed_valid.rows[0].cells,
+        vec![
+            ImportRawCell::Csv("1".into()),
+            ImportRawCell::Csv("2".into()),
+            ImportRawCell::Csv(String::new()),
+        ]
+    );
+
+    // Header with trailing comma and no trailing newline keeps the trailing empty header
+    // consistently with trailing newline.
+    let parsed_hdr = parse_import_bytes(b"a,\n1,2", DataFileFormat::Csv).unwrap();
+    assert_eq!(parsed_hdr.headers, vec!["a".to_string(), String::new()]);
+    assert_eq!(
+        parse_import_bytes(b"a,", DataFileFormat::Csv)
+            .unwrap_err()
+            .kind,
+        ImportErrorKind::EmptyFile
+    );
+}

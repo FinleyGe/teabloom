@@ -804,9 +804,7 @@ impl WorkspaceView {
             DbBackend::DemoInMemory { tables, .. } => {
                 self.table_state.update(cx, |table, cx| {
                     let snap = &mut table.delegate_mut().snapshot;
-                    for &rid in &root_ids {
-                        let _ = snap.remove_row_local(rid, policy);
-                    }
+                    let _ = snap.remove_rows_local(&root_ids, policy);
                     table.refresh(cx);
                 });
                 if !parent_ids.is_empty() {
@@ -853,9 +851,7 @@ impl WorkspaceView {
                                 if this.active_table_name == target_table {
                                     this.table_state.update(cx, |table, cx| {
                                         let snap = &mut table.delegate_mut().snapshot;
-                                        for &rid in &root_ids {
-                                            let _ = snap.remove_row_local(rid, policy);
-                                        }
+                                        let _ = snap.remove_rows_local(&root_ids, policy);
                                         table.refresh(cx);
                                     });
                                     if !parent_ids.is_empty() {

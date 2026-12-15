@@ -528,8 +528,11 @@ pub fn validate_and_plan_import(
                     in_degree[idx] = 1;
                     children[parent_idx].push(idx);
                 } else {
+                    // Keep `active_node[idx] = true` with `in_degree[idx] == 0` so Kahn BFS
+                    // still traverses this dangling root's acyclic descendants instead of
+                    // falsely flagging them as `HierarchyCycle`. The overall commit remains
+                    // blocked because `total_error_count` is incremented here.
                     row_has_error[idx] = true;
-                    active_node[idx] = false;
                     push_error(
                         &mut errors,
                         &mut total_error_count,

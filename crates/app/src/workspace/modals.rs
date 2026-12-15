@@ -43,9 +43,15 @@ impl WorkspaceView {
             }
             ActiveSheet::ViewForm(form) => Some(self.render_view_form_sheet(form, locale, cx)),
             ActiveSheet::ExportTable(form) => {
+                if form.table_name != self.active_table_name {
+                    return None;
+                }
                 Some(self.render_export_table_sheet(form, locale, cx))
             }
             ActiveSheet::ImportTable(form) => {
+                if form.table_name != self.active_table_name {
+                    return None;
+                }
                 Some(self.render_import_table_sheet(form, locale, cx))
             }
         }

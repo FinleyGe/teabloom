@@ -90,6 +90,24 @@ pub enum ActiveSheet {
     ImportTable(ImportTableForm),
 }
 
+impl ActiveSheet {
+    /// Returns the table name if this sheet is bound to a specific table's schema/snapshot
+    /// (such as `ExportTable` or `ImportTable`).
+    pub fn bound_table_name(&self) -> Option<&str> {
+        match self {
+            ActiveSheet::ExportTable(f) => Some(&f.table_name),
+            ActiveSheet::ImportTable(f) => Some(&f.table_name),
+            _ => None,
+        }
+    }
+
+    /// True when this sheet is bound to a table other than `active_table_name`.
+    pub fn is_mismatched_for_table(&self, active_table_name: &str) -> bool {
+        self.bound_table_name()
+            .is_some_and(|bound| bound != active_table_name)
+    }
+}
+
 pub struct ExportTableForm {
     pub table_name: String,
     pub format: DataFileFormat,
@@ -1135,5 +1153,31 @@ mod tests {
                 assert!(!snippet.contains("DATABASE_URL"));
             }
         }
+    }
+
+    #[test]
+    fn active_sheet_table_binding_detects_mismatched_tables() {
+        let export_sheet = ActiveSheet::ExportTable(ExportTableForm::new("todo_tasks".into(), true));
+        assert_eq!(export_sheet.bound_table_name(), Some("todo_tasks"));
+        assert!(!export_sheet.is_mismatched_for_table("todo_tasks"));
+        assert!(export_sheet.is_mismatched_for_table("suppliers"));
+
+        let schema = teabloom_core::build_sample_todos_snapshot().schema;
+        let parsed = teabloom_core::parse_import_bytes(b"title\nTask 1\n", DataFileFormat::Csv)
+            .expect("valid sample CSV");
+        let mapping = teabloom_core::auto_map_columns(&schema, &parsed.headers, false);
+        let report = teabloom_core::validate_and_plan_import(&schema, &parsed, &mapping);
+        let import_sheet = ActiveSheet::ImportTable(ImportTableForm {
+            table_name: schema.name.clone(),
+            file_name: "sample.csv".into(),
+            parsed,
+            mapping,
+            report,
+            submitting: false,
+            error: None,
+        });
+        assert_eq!(import_sheet.bound_table_name(), Some(schema.name.as_str()));
+        assert!(!import_sheet.is_mismatched_for_table(&schema.name));
+        assert!(import_sheet.is_mismatched_for_table("suppliers"));
     }
 }

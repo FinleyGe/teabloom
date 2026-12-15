@@ -225,11 +225,13 @@ pub(crate) fn parse_csv_str(text: &str) -> std::result::Result<ParsedImportTable
                 _ => {
                     // Unquoted field
                     let mut field = String::new();
+                    let mut ended_with_comma = false;
                     let mut ended_record = false;
                     while let Some(&ch) = chars.peek() {
                         match ch {
                             ',' => {
                                 chars.next();
+                                ended_with_comma = true;
                                 break;
                             }
                             '\r' => {
@@ -265,7 +267,13 @@ pub(crate) fn parse_csv_str(text: &str) -> std::result::Result<ParsedImportTable
                         }
                     }
                     fields.push(field);
-                    if ended_record || chars.peek().is_none() {
+                    if ended_record {
+                        break;
+                    }
+                    if chars.peek().is_none() {
+                        if ended_with_comma {
+                            fields.push(String::new());
+                        }
                         break;
                     }
                 }

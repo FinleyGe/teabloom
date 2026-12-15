@@ -383,6 +383,13 @@ impl WorkspaceView {
         let existing_ids: HashSet<RowId> = snap.rows.keys().copied().collect();
         let is_read_only = self.is_read_only();
         self.active_table_name = table_name.clone();
+        if self
+            .active_sheet
+            .as_ref()
+            .is_some_and(|s| s.is_mismatched_for_table(&table_name))
+        {
+            self.active_sheet = None;
+        }
         self.batch_edit_popover = None;
         self.selection.update(cx, |ch, cx| {
             ch.prune_missing(&table_name, &existing_ids, cx);

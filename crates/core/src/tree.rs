@@ -282,53 +282,113 @@ impl TableSnapshot {
         row_id: RowId,
         policy: ChildDeletePolicy,
     ) -> Result<usize> {
-        let Some(target) = self.rows.get(&row_id).cloned() else {
+        self.remove_rows_local(&[row_id], policy)
+    }
+
+    /// Batch-remove multiple root rows from the in-memory snapshot in O(N) time with a single
+    /// `rebuild_index()` pass, avoiding O(N^2 log N) UI-thread stalls when undoing large imports.
+    pub fn remove_rows_local(
+        &mut self,
+        root_ids: &[RowId],
+        policy: ChildDeletePolicy,
+    ) -> Result<usize> {
+        if root_ids.is_empty() {
             return Ok(0);
-        };
-        let direct_children: Vec<RowId> = self
-            .rows
-            .values()
-            .filter(|r| r.parent_id == Some(row_id))
-            .map(|r| r.id)
-            .collect();
+        }
+
+        let mut targets: HashSet<RowId> = HashSet::with_capacity(root_ids.len());
+        let mut ordered_targets: Vec<RowId> = Vec::with_capacity(root_ids.len());
+        for &rid in root_ids {
+            if self.rows.contains_key(&rid) && targets.insert(rid) {
+                ordered_targets.push(rid);
+            }
+        }
+        if targets.is_empty() {
+            return Ok(0);
+        }
+
+        let mut children_map: HashMap<RowId, Vec<RowId>> = HashMap::new();
+        for r in self.rows.values() {
+            if let Some(pid) = r.parent_id {
+                children_map.entry(pid).or_default().push(r.id);
+            }
+        }
 
         match policy {
             ChildDeletePolicy::Reject => {
-                if !direct_children.is_empty() {
-                    return Err(CoreError::HasChildren {
-                        row_id,
-                        child_count: direct_children.len(),
-                    });
-                }
-                self.rows.remove(&row_id);
-                self.computed.retain(|(rid, _), _| *rid != row_id);
-                self.tree.expanded.remove(&row_id);
-                self.rebuild_index();
-                Ok(1)
-            }
-            ChildDeletePolicy::Reparent => {
-                let grandparent = target.parent_id;
-                for cid in direct_children {
-                    if let Some(child) = self.rows.get_mut(&cid) {
-                        child.parent_id = grandparent;
+                for &rid in &ordered_targets {
+                    if let Some(kids) = children_map.get(&rid) {
+                        let surviving_children =
+                            kids.iter().filter(|cid| !targets.contains(cid)).count();
+                        if surviving_children > 0 {
+                            return Err(CoreError::HasChildren {
+                                row_id: rid,
+                                child_count: surviving_children,
+                            });
+                        }
                     }
                 }
-                self.rows.remove(&row_id);
-                self.computed.retain(|(rid, _), _| *rid != row_id);
-                self.tree.expanded.remove(&row_id);
+                let count = targets.len();
+                for id in &targets {
+                    self.rows.remove(id);
+                    self.tree.expanded.remove(id);
+                }
+                self.computed.retain(|(rid, _), _| !targets.contains(rid));
                 self.rebuild_index();
-                Ok(1)
+                Ok(count)
             }
-            ChildDeletePolicy::Cascade => {
-                let mut to_remove = HashSet::new();
-                let mut stack = vec![row_id];
-                while let Some(curr) = stack.pop() {
-                    if to_remove.insert(curr) {
-                        for r in self.rows.values() {
-                            if r.parent_id == Some(curr) {
-                                stack.push(r.id);
+            ChildDeletePolicy::Reparent => {
+                // Precompute each deleted target's nearest surviving ancestor so reparenting
+                // multi-node batches is order-independent and O(N).
+                let mut surviving_ancestor: HashMap<RowId, Option<RowId>> =
+                    HashMap::with_capacity(targets.len());
+                for &rid in &ordered_targets {
+                    let mut curr = self.rows.get(&rid).and_then(|r| r.parent_id);
+                    let mut seen = HashSet::new();
+                    seen.insert(rid);
+                    while let Some(pid) = curr {
+                        if !targets.contains(&pid) {
+                            break;
+                        }
+                        if !seen.insert(pid) {
+                            curr = None;
+                            break;
+                        }
+                        curr = self.rows.get(&pid).and_then(|r| r.parent_id);
+                    }
+                    surviving_ancestor.insert(rid, curr);
+                }
+
+                for &rid in &ordered_targets {
+                    if let Some(kids) = children_map.get(&rid) {
+                        let new_parent = surviving_ancestor.get(&rid).copied().flatten();
+                        for &cid in kids {
+                            if !targets.contains(&cid)
+                                && let Some(child) = self.rows.get_mut(&cid)
+                            {
+                                child.parent_id = new_parent;
                             }
                         }
+                    }
+                }
+
+                let count = targets.len();
+                for id in &targets {
+                    self.rows.remove(id);
+                    self.tree.expanded.remove(id);
+                }
+                self.computed.retain(|(rid, _), _| !targets.contains(rid));
+                self.rebuild_index();
+                Ok(count)
+            }
+            ChildDeletePolicy::Cascade => {
+                let mut to_remove: HashSet<RowId> = HashSet::with_capacity(targets.len());
+                let mut stack = ordered_targets;
+                while let Some(curr) = stack.pop() {
+                    if to_remove.insert(curr)
+                        && let Some(kids) = children_map.get(&curr)
+                    {
+                        stack.extend(kids.iter().copied());
                     }
                 }
                 let count = to_remove.len();
@@ -1207,5 +1267,70 @@ mod tests {
         snap.restore_rows_local(&saved, &[]);
         assert_eq!(snap.total_rows(), 3);
         assert_eq!(snap.row(3).unwrap().parent_id, Some(2));
+    }
+
+    #[test]
+    fn remove_rows_local_handles_multi_root_policies_and_large_batch() {
+        let rows = vec![
+            make_row(1, None, 1000.0, "Root A", 1),
+            make_row(2, Some(1), 1000.0, "Child A1", 2),
+            make_row(3, Some(2), 1000.0, "Leaf A1a", 3),
+            make_row(4, None, 2000.0, "Root B", 4),
+            make_row(5, Some(4), 1000.0, "Child B1", 5),
+        ];
+
+        // Reject fails atomically without mutating snapshot if any target has surviving children.
+        let mut s_reject = TableSnapshot::new(test_schema(true), rows.clone());
+        assert!(matches!(
+            s_reject.remove_rows_local(&[4, 2], ChildDeletePolicy::Reject),
+            Err(CoreError::HasChildren {
+                row_id: 4,
+                child_count: 1
+            })
+        ));
+        assert_eq!(s_reject.total_rows(), 5);
+        // Reject succeeds when every child is also part of the target batch.
+        assert_eq!(
+            s_reject
+                .remove_rows_local(&[4, 5], ChildDeletePolicy::Reject)
+                .unwrap(),
+            2
+        );
+        assert_eq!(s_reject.total_rows(), 3);
+
+        // Reparent promotes surviving descendants past multiple deleted ancestors regardless of order.
+        let mut s_reparent = TableSnapshot::new(test_schema(true), rows.clone());
+        assert_eq!(
+            s_reparent
+                .remove_rows_local(&[2, 1], ChildDeletePolicy::Reparent)
+                .unwrap(),
+            2
+        );
+        assert_eq!(s_reparent.row(3).unwrap().parent_id, None);
+        assert_eq!(s_reparent.total_rows(), 3);
+
+        // Cascade removes all descendants of multiple roots in one pass (including duplicate/missing IDs).
+        let mut s_cascade = TableSnapshot::new(test_schema(true), rows);
+        assert_eq!(
+            s_cascade
+                .remove_rows_local(&[1, 4, 4, 999], ChildDeletePolicy::Cascade)
+                .unwrap(),
+            5
+        );
+        assert_eq!(s_cascade.total_rows(), 0);
+        assert_eq!(s_cascade.visible_count(), 0);
+
+        // 5,000-row batch removal (matching max import Undo) completes in a single O(N) rebuild.
+        let bulk_rows: Vec<RowData> = (1..=5_005)
+            .map(|i| make_row(i, None, (i as f64) * 1000.0, &format!("Row {i}"), i))
+            .collect();
+        let mut s_bulk = TableSnapshot::new(test_schema(false), bulk_rows);
+        let to_undo: Vec<RowId> = (6..=5_005).collect();
+        let removed = s_bulk
+            .remove_rows_local(&to_undo, ChildDeletePolicy::Cascade)
+            .unwrap();
+        assert_eq!(removed, 5_000);
+        assert_eq!(s_bulk.total_rows(), 5);
+        assert_eq!(s_bulk.visible_count(), 5);
     }
 }
