@@ -666,26 +666,43 @@ impl TeabloomMcpServer {
     }
 }
 
+fn build_server_info() -> ServerConfig {
+    ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        .with_server_info(Implementation::new(
+            "teabloom-mcp",
+            teabloom_core::current_app_version(),
+        ))
+        .with_instructions(
+            "Teabloom PostgreSQL TreeGrid & QuickJS formula workspace.\n\
+             - Always call list_tables / describe_table first to inspect schemas, choices, reference columns, and formulas.\n\
+             - Save tokens on large tables by passing `columns` and `omit_nulls: true` (or reusing a saved `view_id`) on query_rows / get_tree.\n\
+             - Structured filters support exact `eq`/`ne`, `contains`, `starts_with`, `gt`/`gte`/`lt`/`lte` (numbers & YYYY-MM-DD dates), `in`, `not_in`, and `is_null`.\n\
+             - Use `batch_write_rows` (with `client_ref` / `parent_ref`) for multi-row imports or multi-level trees so writes commit atomically under one audit `batch_id`.\n\
+             - QuickJS formulas receive `(row, children, parent, ref)` with built-ins: sum, count, avg, min, max, round, clamp, daysBetween, formatDate.\n\
+             - All mutations are audited in `teabloom_meta.row_audit_log` (inspect via `list_row_history`; rollbacks are performed only in the desktop UI).",
+        )
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for TeabloomMcpServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("teabloom-mcp", env!("CARGO_PKG_VERSION")))
-            .with_instructions(
-                "Teabloom PostgreSQL TreeGrid & QuickJS formula workspace.\n\
-                 - Always call list_tables / describe_table first to inspect schemas, choices, reference columns, and formulas.\n\
-                 - Save tokens on large tables by passing `columns` and `omit_nulls: true` (or reusing a saved `view_id`) on query_rows / get_tree.\n\
-                 - Structured filters support exact `eq`/`ne`, `contains`, `starts_with`, `gt`/`gte`/`lt`/`lte` (numbers & YYYY-MM-DD dates), `in`, `not_in`, and `is_null`.\n\
-                 - Use `batch_write_rows` (with `client_ref` / `parent_ref`) for multi-row imports or multi-level trees so writes commit atomically under one audit `batch_id`.\n\
-                 - QuickJS formulas receive `(row, children, parent, ref)` with built-ins: sum, count, avg, min, max, round, clamp, daysBetween, formatDate.\n\
-                 - All mutations are audited in `teabloom_meta.row_audit_log` (inspect via `list_row_history`; rollbacks are performed only in the desktop UI).",
-            )
+        build_server_info()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_info_version_matches_current_app_version() {
+        let info = build_server_info();
+        assert_eq!(info.server_info.name, "teabloom-mcp");
+        assert_eq!(
+            info.server_info.version,
+            teabloom_core::current_app_version()
+        );
+    }
 
     #[test]
     fn tool_router_registers_all_twenty_two_tools_without_rollback() {

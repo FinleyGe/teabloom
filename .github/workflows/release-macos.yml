@@ -148,6 +148,11 @@ jobs:
 
           MCP_VER="$("${APP_DIR}/Contents/MacOS/teabloom-mcp" --version)"
           echo "Bundled MCP binary reports: ${MCP_VER}"
+          EXPECTED_MCP_VER="teabloom-mcp ${TEABLOOM_BUILD_VERSION}"
+          if [[ "${MCP_VER}" != "${EXPECTED_MCP_VER}" ]]; then
+            echo "::error::Bundled teabloom-mcp version mismatch: got '${MCP_VER}', expected '${EXPECTED_MCP_VER}'"
+            exit 1
+          fi
 
       - name: Ad-hoc codesign Teabloom.app
         run: |

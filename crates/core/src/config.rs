@@ -112,7 +112,7 @@ impl TeabloomConfig {
             || merged.update_channel.is_none()
             || merged.auto_check_updates.is_none()
             || merged.last_update_check_at.is_none())
-            && let Ok(existing) = Self::load_raw_from_path(&path)
+            && let Some(existing) = Self::load_preferences()
         {
             if merged.locale.is_none() {
                 merged.locale = existing.locale;
@@ -262,21 +262,55 @@ impl TeabloomConfig {
             .unwrap_or_default()
     }
 
-    /// Load raw preferences from the config file (ignoring `DATABASE_URL` env var and allowing an
-    /// empty `database_url`).
-    pub fn load_preferences() -> Option<Self> {
-        let candidates: Vec<PathBuf> = [Self::default_config_path(), Self::os_config_path()]
+    fn config_candidates() -> Vec<PathBuf> {
+        let mut candidates = Vec::new();
+        for path in [Self::default_config_path(), Self::os_config_path()]
             .into_iter()
             .flatten()
-            .collect();
-        for path in &candidates {
+        {
+            if !candidates.contains(&path) {
+                candidates.push(path);
+            }
+        }
+        candidates
+    }
+
+    /// Load raw preferences from the config file candidates (ignoring `DATABASE_URL` env var and
+    /// allowing an empty `database_url`). Earlier candidates take precedence per preference field
+    /// while falling back to later candidates for unset (`None`) fields.
+    pub fn load_preferences() -> Option<Self> {
+        Self::load_preferences_from_candidates(&Self::config_candidates())
+    }
+
+    fn load_preferences_from_candidates(candidates: &[PathBuf]) -> Option<Self> {
+        let mut merged: Option<Self> = None;
+        for path in candidates {
             if path.is_file()
                 && let Ok(cfg) = Self::load_raw_from_path(path)
             {
-                return Some(cfg);
+                match &mut merged {
+                    None => merged = Some(cfg),
+                    Some(acc) => {
+                        if acc.locale.is_none() {
+                            acc.locale = cfg.locale;
+                        }
+                        if acc.theme.is_none() {
+                            acc.theme = cfg.theme;
+                        }
+                        if acc.update_channel.is_none() {
+                            acc.update_channel = cfg.update_channel;
+                        }
+                        if acc.auto_check_updates.is_none() {
+                            acc.auto_check_updates = cfg.auto_check_updates;
+                        }
+                        if acc.last_update_check_at.is_none() {
+                            acc.last_update_check_at = cfg.last_update_check_at;
+                        }
+                    }
+                }
             }
         }
-        None
+        merged
     }
 
     fn load_raw_from_path(path: &Path) -> Result<Self> {
@@ -348,8 +382,19 @@ impl TeabloomConfig {
     /// 1. `DATABASE_URL` environment variable
     /// 2. `~/.config/teabloom/config.toml`
     /// 3. OS config directory (`teabloom/config.toml`)
+    ///
+    /// A higher-priority config file that stores only preferences (empty `database_url`) never
+    /// shadows a valid `database_url` in a lower-priority candidate; instead, loading falls back
+    /// to the next candidate and merges saved optional preferences on top.
     pub fn load() -> Result<(Self, ConfigSource)> {
-        let saved_prefs = Self::load_preferences();
+        Self::load_from_candidates(Self::env_database_url(), &Self::config_candidates())
+    }
+
+    fn load_from_candidates(
+        env_database_url: Option<String>,
+        candidates: &[PathBuf],
+    ) -> Result<(Self, ConfigSource)> {
+        let saved_prefs = Self::load_preferences_from_candidates(candidates);
         let saved_locale = saved_prefs.as_ref().and_then(|c| c.locale.clone());
         let saved_theme = saved_prefs.as_ref().and_then(|c| c.theme.clone());
         let saved_channel = saved_prefs.as_ref().and_then(|c| c.update_channel.clone());
@@ -357,7 +402,7 @@ impl TeabloomConfig {
         let saved_last_check = saved_prefs
             .as_ref()
             .and_then(|c| c.last_update_check_at.clone());
-        if let Some(trimmed) = Self::env_database_url() {
+        if let Some(trimmed) = env_database_url {
             return Ok((
                 Self {
                     database_url: trimmed,
@@ -371,16 +416,25 @@ impl TeabloomConfig {
             ));
         }
 
-        let candidates: Vec<PathBuf> = [Self::default_config_path(), Self::os_config_path()]
-            .into_iter()
-            .flatten()
-            .collect();
-
-        for path in &candidates {
-            if path.is_file() {
-                let cfg = Self::load_from_path(path)?;
-                return Ok((cfg, ConfigSource::File(path.clone())));
+        for path in candidates {
+            if !path.is_file() {
+                continue;
             }
+            let mut cfg = Self::load_raw_from_path(path)?;
+            if cfg.database_url.trim().is_empty() {
+                // Preference-only config file (e.g. written by auto-check updates or locale/theme
+                // picker before DB setup): skip so fallback candidates with a real database_url
+                // are still consulted.
+                continue;
+            }
+            // Merge optional preferences from higher-priority candidates (e.g. default_config_path)
+            // while preserving any fields from this file when unset in higher-priority files.
+            cfg.locale = saved_locale.or(cfg.locale);
+            cfg.theme = saved_theme.or(cfg.theme);
+            cfg.update_channel = saved_channel.or(cfg.update_channel);
+            cfg.auto_check_updates = saved_auto_check.or(cfg.auto_check_updates);
+            cfg.last_update_check_at = saved_last_check.or(cfg.last_update_check_at);
+            return Ok((cfg, ConfigSource::File(path.clone())));
         }
 
         let hint_path = Self::default_config_path()
@@ -513,6 +567,74 @@ mod tests {
         let loaded = TeabloomConfig::load_from_path(&path).expect("load full");
         assert_eq!(loaded.database_url, "postgres://localhost/teabloom");
         assert_eq!(loaded.locale.as_deref(), Some("en"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_falls_back_to_os_config_when_default_only_has_update_preferences() {
+        let dir = std::env::temp_dir().join(format!(
+            "teabloom-fallback-test-{}-{}",
+            std::process::id(),
+            CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let default_path = dir.join("default").join("config.toml");
+        let os_path = dir.join("os").join("config.toml");
+
+        // User's DB connection lives in OS config dir (e.g. ~/Library/Application Support/teabloom/config.toml).
+        let os_cfg = TeabloomConfig {
+            database_url: "postgres://postgres:***@127.0.0.1:5432/teabloom".to_string(),
+            locale: Some("zh-CN".to_string()),
+            theme: Some("dark".to_string()),
+            update_channel: Some("stable".to_string()),
+            auto_check_updates: None,
+            last_update_check_at: None,
+        };
+        os_cfg.save_to_path(&os_path).expect("save os config");
+
+        // Startup auto-check updates writes preference-only default config without database_url.
+        TeabloomConfig::save_update_preferences_to_path(
+            Some("nightly"),
+            Some(false),
+            Some("2026-12-15T14:00:00Z"),
+            &default_path,
+        )
+        .expect("save preference-only default config");
+
+        // Loading must skip preference-only default_path, fall back to os_path's database_url,
+        // and merge higher-priority update preferences while preserving os_path's locale/theme.
+        let candidates = vec![default_path.clone(), os_path.clone()];
+        let (loaded, source) = TeabloomConfig::load_from_candidates(None, &candidates)
+            .expect("should fall back to os config");
+        assert!(matches!(source, ConfigSource::File(p) if p == os_path));
+        assert_eq!(
+            loaded.database_url,
+            "postgres://postgres:***@127.0.0.1:5432/teabloom"
+        );
+        assert_eq!(loaded.locale.as_deref(), Some("zh-CN"));
+        assert_eq!(loaded.theme.as_deref(), Some("dark"));
+        assert_eq!(loaded.update_channel.as_deref(), Some("nightly"));
+        assert_eq!(loaded.auto_check_updates, Some(false));
+        assert_eq!(
+            loaded.last_update_check_at.as_deref(),
+            Some("2026-12-15T14:00:00Z")
+        );
+
+        // Standalone preferences load also merges across both files.
+        let prefs = TeabloomConfig::load_preferences_from_candidates(&candidates)
+            .expect("merged preferences");
+        assert_eq!(prefs.locale.as_deref(), Some("zh-CN"));
+        assert_eq!(prefs.theme.as_deref(), Some("dark"));
+        assert_eq!(prefs.update_channel.as_deref(), Some("nightly"));
+        assert_eq!(prefs.auto_check_updates, Some(false));
+        assert_eq!(
+            prefs.last_update_check_at.as_deref(),
+            Some("2026-12-15T14:00:00Z")
+        );
+
+        // If every existing candidate lacks database_url, load must still return ConfigMissing.
+        let missing = TeabloomConfig::load_from_candidates(None, &[default_path]);
+        assert!(matches!(missing, Err(CoreError::ConfigMissing(_))));
 
         let _ = fs::remove_dir_all(&dir);
     }

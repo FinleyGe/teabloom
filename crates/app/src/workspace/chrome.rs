@@ -125,7 +125,7 @@ impl WorkspaceView {
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+                                    .child(format!("v{}", teabloom_core::current_app_version())),
                             ),
                     )
                     .child(

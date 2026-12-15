@@ -762,6 +762,7 @@ fi
 mv "$TARGET_APP" "$BACKUP_APP"
 
 if ! mv "$STAGED_APP" "$TARGET_APP"; then
+    rm -rf "$TARGET_APP" 2>/dev/null || true
     mv "$BACKUP_APP" "$TARGET_APP" 2>/dev/null || true
     exit 1
 fi
@@ -1785,6 +1786,82 @@ mod tests {
             "original v0.2.0 must be restored after post-swap check failure"
         );
         assert!(!rollback_backup2.exists());
+
+        // 3b) Rollback path C: cross-volume mv fails mid-copy leaving a partial $TARGET_APP dir ->
+        // script must remove the partial target before restoring backup so backup is NOT nested
+        // inside $TARGET_APP/<backup_name>.
+        let partial_staged = dir.join("partial_staged").join("Teabloom.app");
+        create_fake_app_bundle(&partial_staged, "0.3.1", true, true);
+        let rollback_backup3 = dir.join("Teabloom.app.bak-rb3");
+        let script_rb3 = dir.join("apply_rb3.sh");
+        let fake_bin = dir.join("fake_bin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let real_mv = if Path::new("/bin/mv").is_file() {
+            "/bin/mv"
+        } else {
+            "/usr/bin/mv"
+        };
+        let fake_mv = fake_bin.join("mv");
+        let mv_count_file = dir.join("mv_call_count");
+        fs::write(
+            &fake_mv,
+            format!(
+                r#"#!/bin/sh
+set -eu
+COUNT_FILE={count_file}
+count=0
+if [ -f "$COUNT_FILE" ]; then
+    count=$(cat "$COUNT_FILE")
+fi
+count=$((count + 1))
+echo "$count" > "$COUNT_FILE"
+if [ "$count" -eq 2 ]; then
+    # Simulate cross-volume copy failing after creating a partial destination directory.
+    mkdir -p "$2/Contents/MacOS"
+    echo "corrupted-partial" > "$2/Contents/MacOS/teabloom"
+    exit 1
+fi
+exec {real_mv} "$@"
+"#,
+                count_file = shell_single_quote(&mv_count_file.to_string_lossy()),
+                real_mv = shell_single_quote(real_mv),
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&fake_mv, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(
+            &script_rb3,
+            generate_swap_script(&SwapScriptConfig {
+                old_pid: 999_999_999,
+                target_app: target_app.clone(),
+                staged_app: partial_staged,
+                backup_app: rollback_backup3.clone(),
+                wait_timeout_secs: 2,
+            }),
+        )
+        .unwrap();
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let custom_path = format!("{}:{orig_path}", fake_bin.display());
+        let status = Command::new("/bin/sh")
+            .arg(&script_rb3)
+            .env("PATH", custom_path)
+            .env("TEABLOOM_UPDATER_NO_RELAUNCH", "1")
+            .status()
+            .expect("run rollback script 3");
+        assert!(!status.success(), "simulated cross-volume mv failure must exit non-zero");
+        assert!(
+            validate_staged_app_bundle(&target_app, "0.2.0").is_ok(),
+            "original v0.2.0 must be cleanly restored at target_app after partial mv failure"
+        );
+        assert!(
+            !target_app.join("Teabloom.app.bak-rb3").exists(),
+            "backup must NOT be nested inside residual target_app directory"
+        );
+        assert!(!rollback_backup3.exists());
 
         // 4) Timeout abort path: live PID still running -> script aborts without touching target.
         let staged_v4 = dir.join("v4").join("Teabloom.app");
