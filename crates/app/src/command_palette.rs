@@ -583,10 +583,12 @@ pub fn filter_static_items(
         let type_label = match view.view_type {
             ViewType::TreeGrid => locale.view_type_tree(),
             ViewType::Grid => locale.view_type_flat(),
+            ViewType::Kanban => locale.view_type_kanban(),
         };
         let type_alias = match view.view_type {
             ViewType::TreeGrid => "tree treegrid 树形",
             ViewType::Grid => "grid flat 平面 表格",
+            ViewType::Kanban => "kanban board 看板",
         };
         let score = if is_empty {
             0

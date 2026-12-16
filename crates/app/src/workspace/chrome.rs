@@ -16,7 +16,10 @@ use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
-use teabloom_core::{ChildDeletePolicy, ColType, ViewType};
+use teabloom_core::{
+    ChildDeletePolicy, ColType, KanbanViewConfig, SortDirection, SortSpec, ViewType,
+    available_kanban_group_columns, resolve_kanban_card_columns,
+};
 
 use crate::i18n::{current_locale, format_i64};
 use crate::panels::{PANEL_DETAIL_CARD, PANEL_SUMMARY_BAR};
@@ -395,8 +398,25 @@ impl WorkspaceView {
         let theme = cx.theme();
         let locale = current_locale(cx);
         let is_dark = theme.is_dark();
-        let (title, is_tree_view, visible, total, all_cols) = {
+        let (title, is_tree_view, visible, total, all_cols, primary_col_name, select_cols, active_card_col_names) = {
             let snap = &self.table_state.read(cx).delegate().snapshot;
+            let kb_cfg = self
+                .active_view()
+                .and_then(|v| v.config.kanban.clone())
+                .unwrap_or_default();
+            let hidden_slice: Vec<String> = self
+                .active_view()
+                .map(|v| v.config.hidden_columns.clone())
+                .unwrap_or_default();
+            let resolved_card_names: HashSet<String> = resolve_kanban_card_columns(
+                &snap.schema,
+                &kb_cfg.group_by_column,
+                &kb_cfg.card_columns,
+                &hidden_slice,
+            )
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
             (
                 snap.schema.display_name.clone(),
                 snap.is_tree_view(),
@@ -407,8 +427,22 @@ impl WorkspaceView {
                     .iter()
                     .map(|c| (c.name.clone(), c.display_name.clone()))
                     .collect::<Vec<_>>(),
+                snap.schema.primary_column().map(|c| c.name.clone()),
+                available_kanban_group_columns(&snap.schema)
+                    .into_iter()
+                    .map(|c| (c.name, c.display_name))
+                    .collect::<Vec<_>>(),
+                resolved_card_names,
             )
         };
+        let is_kanban = self
+            .active_view()
+            .is_some_and(|v| v.view_type == ViewType::Kanban);
+        let active_sort = self.active_view().and_then(|v| v.config.sort.clone());
+        let active_kanban_cfg: KanbanViewConfig = self
+            .active_view()
+            .and_then(|v| v.config.kanban.clone())
+            .unwrap_or_default();
         let hidden_cols: HashSet<String> = self
             .active_view()
             .map(|v| v.config.hidden_columns.iter().cloned().collect())
@@ -513,7 +547,201 @@ impl WorkspaceView {
                             .flex_shrink_0()
                             .items_center()
                             .gap_2()
-                            .when(!all_cols.is_empty() && !is_blocking, |el| {
+                            .when(is_kanban && !all_cols.is_empty() && !is_blocking, |el| {
+                                let sort_cols = all_cols.clone();
+                                let cur_sort = active_sort.clone();
+                                let ws_sort = ws_weak.clone();
+                                let sort_label = match &cur_sort {
+                                    Some(s) if s.direction != SortDirection::None => {
+                                        let col_disp = sort_cols
+                                            .iter()
+                                            .find(|(n, _)| n == &s.column_name)
+                                            .map(|(_, d)| d.as_str())
+                                            .unwrap_or(s.column_name.as_str());
+                                        let arrow = match s.direction {
+                                            SortDirection::Ascending => "↑",
+                                            SortDirection::Descending => "↓",
+                                            SortDirection::None => "",
+                                        };
+                                        format!("{col_disp} {arrow}")
+                                    }
+                                    _ => locale.kanban_sort_btn().to_string(),
+                                };
+                                let kb_group_cols = select_cols.clone();
+                                let kb_all_cols = all_cols.clone();
+                                let kb_primary = primary_col_name.clone();
+                                let kb_cfg = active_kanban_cfg.clone();
+                                let kb_active_cards = active_card_col_names.clone();
+                                let ws_kb = ws_weak.clone();
+                                el.child(
+                                    Button::new("btn-kanban-sort")
+                                        .small()
+                                        .ghost()
+                                        .icon(IconName::ArrowDownUp)
+                                        .label(sort_label)
+                                        .dropdown_menu(move |mut menu, _window, _cx| {
+                                            let ws_clear = ws_sort.clone();
+                                            let is_default = cur_sort
+                                                .as_ref()
+                                                .is_none_or(|s| s.direction == SortDirection::None);
+                                            menu = menu
+                                                .item(
+                                                    PopupMenuItem::new(locale.kanban_sort_default())
+                                                        .checked(is_default)
+                                                        .on_click(move |_, window, cx| {
+                                                            let _ = ws_clear.update(cx, |ws, cx| {
+                                                                ws.set_view_sort(None, window, cx);
+                                                            });
+                                                        }),
+                                                )
+                                                .separator();
+                                            for (col_name, col_title) in &sort_cols {
+                                                let is_asc = cur_sort.as_ref().is_some_and(|s| {
+                                                    s.column_name == *col_name
+                                                        && s.direction == SortDirection::Ascending
+                                                });
+                                                let is_desc = cur_sort.as_ref().is_some_and(|s| {
+                                                    s.column_name == *col_name
+                                                        && s.direction == SortDirection::Descending
+                                                });
+                                                let ws_a = ws_sort.clone();
+                                                let cn_a = col_name.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(format!(
+                                                        "{col_title} · {}",
+                                                        locale.kanban_sort_asc_short()
+                                                    ))
+                                                    .checked(is_asc)
+                                                    .on_click(move |_, window, cx| {
+                                                        let _ = ws_a.update(cx, |ws, cx| {
+                                                            ws.set_view_sort(
+                                                                Some(SortSpec {
+                                                                    column_name: cn_a.clone(),
+                                                                    direction: SortDirection::Ascending,
+                                                                }),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                                );
+                                                let ws_d = ws_sort.clone();
+                                                let cn_d = col_name.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(format!(
+                                                        "{col_title} · {}",
+                                                        locale.kanban_sort_desc_short()
+                                                    ))
+                                                    .checked(is_desc)
+                                                    .on_click(move |_, window, cx| {
+                                                        let _ = ws_d.update(cx, |ws, cx| {
+                                                            ws.set_view_sort(
+                                                                Some(SortSpec {
+                                                                    column_name: cn_d.clone(),
+                                                                    direction: SortDirection::Descending,
+                                                                }),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                                );
+                                            }
+                                            menu
+                                        }),
+                                )
+                                .child(
+                                    Button::new("btn-kanban-settings")
+                                        .small()
+                                        .ghost()
+                                        .disabled(write_disabled)
+                                        .icon(IconName::SlidersHorizontal)
+                                        .label(locale.kanban_settings_btn())
+                                        .dropdown_menu(move |mut menu, _window, _cx| {
+                                            if !kb_group_cols.is_empty() {
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(locale.kanban_group_by_label())
+                                                        .disabled(true),
+                                                );
+                                                for (col_name, col_title) in &kb_group_cols {
+                                                    let is_cur = kb_cfg.group_by_column == *col_name;
+                                                    let ws_g = ws_kb.clone();
+                                                    let cn = col_name.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(col_title.clone())
+                                                            .checked(is_cur)
+                                                            .on_click(move |_, window, cx| {
+                                                                let _ = ws_g.update(cx, |ws, cx| {
+                                                                    ws.set_kanban_group_by_column(
+                                                                        cn.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                    );
+                                                }
+                                                menu = menu.separator();
+                                            }
+                                            menu = menu.item(
+                                                PopupMenuItem::new(
+                                                    locale.kanban_card_fields_section(),
+                                                )
+                                                .disabled(true),
+                                            );
+                                            for (col_name, col_title) in &kb_all_cols {
+                                                if kb_primary.as_deref() == Some(col_name.as_str())
+                                                    || kb_cfg.group_by_column == *col_name
+                                                {
+                                                    continue;
+                                                }
+                                                let is_shown = kb_active_cards.contains(col_name);
+                                                let ws_c = ws_kb.clone();
+                                                let cn = col_name.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(col_title.clone())
+                                                        .checked(is_shown)
+                                                        .on_click(move |_, window, cx| {
+                                                            let _ = ws_c.update(cx, |ws, cx| {
+                                                                ws.toggle_kanban_card_column(
+                                                                    cn.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                );
+                                            }
+                                            if !kb_cfg.card_columns.is_empty() {
+                                                let ws_r = ws_kb.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(
+                                                        locale.kanban_card_fields_default(),
+                                                    )
+                                                    .on_click(move |_, window, cx| {
+                                                        let _ = ws_r.update(cx, |ws, cx| {
+                                                            ws.reset_kanban_card_columns(window, cx);
+                                                        });
+                                                    }),
+                                                );
+                                            }
+                                            let ws_h = ws_kb.clone();
+                                            menu = menu.separator().item(
+                                                PopupMenuItem::new(locale.kanban_hide_empty_lanes())
+                                                    .checked(kb_cfg.hide_empty_lanes)
+                                                    .on_click(move |_, window, cx| {
+                                                        let _ = ws_h.update(cx, |ws, cx| {
+                                                            ws.toggle_kanban_hide_empty_lanes(
+                                                                window, cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            );
+                                            menu
+                                        }),
+                                )
+                            })
+                            .when(!is_kanban && !all_cols.is_empty() && !is_blocking, |el| {
                                 let fields_label = locale.fields_label(hidden_count);
                                 let cols_for_menu = all_cols.clone();
                                 let hidden_for_menu = hidden_cols.clone();
@@ -767,13 +995,13 @@ impl WorkspaceView {
         let theme = cx.theme();
         let locale = current_locale(cx);
         let active_vid = self.active_view().map(|v| v.id);
-        let tree_enabled = self
-            .table_state
-            .read(cx)
-            .delegate()
-            .snapshot
-            .schema
-            .tree_enabled;
+        let (tree_enabled, has_select_col) = {
+            let schema = &self.table_state.read(cx).delegate().snapshot.schema;
+            (
+                schema.tree_enabled,
+                !available_kanban_group_columns(schema).is_empty(),
+            )
+        };
         let can_delete = views.len() > 1;
         let write_disabled = self.is_read_only();
         let ws_weak = cx.entity().downgrade();
@@ -797,6 +1025,7 @@ impl WorkspaceView {
                     let icon = match vtype {
                         ViewType::TreeGrid => IconName::ListTree,
                         ViewType::Grid => IconName::Table2,
+                        ViewType::Kanban => IconName::Kanban,
                     };
                     let view_label = if v.name == "Default" {
                         locale.view_default_name().to_string()
@@ -878,21 +1107,100 @@ impl WorkspaceView {
                                                     });
                                                 }),
                                         );
-                                        if tree_enabled {
-                                            let ws_t = ws_m.clone();
-                                            let toggle_label = match vtype {
-                                                ViewType::TreeGrid => locale.menu_switch_flat(),
-                                                ViewType::Grid => locale.menu_switch_tree(),
-                                            };
-                                            menu = menu.item(
-                                                PopupMenuItem::new(toggle_label).on_click(
-                                                    move |_, window, cx| {
-                                                        let _ = ws_t.update(cx, |ws, cx| {
-                                                            ws.toggle_view_type(vid, window, cx);
-                                                        });
-                                                    },
-                                                ),
-                                            );
+                                        match vtype {
+                                            ViewType::TreeGrid => {
+                                                let ws_t = ws_m.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(locale.menu_switch_flat())
+                                                        .on_click(move |_, window, cx| {
+                                                            let _ = ws_t.update(cx, |ws, cx| {
+                                                                ws.switch_view_to_type(
+                                                                    vid,
+                                                                    ViewType::Grid,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                );
+                                                if has_select_col {
+                                                    let ws_k = ws_m.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(
+                                                            locale.menu_switch_kanban(),
+                                                        )
+                                                        .icon(IconName::Kanban)
+                                                        .on_click(move |_, window, cx| {
+                                                            let _ = ws_k.update(cx, |ws, cx| {
+                                                                ws.switch_view_to_type(
+                                                                    vid,
+                                                                    ViewType::Kanban,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                    );
+                                                }
+                                            }
+                                            ViewType::Grid => {
+                                                if tree_enabled {
+                                                    let ws_t = ws_m.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(
+                                                            locale.menu_switch_tree(),
+                                                        )
+                                                        .on_click(move |_, window, cx| {
+                                                            let _ = ws_t.update(cx, |ws, cx| {
+                                                                ws.switch_view_to_type(
+                                                                    vid,
+                                                                    ViewType::TreeGrid,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                    );
+                                                }
+                                                if has_select_col {
+                                                    let ws_k = ws_m.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(
+                                                            locale.menu_switch_kanban(),
+                                                        )
+                                                        .icon(IconName::Kanban)
+                                                        .on_click(move |_, window, cx| {
+                                                            let _ = ws_k.update(cx, |ws, cx| {
+                                                                ws.switch_view_to_type(
+                                                                    vid,
+                                                                    ViewType::Kanban,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                    );
+                                                }
+                                            }
+                                            ViewType::Kanban => {
+                                                let ws_t = ws_m.clone();
+                                                let (label, target) = if tree_enabled {
+                                                    (locale.menu_switch_tree(), ViewType::TreeGrid)
+                                                } else {
+                                                    (locale.menu_switch_flat(), ViewType::Grid)
+                                                };
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(label).on_click(
+                                                        move |_, window, cx| {
+                                                            let _ = ws_t.update(cx, |ws, cx| {
+                                                                ws.switch_view_to_type(
+                                                                    vid, target, window, cx,
+                                                                );
+                                                            });
+                                                        },
+                                                    ),
+                                                );
+                                            }
                                         }
                                         let ws_d = ws_m.clone();
                                         menu = menu.separator().item(

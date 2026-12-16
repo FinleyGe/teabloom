@@ -2855,6 +2855,137 @@ impl Locale {
     pub fn palette_act_redo(self) -> &'static str {
         self.pick("Redo", "重做")
     }
+
+    // -----------------------------------------------------------------------
+    // Kanban View (P1-3a)
+    // -----------------------------------------------------------------------
+
+    pub fn view_type_kanban(self) -> &'static str {
+        self.pick("Kanban", "看板")
+    }
+
+    pub fn kanban_ungrouped_lane(self) -> &'static str {
+        self.pick("Ungrouped", "未分组")
+    }
+
+    pub fn kanban_orphan_badge(self) -> &'static str {
+        self.pick("Unlisted", "旧选项")
+    }
+
+    pub fn kanban_group_by_label(self) -> &'static str {
+        self.pick("Group by column", "分组单选列")
+    }
+
+    pub fn kanban_no_select_columns(self) -> &'static str {
+        self.pick(
+            "Add a Single Select column to this table before creating a Kanban view.",
+            "当前表暂无单选列，请先添加一个单选列后再创建看板视图。",
+        )
+    }
+
+    pub fn kanban_settings_btn(self) -> &'static str {
+        self.pick("Board", "看板设置")
+    }
+
+    pub fn kanban_card_fields_section(self) -> &'static str {
+        self.pick("Card fields", "卡片字段")
+    }
+
+    pub fn kanban_card_fields_default(self) -> &'static str {
+        self.pick("Reset to default fields", "恢复默认字段")
+    }
+
+    pub fn kanban_hide_empty_lanes(self) -> &'static str {
+        self.pick("Hide empty lanes", "隐藏空泳道")
+    }
+
+    pub fn kanban_show_empty_lanes(self) -> &'static str {
+        self.pick("Show empty lanes", "显示空泳道")
+    }
+
+    pub fn kanban_sort_btn(self) -> &'static str {
+        self.pick("Sort", "排序")
+    }
+
+    pub fn kanban_sort_default(self) -> &'static str {
+        self.pick("Table default order", "表默认顺序")
+    }
+
+    pub fn kanban_sort_asc_short(self) -> &'static str {
+        self.pick("A→Z / ↑", "升序 ↑")
+    }
+
+    pub fn kanban_sort_desc_short(self) -> &'static str {
+        self.pick("Z→A / ↓", "降序 ↓")
+    }
+
+    pub fn kanban_empty_lane(self) -> &'static str {
+        self.pick("No cards", "暂无卡片")
+    }
+
+    pub fn kanban_add_card(self) -> &'static str {
+        self.pick("New", "新建")
+    }
+
+    pub fn kanban_add_card_placeholder(self) -> &'static str {
+        self.pick("Card title… (Enter to add)", "输入卡片标题…（回车新建）")
+    }
+
+    pub fn kanban_all_lanes_hidden_title(self) -> &'static str {
+        self.pick("All lanes are hidden", "所有泳道均为空且已隐藏")
+    }
+
+    pub fn kanban_all_lanes_hidden_desc(self) -> &'static str {
+        self.pick(
+            "No cards match the current view, or empty lanes are hidden.",
+            "当前筛选下没有匹配的卡片，或空泳道已开启隐藏。",
+        )
+    }
+
+    pub fn kanban_clear_filter(self) -> &'static str {
+        self.pick("Clear search", "清除搜索")
+    }
+
+    pub fn kanban_missing_group_title(self) -> &'static str {
+        self.pick("Grouping column unavailable", "看板分组列不可用")
+    }
+
+    pub fn kanban_missing_group_desc(self, configured: &str) -> String {
+        match self {
+            Locale::En => {
+                if configured.trim().is_empty() {
+                    "This Kanban view has no Single Select grouping column configured.".to_string()
+                } else {
+                    format!(
+                        "Column `{configured}` was deleted or is no longer a Single Select column."
+                    )
+                }
+            }
+            Locale::ZhCn => {
+                if configured.trim().is_empty() {
+                    "当前看板视图尚未配置单选分组列。".to_string()
+                } else {
+                    format!("原分组列 `{configured}` 已被删除或已不再是单选列。")
+                }
+            }
+        }
+    }
+
+    pub fn kanban_pick_group_prompt(self) -> &'static str {
+        self.pick("Choose a Single Select column:", "请选择一个单选列以恢复看板：")
+    }
+
+    pub fn kanban_switch_default_view(self) -> &'static str {
+        self.pick("Switch to Default View", "切回默认视图")
+    }
+
+    pub fn kanban_drop_hint(self) -> &'static str {
+        self.pick("Drop card here", "松开以移入此泳道")
+    }
+
+    pub fn menu_switch_kanban(self) -> &'static str {
+        self.pick("Switch to Kanban", "切换为看板视图")
+    }
 }
 
 #[cfg(test)]

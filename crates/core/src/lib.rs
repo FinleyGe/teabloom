@@ -4,6 +4,7 @@ pub mod error;
 pub mod formula;
 pub mod ident;
 pub mod import_export;
+pub mod kanban;
 pub mod model;
 pub mod pg;
 pub mod realtime;
@@ -35,13 +36,18 @@ pub use import_export::{
     apply_import_plan_local, apply_paste_plan_local, auto_map_columns, export_snapshot_to_bytes,
     parse_import_bytes, parse_tsv_clipboard, validate_and_plan_import, validate_and_plan_tsv_paste,
 };
+pub use kanban::{
+    DEFAULT_KANBAN_CARD_FIELD_LIMIT, KanbanBoardState, KanbanLane, KanbanLaneKey,
+    available_kanban_group_columns, build_kanban_board, default_kanban_card_columns,
+    resolve_kanban_card_columns,
+};
 pub use model::{
     ActorSource, AuditContext, BatchOpResult, BatchRowOp, BatchWriteResult, CellValue,
     ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch,
-    ConditionalStyleRule, FormulaError, GetTreeOptions, MAX_BATCH_ROW_OPS, NewColumnDef,
-    NewTableDef, PageLayout, QueryRowsOptions, RollbackResult, RowAuditEntry, RowData, RowId,
-    SelectOption, SortDirection, SortSpec, StyleConditionOp, StyleTarget, TableSchema,
-    TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink, WidgetLinkKind,
+    ConditionalStyleRule, FormulaError, GetTreeOptions, KanbanViewConfig, MAX_BATCH_ROW_OPS,
+    NewColumnDef, NewTableDef, PageLayout, QueryRowsOptions, RollbackResult, RowAuditEntry,
+    RowData, RowId, SelectOption, SortDirection, SortSpec, StyleConditionOp, StyleTarget,
+    TableSchema, TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink, WidgetLinkKind,
     build_default_row_values,
 };
 pub use pg::{PgStore, validate_batch_ops_structure};

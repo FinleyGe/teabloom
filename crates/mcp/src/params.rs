@@ -3,8 +3,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use teabloom_core::{
-    ActorSource, BatchRowOp, ChildDeletePolicy, ColType, ColumnOptions, NewColumnDef, RowId,
-    SelectOption, SortDirection, SortSpec, ViewConfig, ViewType,
+    ActorSource, BatchRowOp, ChildDeletePolicy, ColType, ColumnOptions, KanbanViewConfig,
+    NewColumnDef, RowId, SelectOption, SortDirection, SortSpec, ViewConfig, ViewType,
 };
 
 use crate::server::map_core_error;
@@ -494,32 +494,85 @@ pub(crate) struct BatchWriteRowsParams {
 // Saved View Parameters
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub(crate) struct McpKanbanViewConfigParam {
+    /// Physical name of the `single_select` column used to generate Kanban lanes.
+    #[serde(default)]
+    pub(crate) group_by_column: Option<String>,
+    /// Additional physical or formula column names rendered on each card (empty = default 3 columns).
+    #[serde(default)]
+    pub(crate) card_columns: Option<Vec<String>>,
+    /// When true, hide lanes with zero matching cards (including Ungrouped).
+    #[serde(default)]
+    pub(crate) hide_empty_lanes: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 pub(crate) struct McpViewConfigParam {
     /// Optional search / filter query string applied to the view.
     #[serde(default)]
-    pub(crate) filter_query: String,
+    pub(crate) filter_query: Option<String>,
     /// Optional default sort column and direction.
     #[serde(default)]
     pub(crate) sort: Option<SortParam>,
+    /// Set to `true` to clear an existing saved sort on `update_view`.
+    #[serde(default)]
+    pub(crate) clear_sort: Option<bool>,
     /// Optional list of hidden column names.
     #[serde(default)]
-    pub(crate) hidden_columns: Vec<String>,
+    pub(crate) hidden_columns: Option<Vec<String>>,
     /// Optional custom column display order.
     #[serde(default)]
-    pub(crate) column_order: Vec<String>,
+    pub(crate) column_order: Option<Vec<String>>,
+    /// Optional toggle for showing row numbers (`#` gutter column).
+    #[serde(default)]
+    pub(crate) show_row_numbers: Option<bool>,
+    /// Optional Kanban view configuration (`group_by_column`, `card_columns`, `hide_empty_lanes`).
+    #[serde(default)]
+    pub(crate) kanban: Option<McpKanbanViewConfigParam>,
 }
 
 impl McpViewConfigParam {
+    pub(crate) fn apply_to(self, base: &mut ViewConfig) -> Result<(), McpError> {
+        if let Some(q) = self.filter_query {
+            base.filter_query = q;
+        }
+        if self.clear_sort == Some(true) {
+            base.sort = None;
+        }
+        if let Some(sort_param) = self.sort {
+            base.sort = Some(sort_param.into_sort_spec()?);
+        }
+        if let Some(hidden) = self.hidden_columns {
+            base.hidden_columns = hidden;
+        }
+        if let Some(order) = self.column_order {
+            base.column_order = order;
+        }
+        if let Some(show) = self.show_row_numbers {
+            base.show_row_numbers = show;
+        }
+        if let Some(kb_patch) = self.kanban {
+            let kb = base
+                .kanban
+                .get_or_insert_with(KanbanViewConfig::default);
+            if let Some(col) = kb_patch.group_by_column {
+                kb.group_by_column = col.trim().to_string();
+            }
+            if let Some(cols) = kb_patch.card_columns {
+                kb.card_columns = cols;
+            }
+            if let Some(hide) = kb_patch.hide_empty_lanes {
+                kb.hide_empty_lanes = hide;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn into_view_config(self) -> Result<ViewConfig, McpError> {
-        let sort = self.sort.map(SortParam::into_sort_spec).transpose()?;
-        Ok(ViewConfig {
-            filter_query: self.filter_query,
-            sort,
-            hidden_columns: self.hidden_columns,
-            column_order: self.column_order,
-            ..Default::default()
-        })
+        let mut cfg = ViewConfig::default();
+        self.apply_to(&mut cfg)?;
+        Ok(cfg)
     }
 }
 
@@ -535,10 +588,10 @@ pub(crate) struct CreateViewParams {
     pub(crate) table: String,
     /// Display name of the new saved view.
     pub(crate) name: String,
-    /// View layout type: `"tree_grid"` (default) or `"grid"`.
+    /// View layout type: `"tree_grid"` (default), `"grid"`, or `"kanban"`.
     #[serde(default)]
     pub(crate) view_type: Option<String>,
-    /// Optional initial view configuration (filter_query, sort, hidden_columns, column_order).
+    /// Optional initial view configuration (filter_query, sort, hidden_columns, column_order, kanban).
     #[serde(default)]
     pub(crate) config: Option<McpViewConfigParam>,
 }
@@ -550,10 +603,10 @@ pub(crate) struct UpdateViewParams {
     /// Optional new view name.
     #[serde(default)]
     pub(crate) name: Option<String>,
-    /// Optional new view type: `"tree_grid"` or `"grid"`.
+    /// Optional new view type: `"tree_grid"`, `"grid"`, or `"kanban"`.
     #[serde(default)]
     pub(crate) view_type: Option<String>,
-    /// Optional replacement view configuration.
+    /// Optional partial view configuration patch (merges onto existing config without overwriting untouched namespaces).
     #[serde(default)]
     pub(crate) config: Option<McpViewConfigParam>,
 }

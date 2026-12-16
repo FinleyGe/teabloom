@@ -1337,6 +1337,21 @@ impl PgStore {
         rows.iter().map(decode_view_row).collect()
     }
 
+    pub async fn get_view(&self, view_id: i64) -> Result<ViewDef> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, table_id, name, view_type, config_json, position
+            FROM teabloom_meta.views
+            WHERE id = $1
+            "#,
+        )
+        .bind(view_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| CoreError::ConstraintViolation(format!("view {view_id} not found")))?;
+        decode_view_row(&row)
+    }
+
     pub async fn create_view(
         &self,
         table_name: &str,

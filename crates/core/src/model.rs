@@ -940,6 +940,7 @@ pub enum ViewType {
     #[default]
     TreeGrid,
     Grid,
+    Kanban,
 }
 
 impl ViewType {
@@ -947,6 +948,7 @@ impl ViewType {
         match self {
             Self::TreeGrid => "tree_grid",
             Self::Grid => "grid",
+            Self::Kanban => "kanban",
         }
     }
 
@@ -954,16 +956,31 @@ impl ViewType {
         match s {
             "tree_grid" => Ok(Self::TreeGrid),
             "grid" => Ok(Self::Grid),
+            "kanban" => Ok(Self::Kanban),
             other => Err(CoreError::InvalidValue {
                 column: "view_type".to_string(),
-                expected: "tree_grid | grid".to_string(),
+                expected: "tree_grid | grid | kanban".to_string(),
                 detail: format!("unknown view type `{other}`"),
             }),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KanbanViewConfig {
+    /// Physical name of the `ColType::SingleSelect` column used to generate lanes.
+    #[serde(default)]
+    pub group_by_column: String,
+    /// Additional physical or formula column names rendered on each card
+    /// (when empty, defaults to the first 3 visible non-primary, non-group columns).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub card_columns: Vec<String>,
+    /// When true, hide lanes with zero matching cards (including Ungrouped).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hide_empty_lanes: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ViewConfig {
     #[serde(default)]
     pub filter_query: String,
@@ -975,6 +992,13 @@ pub struct ViewConfig {
     pub column_order: Vec<String>,
     #[serde(default = "default_true")]
     pub show_row_numbers: bool,
+    /// Kanban-specific view settings (isolated top-level namespace).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kanban: Option<KanbanViewConfig>,
+    /// Unknown/parallel top-level view config namespaces (e.g. `filters`, `group_by`, future view types)
+    /// preserved across read/write round-trips so concurrent features never overwrite each other.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for ViewConfig {
@@ -985,10 +1009,12 @@ impl Default for ViewConfig {
             hidden_columns: Vec::new(),
             column_order: Vec::new(),
             show_row_numbers: true,
+            kanban: None,
+            extra: BTreeMap::new(),
         }
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ViewDef {
     pub id: i64,
     pub table_id: i64,

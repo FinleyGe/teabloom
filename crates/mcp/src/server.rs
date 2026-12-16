@@ -9,8 +9,9 @@ use rmcp::{ErrorData as McpError, ServerHandler, tool, tool_handler, tool_router
 use serde::Serialize;
 use serde_json::json;
 use teabloom_core::{
-    ColType, ColumnUpdatePatch, CoreError, CoreService, GetTreeOptions, NewTableDef,
-    QueryRowsOptions, SelectOption, ViewConfig, ViewType,
+    ColType, ColumnUpdatePatch, CoreError, CoreService, GetTreeOptions, KanbanViewConfig,
+    NewTableDef, QueryRowsOptions, SelectOption, TableSchema, ViewConfig, ViewType,
+    available_kanban_group_columns,
 };
 
 use crate::params::{
@@ -353,7 +354,7 @@ impl TeabloomMcpServer {
 
     #[tool(
         name = "create_view",
-        description = "Create a new saved view (`tree_grid` or `grid`) on a table with optional filter_query, default sort, hidden_columns, and column_order."
+        description = "Create a new saved view (`tree_grid`, `grid`, or `kanban`) on a table with optional filter_query, default sort, hidden_columns, column_order, and kanban settings."
     )]
     async fn create_view(
         &self,
@@ -363,10 +364,18 @@ impl TeabloomMcpServer {
             Some(vt) => parse_view_type(vt)?,
             None => ViewType::TreeGrid,
         };
-        let config = match params.config {
+        let mut config = match params.config {
             Some(c) => c.into_view_config()?,
             None => ViewConfig::default(),
         };
+        if view_type == ViewType::Kanban {
+            let schema = self
+                .core
+                .describe_table(&params.table)
+                .await
+                .map_err(map_core_error)?;
+            validate_or_default_kanban_config(&schema, &mut config).map_err(map_core_error)?;
+        }
         let view = self
             .core
             .create_view(&params.table, &params.name, view_type, &config)
@@ -377,7 +386,7 @@ impl TeabloomMcpServer {
 
     #[tool(
         name = "update_view",
-        description = "Update a saved view's name, view_type (`tree_grid` | `grid`), or configuration (filter_query, sort, hidden_columns, column_order)."
+        description = "Partially update a saved view's name, view_type (`tree_grid` | `grid` | `kanban`), or configuration (filter_query, sort, hidden_columns, column_order, kanban) while preserving untouched namespaces."
     )]
     async fn update_view(
         &self,
@@ -388,17 +397,47 @@ impl TeabloomMcpServer {
             .as_deref()
             .map(parse_view_type)
             .transpose()?;
-        let config = params
-            .config
-            .map(|c| c.into_view_config())
-            .transpose()?;
+        let existing = self
+            .core
+            .get_view(params.view_id)
+            .await
+            .map_err(map_core_error)?;
+        let effective_type = view_type.unwrap_or(existing.view_type);
+        let config_updated = params.config.is_some();
+        let mut merged_config = existing.config;
+        if let Some(patch) = params.config {
+            patch.apply_to(&mut merged_config)?;
+        }
+        if effective_type == ViewType::Kanban
+            && (view_type == Some(ViewType::Kanban) || config_updated)
+            && let Some(table_summary) = self
+                .core
+                .list_tables()
+                .await
+                .map_err(map_core_error)?
+                .into_iter()
+                .find(|t| t.id == existing.table_id)
+        {
+            let schema = self
+                .core
+                .describe_table(&table_summary.name)
+                .await
+                .map_err(map_core_error)?;
+            validate_or_default_kanban_config(&schema, &mut merged_config)
+                .map_err(map_core_error)?;
+        }
+        let next_config = if config_updated || view_type == Some(ViewType::Kanban) {
+            Some(&merged_config)
+        } else {
+            None
+        };
         let view = self
             .core
             .update_view(
                 params.view_id,
                 params.name.as_deref(),
                 view_type,
-                config.as_ref(),
+                next_config,
             )
             .await
             .map_err(map_core_error)?;
@@ -666,6 +705,44 @@ impl TeabloomMcpServer {
     }
 }
 
+fn validate_or_default_kanban_config(
+    schema: &TableSchema,
+    config: &mut ViewConfig,
+) -> std::result::Result<(), CoreError> {
+    let available = available_kanban_group_columns(schema);
+    let kb = config
+        .kanban
+        .get_or_insert_with(KanbanViewConfig::default);
+    let configured = kb.group_by_column.trim().to_string();
+    if configured.is_empty() {
+        let Some(first) = available.first() else {
+            return Err(CoreError::InvalidValue {
+                column: "kanban.group_by_column".to_string(),
+                expected: "a single_select column on the table".to_string(),
+                detail: format!(
+                    "table `{}` has no single_select column for a kanban view",
+                    schema.name
+                ),
+            });
+        };
+        kb.group_by_column = first.name.clone();
+        return Ok(());
+    }
+    let valid = available.iter().any(|c| c.name == configured);
+    if !valid {
+        return Err(CoreError::InvalidValue {
+            column: "kanban.group_by_column".to_string(),
+            expected: "an existing non-formula single_select column".to_string(),
+            detail: format!(
+                "column `{configured}` on table `{}` is missing or not a single_select column",
+                schema.name
+            ),
+        });
+    }
+    kb.group_by_column = configured;
+    Ok(())
+}
+
 fn build_server_info() -> ServerConfig {
     ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
         .with_server_info(Implementation::new(
@@ -760,6 +837,65 @@ mod tests {
             Some(vec!["title".to_string(), "status".to_string()])
         );
         assert_eq!(p.view_id, Some(7));
+    }
+
+    #[test]
+    fn mcp_view_config_partial_merge_preserves_parallel_namespaces() {
+        use crate::params::McpViewConfigParam;
+
+        let mut existing: ViewConfig = serde_json::from_value(json!({
+            "filter_query": "tea",
+            "show_row_numbers": false,
+            "filters": [{"column": "priority", "op": "eq", "value": "High"}],
+            "group_by": {"column": "status"},
+            "kanban": {
+                "group_by_column": "status",
+                "card_columns": ["priority"],
+                "hide_empty_lanes": false
+            }
+        }))
+        .unwrap();
+
+        let patch: McpViewConfigParam = serde_json::from_value(json!({
+            "kanban": {
+                "hide_empty_lanes": true
+            }
+        }))
+        .unwrap();
+        patch.apply_to(&mut existing).unwrap();
+
+        assert_eq!(existing.filter_query, "tea");
+        assert!(!existing.show_row_numbers);
+        assert_eq!(
+            existing.kanban,
+            Some(KanbanViewConfig {
+                group_by_column: "status".to_string(),
+                card_columns: vec!["priority".to_string()],
+                hide_empty_lanes: true,
+            })
+        );
+        assert!(existing.extra.contains_key("filters"));
+        assert!(existing.extra.contains_key("group_by"));
+    }
+
+    #[test]
+    fn mcp_kanban_config_validation_auto_defaults_and_rejects_invalid_column() {
+        let snap = teabloom_core::build_sample_todos_snapshot();
+        let mut cfg = ViewConfig::default();
+        validate_or_default_kanban_config(&snap.schema, &mut cfg).unwrap();
+        assert_eq!(
+            cfg.kanban.as_ref().map(|k| k.group_by_column.as_str()),
+            Some("status")
+        );
+
+        let mut bad_cfg = ViewConfig {
+            kanban: Some(KanbanViewConfig {
+                group_by_column: "title".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(validate_or_default_kanban_config(&snap.schema, &mut bad_cfg).is_err());
     }
 
     #[test]

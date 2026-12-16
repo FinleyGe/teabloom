@@ -530,6 +530,10 @@ impl WorkspaceView {
         let cur_type = form.view_type;
         let submitting = form.submitting;
         let error_text = form.error.clone();
+        let select_columns = form.select_columns.clone();
+        let selected_group_by = form.kanban_group_by.clone();
+        let kanban_blocked = cur_type == ViewType::Kanban && select_columns.is_empty();
+        let warn_color = theme::warning_color(theme.is_dark());
         let tree_enabled = self
             .table_state
             .read(cx)
@@ -576,11 +580,11 @@ impl WorkspaceView {
                     .items_center()
                     .gap_2()
                     .child(div().flex_1().child(Input::new(&form.name_input).small()))
-                    .when(tree_enabled, |el| {
-                        el.child(
-                            h_flex()
-                                .gap_1()
-                                .child(
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .when(tree_enabled, |el| {
+                                el.child(
                                     div()
                                         .id("vf-type-tree")
                                         .px_2()
@@ -604,48 +608,86 @@ impl WorkspaceView {
                                                 &mut this.active_sheet
                                             {
                                                 f.view_type = ViewType::TreeGrid;
+                                                f.error = None;
                                                 cx.notify();
                                             }
                                         }))
                                         .child(locale.view_type_tree()),
                                 )
-                                .child(
-                                    div()
-                                        .id("vf-type-flat")
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(px(4.0))
-                                        .border_1()
-                                        .border_color(if cur_type == ViewType::Grid {
-                                            theme.primary
-                                        } else {
-                                            theme.border
-                                        })
-                                        .bg(if cur_type == ViewType::Grid {
-                                            theme.primary.opacity(0.12)
-                                        } else {
-                                            theme.background
-                                        })
-                                        .text_xs()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if let Some(ActiveSheet::ViewForm(f)) =
-                                                &mut this.active_sheet
-                                            {
-                                                f.view_type = ViewType::Grid;
-                                                cx.notify();
+                            })
+                            .child(
+                                div()
+                                    .id("vf-type-flat")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(if cur_type == ViewType::Grid {
+                                        theme.primary
+                                    } else {
+                                        theme.border
+                                    })
+                                    .bg(if cur_type == ViewType::Grid {
+                                        theme.primary.opacity(0.12)
+                                    } else {
+                                        theme.background
+                                    })
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(ActiveSheet::ViewForm(f)) =
+                                            &mut this.active_sheet
+                                        {
+                                            f.view_type = ViewType::Grid;
+                                            f.error = None;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(locale.view_type_flat()),
+                            )
+                            .child(
+                                div()
+                                    .id("vf-type-kanban")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(if cur_type == ViewType::Kanban {
+                                        theme.primary
+                                    } else {
+                                        theme.border
+                                    })
+                                    .bg(if cur_type == ViewType::Kanban {
+                                        theme.primary.opacity(0.12)
+                                    } else {
+                                        theme.background
+                                    })
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(ActiveSheet::ViewForm(f)) =
+                                            &mut this.active_sheet
+                                        {
+                                            f.view_type = ViewType::Kanban;
+                                            if f.kanban_group_by.is_none() {
+                                                f.kanban_group_by = f
+                                                    .select_columns
+                                                    .first()
+                                                    .map(|(n, _)| n.clone());
                                             }
-                                        }))
-                                        .child(locale.view_type_flat()),
-                                ),
-                        )
-                    })
+                                            f.error = None;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(locale.view_type_kanban()),
+                            ),
+                    )
                     .child(
                         Button::new("btn-submit-view-form")
                             .small()
                             .primary()
                             .loading(submitting)
-                            .disabled(submitting)
+                            .disabled(submitting || kanban_blocked)
                             .label(if is_create {
                                 locale.btn_create_view()
                             } else {
@@ -656,6 +698,66 @@ impl WorkspaceView {
                             })),
                     ),
             )
+            .when(cur_type == ViewType::Kanban, |el| {
+                if select_columns.is_empty() {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(warn_color)
+                            .child(locale.kanban_no_select_columns()),
+                    )
+                } else {
+                    el.child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(locale.kanban_group_by_label()),
+                            )
+                            .children(select_columns.iter().enumerate().map(|(ix, (col_name, disp))| {
+                                let is_sel = selected_group_by.as_deref() == Some(col_name.as_str());
+                                let cn = col_name.clone();
+                                div()
+                                    .id(("vf-kanban-col", ix))
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(if is_sel {
+                                        theme.primary
+                                    } else {
+                                        theme.border
+                                    })
+                                    .bg(if is_sel {
+                                        theme.primary.opacity(0.12)
+                                    } else {
+                                        theme.background
+                                    })
+                                    .text_xs()
+                                    .text_color(if is_sel {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(ActiveSheet::ViewForm(f)) =
+                                            &mut this.active_sheet
+                                        {
+                                            f.kanban_group_by = Some(cn.clone());
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(disp.clone())
+                            })),
+                    )
+                }
+            })
             .when_some(error_text, |el, msg| {
                 el.child(div().text_xs().text_color(err_color).child(msg))
             })

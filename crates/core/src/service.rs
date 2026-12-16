@@ -356,6 +356,10 @@ impl CoreService {
         self.store.list_views(table).await
     }
 
+    pub async fn get_view(&self, view_id: i64) -> Result<ViewDef> {
+        self.store.get_view(view_id).await
+    }
+
     pub async fn create_view(
         &self,
         table: &str,
@@ -519,10 +523,13 @@ impl CoreService {
             (snap, RefTableIndex::default(), HashMap::new())
         };
 
-        if let Some(ref v) = view
-            && !v.config.filter_query.trim().is_empty()
-        {
-            snapshot.set_filter(&v.config.filter_query);
+        if let Some(ref v) = view {
+            if matches!(v.view_type, ViewType::Grid | ViewType::Kanban) {
+                snapshot.set_flat_mode(true);
+            }
+            if !v.config.filter_query.trim().is_empty() {
+                snapshot.set_filter(&v.config.filter_query);
+            }
         }
         if effective_sort.is_some() {
             snapshot.set_sort(effective_sort);

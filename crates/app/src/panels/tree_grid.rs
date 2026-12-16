@@ -4,6 +4,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
     dock::{BasePanel, BasePanelView, Panel, PanelEvent, panel_handle},
     h_flex,
+    input::{InputEvent, InputState},
     skeleton::Skeleton,
     spinner::Spinner,
     table::DataTable,
@@ -11,10 +12,11 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div,
-    px,
+    App, AppContext as _, Context, Entity, EntityInputHandler as _, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    Styled as _, Subscription, Window, div, px,
 };
+use teabloom_core::{KanbanLaneKey, KanbanViewConfig, ViewType, build_default_row_values};
 
 use crate::i18n::current_locale;
 use crate::widgets::{WidgetFactory, WidgetHostContext};
@@ -26,14 +28,22 @@ use crate::workspace::{
 };
 
 use super::PANEL_TREE_GRID;
+use super::kanban::{KanbanRenderContext, render_kanban_board};
 
 // ---------------------------------------------------------------------------
-// 1. TreeGridPanel — primary virtual-scrolled TreeGrid inside DockArea
+// 1. TreeGridPanel — primary virtual-scrolled TreeGrid / Kanban inside DockArea
 // ---------------------------------------------------------------------------
+
+struct KanbanQuickAddState {
+    lane_key: KanbanLaneKey,
+    input: Entity<InputState>,
+    _subscription: Subscription,
+}
 
 pub struct TreeGridPanel {
     host: WidgetHostContext,
     focus_handle: FocusHandle,
+    kanban_quick_add: Option<KanbanQuickAddState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -41,6 +51,9 @@ impl TreeGridPanel {
     pub fn new(host: WidgetHostContext, cx: &mut Context<Self>) -> Self {
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.observe(&host.table_state, |_, _, cx| {
+            cx.notify();
+        }));
+        subscriptions.push(cx.observe(&host.selection, |_, _, cx| {
             cx.notify();
         }));
         if let Some(ws) = host.workspace.upgrade() {
@@ -51,8 +64,86 @@ impl TreeGridPanel {
         Self {
             host,
             focus_handle: cx.focus_handle(),
+            kanban_quick_add: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    pub(crate) fn start_kanban_quick_add(
+        &mut self,
+        lane_key: KanbanLaneKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let placeholder = current_locale(cx).kanban_add_card_placeholder();
+        let input = cx.new(|cx| {
+            let s = InputState::new(window, cx).placeholder(placeholder);
+            s.focus(window, cx);
+            s
+        });
+        let sub = cx.subscribe_in(&input, window, |this, state, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                let is_composing =
+                    state.update(cx, |s, cx| s.marked_text_range(window, cx).is_some());
+                if is_composing {
+                    return;
+                }
+                this.commit_kanban_quick_add(window, cx);
+            }
+        });
+        self.kanban_quick_add = Some(KanbanQuickAddState {
+            lane_key,
+            input,
+            _subscription: sub,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_kanban_quick_add(&mut self, cx: &mut Context<Self>) {
+        if self.kanban_quick_add.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn commit_kanban_quick_add(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(qa) = self.kanban_quick_add.take() else {
+            return;
+        };
+        let title = qa.input.read(cx).value().trim().to_string();
+        if title.is_empty() {
+            cx.notify();
+            return;
+        }
+        let Some(ws) = self.host.workspace.upgrade() else {
+            cx.notify();
+            return;
+        };
+        let group_col_name = ws
+            .read(cx)
+            .active_view()
+            .and_then(|v| v.config.kanban.as_ref())
+            .map(|k| k.group_by_column.clone())
+            .unwrap_or_default();
+        let schema = self
+            .host
+            .table_state
+            .read(cx)
+            .delegate()
+            .snapshot
+            .schema
+            .clone();
+        let mut values = build_default_row_values(&schema, Some(&title));
+        if !group_col_name.is_empty() {
+            values.insert(group_col_name, qa.lane_key.target_cell_value());
+        }
+        ws.update(cx, |ws, cx| {
+            ws.create_row_with_values(values, None, window, cx);
+        });
+        cx.notify();
     }
 }
 
@@ -105,15 +196,19 @@ impl Render for TreeGridPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let locale = current_locale(cx);
-        let (loading_phase, is_read_only) = self
+        let (loading_phase, is_read_only, active_view_opt) = self
             .host
             .workspace
             .upgrade()
             .map(|ws| {
                 let ws = ws.read(cx);
-                (ws.loading_phase().clone(), ws.is_read_only())
+                (
+                    ws.loading_phase().clone(),
+                    ws.is_read_only(),
+                    ws.active_view().cloned(),
+                )
             })
-            .unwrap_or((LoadingPhase::Idle, false));
+            .unwrap_or((LoadingPhase::Idle, false, None));
 
         if loading_phase.is_blocking_grid() {
             let status_msg = loading_phase
@@ -121,6 +216,15 @@ impl Render for TreeGridPanel {
                 .unwrap_or_else(|| locale.loading_table_fallback().to_string());
             return render_grid_skeleton(&status_msg, &theme).into_any_element();
         }
+
+        let is_kanban = active_view_opt
+            .as_ref()
+            .is_some_and(|v| v.view_type == ViewType::Kanban);
+        if !is_kanban && self.kanban_quick_add.is_some() {
+            self.kanban_quick_add = None;
+        }
+        let panel_escape = cx.entity().downgrade();
+        let panel_cancel = cx.entity().downgrade();
 
         let ws_start = self.host.workspace.clone();
         let ws_cancel = self.host.workspace.clone();
@@ -160,9 +264,11 @@ impl Render for TreeGridPanel {
                 let _ = ws_start.update(cx, |ws, cx| ws.handle_start_edit_cell(window, cx));
             })
             .on_action(move |_: &CancelEditCell, window, cx| {
+                let _ = panel_cancel.update(cx, |p, cx| p.cancel_kanban_quick_add(cx));
                 let _ = ws_cancel.update(cx, |ws, cx| ws.handle_grid_escape(window, cx));
             })
             .on_action(move |_: &gpui_kit::component::input::Escape, window, cx| {
+                let _ = panel_escape.update(cx, |p, cx| p.cancel_kanban_quick_add(cx));
                 let _ = ws_escape.update(cx, |ws, cx| ws.handle_grid_escape(window, cx));
             })
             .on_action(move |_: &ToggleExpandSelected, window, cx| {
@@ -253,14 +359,40 @@ impl Render for TreeGridPanel {
                         }),
                 )
             })
-            .child(
-                div().flex_1().min_h(px(0.0)).w_full().child(
-                    DataTable::new(&self.host.table_state)
-                        .small()
-                        .stripe(true)
-                        .bordered(true),
-                ),
-            )
+            .child(div().flex_1().min_h(px(0.0)).w_full().child(if is_kanban {
+                let view = active_view_opt.as_ref().expect("checked is_kanban");
+                let kanban_cfg = view
+                    .config
+                    .kanban
+                    .clone()
+                    .unwrap_or_else(KanbanViewConfig::default);
+                let selected_row_id = self.host.selection.read(cx).active_row_id();
+                let active_filter_non_empty = !view.config.filter_query.trim().is_empty();
+                let panel_weak = cx.entity().downgrade();
+                let table_state = self.host.table_state.clone();
+                let delegate = table_state.read(cx).delegate();
+                let qa_lane = self.kanban_quick_add.as_ref().map(|q| &q.lane_key);
+                let qa_input = self.kanban_quick_add.as_ref().map(|q| &q.input);
+                let kb_ctx = KanbanRenderContext {
+                    ws_weak: self.host.workspace.clone(),
+                    panel_weak,
+                    delegate,
+                    config: &kanban_cfg,
+                    hidden_columns: &view.config.hidden_columns,
+                    selected_row_id,
+                    is_read_only,
+                    active_filter_non_empty,
+                    quick_add_lane: qa_lane,
+                    quick_add_input: qa_input,
+                };
+                render_kanban_board(&kb_ctx, cx)
+            } else {
+                DataTable::new(&self.host.table_state)
+                    .small()
+                    .stripe(true)
+                    .bordered(true)
+                    .into_any_element()
+            }))
             .into_any_element()
     }
 }

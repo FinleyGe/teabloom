@@ -20,8 +20,9 @@ P0 全部 4 项已完成并合入主线，详见实施记录 [docs/plans/mcp-and
   - 在全文过滤之外补齐字段级条件筛选（等于/包含/范围/为空）与按单选列分组折叠 + 每组小计（计数/求和/均值）。
 - [x] **多选批量操作与剪贴板 / 导入导出**（已完成）
   - 已交付：勾选列 + `Cmd/Ctrl+Click` / `Shift+Click` / `Shift+↑↓` / `Shift+Space` / `Cmd+A` / `Esc` 多行选择、批量字段编辑 / 批量删除（含子树保护）/ 批量复制行（`Cmd+D`）/ 批量树缩进与上下移动（单事务 `CoreService::batch_write_rows` + 一步 Undo/Redo）、TSV 复制（`Cmd+C`）、行右键菜单、`Cmd+F` / `Cmd+R` / `F2` / `Cmd+Shift+E/C` 常用快捷键、**CSV（RFC 4180 + UTF-8 BOM）/ JSON 导入导出**（视图/全表导出含公式值与树层级列、导入预览与列映射、全 8 种物理列与 1A/2A 严格校验、3 层树乱序拓扑还原与防环、10 MiB / 5,000 行护栏、单 PostgreSQL 事务原子写入 `CoreService::import_rows` + `batch_id` 审计归因 + 单事务 `Cmd+Z` 撤销/重做与 `DemoInMemory` 兼容），以及 **TSV / Excel 直接粘贴进表格**（`Cmd/Ctrl+V` 仅绑 `TeabloomGrid && !Input` + 多层编辑/弹窗/写队列守卫、`Edit → Paste` 与单元格/行右键「粘贴 / 粘贴为新行」、Excel 引号转义/BOM/尾随换行纯 Rust 解析器、表内自复制首行表头自动识别、公式列静默跳过、1A 表尾溢出自动追加与 2A 右侧超列截断提示、10 MiB / 5,000 行 / 50,000 格护栏、单 PostgreSQL 事务 `CoreService::paste_rows` + `batch_id`/`paste_tsv` 审计归因 + `UndoEntry::BatchPaste` 一步原子撤销/重做与 `DemoInMemory` 一致性）。
-- [ ] **更多视图类型（复用 `teabloom_meta.views`）**
-  - 看板视图（Kanban，按单选列泳道拖拽流转状态）与日历/时间线视图（基于日期列）。
+- [ ] **更多视图类型（复用 `teabloom_meta.views`）**（看板视图 Kanban 已交付；剩余日历/时间线视图）
+  - 已交付：**看板视图（Kanban，P1-3a）** — 扩展 `ViewType::Kanban` 与 `ViewConfig.kanban` 独立持久化命名空间（含 `ViewConfig.extra` 未知键透传防覆写与 MCP `create_view`/`update_view` 局部合并）、纯领域泳道投影（`crates/core/src/kanban.rs`：最左「未分组」泳道 + 按 `SingleSelect` 选项顺序生成泳道与自定义配色 + 孤儿值兜底 + 隐藏空泳道 + 缺失分组列优雅降级）、卡片主列/附加字段/公式与 `reference` 展示、单击联动 `DetailCardPanel`、跨泳道拖拽流转（复用乐观锁 `commit_cell_value` + 公式重算 + 一步 `Cmd/Ctrl+Z` 撤销/重做且不破坏树形 `parent_id`/`sort_order`）、泳道内 `+ 新建`（含 CJK IME 防护）、看板排序与配置工具栏以及完整 EN / `zh-CN` 双语。
+  - 待补齐：日历/时间线视图（基于日期列，P1-3b）。
 - [x] **全局命令面板（`Cmd/Ctrl+K`）与条件格式**
   - 已交付：单选/多选下拉搜索与即时创建新选项（TreeGrid + DetailCard）、选项级自定义背景/字体配色与列/整行条件样式规则（`= / ≠ / 包含 / 比较 / 为真 / 为假 / 为空`，支持背景色、字体色、加粗、删除线）、列表底部内联「新增行」与列默认值、可显隐并按视图持久化的行号列（`#`）、行/列/单元格统一右键上下文菜单，以及 **Zed 风格全局命令面板（`Cmd/Ctrl+K`）**（纯 Rust Unicode/CJK 模糊匹配与双语别名、Actions / Tables / Views / 当前表内存行四类统一检索、60ms 防抖 + `search_seq` + >2,000 行后台线程非阻塞扫描、选中被筛选隐藏行自动清筛选并展开祖先路径跳转、独立焦点隔离与 CJK IME 组合态防护、离线只读/阻塞加载态守卫，以及原生 `View` 菜单、底栏入口与 `Settings → General` 快捷键清单）。
 - [ ] **树形 Rollup 公式原语与实用列类型**（`P1-5a` `descendants` 递归汇总公式原语已交付；剩余实用列类型与 `P1-5b` 冻结首列/持久化列宽）

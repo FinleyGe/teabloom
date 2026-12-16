@@ -941,22 +941,34 @@ pub struct ViewForm {
     pub mode: ViewFormMode,
     pub name_input: Entity<InputState>,
     pub view_type: ViewType,
+    /// Available `(physical_name, display_name)` SingleSelect columns on the active table.
+    pub select_columns: Vec<(String, String)>,
+    /// Selected SingleSelect grouping column when `view_type == ViewType::Kanban`.
+    pub kanban_group_by: Option<String>,
     pub error: Option<String>,
     pub submitting: bool,
 }
 
 impl ViewForm {
-    pub fn new_create(default_type: ViewType, window: &mut Window, cx: &mut App) -> Self {
+    pub fn new_create(
+        default_type: ViewType,
+        select_columns: Vec<(String, String)>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
         let locale = current_locale(cx);
         let name_input = cx.new(|cx| {
             let s = InputState::new(window, cx).placeholder(locale.ph_view_name());
             s.focus(window, cx);
             s
         });
+        let kanban_group_by = select_columns.first().map(|(name, _)| name.clone());
         Self {
             mode: ViewFormMode::Create,
             name_input,
             view_type: default_type,
+            select_columns,
+            kanban_group_by,
             error: None,
             submitting: false,
         }
@@ -966,6 +978,8 @@ impl ViewForm {
         view_id: i64,
         current_name: &str,
         view_type: ViewType,
+        select_columns: Vec<(String, String)>,
+        current_kanban_group_by: Option<String>,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
@@ -976,10 +990,15 @@ impl ViewForm {
             s.focus(window, cx);
             s
         });
+        let kanban_group_by = current_kanban_group_by
+            .filter(|col| !col.trim().is_empty())
+            .or_else(|| select_columns.first().map(|(name, _)| name.clone()));
         Self {
             mode: ViewFormMode::Rename { view_id },
             name_input,
             view_type,
+            select_columns,
+            kanban_group_by,
             error: None,
             submitting: false,
         }

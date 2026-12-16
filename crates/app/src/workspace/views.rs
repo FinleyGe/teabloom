@@ -1,7 +1,10 @@
 use std::time::Duration;
 
 use gpui_kit::{Context, Window};
-use teabloom_core::{CoreError, SortSpec, ViewConfig, ViewDef, ViewType};
+use teabloom_core::{
+    CoreError, KanbanViewConfig, SortSpec, ViewConfig, ViewDef, ViewType,
+    available_kanban_group_columns, default_kanban_card_columns,
+};
 
 use crate::sheets::{ActiveSheet, ViewForm, ViewFormMode};
 
@@ -99,7 +102,7 @@ impl WorkspaceView {
         let Some(view) = self.active_view().cloned() else {
             return;
         };
-        let flat = view.view_type == ViewType::Grid;
+        let flat = matches!(view.view_type, ViewType::Grid | ViewType::Kanban);
         let is_read_only = self.is_read_only();
         self.table_state.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
@@ -224,13 +227,14 @@ impl WorkspaceView {
             return;
         }
         self.close_column_popovers(cx);
-        let tree_enabled = self
-            .table_state
-            .read(cx)
-            .delegate()
-            .snapshot
-            .schema
-            .tree_enabled;
+        let (tree_enabled, select_columns) = {
+            let schema = &self.table_state.read(cx).delegate().snapshot.schema;
+            let select_cols = available_kanban_group_columns(schema)
+                .into_iter()
+                .map(|c| (c.name, c.display_name))
+                .collect();
+            (schema.tree_enabled, select_cols)
+        };
         let default_type = if tree_enabled {
             ViewType::TreeGrid
         } else {
@@ -238,6 +242,7 @@ impl WorkspaceView {
         };
         self.active_sheet = Some(ActiveSheet::ViewForm(ViewForm::new_create(
             default_type,
+            select_columns,
             window,
             cx,
         )));
@@ -262,38 +267,68 @@ impl WorkspaceView {
         else {
             return;
         };
+        let select_columns = {
+            let schema = &self.table_state.read(cx).delegate().snapshot.schema;
+            available_kanban_group_columns(schema)
+                .into_iter()
+                .map(|c| (c.name, c.display_name))
+                .collect()
+        };
+        let current_group_by = view
+            .config
+            .kanban
+            .as_ref()
+            .map(|k| k.group_by_column.clone());
         self.active_sheet = Some(ActiveSheet::ViewForm(ViewForm::new_rename(
             view.id,
             &view.name,
             view.view_type,
+            select_columns,
+            current_group_by,
             window,
             cx,
         )));
         cx.notify();
     }
 
-    pub fn toggle_view_type(&mut self, view_id: i64, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn switch_view_to_type(
+        &mut self,
+        view_id: i64,
+        target_type: ViewType,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.guard_writable(cx) || self.active_table_name.is_empty() {
             return;
         }
-        let tree_enabled = self
-            .table_state
-            .read(cx)
-            .delegate()
-            .snapshot
-            .schema
-            .tree_enabled;
-        if !tree_enabled {
+        let first_select_col = {
+            let schema = &self.table_state.read(cx).delegate().snapshot.schema;
+            if target_type == ViewType::TreeGrid && !schema.tree_enabled {
+                return;
+            }
+            available_kanban_group_columns(schema)
+                .into_iter()
+                .next()
+                .map(|c| c.name)
+        };
+        if target_type == ViewType::Kanban && first_select_col.is_none() {
+            let locale = current_locale(cx);
+            self.set_warning_banner(locale.kanban_no_select_columns().to_string(), cx);
             return;
         }
         let active_table = self.active_table_name.clone();
         let next_view = if let Some(views) = self.views_by_table.get_mut(&active_table)
             && let Some(v) = views.iter_mut().find(|v| v.id == view_id)
         {
-            v.view_type = match v.view_type {
-                ViewType::TreeGrid => ViewType::Grid,
-                ViewType::Grid => ViewType::TreeGrid,
-            };
+            v.view_type = target_type;
+            if target_type == ViewType::Kanban {
+                let kb = v.config.kanban.get_or_insert_with(KanbanViewConfig::default);
+                if kb.group_by_column.trim().is_empty()
+                    && let Some(col) = first_select_col
+                {
+                    kb.group_by_column = col;
+                }
+            }
             Some(v.clone())
         } else {
             None
@@ -324,17 +359,30 @@ impl WorkspaceView {
         if !self.guard_writable(cx) {
             return;
         }
-        let (mode, name, view_type) = match &self.active_sheet {
+        let (mode, name, view_type, kanban_group_by) = match &self.active_sheet {
             Some(ActiveSheet::ViewForm(form)) => (
                 form.mode,
                 form.name_input.read(cx).value().trim().to_string(),
                 form.view_type,
+                form.kanban_group_by.clone(),
             ),
             _ => return,
         };
+        let locale = current_locale(cx);
         if name.is_empty() {
             if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
-                form.error = Some("Enter a view name.".to_string());
+                form.error = Some(locale.pick("Enter a view name.", "请输入视图名称。").to_string());
+            }
+            cx.notify();
+            return;
+        }
+        if view_type == ViewType::Kanban
+            && kanban_group_by
+                .as_deref()
+                .is_none_or(|c| c.trim().is_empty())
+        {
+            if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
+                form.error = Some(locale.kanban_no_select_columns().to_string());
             }
             cx.notify();
             return;
@@ -344,156 +392,188 @@ impl WorkspaceView {
         let table_id = self.table_state.read(cx).delegate().snapshot.schema.id;
 
         match mode {
-            ViewFormMode::Create => match &self.db {
-                DbBackend::Connecting { .. } => {}
-                DbBackend::DemoInMemory { .. } => {
-                    let exists = self
-                        .views_by_table
-                        .get(&active_table)
-                        .is_some_and(|vs| vs.iter().any(|v| v.name.eq_ignore_ascii_case(&name)));
-                    if exists {
+            ViewFormMode::Create => {
+                let mut config = ViewConfig::default();
+                if view_type == ViewType::Kanban
+                    && let Some(group_col) = kanban_group_by
+                {
+                    config.kanban = Some(KanbanViewConfig {
+                        group_by_column: group_col,
+                        card_columns: Vec::new(),
+                        hide_empty_lanes: false,
+                    });
+                }
+                match &self.db {
+                    DbBackend::Connecting { .. } => {}
+                    DbBackend::DemoInMemory { .. } => {
+                        let exists = self
+                            .views_by_table
+                            .get(&active_table)
+                            .is_some_and(|vs| vs.iter().any(|v| v.name.eq_ignore_ascii_case(&name)));
+                        if exists {
+                            if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
+                                form.error = Some(format!("A view named `{name}` already exists."));
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        let id = self.next_demo_view_id;
+                        self.next_demo_view_id += 1;
+                        let position = self
+                            .views_by_table
+                            .get(&active_table)
+                            .map_or(0, |v| v.len() as i32);
+                        let new_view = ViewDef {
+                            id,
+                            table_id,
+                            name,
+                            view_type,
+                            config,
+                            position,
+                        };
+                        self.views_by_table
+                            .entry(active_table.clone())
+                            .or_default()
+                            .push(new_view);
+                        self.active_sheet = None;
+                        self.select_view(id, window, cx);
+                    }
+                    DbBackend::Connected { core, .. } => {
                         if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
-                            form.error = Some(format!("A view named `{name}` already exists."));
+                            form.submitting = true;
+                            form.error = None;
                         }
                         cx.notify();
-                        return;
-                    }
-                    let id = self.next_demo_view_id;
-                    self.next_demo_view_id += 1;
-                    let position = self
-                        .views_by_table
-                        .get(&active_table)
-                        .map_or(0, |v| v.len() as i32);
-                    let new_view = ViewDef {
-                        id,
-                        table_id,
-                        name,
-                        view_type,
-                        config: ViewConfig::default(),
-                        position,
-                    };
-                    self.views_by_table
-                        .entry(active_table.clone())
-                        .or_default()
-                        .push(new_view);
-                    self.active_sheet = None;
-                    self.select_view(id, window, cx);
-                }
-                DbBackend::Connected { core, .. } => {
-                    if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
-                        form.submitting = true;
-                        form.error = None;
-                    }
-                    cx.notify();
-                    let core = core.clone();
-                    let target = active_table.clone();
-                    let name_c = name.clone();
-                    let rx = self.tokio.spawn(async move {
-                        let created = core
-                            .create_view(&target, &name_c, view_type, &ViewConfig::default())
-                            .await?;
-                        let all = core.list_views(&target).await?;
-                        Ok::<_, CoreError>((created, all))
-                    });
-                    cx.spawn_in(window, async move |weak, cx| {
-                        let res = rx.await;
-                        let _ = weak.update_in(cx, |this, window, cx| {
-                            match res {
-                                Ok(Ok((created, all))) => {
-                                    this.views_by_table.insert(active_table.clone(), all);
-                                    this.active_sheet = None;
-                                    if this.active_table_name == active_table {
-                                        this.select_view(created.id, window, cx);
-                                    }
-                                }
-                                Ok(Err(err)) => {
-                                    if let Some(ActiveSheet::ViewForm(form)) =
-                                        &mut this.active_sheet
-                                    {
-                                        form.submitting = false;
-                                        form.error = Some(err.to_string());
-                                    }
-                                }
-                                Err(_) => {
-                                    if let Some(ActiveSheet::ViewForm(form)) =
-                                        &mut this.active_sheet
-                                    {
-                                        form.submitting = false;
-                                        form.error = Some("Background task stopped.".to_string());
-                                    }
-                                }
-                            }
-                            cx.notify();
+                        let core = core.clone();
+                        let target = active_table.clone();
+                        let name_c = name.clone();
+                        let cfg_c = config.clone();
+                        let rx = self.tokio.spawn(async move {
+                            let created = core
+                                .create_view(&target, &name_c, view_type, &cfg_c)
+                                .await?;
+                            let all = core.list_views(&target).await?;
+                            Ok::<_, CoreError>((created, all))
                         });
-                    })
-                    .detach();
+                        cx.spawn_in(window, async move |weak, cx| {
+                            let res = rx.await;
+                            let _ = weak.update_in(cx, |this, window, cx| {
+                                match res {
+                                    Ok(Ok((created, all))) => {
+                                        this.views_by_table.insert(active_table.clone(), all);
+                                        this.active_sheet = None;
+                                        if this.active_table_name == active_table {
+                                            this.select_view(created.id, window, cx);
+                                        }
+                                    }
+                                    Ok(Err(err)) => {
+                                        if let Some(ActiveSheet::ViewForm(form)) =
+                                            &mut this.active_sheet
+                                        {
+                                            form.submitting = false;
+                                            form.error = Some(err.to_string());
+                                        }
+                                    }
+                                    Err(_) => {
+                                        if let Some(ActiveSheet::ViewForm(form)) =
+                                            &mut this.active_sheet
+                                        {
+                                            form.submitting = false;
+                                            form.error = Some("Background task stopped.".to_string());
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
                 }
-            },
-            ViewFormMode::Rename { view_id } => match &self.db {
-                DbBackend::Connecting { .. } => {}
-                DbBackend::DemoInMemory { .. } => {
-                    if let Some(views) = self.views_by_table.get_mut(&active_table)
-                        && let Some(v) = views.iter_mut().find(|v| v.id == view_id)
-                    {
-                        v.name = name;
-                        v.view_type = view_type;
-                    }
-                    self.active_sheet = None;
-                    if self.active_view().is_some_and(|v| v.id == view_id) {
-                        self.apply_active_view_to_grid(cx);
-                    }
-                    cx.notify();
+            }
+            ViewFormMode::Rename { view_id } => {
+                let mut updated_config: Option<ViewConfig> = None;
+                if let Some(existing) = self
+                    .views_by_table
+                    .get(&active_table)
+                    .and_then(|vs| vs.iter().find(|v| v.id == view_id))
+                    && view_type == ViewType::Kanban
+                    && let Some(group_col) = kanban_group_by.clone()
+                {
+                    let mut cfg = existing.config.clone();
+                    let kb = cfg.kanban.get_or_insert_with(KanbanViewConfig::default);
+                    kb.group_by_column = group_col;
+                    updated_config = Some(cfg);
                 }
-                DbBackend::Connected { core, .. } => {
-                    if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
-                        form.submitting = true;
-                        form.error = None;
-                    }
-                    cx.notify();
-                    let core = core.clone();
-                    let target = active_table.clone();
-                    let name_c = name.clone();
-                    let rx = self.tokio.spawn(async move {
-                        let _ = core
-                            .update_view(view_id, Some(&name_c), Some(view_type), None)
-                            .await?;
-                        core.list_views(&target).await
-                    });
-                    cx.spawn_in(window, async move |weak, cx| {
-                        let res = rx.await;
-                        let _ = weak.update_in(cx, |this, window, cx| {
-                            match res {
-                                Ok(Ok(all)) => {
-                                    this.views_by_table.insert(active_table.clone(), all);
-                                    this.active_sheet = None;
-                                    if this.active_table_name == active_table {
-                                        this.sync_filter_input_from_active_view(window, cx);
-                                        this.apply_active_view_to_grid(cx);
-                                    }
-                                }
-                                Ok(Err(err)) => {
-                                    if let Some(ActiveSheet::ViewForm(form)) =
-                                        &mut this.active_sheet
-                                    {
-                                        form.submitting = false;
-                                        form.error = Some(err.to_string());
-                                    }
-                                }
-                                Err(_) => {
-                                    if let Some(ActiveSheet::ViewForm(form)) =
-                                        &mut this.active_sheet
-                                    {
-                                        form.submitting = false;
-                                        form.error = Some("Background task stopped.".to_string());
-                                    }
-                                }
+                match &self.db {
+                    DbBackend::Connecting { .. } => {}
+                    DbBackend::DemoInMemory { .. } => {
+                        if let Some(views) = self.views_by_table.get_mut(&active_table)
+                            && let Some(v) = views.iter_mut().find(|v| v.id == view_id)
+                        {
+                            v.name = name;
+                            v.view_type = view_type;
+                            if let Some(cfg) = updated_config {
+                                v.config = cfg;
                             }
-                            cx.notify();
+                        }
+                        self.active_sheet = None;
+                        if self.active_view().is_some_and(|v| v.id == view_id) {
+                            self.apply_active_view_to_grid(cx);
+                        }
+                        cx.notify();
+                    }
+                    DbBackend::Connected { core, .. } => {
+                        if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
+                            form.submitting = true;
+                            form.error = None;
+                        }
+                        cx.notify();
+                        let core = core.clone();
+                        let target = active_table.clone();
+                        let name_c = name.clone();
+                        let cfg_c = updated_config.clone();
+                        let rx = self.tokio.spawn(async move {
+                            let _ = core
+                                .update_view(view_id, Some(&name_c), Some(view_type), cfg_c.as_ref())
+                                .await?;
+                            core.list_views(&target).await
                         });
-                    })
-                    .detach();
+                        cx.spawn_in(window, async move |weak, cx| {
+                            let res = rx.await;
+                            let _ = weak.update_in(cx, |this, window, cx| {
+                                match res {
+                                    Ok(Ok(all)) => {
+                                        this.views_by_table.insert(active_table.clone(), all);
+                                        this.active_sheet = None;
+                                        if this.active_table_name == active_table {
+                                            this.sync_filter_input_from_active_view(window, cx);
+                                            this.apply_active_view_to_grid(cx);
+                                        }
+                                    }
+                                    Ok(Err(err)) => {
+                                        if let Some(ActiveSheet::ViewForm(form)) =
+                                            &mut this.active_sheet
+                                        {
+                                            form.submitting = false;
+                                            form.error = Some(err.to_string());
+                                        }
+                                    }
+                                    Err(_) => {
+                                        if let Some(ActiveSheet::ViewForm(form)) =
+                                            &mut this.active_sheet
+                                        {
+                                            form.submitting = false;
+                                            form.error = Some("Background task stopped.".to_string());
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
                 }
-            },
+            }
         }
     }
 
@@ -644,5 +724,116 @@ impl WorkspaceView {
         self.apply_active_view_to_grid(cx);
         self.schedule_active_view_save(window, cx);
         cx.notify();
+    }
+
+    pub fn set_kanban_group_by_column(
+        &mut self,
+        col_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        let Some(view) = self.active_view_mut() else {
+            return;
+        };
+        let kb = view
+            .config
+            .kanban
+            .get_or_insert_with(KanbanViewConfig::default);
+        if kb.group_by_column == col_name {
+            return;
+        }
+        kb.group_by_column = col_name.clone();
+        kb.card_columns.retain(|c| c != &col_name);
+        self.schedule_active_view_save(window, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_kanban_card_column(
+        &mut self,
+        col_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        let schema = self.table_state.read(cx).delegate().snapshot.schema.clone();
+        let Some(view) = self.active_view_mut() else {
+            return;
+        };
+        let hidden = view.config.hidden_columns.clone();
+        let kb = view
+            .config
+            .kanban
+            .get_or_insert_with(KanbanViewConfig::default);
+        // Materialize default fields on first toggle so toggling one field off keeps the others.
+        if kb.card_columns.is_empty() {
+            kb.card_columns = default_kanban_card_columns(&schema, &kb.group_by_column, &hidden)
+                .into_iter()
+                .map(|c| c.name)
+                .collect();
+        }
+        if let Some(pos) = kb.card_columns.iter().position(|c| c == &col_name) {
+            kb.card_columns.remove(pos);
+        } else {
+            kb.card_columns.push(col_name);
+        }
+        self.schedule_active_view_save(window, cx);
+        cx.notify();
+    }
+
+    pub fn reset_kanban_card_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        let Some(view) = self.active_view_mut() else {
+            return;
+        };
+        if let Some(kb) = view.config.kanban.as_mut() {
+            kb.card_columns.clear();
+        }
+        self.schedule_active_view_save(window, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_kanban_hide_empty_lanes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        let Some(view) = self.active_view_mut() else {
+            return;
+        };
+        let kb = view
+            .config
+            .kanban
+            .get_or_insert_with(KanbanViewConfig::default);
+        kb.hide_empty_lanes = !kb.hide_empty_lanes;
+        self.schedule_active_view_save(window, cx);
+        cx.notify();
+    }
+
+    pub fn clear_active_view_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.active_view_mut() {
+            view.config.filter_query.clear();
+        }
+        self.sync_filter_input_from_active_view(window, cx);
+        self.apply_active_view_to_grid(cx);
+        self.schedule_active_view_save(window, cx);
+        cx.notify();
+    }
+
+    pub fn switch_to_default_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let fallback_id = self
+            .views_for_active_table()
+            .iter()
+            .find(|v| v.view_type != ViewType::Kanban)
+            .or_else(|| self.views_for_active_table().first())
+            .map(|v| v.id);
+        if let Some(vid) = fallback_id {
+            self.select_view(vid, window, cx);
+        }
     }
 }
