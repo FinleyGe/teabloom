@@ -876,6 +876,20 @@ impl TableSnapshot {
         {
             self.sort = None;
         }
+        if let Some(group) = &mut self.structured_filters {
+            group.rules.retain(|r| r.column != col_name);
+            if group.rules.is_empty() {
+                self.structured_filters = None;
+            }
+        }
+        if let Some(gb) = &mut self.group_by {
+            if gb.column == col_name {
+                self.group_by = None;
+                self.collapsed_groups.clear();
+            } else {
+                gb.aggregations.remove(col_name);
+            }
+        }
         self.rebuild_index();
         Ok(())
     }
@@ -1720,5 +1734,104 @@ mod tests {
         assert_eq!(removed, 5_000);
         assert_eq!(s_bulk.total_rows(), 5);
         assert_eq!(s_bulk.visible_count(), 5);
+    }
+
+    #[test]
+    fn drop_column_local_prunes_active_view_state_and_protects_last_column() {
+        use crate::formula::FormulaEngine;
+        use crate::model::{
+            ColumnOptions, FilterCombinator, FilterGroup, FilterOp, FilterRule, GroupAggOp,
+            GroupByConfig, SortDirection, SortSpec,
+        };
+
+        let mut schema = test_schema(true);
+        schema.columns.push(ColumnSchema {
+            id: 3,
+            table_id: 1,
+            name: "status".to_string(),
+            display_name: "Status".to_string(),
+            col_type: ColType::SingleSelect,
+            is_formula: false,
+            formula_expr: None,
+            formula_version: 0,
+            options: ColumnOptions::default(),
+            width_px: 120.0,
+            position: 2,
+        });
+        schema.columns.push(ColumnSchema {
+            id: 4,
+            table_id: 1,
+            name: "double_pts".to_string(),
+            display_name: "Double".to_string(),
+            col_type: ColType::Formula,
+            is_formula: true,
+            formula_expr: Some("(row.priority || 0) * 2".to_string()),
+            formula_version: 1,
+            options: ColumnOptions::default(),
+            width_px: 120.0,
+            position: 3,
+        });
+
+        let mut r1 = make_row(1, None, 1000.0, "Alpha", 10);
+        r1.values
+            .insert("status".to_string(), CellValue::Text("Todo".to_string()));
+        let mut r2 = make_row(2, None, 2000.0, "Beta", 20);
+        r2.values
+            .insert("status".to_string(), CellValue::Text("Done".to_string()));
+
+        let mut snap = TableSnapshot::new(schema, vec![r1, r2]);
+        snap.sort = Some(SortSpec {
+            column_name: "status".to_string(),
+            direction: SortDirection::Ascending,
+        });
+        snap.structured_filters = Some(FilterGroup {
+            combinator: FilterCombinator::And,
+            rules: vec![FilterRule {
+                column: "status".to_string(),
+                op: FilterOp::Eq,
+                value: Some(serde_json::json!("Todo")),
+                value_end: None,
+            }],
+        });
+        snap.group_by = Some(GroupByConfig {
+            column: "status".to_string(),
+            aggregations: BTreeMap::from([("priority".to_string(), GroupAggOp::Sum)]),
+        });
+        snap.collapsed_groups.insert(Some("Todo".to_string()));
+        snap.rebuild_index();
+        assert_eq!(snap.visible_count(), 0);
+        assert_eq!(snap.display_count(), 1);
+
+        // 1. Dropping `status` clears sort, structured_filters, group_by, and restores all rows.
+        snap.drop_column_local("status").expect("drop status");
+        assert!(snap.schema.column_by_name("status").is_none());
+        assert!(snap.sort.is_none());
+        assert!(snap.structured_filters.is_none());
+        assert!(snap.group_by.is_none());
+        assert!(snap.collapsed_groups.is_empty());
+        assert_eq!(snap.visible_count(), 2);
+
+        // 2. Dropping `priority` (referenced by formula `double_pts`) still allows safe formula evaluation.
+        snap.drop_column_local("priority").expect("drop priority");
+        let engine = FormulaEngine::new();
+        engine
+            .evaluate_snapshot(&mut snap, &crate::formula::RefTableIndex::default())
+            .expect("evaluate formula after dropping referenced column");
+        assert_eq!(
+            snap.cell_value_by_name(1, "double_pts"),
+            &CellValue::Integer(0)
+        );
+
+        // 3. Dropping primary column `title` promotes the remaining column.
+        snap.drop_column_local("title").expect("drop primary title");
+        assert_eq!(snap.schema.columns.len(), 1);
+        assert_eq!(
+            snap.schema.primary_column().map(|c| c.name.as_str()),
+            Some("double_pts")
+        );
+
+        // 4. Dropping the last remaining column is rejected with ConstraintViolation.
+        let err = snap.drop_column_local("double_pts").unwrap_err();
+        assert!(matches!(err, CoreError::ConstraintViolation(_)));
     }
 }

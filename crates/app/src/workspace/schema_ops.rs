@@ -1131,26 +1131,60 @@ impl WorkspaceView {
         }
     }
 
+    fn format_drop_column_error(col_name: &str, err: &CoreError, cx: &App) -> String {
+        let locale = current_locale(cx);
+        match err {
+            CoreError::ConstraintViolation(msg)
+                if msg.contains("last remaining column") =>
+            {
+                locale.err_drop_last_column(col_name)
+            }
+            _ => locale.err_drop_column_failed(col_name, &err.to_string()),
+        }
+    }
+
+    fn surface_drop_column_error(&mut self, message: String, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.edit_col_popover {
+            form.submitting = false;
+            form.confirm_delete = false;
+            form.error = Some(message.clone());
+        }
+        self.banner = Some(BannerMessage {
+            kind: BannerKind::Error,
+            text: message,
+        });
+        self.table_state.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
     pub fn drop_column(
         &mut self,
         col_name: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), CoreError> {
+        let locale = current_locale(cx);
         if !self.guard_writable(cx) {
+            let msg = locale.err_drop_column_read_only().to_string();
+            self.surface_drop_column_error(msg, cx);
             return Err(CoreError::ConstraintViolation(
                 "Read-only mode while connecting to PostgreSQL".to_string(),
             ));
         }
 
         let active_table = self.active_table_name.clone();
-        let preserved = self.capture_view_state(cx);
+        let mut preserved = self.capture_view_state(cx);
+        preserved.prune_dropped_column(&col_name);
         let clean_refs = self.clean_cached_ref_snapshots(&active_table);
 
         match &mut self.db {
-            DbBackend::Connecting { .. } => Err(CoreError::ConstraintViolation(
-                "Read-only mode while connecting to PostgreSQL".to_string(),
-            )),
+            DbBackend::Connecting { .. } => {
+                let msg = locale.err_drop_column_read_only().to_string();
+                self.surface_drop_column_error(msg, cx);
+                Err(CoreError::ConstraintViolation(
+                    "Read-only mode while connecting to PostgreSQL".to_string(),
+                ))
+            }
             DbBackend::DemoInMemory { tables, .. } => {
                 let formula = self.formula.clone();
                 let res = self.table_state.update(cx, |table, cx| {
@@ -1159,6 +1193,7 @@ impl WorkspaceView {
                     delegate.active_header_edit = None;
                     let r = delegate.snapshot.drop_column_local(&col_name);
                     if r.is_ok() {
+                        delegate.prune_dropped_column(&col_name);
                         delegate.rebuild_visible_columns();
                         if delegate.snapshot.schema.has_formula_columns() {
                             let _ = formula
@@ -1168,15 +1203,25 @@ impl WorkspaceView {
                     }
                     r
                 });
-                res?;
+                if let Err(err) = res {
+                    let msg = Self::format_drop_column_error(&col_name, &err, cx);
+                    self.surface_drop_column_error(msg, cx);
+                    return Err(err);
+                }
                 let snap = self.table_state.read(cx).delegate().snapshot.clone();
                 tables.insert(active_table.clone(), snap);
                 self.undo.clear_table(&active_table);
                 if let Some(views) = self.views_by_table.get_mut(&active_table) {
                     for v in views.iter_mut() {
-                        v.config.hidden_columns.retain(|n| n != &col_name);
-                        v.config.column_order.retain(|n| n != &col_name);
+                        v.config.prune_dropped_column(&col_name);
                     }
+                }
+                if self
+                    .filter_panel
+                    .as_ref()
+                    .is_some_and(|p| p.table_name == active_table)
+                {
+                    self.filter_panel = None;
                 }
                 self.selection
                     .update(cx, |ch, cx| ch.notify_data_updated(cx));
@@ -1190,6 +1235,13 @@ impl WorkspaceView {
                 Ok(())
             }
             DbBackend::Connected { core, .. } => {
+                if let Some(form) = &mut self.edit_col_popover {
+                    form.submitting = true;
+                    form.error = None;
+                }
+                self.table_state.update(cx, |_, cx| cx.notify());
+                cx.notify();
+
                 let core = core.clone();
                 let col_c = col_name.clone();
                 let target = active_table.clone();
@@ -1208,9 +1260,15 @@ impl WorkspaceView {
                                 this.undo.clear_table(&target);
                                 if let Some(views) = this.views_by_table.get_mut(&target) {
                                     for v in views.iter_mut() {
-                                        v.config.hidden_columns.retain(|n| n != &col_name);
-                                        v.config.column_order.retain(|n| n != &col_name);
+                                        v.config.prune_dropped_column(&col_name);
                                     }
+                                }
+                                if this
+                                    .filter_panel
+                                    .as_ref()
+                                    .is_some_and(|p| p.table_name == target)
+                                {
+                                    this.filter_panel = None;
                                 }
                                 let was_open = this.edit_col_popover.take().is_some();
                                 if this.table_load_seq == load_seq
@@ -1232,17 +1290,13 @@ impl WorkspaceView {
                                 }
                             }
                             Ok(Err(err)) => {
-                                if let Some(form) = &mut this.edit_col_popover {
-                                    form.error = Some(err.to_string());
-                                    form.confirm_delete = false;
-                                }
-                                this.table_state.update(cx, |_, cx| cx.notify());
-                                this.banner = Some(BannerMessage {
-                                    kind: BannerKind::Error,
-                                    text: format!("Failed to drop column `{col_name}`: {err}"),
-                                });
+                                let msg = Self::format_drop_column_error(&col_name, &err, cx);
+                                this.surface_drop_column_error(msg, cx);
                             }
-                            Err(_) => {}
+                            Err(_) => {
+                                let msg = current_locale(cx).err_worker_stopped().to_string();
+                                this.surface_drop_column_error(msg, cx);
+                            }
                         }
                         cx.notify();
                     });

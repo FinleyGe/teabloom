@@ -727,6 +727,35 @@ impl Locale {
         self.pick("Confirm delete", "确认删除")
     }
 
+    pub fn btn_deleting(self) -> &'static str {
+        self.pick("Deleting...", "删除中...")
+    }
+
+    pub fn err_drop_column_read_only(self) -> &'static str {
+        self.pick(
+            "Cannot delete column while connecting to PostgreSQL (read-only mode).",
+            "正在连接 PostgreSQL（只读模式），暂无法删除列。",
+        )
+    }
+
+    pub fn err_drop_last_column(self, col_name: &str) -> String {
+        match self {
+            Self::En => format!("Cannot delete `{col_name}`: a table must keep at least one column."),
+            Self::ZhCn => format!("无法删除列「{col_name}」：数据表至少需要保留一列。"),
+        }
+    }
+
+    pub fn err_drop_column_failed(self, col_name: &str, detail: &str) -> String {
+        match self {
+            Self::En => format!("Failed to delete column `{col_name}`: {detail}"),
+            Self::ZhCn => format!("删除列「{col_name}」失败：{detail}"),
+        }
+    }
+
+    pub fn err_worker_stopped(self) -> &'static str {
+        self.pick("Background worker stopped.", "后台任务已中断。")
+    }
+
     // --- Sheets: View Form ---
 
     pub fn sheet_new_view_title(self) -> &'static str {

@@ -283,6 +283,12 @@ impl TreeGridDelegate {
         self.column_widths = sanitize_column_widths(column_widths);
     }
 
+    pub fn prune_dropped_column(&mut self, col_name: &str) {
+        self.hidden_columns.remove(col_name);
+        self.column_order.retain(|n| n != col_name);
+        self.column_widths.remove(col_name);
+    }
+
     pub fn resolved_column_width(&self, col: &ColumnSchema) -> f32 {
         self.column_widths
             .get(&col.name)

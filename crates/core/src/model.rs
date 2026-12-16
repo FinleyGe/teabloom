@@ -1567,6 +1567,87 @@ impl ViewConfig {
             .or_else(|| clamp_column_width(col.width_px))
             .unwrap_or(160.0)
     }
+
+    /// Remove all references to a dropped column from this view configuration.
+    /// Returns `true` if any field was modified.
+    pub fn prune_dropped_column(&mut self, col_name: &str) -> bool {
+        let mut changed = false;
+
+        if self
+            .sort
+            .as_ref()
+            .is_some_and(|s| s.column_name == col_name)
+        {
+            self.sort = None;
+            changed = true;
+        }
+
+        let prev_hidden = self.hidden_columns.len();
+        self.hidden_columns.retain(|n| n != col_name);
+        if self.hidden_columns.len() != prev_hidden {
+            changed = true;
+        }
+
+        let prev_order = self.column_order.len();
+        self.column_order.retain(|n| n != col_name);
+        if self.column_order.len() != prev_order {
+            changed = true;
+        }
+
+        if self.column_widths.remove(col_name).is_some() {
+            changed = true;
+        }
+
+        if let Some(group) = &mut self.filters {
+            let prev_rules = group.rules.len();
+            group.rules.retain(|r| r.column != col_name);
+            if group.rules.len() != prev_rules {
+                changed = true;
+            }
+            if group.rules.is_empty() {
+                self.filters = None;
+                changed = true;
+            }
+        }
+
+        if let Some(gb) = &mut self.group_by {
+            if gb.column == col_name {
+                self.group_by = None;
+                changed = true;
+            } else if gb.aggregations.remove(col_name).is_some() {
+                changed = true;
+            }
+        }
+
+        if let Some(kb) = &mut self.kanban {
+            if kb.group_by_column == col_name {
+                kb.group_by_column.clear();
+                changed = true;
+            }
+            let prev_cards = kb.card_columns.len();
+            kb.card_columns.retain(|c| c != col_name);
+            if kb.card_columns.len() != prev_cards {
+                changed = true;
+            }
+        }
+
+        if let Some(gt) = &mut self.gantt {
+            if gt.start_date_col == col_name {
+                gt.start_date_col.clear();
+                changed = true;
+            }
+            if gt.end_date_col.as_deref() == Some(col_name) {
+                gt.end_date_col = None;
+                changed = true;
+            }
+            if gt.color_by_column.as_deref() == Some(col_name) {
+                gt.color_by_column = None;
+                changed = true;
+            }
+        }
+
+        changed
+    }
 }
 
 impl Default for ViewConfig {
@@ -1991,5 +2072,72 @@ mod tests {
         let vals = build_default_row_values(&schema, Some("Fallback"));
         assert_eq!(vals.get("title"), Some(&CellValue::Text("Untitled".into())));
         assert_eq!(vals.get("status"), Some(&CellValue::Text("Doing".into())));
+    }
+
+    #[test]
+    fn view_config_prune_dropped_column_clears_all_dangling_references() {
+        let mut cfg = ViewConfig {
+            filter_query: "keep".to_string(),
+            sort: Some(SortSpec {
+                column_name: "status".to_string(),
+                direction: SortDirection::Ascending,
+            }),
+            hidden_columns: vec!["status".to_string(), "notes".to_string()],
+            column_order: vec!["title".to_string(), "status".to_string()],
+            column_widths: BTreeMap::from([
+                ("status".to_string(), 140.0),
+                ("title".to_string(), 240.0),
+            ]),
+            filters: Some(FilterGroup {
+                combinator: FilterCombinator::And,
+                rules: vec![FilterRule {
+                    column: "status".to_string(),
+                    op: FilterOp::Eq,
+                    value: Some(serde_json::json!("Done")),
+                    value_end: None,
+                }],
+            }),
+            group_by: Some(GroupByConfig {
+                column: "status".to_string(),
+                aggregations: BTreeMap::from([("hours".to_string(), GroupAggOp::Sum)]),
+            }),
+            kanban: Some(KanbanViewConfig {
+                group_by_column: "status".to_string(),
+                card_columns: vec!["status".to_string(), "hours".to_string()],
+                hide_empty_lanes: false,
+            }),
+            gantt: Some(GanttViewConfig {
+                start_date_col: "due_date".to_string(),
+                end_date_col: Some("end_date".to_string()),
+                color_by_column: Some("status".to_string()),
+                scale: GanttScale::Week,
+            }),
+            ..Default::default()
+        };
+
+        assert!(cfg.prune_dropped_column("status"));
+        assert!(cfg.sort.is_none());
+        assert_eq!(cfg.hidden_columns, vec!["notes".to_string()]);
+        assert_eq!(cfg.column_order, vec!["title".to_string()]);
+        assert!(!cfg.column_widths.contains_key("status"));
+        assert_eq!(cfg.column_widths.get("title"), Some(&240.0));
+        assert!(cfg.filters.is_none());
+        assert!(cfg.group_by.is_none());
+        let kb = cfg.kanban.as_ref().unwrap();
+        assert!(kb.group_by_column.is_empty());
+        assert_eq!(kb.card_columns, vec!["hours".to_string()]);
+        let gt = cfg.gantt.as_ref().unwrap();
+        assert_eq!(gt.start_date_col, "due_date");
+        assert_eq!(gt.end_date_col.as_deref(), Some("end_date"));
+        assert!(gt.color_by_column.is_none());
+
+        // Pruning a Gantt start/end date column clears start_date_col / end_date_col.
+        assert!(cfg.prune_dropped_column("due_date"));
+        assert!(cfg.gantt.as_ref().unwrap().start_date_col.is_empty());
+        assert!(cfg.prune_dropped_column("end_date"));
+        assert!(cfg.gantt.as_ref().unwrap().end_date_col.is_none());
+
+        // Pruning an unreferenced column is a no-op returning false.
+        assert!(!cfg.prune_dropped_column("nonexistent"));
     }
 }

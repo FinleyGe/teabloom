@@ -229,6 +229,32 @@ struct PreservedViewState {
     expanded_ids: HashSet<RowId>,
 }
 
+impl PreservedViewState {
+    fn prune_dropped_column(&mut self, col_name: &str) {
+        if self
+            .sort
+            .as_ref()
+            .is_some_and(|s| s.column_name == col_name)
+        {
+            self.sort = None;
+        }
+        if let Some(group) = &mut self.structured_filters {
+            group.rules.retain(|r| r.column != col_name);
+            if group.rules.is_empty() {
+                self.structured_filters = None;
+            }
+        }
+        if let Some(gb) = &mut self.group_by {
+            if gb.column == col_name {
+                self.group_by = None;
+                self.collapsed_groups.clear();
+            } else {
+                gb.aggregations.remove(col_name);
+            }
+        }
+    }
+}
+
 pub struct WorkspaceView {
     tokio: TokioBridge,
     formula: FormulaEngine,
@@ -982,5 +1008,74 @@ impl Render for WorkspaceView {
             .children(self.render_view_form_modal(cx))
             .children(self.render_command_palette(cx))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use teabloom_core::{
+        FilterCombinator, FilterGroup, FilterOp, FilterRule, GroupAggOp, GroupByConfig,
+        SortDirection, SortSpec,
+    };
+
+    #[test]
+    fn preserved_view_state_prunes_dropped_column_references() {
+        let mut state = PreservedViewState {
+            filter_query: "alpha".to_string(),
+            structured_filters: Some(FilterGroup {
+                combinator: FilterCombinator::And,
+                rules: vec![
+                    FilterRule {
+                        column: "status".to_string(),
+                        op: FilterOp::Eq,
+                        value: Some(serde_json::json!("Todo")),
+                        value_end: None,
+                    },
+                    FilterRule {
+                        column: "title".to_string(),
+                        op: FilterOp::Contains,
+                        value: Some(serde_json::json!("Task")),
+                        value_end: None,
+                    },
+                ],
+            }),
+            group_by: Some(GroupByConfig {
+                column: "status".to_string(),
+                aggregations: BTreeMap::from([("hours".to_string(), GroupAggOp::Sum)]),
+            }),
+            collapsed_groups: HashSet::from([Some("Todo".to_string())]),
+            sort: Some(SortSpec {
+                column_name: "status".to_string(),
+                direction: SortDirection::Descending,
+            }),
+            expanded_ids: HashSet::from([1, 2]),
+        };
+
+        state.prune_dropped_column("status");
+        assert!(state.sort.is_none());
+        assert!(state.group_by.is_none());
+        assert!(state.collapsed_groups.is_empty());
+        let rules = &state.structured_filters.as_ref().unwrap().rules;
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].column, "title");
+
+        // Pruning the last remaining filter column clears structured_filters completely.
+        state.prune_dropped_column("title");
+        assert!(state.structured_filters.is_none());
+        assert_eq!(state.expanded_ids.len(), 2);
+    }
+
+    #[test]
+    fn drop_column_error_messages_are_bilingual() {
+        for locale in [Locale::En, Locale::ZhCn] {
+            assert!(!locale.btn_deleting().is_empty());
+            assert!(!locale.err_drop_column_read_only().is_empty());
+            assert!(locale.err_drop_last_column("title").contains("title"));
+            let failed = locale.err_drop_column_failed("status", "boom");
+            assert!(failed.contains("status"));
+            assert!(failed.contains("boom"));
+            assert!(!locale.err_worker_stopped().is_empty());
+        }
     }
 }

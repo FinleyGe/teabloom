@@ -952,6 +952,30 @@ impl PgStore {
             .execute(&mut *tx)
             .await?;
 
+        // Clean up dangling references to the dropped column in all persisted views for this table.
+        let view_rows = sqlx::query(
+            "SELECT id, config_json FROM teabloom_meta.views WHERE table_id = $1 FOR UPDATE",
+        )
+        .bind(table_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for vrow in view_rows {
+            let view_id: i64 = vrow.try_get("id")?;
+            let config_json: serde_json::Value = vrow.try_get("config_json")?;
+            if let Ok(mut cfg) = serde_json::from_value::<ViewConfig>(config_json)
+                && cfg.prune_dropped_column(col_name)
+            {
+                let updated_json = serde_json::to_value(&cfg)?;
+                sqlx::query(
+                    "UPDATE teabloom_meta.views SET config_json = $1, updated_at = now() WHERE id = $2",
+                )
+                .bind(updated_json)
+                .bind(view_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
         if primary_col_id == Some(col_id) {
             let next_primary = remaining
                 .iter()

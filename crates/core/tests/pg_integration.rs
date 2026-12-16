@@ -2051,3 +2051,155 @@ async fn pg_paste_rows_rolls_back_all_on_version_conflict() {
     })
     .await;
 }
+
+#[tokio::test]
+#[ignore = "Requires TEABLOOM_TEST_ADMIN_URL"]
+async fn pg_drop_column_prunes_view_configs_and_handles_formula_refs() {
+    use teabloom_core::{
+        FilterCombinator, FilterGroup, FilterOp, FilterRule, GroupAggOp, GroupByConfig,
+        KanbanViewConfig, SelectOption, SortDirection, SortSpec,
+    };
+
+    with_temp_db("drop_col_views", |db_url| async move {
+        let store = PgStore::connect(&db_url).await.expect("connect");
+        store.run_migrations().await.expect("migrations");
+        let core = CoreService::new(store, FormulaEngine::new());
+
+        let def = NewTableDef {
+            name: "tasks_drop".to_string(),
+            display_name: "Tasks Drop".to_string(),
+            tree_enabled: true,
+            primary_column_name: Some("title".to_string()),
+            columns: vec![
+                NewColumnDef {
+                    name: "title".into(),
+                    display_name: "Title".into(),
+                    col_type: ColType::Text,
+                    is_formula: false,
+                    formula_expr: None,
+                    options: ColumnOptions::default(),
+                    width_px: 200.0,
+                },
+                NewColumnDef {
+                    name: "status".into(),
+                    display_name: "Status".into(),
+                    col_type: ColType::SingleSelect,
+                    is_formula: false,
+                    formula_expr: None,
+                    options: ColumnOptions {
+                        choices: vec![
+                            SelectOption::new("Todo", Some("slate")),
+                            SelectOption::new("Done", Some("green")),
+                        ],
+                        ..Default::default()
+                    },
+                    width_px: 120.0,
+                },
+                NewColumnDef {
+                    name: "hours".into(),
+                    display_name: "Hours".into(),
+                    col_type: ColType::Number,
+                    is_formula: false,
+                    formula_expr: None,
+                    options: ColumnOptions::default(),
+                    width_px: 100.0,
+                },
+                NewColumnDef {
+                    name: "double_hours".into(),
+                    display_name: "Double Hours".into(),
+                    col_type: ColType::Formula,
+                    is_formula: true,
+                    formula_expr: Some("(row.hours || 0) * 2".into()),
+                    options: ColumnOptions::default(),
+                    width_px: 120.0,
+                },
+            ],
+        };
+        core.create_table(&def).await.expect("create table");
+
+        let mut row_vals = Map::new();
+        row_vals.insert("title".into(), json!("Task 1"));
+        row_vals.insert("status".into(), json!("Todo"));
+        row_vals.insert("hours".into(), json!(3.5));
+        let created = core
+            .create_row_json("tasks_drop", &row_vals, None, None)
+            .await
+            .expect("create row");
+
+        // Create a view referencing `status` and `hours` across sort, filters, group_by, widths, and kanban.
+        let view_cfg = ViewConfig {
+            sort: Some(SortSpec {
+                column_name: "status".to_string(),
+                direction: SortDirection::Ascending,
+            }),
+            hidden_columns: vec!["status".to_string()],
+            column_order: vec![
+                "title".to_string(),
+                "status".to_string(),
+                "hours".to_string(),
+            ],
+            column_widths: BTreeMap::from([
+                ("status".to_string(), 150.0),
+                ("title".to_string(), 220.0),
+            ]),
+            filters: Some(FilterGroup {
+                combinator: FilterCombinator::And,
+                rules: vec![FilterRule {
+                    column: "status".to_string(),
+                    op: FilterOp::Eq,
+                    value: Some(json!("Todo")),
+                    value_end: None,
+                }],
+            }),
+            group_by: Some(GroupByConfig {
+                column: "status".to_string(),
+                aggregations: BTreeMap::from([("hours".to_string(), GroupAggOp::Sum)]),
+            }),
+            kanban: Some(KanbanViewConfig {
+                group_by_column: "status".to_string(),
+                card_columns: vec!["status".to_string(), "hours".to_string()],
+                hide_empty_lanes: false,
+            }),
+            ..Default::default()
+        };
+        let created_view = core
+            .create_view("tasks_drop", "Status Board", ViewType::Kanban, &view_cfg)
+            .await
+            .expect("create view");
+
+        // Drop `status` and verify view config was atomically pruned in PostgreSQL.
+        core.drop_column("tasks_drop", "status")
+            .await
+            .expect("drop status");
+
+        let views = core.list_views("tasks_drop").await.expect("list views");
+        let pruned = views
+            .iter()
+            .find(|v| v.id == created_view.id)
+            .expect("view exists");
+        assert!(pruned.config.sort.is_none());
+        assert!(pruned.config.hidden_columns.is_empty());
+        assert_eq!(pruned.config.column_order, vec!["title", "hours"]);
+        assert!(!pruned.config.column_widths.contains_key("status"));
+        assert!(pruned.config.filters.is_none());
+        assert!(pruned.config.group_by.is_none());
+        let kb = pruned.config.kanban.as_ref().expect("kanban config");
+        assert!(kb.group_by_column.is_empty());
+        assert_eq!(kb.card_columns, vec!["hours"]);
+
+        // Drop `hours` (referenced by formula `double_hours`) and verify snapshot reloads & evaluates cleanly.
+        core.drop_column("tasks_drop", "hours")
+            .await
+            .expect("drop hours");
+        let (snap, _, _) = core
+            .load_evaluated_snapshot("tasks_drop")
+            .await
+            .expect("reload after dropping referenced column");
+        assert!(snap.schema.column_by_name("hours").is_none());
+        assert_eq!(
+            snap.cell_value_by_name(created.id, "double_hours"),
+            &CellValue::Integer(0)
+        );
+    })
+    .await;
+}

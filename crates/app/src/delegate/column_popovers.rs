@@ -1204,22 +1204,27 @@ pub(super) fn render_edit_col_popover(
                                 Button::new("btn-confirm-drop-col-pop")
                                     .xsmall()
                                     .danger()
-                                    .label(locale.btn_confirm_delete())
-                                    .on_click(cx.listener(move |state, _, window, cx| {
+                                    .disabled(submitting)
+                                    .label(if submitting {
+                                        locale.btn_deleting()
+                                    } else {
+                                        locale.btn_confirm_delete()
+                                    })
+                                    .on_click(cx.listener(move |_state, _, window, cx| {
                                         let _ = ws_drop.update(cx, |ws, cx| {
-                                            ws.drop_column_from_grid(
+                                            let _ = ws.drop_column(
                                                 drop_col_name.clone(),
                                                 window,
                                                 cx,
                                             );
                                         });
-                                        state.dismiss(window, cx);
                                     })),
                             )
                             .child(
                                 Button::new("btn-cancel-drop-col-pop")
                                     .xsmall()
                                     .ghost()
+                                    .disabled(submitting)
                                     .label(locale.btn_cancel())
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         let _ = ws_cancel_drop.update(cx, |ws, cx| {
