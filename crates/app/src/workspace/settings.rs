@@ -26,8 +26,8 @@ use crate::sheets::{
 use crate::theme;
 
 use super::{
-    CheckForUpdates, CloseSettings, DbBackend, LoadingPhase, OpenSettings, UpdaterPhase,
-    WorkspaceView, download_percentage,
+    CheckForUpdates, CloseSettings, DbBackend, LoadingPhase, OpenSettings, ToggleCommandPalette,
+    UpdaterPhase, WorkspaceView, download_percentage,
 };
 
 impl WorkspaceView {
@@ -161,6 +161,11 @@ impl WorkspaceView {
             tracing::warn!("Failed to persist locale preference: {err}");
         }
 
+        if let Some(pal) = &self.command_palette {
+            pal.input.update(cx, |input, cx| {
+                input.set_placeholder(locale.palette_placeholder(), window, cx);
+            });
+        }
         self.filter_input.update(cx, |input, cx| {
             input.set_placeholder(locale.filter_placeholder(), window, cx);
         });
@@ -402,6 +407,9 @@ impl WorkspaceView {
         h_flex()
             .key_context("TeabloomSettings")
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &ToggleCommandPalette, window, cx| {
+                this.toggle_command_palette(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.close_settings_page(window, cx);
             }))
@@ -621,8 +629,9 @@ impl WorkspaceView {
             (LocalePreference::En, "English"),
             (LocalePreference::ZhCn, "简体中文"),
         ];
-        let shortcuts: [(&str, &str); 21] = if cfg!(target_os = "macos") {
+        let shortcuts: [(&str, &str); 22] = if cfg!(target_os = "macos") {
             [
+                (locale.shortcut_command_palette(), "⌘K"),
                 (locale.shortcut_new_row(), "⌘N"),
                 (locale.shortcut_new_child(), "⇧⌘N"),
                 (locale.shortcut_edit_cell(), "Enter / F2"),
@@ -647,6 +656,7 @@ impl WorkspaceView {
             ]
         } else {
             [
+                (locale.shortcut_command_palette(), "Ctrl+K"),
                 (locale.shortcut_new_row(), "Ctrl+N"),
                 (locale.shortcut_new_child(), "Ctrl+Shift+N"),
                 (locale.shortcut_edit_cell(), "Enter / F2"),

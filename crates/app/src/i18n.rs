@@ -2661,6 +2661,200 @@ impl Locale {
                 .to_string(),
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Global Command Palette (Cmd/Ctrl+K)
+    // -----------------------------------------------------------------------
+
+    pub fn menu_command_palette(self) -> &'static str {
+        self.pick("Command Palette…", "命令面板…")
+    }
+
+    pub fn shortcut_command_palette(self) -> &'static str {
+        self.pick("Open Command Palette", "打开全局命令面板")
+    }
+
+    pub fn status_command_palette_tooltip(self) -> &'static str {
+        self.pick("Open Command Palette", "打开全局命令面板")
+    }
+
+    pub fn palette_placeholder(self) -> &'static str {
+        self.pick(
+            "Type a command, table, view, or #ID to search rows…",
+            "输入命令、表名、视图或 #ID 搜索当前表行…",
+        )
+    }
+
+    pub fn palette_group_actions(self) -> &'static str {
+        self.pick("Actions", "工作区动作")
+    }
+
+    pub fn palette_group_tables(self) -> &'static str {
+        self.pick("Tables", "切换表")
+    }
+
+    pub fn palette_group_views(self) -> &'static str {
+        self.pick("Views", "当前表视图")
+    }
+
+    pub fn palette_group_rows(self) -> &'static str {
+        self.pick("Rows in Current Table", "当前表行")
+    }
+
+    pub fn palette_empty_title(self) -> &'static str {
+        self.pick(
+            "No matching commands, tables, views, or rows",
+            "未找到匹配的命令、表、视图或行",
+        )
+    }
+
+    pub fn palette_empty_hint(self) -> &'static str {
+        self.pick(
+            "Try a different keyword or #row_id",
+            "请尝试其他关键词或输入 #行号 检索",
+        )
+    }
+
+    pub fn palette_footer_hint_empty(self) -> &'static str {
+        self.pick(
+            "Type keywords or #ID to search rows in the current table",
+            "输入关键词或 #ID 搜索当前表行",
+        )
+    }
+
+    pub fn palette_footer_nav_hint(self) -> &'static str {
+        self.pick(
+            "↑↓ Navigate · Enter Run · Esc Close",
+            "↑↓ 选择 · Enter 执行 · Esc 关闭",
+        )
+    }
+
+    pub fn palette_searching_rows(self) -> &'static str {
+        self.pick("Searching rows…", "正在搜索行…")
+    }
+
+    pub fn palette_current_badge(self) -> &'static str {
+        self.pick("Current", "当前")
+    }
+
+    pub fn palette_row_filtered_badge(self) -> &'static str {
+        self.pick("Filtered", "已筛选隐藏")
+    }
+
+    pub fn palette_disabled_read_only(self) -> &'static str {
+        self.pick("Read-only", "只读不可用")
+    }
+
+    pub fn palette_disabled_loading(self) -> &'static str {
+        self.pick("Loading", "加载中")
+    }
+
+    pub fn palette_disabled_no_table(self) -> &'static str {
+        self.pick("No table", "无激活表")
+    }
+
+    pub fn palette_disabled_not_tree(self) -> &'static str {
+        self.pick("Tree only", "仅树视图")
+    }
+
+    pub fn palette_disabled_unavailable(self) -> &'static str {
+        self.pick("Unavailable", "不可用")
+    }
+
+    pub fn palette_cleared_filter_banner(self, row_id: i64) -> String {
+        match self {
+            Locale::En => format!("Cleared active filter to jump to row #{row_id}."),
+            Locale::ZhCn => format!("已自动清空当前视图筛选并跳转至行 #{row_id}。"),
+        }
+    }
+
+    pub fn palette_act_new_table(self) -> &'static str {
+        self.pick("New Table…", "新建表…")
+    }
+
+    pub fn palette_act_new_view(self) -> &'static str {
+        self.pick("New View…", "新建视图…")
+    }
+
+    pub fn palette_act_import(self) -> &'static str {
+        self.pick("Import CSV / JSON…", "导入 CSV / JSON…")
+    }
+
+    pub fn palette_act_export(self) -> &'static str {
+        self.pick("Export CSV / JSON…", "导出 CSV / JSON…")
+    }
+
+    pub fn palette_act_refresh(self) -> &'static str {
+        self.pick("Refresh Current Table", "刷新当前表")
+    }
+
+    pub fn palette_act_toggle_dark_mode(self) -> &'static str {
+        self.pick("Toggle Dark / Light Theme", "切换深色 / 浅色主题")
+    }
+
+    pub fn palette_act_theme_system(self) -> &'static str {
+        self.pick("Theme: Follow System", "主题：跟随系统")
+    }
+
+    pub fn palette_act_theme_light(self) -> &'static str {
+        self.pick("Theme: Light", "主题：浅色")
+    }
+
+    pub fn palette_act_theme_dark(self) -> &'static str {
+        self.pick("Theme: Dark", "主题：深色")
+    }
+
+    pub fn palette_act_locale_en(self) -> &'static str {
+        self.pick("Language: English", "语言：English")
+    }
+
+    pub fn palette_act_locale_zh(self) -> &'static str {
+        self.pick("Language: 简体中文", "语言：简体中文")
+    }
+
+    pub fn palette_act_locale_system(self) -> &'static str {
+        self.pick("Language: Follow System", "语言：跟随系统")
+    }
+
+    pub fn palette_act_expand_all(self) -> &'static str {
+        self.pick("Expand All Rows", "展开全部行")
+    }
+
+    pub fn palette_act_collapse_all(self) -> &'static str {
+        self.pick("Collapse All Rows", "折叠全部行")
+    }
+
+    pub fn palette_act_toggle_left_sidebar(self) -> &'static str {
+        self.pick("Toggle Left Sidebar", "切换左侧边栏")
+    }
+
+    pub fn palette_act_toggle_right_dock(self) -> &'static str {
+        self.pick("Toggle Right Panel", "切换右侧面板")
+    }
+
+    pub fn palette_act_toggle_row_numbers(self) -> &'static str {
+        self.pick("Toggle Row Numbers (#)", "切换行号列（#）")
+    }
+
+    pub fn palette_act_focus_filter(self) -> &'static str {
+        self.pick("Focus Toolbar Filter", "聚焦工具栏过滤框")
+    }
+
+    pub fn palette_act_open_settings(self) -> &'static str {
+        self.pick("Open Settings", "打开设置")
+    }
+
+    pub fn palette_act_check_updates(self) -> &'static str {
+        self.pick("Check for Updates…", "检查更新…")
+    }
+
+    pub fn palette_act_undo(self) -> &'static str {
+        self.pick("Undo", "撤销")
+    }
+
+    pub fn palette_act_redo(self) -> &'static str {
+        self.pick("Redo", "重做")
+    }
 }
 
 #[cfg(test)]

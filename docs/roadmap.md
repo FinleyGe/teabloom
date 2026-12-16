@@ -22,9 +22,8 @@ P0 全部 4 项已完成并合入主线，详见实施记录 [docs/plans/mcp-and
   - 已交付：勾选列 + `Cmd/Ctrl+Click` / `Shift+Click` / `Shift+↑↓` / `Shift+Space` / `Cmd+A` / `Esc` 多行选择、批量字段编辑 / 批量删除（含子树保护）/ 批量复制行（`Cmd+D`）/ 批量树缩进与上下移动（单事务 `CoreService::batch_write_rows` + 一步 Undo/Redo）、TSV 复制（`Cmd+C`）、行右键菜单、`Cmd+F` / `Cmd+R` / `F2` / `Cmd+Shift+E/C` 常用快捷键、**CSV（RFC 4180 + UTF-8 BOM）/ JSON 导入导出**（视图/全表导出含公式值与树层级列、导入预览与列映射、全 8 种物理列与 1A/2A 严格校验、3 层树乱序拓扑还原与防环、10 MiB / 5,000 行护栏、单 PostgreSQL 事务原子写入 `CoreService::import_rows` + `batch_id` 审计归因 + 单事务 `Cmd+Z` 撤销/重做与 `DemoInMemory` 兼容），以及 **TSV / Excel 直接粘贴进表格**（`Cmd/Ctrl+V` 仅绑 `TeabloomGrid && !Input` + 多层编辑/弹窗/写队列守卫、`Edit → Paste` 与单元格/行右键「粘贴 / 粘贴为新行」、Excel 引号转义/BOM/尾随换行纯 Rust 解析器、表内自复制首行表头自动识别、公式列静默跳过、1A 表尾溢出自动追加与 2A 右侧超列截断提示、10 MiB / 5,000 行 / 50,000 格护栏、单 PostgreSQL 事务 `CoreService::paste_rows` + `batch_id`/`paste_tsv` 审计归因 + `UndoEntry::BatchPaste` 一步原子撤销/重做与 `DemoInMemory` 一致性）。
 - [ ] **更多视图类型（复用 `teabloom_meta.views`）**
   - 看板视图（Kanban，按单选列泳道拖拽流转状态）与日历/时间线视图（基于日期列）。
-- [ ] **全局命令面板（`Cmd/Ctrl+K`）与条件格式**（条件样式与选项自定义配色已交付；剩余全局命令面板 `Cmd/Ctrl+K`）
-  - 已交付：单选/多选下拉搜索与即时创建新选项（TreeGrid + DetailCard）、选项级自定义背景/字体配色与列/整行条件样式规则（`= / ≠ / 包含 / 比较 / 为真 / 为假 / 为空`，支持背景色、字体色、加粗、删除线）、列表底部内联「新增行」与列默认值、可显隐并按视图持久化的行号列（`#`），以及行/列/单元格统一右键上下文菜单。
-  - 待补齐：Zed 风格全局命令面板（`Cmd/Ctrl+K`）快速切表、切视图、搜行与触发常用动作。
+- [x] **全局命令面板（`Cmd/Ctrl+K`）与条件格式**
+  - 已交付：单选/多选下拉搜索与即时创建新选项（TreeGrid + DetailCard）、选项级自定义背景/字体配色与列/整行条件样式规则（`= / ≠ / 包含 / 比较 / 为真 / 为假 / 为空`，支持背景色、字体色、加粗、删除线）、列表底部内联「新增行」与列默认值、可显隐并按视图持久化的行号列（`#`）、行/列/单元格统一右键上下文菜单，以及 **Zed 风格全局命令面板（`Cmd/Ctrl+K`）**（纯 Rust Unicode/CJK 模糊匹配与双语别名、Actions / Tables / Views / 当前表内存行四类统一检索、60ms 防抖 + `search_seq` + >2,000 行后台线程非阻塞扫描、选中被筛选隐藏行自动清筛选并展开祖先路径跳转、独立焦点隔离与 CJK IME 组合态防护、离线只读/阻塞加载态守卫，以及原生 `View` 菜单、底栏入口与 `Settings → General` 快捷键清单）。
 - [ ] **树形 Rollup 公式原语与实用列类型**（`P1-5a` `descendants` 递归汇总公式原语已交付；剩余实用列类型与 `P1-5b` 冻结首列/持久化列宽）
   - 已交付：`descendants` 只读递归后代公式原语（`(row, children, parent, ref, descendants)`、确定性先序 DFS + `_depth`/`_is_leaf` 只读元字段、DAG 防环与括号访问依赖分析、脏环防护与 64 层 / 10,000 后代显式 `#ERR` 护栏、同列冻结基对象复用与视图无关规范逻辑树求值，确保 TreeGrid / Flat Grid / MCP 一致性）。
   - 待补齐：URL 链接、图片/附件缩略图与系统时间戳列（`created_at` / `updated_at`），以及冻结首列与持久化列宽（`P1-5b`）。

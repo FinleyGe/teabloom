@@ -1707,6 +1707,32 @@ impl WorkspaceView {
                                 this.toggle_left_sidebar(window, cx);
                             })),
                     )
+                    .child(div().h(px(14.0)).w(px(1.0)).mx(px(6.0)).bg(theme.border))
+                    .child(
+                        Button::new("status-command-palette")
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .icon(
+                                Icon::new(IconName::Search)
+                                    .size(px(12.0))
+                                    .text_color(inactive_icon_color),
+                            )
+                            .label(if cfg!(target_os = "macos") {
+                                "⌘K"
+                            } else {
+                                "Ctrl+K"
+                            })
+                            .tooltip_with_action(
+                                locale.status_command_palette_tooltip(),
+                                &ToggleCommandPalette,
+                                None,
+                            )
+                            .tooltip_placement(Placement::Top)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_command_palette(window, cx);
+                            })),
+                    )
                     .child(div().h(px(14.0)).w(px(1.0)).mx(px(6.0)).bg(theme.border)),
             )
             .child(

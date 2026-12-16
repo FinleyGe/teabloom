@@ -1,3 +1,4 @@
+mod command_palette;
 mod delegate;
 mod i18n;
 mod macos_icon;
@@ -104,8 +105,8 @@ use crate::workspace::{
     CopySelection, DeleteSelectedRow, DuplicateSelectedRows, ExpandAllRows, ExtendSelectionDown,
     ExtendSelectionUp, FocusFilter, IndentRow, MoveRowDown, MoveRowUp, OpenSettings, OutdentRow,
     PasteSelection, QuitApp, RedoAction, RefreshTable, SelectAllRows, StartEditCell,
-    ToggleDarkMode, ToggleExpandSelected, ToggleLeftSidebar, ToggleRightDock, ToggleRowNumbers,
-    ToggleRowSelection, UndoAction, WorkspaceView,
+    ToggleCommandPalette, ToggleDarkMode, ToggleExpandSelected, ToggleLeftSidebar, ToggleRightDock,
+    ToggleRowNumbers, ToggleRowSelection, UndoAction, WorkspaceView,
 };
 
 pub fn build_app_menus(locale: Locale) -> Vec<Menu> {
@@ -128,6 +129,8 @@ pub fn build_app_menus(locale: Locale) -> Vec<Menu> {
             MenuItem::action(locale.btn_delete(), DeleteSelectedRow),
         ]),
         Menu::new(locale.menu_view()).items(vec![
+            MenuItem::action(locale.menu_command_palette(), ToggleCommandPalette),
+            MenuItem::separator(),
             MenuItem::action(locale.menu_toggle_left_sidebar(), ToggleLeftSidebar),
             MenuItem::action(locale.menu_toggle_right_dock(), ToggleRightDock),
             MenuItem::action(locale.menu_row_numbers(), ToggleRowNumbers),
@@ -173,6 +176,8 @@ fn main() {
                 KeyBinding::new("ctrl-q", QuitApp, None),
                 KeyBinding::new("cmd-,", OpenSettings, None),
                 KeyBinding::new("ctrl-,", OpenSettings, None),
+                KeyBinding::new("cmd-k", ToggleCommandPalette, None),
+                KeyBinding::new("ctrl-k", ToggleCommandPalette, None),
                 KeyBinding::new("escape", CloseSettings, Some("TeabloomSettings && !Input")),
                 #[cfg(target_os = "macos")]
                 KeyBinding::new("cmd-b", ToggleLeftSidebar, Some("TeabloomWorkspace")),

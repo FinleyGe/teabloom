@@ -1,5 +1,6 @@
 mod cache;
 mod chrome;
+mod command_palette;
 mod connection;
 mod dock;
 mod editing;
@@ -47,6 +48,7 @@ use crate::runtime::TokioBridge;
 use crate::sheets::{ActiveSheet, BatchEditForm, EditColumnForm, QuickAddColumnForm, SettingsForm};
 use crate::undo::UndoManager;
 use crate::widgets::{DockHostRegistry, SelectionChannel, WidgetHostContext, dock_area_entity_id};
+use self::command_palette::CommandPaletteState;
 pub use self::fill_handle::FillDragState;
 use self::updater::{UpdaterPhase, UpdaterState, download_percentage};
 use self::write_queue::RowWriteCoordinator;
@@ -63,6 +65,7 @@ gpui_kit::actions!(
         QuitApp,
         OpenSettings,
         CloseSettings,
+        ToggleCommandPalette,
         CheckForUpdates,
         ToggleLeftSidebar,
         ToggleRightDock,
@@ -246,6 +249,7 @@ pub struct WorkspaceView {
     edit_col_popover: Option<EditColumnForm>,
     batch_edit_popover: Option<BatchEditForm>,
     settings_page: Option<SettingsForm>,
+    command_palette: Option<CommandPaletteState>,
     undo: UndoManager,
     views_by_table: HashMap<String, Vec<ViewDef>>,
     active_view_id_by_table: HashMap<String, i64>,
@@ -701,6 +705,7 @@ impl WorkspaceView {
             edit_col_popover: None,
             batch_edit_popover: None,
             settings_page: None,
+            command_palette: None,
             undo: UndoManager::new(),
             views_by_table,
             active_view_id_by_table,
@@ -811,14 +816,23 @@ impl Focusable for WorkspaceView {
 impl Render for WorkspaceView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(settings) = &self.settings_page {
-            return self.render_settings_page(settings, cx).into_any_element();
+            return div()
+                .relative()
+                .size_full()
+                .child(self.render_settings_page(settings, cx))
+                .children(self.render_command_palette(cx))
+                .into_any_element();
         }
 
         let theme = cx.theme();
 
         v_flex()
+            .relative()
             .key_context("TeabloomWorkspace")
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &ToggleCommandPalette, window, cx| {
+                this.toggle_command_palette(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.toggle_settings_page(window, cx);
             }))
@@ -888,6 +902,7 @@ impl Render for WorkspaceView {
                     ),
             )
             .child(self.render_status_bar(cx))
+            .children(self.render_command_palette(cx))
             .into_any_element()
     }
 }
