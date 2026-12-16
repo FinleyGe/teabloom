@@ -84,6 +84,8 @@ pub struct TableSnapshot {
     pub foreign_key_filter: Option<(String, RowId)>,
     /// When true, flatten tree tables into a flat list view without mutating `schema.tree_enabled`.
     pub flat_mode: bool,
+    /// Monotonically incremented whenever `display_rows` is rebuilt (expand/collapse, filter, sort, group, flat mode, row edits).
+    pub display_revision: u64,
 }
 
 impl TableSnapshot {
@@ -136,6 +138,7 @@ impl TableSnapshot {
             matched_row_ids: Vec::new(),
             foreign_key_filter: None,
             flat_mode: false,
+            display_revision: 0,
         };
         snapshot.rebuild_index();
         snapshot
@@ -980,6 +983,7 @@ impl TableSnapshot {
     }
 
     fn rebuild_visible_rows(&mut self) {
+        self.display_revision = self.display_revision.wrapping_add(1);
         let query = self.filter_query.trim().to_lowercase();
         let has_text_filter = !query.is_empty();
         let fk_filter = self.foreign_key_filter.clone();

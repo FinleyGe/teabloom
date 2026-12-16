@@ -16,6 +16,8 @@ P0 全部 4 项已完成并合入主线，详见实施记录 [docs/plans/mcp-and
 
 个人工作流迁移上 Teabloom 后，优先按实际高频摩擦排序拉取：
 
+- [x] **树状视图选中子项时高亮整个父级块**（P0）
+  - 已交付：新增纯区间计算模块 `crates/app/src/delegate/subtree_highlight.rs`（`compute_active_subtree_block` / `ActiveSubtreeBlock`）与 `TableSnapshot::display_revision` 缓存失效修订号（O(N) 仅在选中或树投影变更时重算，行/单元格渲染 O(1) 区间判定）；树状视图中聚焦任意子项或含可见子项的已展开顶层父行时，柔和高亮其所属「顶层根节点 + 全部可见后代」整块（左侧 `3px` 连续强调条 + 块首尾 `1px` 边界线 + 极浅茶苔底纹 + 主列垂直树引导线与父级 chevron 强调，多层嵌套温和区分直接父块）；独立无子项顶层行与已折叠父行不额外加块高亮，同块多选保持块高亮、跨块多选自动关闭，平铺视图（Flat Grid）与 Group By 分组视图自动禁用；不覆盖条件格式行/单元格背景色与拖拽 `Into` 目标态，兼容冻结首列、Hover `+` 快速添加子项与筛选上下文祖先占位行，并完成 Light/Dark 双主题虚拟屏实测与 10 项单元测试。
 - [x] **日期选择器（Date Picker）**（P0，`p0-date-picker`）
   - 已交付：新增统一可复用日历组件 `crates/app/src/date_picker.rs`（复用 `chrono::NaiveDate` + `gpui-kit::component::popover::Popover`，零新增 Cargo 依赖），支持 ISO 8601 周一首列、固定 6×7（42 格）月历网格、邻月补齐低对比度点选跳转、紧凑 `256px` 视口自动防裁切、高亮「今天」/已选/键盘焦点日、顶栏 `«` / `‹` / 年月快速跳转（12 月 3×4 视图 + 年份步进）/ `›` / `»`、底栏「今天 / 清空」、键盘方向键/PageUp/PageDown/`Enter`/`Esc` 导航、Dark/Light 主题适配、EN/`zh-CN` 完整双语与 `AppIconAssets` 图标注册；统一复用接入 4 处日期输入场景（TreeGrid / Flat Grid 单元格双路径编辑含 IME 护栏与 `commit_cell_value` 公式重算/Undo-Redo、`DetailCardPanel` `Date` 字段即时保存、`BatchEditForm` 批量编辑 `Date` 列、以及 `FilterPanel` `Date` 单值与 `Between` 起止筛选且离线/只读态本地筛选仍可用）。
 - [x] **树状视图交互优化：行拖拽手动排序 + Hover 快速添加子项**（P0）

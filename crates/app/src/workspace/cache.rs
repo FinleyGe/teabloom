@@ -441,6 +441,7 @@ impl WorkspaceView {
         self.table_state.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
             delegate.set_snapshot(snap, ref_index, ref_schemas);
+            delegate.set_focused_row_id(next_selected);
             delegate.set_selected_rows(multi_for_table);
             delegate.set_view_projection(
                 &hidden_columns,

@@ -21,10 +21,17 @@ impl WorkspaceView {
     // -----------------------------------------------------------------------
 
     pub(super) fn sync_delegate_multi_selection(&mut self, cx: &mut Context<Self>) {
-        let selected = self.selection.read(cx).active_multi_selected();
+        let (selected, focused) = {
+            let ch = self.selection.read(cx);
+            (ch.active_multi_selected(), ch.active_row_id())
+        };
         self.table_state.update(cx, |table, cx| {
-            table.delegate_mut().set_selected_rows(selected);
-            cx.notify();
+            let delegate = table.delegate_mut();
+            let changed =
+                delegate.set_focused_row_id(focused) | delegate.set_selected_rows(selected);
+            if changed {
+                cx.notify();
+            }
         });
     }
 

@@ -467,22 +467,20 @@ impl WorkspaceView {
 
         let weak_self = cx.entity().downgrade();
         let table_state = cx.new(|cx| {
-            TableState::new(
-                TreeGridDelegate::new(
-                    initial_snapshot,
-                    initial_refs,
-                    initial_ref_schemas,
-                    weak_self.clone(),
-                ),
-                window,
-                cx,
-            )
-            .cell_selectable(true)
-            .row_selectable(true)
-            .row_header(false)
-            .select_on_modifier_click(false)
-            .col_resizable(true)
-            .sortable(true)
+            let mut delegate = TreeGridDelegate::new(
+                initial_snapshot,
+                initial_refs,
+                initial_ref_schemas,
+                weak_self.clone(),
+            );
+            delegate.set_focused_row_id(initial_selected);
+            TableState::new(delegate, window, cx)
+                .cell_selectable(true)
+                .row_selectable(true)
+                .row_header(false)
+                .select_on_modifier_click(false)
+                .col_resizable(true)
+                .sortable(true)
         });
 
         let selection = cx.new(|cx| {
@@ -506,6 +504,9 @@ impl WorkspaceView {
         let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder(filter_placeholder));
 
         let mut subscriptions = Vec::new();
+        subscriptions.push(cx.observe(&selection, |this, _sel, cx| {
+            this.sync_delegate_multi_selection(cx);
+        }));
         subscriptions.push(cx.on_release(move |_, cx| {
             DockHostRegistry::unregister_host(dock_area_id, cx);
         }));

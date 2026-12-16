@@ -1,7 +1,10 @@
 mod column_popovers;
+mod subtree_highlight;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
+
+use subtree_highlight::{ActiveSubtreeBlock, compute_active_subtree_block};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -149,7 +152,11 @@ pub struct TreeGridDelegate {
     pub fill_drag: Option<FillDragState>,
     pub hovered_row_id: Option<RowId>,
     pub row_drop_target: Option<RowDropTarget>,
+    pub focused_row_id: Option<RowId>,
     pub selected_rows: HashSet<RowId>,
+    selection_revision: u64,
+    subtree_block_cache_key: (u64, u64),
+    active_subtree_block: Option<ActiveSubtreeBlock>,
     hidden_columns: HashSet<String>,
     column_order: Vec<String>,
     visible_col_indices: Vec<usize>,
@@ -179,7 +186,11 @@ impl TreeGridDelegate {
             fill_drag: None,
             hovered_row_id: None,
             row_drop_target: None,
+            focused_row_id: None,
             selected_rows: HashSet::new(),
+            selection_revision: 0,
+            subtree_block_cache_key: (u64::MAX, u64::MAX),
+            active_subtree_block: None,
             hidden_columns: HashSet::new(),
             column_order: Vec::new(),
             visible_col_indices: Vec::new(),
@@ -194,8 +205,37 @@ impl TreeGridDelegate {
         delegate
     }
 
-    pub fn set_selected_rows(&mut self, rows: HashSet<RowId>) {
-        self.selected_rows = rows;
+    pub fn set_focused_row_id(&mut self, row_id: Option<RowId>) -> bool {
+        if self.focused_row_id != row_id {
+            self.focused_row_id = row_id;
+            self.selection_revision = self.selection_revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_selected_rows(&mut self, rows: HashSet<RowId>) -> bool {
+        if self.selected_rows != rows {
+            self.selected_rows = rows;
+            self.selection_revision = self.selection_revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn active_subtree_block(&mut self) -> Option<ActiveSubtreeBlock> {
+        let key = (self.snapshot.display_revision, self.selection_revision);
+        if self.subtree_block_cache_key != key {
+            self.active_subtree_block = compute_active_subtree_block(
+                &self.snapshot,
+                self.focused_row_id,
+                &self.selected_rows,
+            );
+            self.subtree_block_cache_key = key;
+        }
+        self.active_subtree_block
     }
 
     pub fn set_snapshot(
@@ -210,6 +250,10 @@ impl TreeGridDelegate {
         self.fill_drag = None;
         self.hovered_row_id = None;
         self.row_drop_target = None;
+        self.focused_row_id = None;
+        self.selection_revision = self.selection_revision.wrapping_add(1);
+        self.subtree_block_cache_key = (u64::MAX, u64::MAX);
+        self.active_subtree_block = None;
         self.snapshot = snapshot;
         self.ref_index = ref_index;
         self.ref_schemas = ref_schemas;
@@ -2577,8 +2621,46 @@ impl TableDelegate for TreeGridDelegate {
                         });
                 }
 
+                let is_dark = cx.theme().is_dark();
+                let primary = cx.theme().primary;
+                let subtree_block = self.active_subtree_block();
+                let in_subtree_block = subtree_block.is_some_and(|b| b.contains(row_ix));
+                let is_block_root = subtree_block.is_some_and(|b| b.is_root(row_ix));
+                let is_block_end = subtree_block.is_some_and(|b| b.is_end(row_ix));
+                let is_direct_parent = subtree_block.is_some_and(|b| b.is_direct_parent(row_ix));
+                let in_direct_subblock =
+                    subtree_block.is_some_and(|b| b.in_direct_parent_subblock(row_ix));
+
+                let block_bg = if in_subtree_block {
+                    let alpha = if is_dark {
+                        if is_block_root || is_direct_parent {
+                            0.082
+                        } else if in_direct_subblock {
+                            0.062
+                        } else {
+                            0.046
+                        }
+                    } else if is_block_root || is_direct_parent {
+                        0.058
+                    } else if in_direct_subblock {
+                        0.044
+                    } else {
+                        0.032
+                    };
+                    Some(primary.opacity(alpha))
+                } else {
+                    None
+                };
+
+                let is_drop_into = matches!(
+                    drop_target,
+                    Some(RowDropTarget {
+                        position: RowDropPosition::Into,
+                        ..
+                    })
+                );
+
                 if let Some(target) = drop_target {
-                    let primary = cx.theme().primary;
                     match target.position {
                         RowDropPosition::Into => {
                             row = row
@@ -2590,9 +2672,8 @@ impl TableDelegate for TreeGridDelegate {
                             if self.selected_rows.contains(&row_id) {
                                 row = row.bg(primary.opacity(0.11));
                             } else {
-                                let row_style =
-                                    self.resolve_row_style(row_id, cx.theme().is_dark());
-                                if let Some(bg) = row_style.bg {
+                                let row_style = self.resolve_row_style(row_id, is_dark);
+                                if let Some(bg) = row_style.bg.or(block_bg) {
                                     row = row.bg(bg);
                                 }
                             }
@@ -2628,11 +2709,56 @@ impl TableDelegate for TreeGridDelegate {
                         }
                     }
                 } else if self.selected_rows.contains(&row_id) {
-                    row = row.bg(cx.theme().primary.opacity(0.11));
+                    row = row.bg(primary.opacity(0.11));
                 } else {
-                    let row_style = self.resolve_row_style(row_id, cx.theme().is_dark());
-                    if let Some(bg) = row_style.bg {
+                    let row_style = self.resolve_row_style(row_id, is_dark);
+                    if let Some(bg) = row_style.bg.or(block_bg) {
                         row = row.bg(bg);
+                    }
+                }
+
+                // Continuous left accent rail + subtle top/bottom hairlines delineating the active parent block.
+                if in_subtree_block && !is_drop_into {
+                    let rail_alpha = if is_block_root || is_direct_parent {
+                        if is_dark { 0.78 } else { 0.72 }
+                    } else if in_direct_subblock {
+                        if is_dark { 0.56 } else { 0.52 }
+                    } else if is_dark {
+                        0.44
+                    } else {
+                        0.40
+                    };
+                    let boundary_alpha = if is_dark { 0.28 } else { 0.22 };
+                    row = row.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(3.0))
+                            .bg(primary.opacity(rail_alpha)),
+                    );
+                    if is_block_root {
+                        row = row.child(
+                            div()
+                                .absolute()
+                                .left(px(3.0))
+                                .right_0()
+                                .top_0()
+                                .h(px(1.0))
+                                .bg(primary.opacity(boundary_alpha)),
+                        );
+                    }
+                    if is_block_end {
+                        row = row.child(
+                            div()
+                                .absolute()
+                                .left(px(3.0))
+                                .right_0()
+                                .bottom_0()
+                                .h(px(1.0))
+                                .bg(primary.opacity(boundary_alpha)),
+                        );
                     }
                 }
                 row
@@ -3295,6 +3421,18 @@ impl TableDelegate for TreeGridDelegate {
         if self.is_primary_data_col(col_ix) && self.snapshot.is_tree_view() {
             let indent = px((visible.depth as f32) * 18.0);
             let row_id = visible.row_id;
+            let subtree_block = self.active_subtree_block();
+            let in_subtree_block = subtree_block.is_some_and(|b| b.contains(row_ix));
+            let is_block_parent = subtree_block
+                .is_some_and(|b| b.is_root(row_ix) || b.is_direct_parent(row_ix));
+            let in_direct_subblock =
+                subtree_block.is_some_and(|b| b.in_direct_parent_subblock(row_ix));
+            let primary_accent = cx.theme().primary;
+            let chevron_color = if is_block_parent {
+                primary_accent.opacity(if is_dark { 0.90 } else { 0.85 })
+            } else {
+                cx.theme().muted_foreground
+            };
             let chevron_el: AnyElement = if visible.has_children {
                 let icon = if visible.is_expanded {
                     IconName::ChevronDown
@@ -3319,11 +3457,7 @@ impl TableDelegate for TreeGridDelegate {
                         table.delegate_mut().snapshot.toggle_expand(row_id);
                         table.refresh(cx);
                     }))
-                    .child(
-                        Icon::new(icon)
-                            .size(px(13.0))
-                            .text_color(cx.theme().muted_foreground),
-                    )
+                    .child(Icon::new(icon).size(px(13.0)).text_color(chevron_color))
                     .into_any_element()
             } else {
                 div()
@@ -3331,6 +3465,32 @@ impl TableDelegate for TreeGridDelegate {
                     .h(px(18.0))
                     .flex_shrink_0()
                     .into_any_element()
+            };
+
+            // Subtle vertical tree connector guides inside the active parent block.
+            let tree_guides: Vec<_> = if in_subtree_block && visible.depth > 0 {
+                (0..visible.depth)
+                    .map(|level| {
+                        let is_emphasized = level == 0
+                            || (in_direct_subblock && level == visible.depth.saturating_sub(1));
+                        let guide_alpha = if is_emphasized {
+                            if is_dark { 0.44 } else { 0.36 }
+                        } else if is_dark {
+                            0.24
+                        } else {
+                            0.20
+                        };
+                        div()
+                            .absolute()
+                            .left(px((level as f32) * 18.0 + 8.5))
+                            .top(-cell_pad.top)
+                            .bottom(-cell_pad.bottom)
+                            .w(px(1.0))
+                            .bg(primary_accent.opacity(guide_alpha))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
             };
 
             let show_quick_add_child = !self.read_only
@@ -3384,6 +3544,7 @@ impl TableDelegate for TreeGridDelegate {
                 .gap_1()
                 .pl(indent)
                 .when_some(cell_style.bg, |el, bg| el.bg(bg).rounded(px(3.0)).px(px(4.0)))
+                .children(tree_guides)
                 .child(chevron_el)
                 .child(div().flex_1().min_w_0().child(content))
                 .children(quick_add_child_el)
