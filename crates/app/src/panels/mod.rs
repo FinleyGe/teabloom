@@ -1,4 +1,5 @@
 mod detail_card;
+mod gantt;
 mod kanban;
 mod summary_bar;
 mod tree_grid;

@@ -29,6 +29,12 @@ pub enum UndoEntry {
         old_value: CellValue,
         new_value: CellValue,
     },
+    /// Atomic multi-column update on a single row (e.g., Gantt bar drag updating start + end dates).
+    RowFieldsEdit {
+        row_id: RowId,
+        old_values: BTreeMap<String, CellValue>,
+        new_values: BTreeMap<String, CellValue>,
+    },
     RowCreated {
         row: RowData,
     },
@@ -79,6 +85,7 @@ impl UndoEntry {
     pub fn label(&self) -> &'static str {
         match self {
             Self::CellEdit { .. } => "cell edit",
+            Self::RowFieldsEdit { .. } => "update dates",
             Self::RowCreated { .. } => "add row",
             Self::RowsDeleted { .. } => "delete row",
             Self::RowMoved { .. } => "move row",

@@ -6,8 +6,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use teabloom_core::{
     ActorSource, BatchRowOp, ChildDeletePolicy, ColType, ColumnOptions, FilterCombinator,
-    FilterGroup, FilterOp, FilterRule, GroupAggOp, GroupByConfig, KanbanViewConfig, NewColumnDef,
-    RowId, SelectOption, SortDirection, SortSpec, ViewConfig, ViewType,
+    FilterGroup, FilterOp, FilterRule, GanttScale, GanttViewConfig, GroupAggOp, GroupByConfig,
+    KanbanViewConfig, NewColumnDef, RowId, SelectOption, SortDirection, SortSpec, ViewConfig,
+    ViewType,
 };
 
 use crate::server::map_core_error;
@@ -510,6 +511,22 @@ pub(crate) struct McpKanbanViewConfigParam {
     pub(crate) hide_empty_lanes: Option<bool>,
 }
 
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub(crate) struct McpGanttViewConfigParam {
+    /// Physical name of the `date` column used as task start date (or single date).
+    #[serde(default)]
+    pub(crate) start_date_col: Option<String>,
+    /// Optional physical name of the `date` column used as task end date (pass empty string `""` to clear to single-date mode).
+    #[serde(default)]
+    pub(crate) end_date_col: Option<String>,
+    /// Optional physical name of a `single_select` column used to color task bars (pass empty string `""` to clear).
+    #[serde(default)]
+    pub(crate) color_by_column: Option<String>,
+    /// Timeline zoom scale: `"day"`, `"week"` (default), or `"month"`.
+    #[serde(default)]
+    pub(crate) scale: Option<String>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct McpFilterRuleParam {
     /// Physical column name to filter on.
@@ -649,6 +666,9 @@ pub(crate) struct McpViewConfigParam {
     /// Optional Kanban view configuration (`group_by_column`, `card_columns`, `hide_empty_lanes`).
     #[serde(default)]
     pub(crate) kanban: Option<McpKanbanViewConfigParam>,
+    /// Optional Gantt view configuration (`start_date_col`, `end_date_col`, `color_by_column`, `scale`).
+    #[serde(default)]
+    pub(crate) gantt: Option<McpGanttViewConfigParam>,
     /// Optional structured field filter group persisted with the view.
     #[serde(default)]
     pub(crate) filters: Option<McpFilterGroupParam>,
@@ -697,6 +717,31 @@ impl McpViewConfigParam {
                 kb.hide_empty_lanes = hide;
             }
         }
+        if let Some(gantt_patch) = self.gantt {
+            let gt = base.gantt.get_or_insert_with(GanttViewConfig::default);
+            if let Some(col) = gantt_patch.start_date_col {
+                gt.start_date_col = col.trim().to_string();
+            }
+            if let Some(col) = gantt_patch.end_date_col {
+                let trimmed = col.trim();
+                gt.end_date_col = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+            }
+            if let Some(col) = gantt_patch.color_by_column {
+                let trimmed = col.trim();
+                gt.color_by_column = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+            }
+            if let Some(scale_str) = gantt_patch.scale {
+                gt.scale = GanttScale::parse(scale_str.trim()).map_err(map_core_error)?;
+            }
+        }
         if self.clear_filters == Some(true) {
             base.filters = None;
         }
@@ -731,10 +776,10 @@ pub(crate) struct CreateViewParams {
     pub(crate) table: String,
     /// Display name of the new saved view.
     pub(crate) name: String,
-    /// View layout type: `"tree_grid"` (default), `"grid"`, or `"kanban"`.
+    /// View layout type: `"tree_grid"` (default), `"grid"`, `"kanban"`, or `"gantt"`.
     #[serde(default)]
     pub(crate) view_type: Option<String>,
-    /// Optional initial view configuration (filter_query, sort, hidden_columns, column_order, kanban).
+    /// Optional initial view configuration (filter_query, sort, hidden_columns, column_order, kanban, gantt).
     #[serde(default)]
     pub(crate) config: Option<McpViewConfigParam>,
 }
@@ -746,7 +791,7 @@ pub(crate) struct UpdateViewParams {
     /// Optional new view name.
     #[serde(default)]
     pub(crate) name: Option<String>,
-    /// Optional new view type: `"tree_grid"`, `"grid"`, or `"kanban"`.
+    /// Optional new view type: `"tree_grid"`, `"grid"`, `"kanban"`, or `"gantt"`.
     #[serde(default)]
     pub(crate) view_type: Option<String>,
     /// Optional partial view configuration patch (merges onto existing config without overwriting untouched namespaces).

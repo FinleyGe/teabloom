@@ -941,6 +941,7 @@ pub enum ViewType {
     TreeGrid,
     Grid,
     Kanban,
+    Gantt,
 }
 
 impl ViewType {
@@ -949,6 +950,7 @@ impl ViewType {
             Self::TreeGrid => "tree_grid",
             Self::Grid => "grid",
             Self::Kanban => "kanban",
+            Self::Gantt => "gantt",
         }
     }
 
@@ -957,13 +959,63 @@ impl ViewType {
             "tree_grid" => Ok(Self::TreeGrid),
             "grid" => Ok(Self::Grid),
             "kanban" => Ok(Self::Kanban),
+            "gantt" => Ok(Self::Gantt),
             other => Err(CoreError::InvalidValue {
                 column: "view_type".to_string(),
-                expected: "tree_grid | grid | kanban".to_string(),
+                expected: "tree_grid | grid | kanban | gantt".to_string(),
                 detail: format!("unknown view type `{other}`"),
             }),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GanttScale {
+    Day,
+    #[default]
+    Week,
+    Month,
+}
+
+impl GanttScale {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Week => "week",
+            Self::Month => "month",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "day" => Ok(Self::Day),
+            "week" => Ok(Self::Week),
+            "month" => Ok(Self::Month),
+            other => Err(CoreError::InvalidValue {
+                column: "gantt.scale".to_string(),
+                expected: "day | week | month".to_string(),
+                detail: format!("unknown gantt scale `{other}`"),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GanttViewConfig {
+    /// Physical name of the `ColType::Date` column used as bar start date (or single date).
+    #[serde(default)]
+    pub start_date_col: String,
+    /// Optional physical name of the `ColType::Date` column used as bar end date.
+    /// When `None`, rows render as single-day milestones using `start_date_col`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_date_col: Option<String>,
+    /// Optional physical name of a `ColType::SingleSelect` column used to color task bars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_by_column: Option<String>,
+    /// Timeline zoom scale (`day` | `week` | `month`), defaulting to `week`.
+    #[serde(default)]
+    pub scale: GanttScale,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1074,10 +1126,13 @@ pub struct ViewConfig {
     /// Kanban-specific view settings (isolated top-level namespace).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kanban: Option<KanbanViewConfig>,
+    /// Gantt-specific view settings (isolated top-level namespace).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gantt: Option<GanttViewConfig>,
     /// Structured field filter group persisted with the view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filters: Option<FilterGroup>,
-    /// Single-select Group By & per-column subtotal aggregations.
+    /// Single-select Group By & subtotal aggregation configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_by: Option<GroupByConfig>,
     /// Unknown/parallel top-level view config namespaces preserved across read/write round-trips
@@ -1095,6 +1150,7 @@ impl Default for ViewConfig {
             column_order: Vec::new(),
             show_row_numbers: true,
             kanban: None,
+            gantt: None,
             filters: None,
             group_by: None,
             extra: BTreeMap::new(),
@@ -1381,6 +1437,34 @@ mod tests {
         let cfg: ViewConfig = serde_json::from_str(r#"{"filter_query":"abc"}"#).unwrap();
         assert!(cfg.show_row_numbers);
         assert_eq!(cfg.filter_query, "abc");
+        assert!(cfg.gantt.is_none());
+    }
+
+    #[test]
+    fn view_config_gantt_round_trips_without_clobbering_kanban_or_extra() {
+        let raw = r#"{
+            "filter_query": "release",
+            "kanban": {"group_by_column": "status"},
+            "gantt": {"start_date_col": "start_date", "end_date_col": "due_date", "color_by_column": "status", "scale": "month"},
+            "future_plugin": {"enabled": true}
+        }"#;
+        let cfg: ViewConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            cfg.kanban.as_ref().map(|k| k.group_by_column.as_str()),
+            Some("status")
+        );
+        let gantt = cfg.gantt.as_ref().expect("gantt config");
+        assert_eq!(gantt.start_date_col, "start_date");
+        assert_eq!(gantt.end_date_col.as_deref(), Some("due_date"));
+        assert_eq!(gantt.color_by_column.as_deref(), Some("status"));
+        assert_eq!(gantt.scale, GanttScale::Month);
+        assert!(cfg.extra.contains_key("future_plugin"));
+
+        let serialized = serde_json::to_string(&cfg).unwrap();
+        let reparsed: ViewConfig = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(reparsed, cfg);
+        assert_eq!(ViewType::parse("gantt").unwrap(), ViewType::Gantt);
+        assert_eq!(ViewType::Gantt.as_str(), "gantt");
     }
 
     #[test]

@@ -532,7 +532,12 @@ impl WorkspaceView {
         let error_text = form.error.clone();
         let select_columns = form.select_columns.clone();
         let selected_group_by = form.kanban_group_by.clone();
+        let date_columns = form.date_columns.clone();
+        let selected_gantt_start = form.gantt_start_col.clone();
+        let selected_gantt_end = form.gantt_end_col.clone();
+        let selected_gantt_color = form.gantt_color_col.clone();
         let kanban_blocked = cur_type == ViewType::Kanban && select_columns.is_empty();
+        let gantt_blocked = cur_type == ViewType::Gantt && date_columns.is_empty();
         let warn_color = theme::warning_color(theme.is_dark());
         let tree_enabled = self
             .table_state
@@ -680,6 +685,49 @@ impl WorkspaceView {
                                         }
                                     }))
                                     .child(locale.view_type_kanban()),
+                            )
+                            .child(
+                                div()
+                                    .id("vf-type-gantt")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(if cur_type == ViewType::Gantt {
+                                        theme.primary
+                                    } else {
+                                        theme.border
+                                    })
+                                    .bg(if cur_type == ViewType::Gantt {
+                                        theme.primary.opacity(0.12)
+                                    } else {
+                                        theme.background
+                                    })
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(ActiveSheet::ViewForm(f)) =
+                                            &mut this.active_sheet
+                                        {
+                                            f.view_type = ViewType::Gantt;
+                                            if f.gantt_start_col.is_none() {
+                                                f.gantt_start_col = f
+                                                    .date_columns
+                                                    .first()
+                                                    .map(|(n, _)| n.clone());
+                                            }
+                                            if f.gantt_end_col.is_none() && f.date_columns.len() >= 2
+                                            {
+                                                f.gantt_end_col = f
+                                                    .date_columns
+                                                    .get(1)
+                                                    .map(|(n, _)| n.clone());
+                                            }
+                                            f.error = None;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(locale.view_type_gantt()),
                             ),
                     )
                     .child(
@@ -687,7 +735,7 @@ impl WorkspaceView {
                             .small()
                             .primary()
                             .loading(submitting)
-                            .disabled(submitting || kanban_blocked)
+                            .disabled(submitting || kanban_blocked || gantt_blocked)
                             .label(if is_create {
                                 locale.btn_create_view()
                             } else {
@@ -755,6 +803,262 @@ impl WorkspaceView {
                                     }))
                                     .child(disp.clone())
                             })),
+                    )
+                }
+            })
+            .when(cur_type == ViewType::Gantt, |el| {
+                if date_columns.is_empty() {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(warn_color)
+                            .child(locale.gantt_no_date_columns()),
+                    )
+                } else {
+                    el.child(
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(locale.gantt_start_col_label()),
+                                    )
+                                    .children(date_columns.iter().enumerate().map(
+                                        |(ix, (col_name, disp))| {
+                                            let is_sel = selected_gantt_start.as_deref()
+                                                == Some(col_name.as_str());
+                                            let cn = col_name.clone();
+                                            div()
+                                                .id(("vf-gantt-start-col", ix))
+                                                .px_2()
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .border_1()
+                                                .border_color(if is_sel {
+                                                    theme.primary
+                                                } else {
+                                                    theme.border
+                                                })
+                                                .bg(if is_sel {
+                                                    theme.primary.opacity(0.12)
+                                                } else {
+                                                    theme.background
+                                                })
+                                                .text_xs()
+                                                .text_color(if is_sel {
+                                                    theme.foreground
+                                                } else {
+                                                    theme.muted_foreground
+                                                })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(ActiveSheet::ViewForm(f)) =
+                                                        &mut this.active_sheet
+                                                    {
+                                                        f.gantt_start_col = Some(cn.clone());
+                                                        if f.gantt_end_col.as_deref()
+                                                            == Some(cn.as_str())
+                                                        {
+                                                            f.gantt_end_col = None;
+                                                        }
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(disp.clone())
+                                        },
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(locale.gantt_end_col_label()),
+                                    )
+                                    .child({
+                                        let is_none = selected_gantt_end.is_none();
+                                        div()
+                                            .id("vf-gantt-end-none")
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .border_1()
+                                            .border_color(if is_none {
+                                                theme.primary
+                                            } else {
+                                                theme.border
+                                            })
+                                            .bg(if is_none {
+                                                theme.primary.opacity(0.12)
+                                            } else {
+                                                theme.background
+                                            })
+                                            .text_xs()
+                                            .text_color(if is_none {
+                                                theme.foreground
+                                            } else {
+                                                theme.muted_foreground
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(ActiveSheet::ViewForm(f)) =
+                                                    &mut this.active_sheet
+                                                {
+                                                    f.gantt_end_col = None;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(locale.gantt_end_col_none())
+                                    })
+                                    .children(date_columns.iter().enumerate().filter_map(
+                                        |(ix, (col_name, disp))| {
+                                            if selected_gantt_start.as_deref()
+                                                == Some(col_name.as_str())
+                                            {
+                                                return None;
+                                            }
+                                            let is_sel = selected_gantt_end.as_deref()
+                                                == Some(col_name.as_str());
+                                            let cn = col_name.clone();
+                                            Some(
+                                                div()
+                                                    .id(("vf-gantt-end-col", ix))
+                                                    .px_2()
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .border_1()
+                                                    .border_color(if is_sel {
+                                                        theme.primary
+                                                    } else {
+                                                        theme.border
+                                                    })
+                                                    .bg(if is_sel {
+                                                        theme.primary.opacity(0.12)
+                                                    } else {
+                                                        theme.background
+                                                    })
+                                                    .text_xs()
+                                                    .text_color(if is_sel {
+                                                        theme.foreground
+                                                    } else {
+                                                        theme.muted_foreground
+                                                    })
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(ActiveSheet::ViewForm(f)) =
+                                                            &mut this.active_sheet
+                                                        {
+                                                            f.gantt_end_col = Some(cn.clone());
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                    .child(disp.clone()),
+                                            )
+                                        },
+                                    )),
+                            )
+                            .when(!select_columns.is_empty(), |col_box| {
+                                col_box.child(
+                                    h_flex()
+                                        .w_full()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(locale.gantt_color_col_label()),
+                                        )
+                                        .child({
+                                            let is_none = selected_gantt_color.is_none();
+                                            div()
+                                                .id("vf-gantt-color-none")
+                                                .px_2()
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .border_1()
+                                                .border_color(if is_none {
+                                                    theme.primary
+                                                } else {
+                                                    theme.border
+                                                })
+                                                .bg(if is_none {
+                                                    theme.primary.opacity(0.12)
+                                                } else {
+                                                    theme.background
+                                                })
+                                                .text_xs()
+                                                .text_color(if is_none {
+                                                    theme.foreground
+                                                } else {
+                                                    theme.muted_foreground
+                                                })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(ActiveSheet::ViewForm(f)) =
+                                                        &mut this.active_sheet
+                                                    {
+                                                        f.gantt_color_col = None;
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(locale.gantt_color_col_none())
+                                        })
+                                        .children(select_columns.iter().enumerate().map(
+                                            |(ix, (col_name, disp))| {
+                                                let is_sel = selected_gantt_color.as_deref()
+                                                    == Some(col_name.as_str());
+                                                let cn = col_name.clone();
+                                                div()
+                                                    .id(("vf-gantt-color-col", ix))
+                                                    .px_2()
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .border_1()
+                                                    .border_color(if is_sel {
+                                                        theme.primary
+                                                    } else {
+                                                        theme.border
+                                                    })
+                                                    .bg(if is_sel {
+                                                        theme.primary.opacity(0.12)
+                                                    } else {
+                                                        theme.background
+                                                    })
+                                                    .text_xs()
+                                                    .text_color(if is_sel {
+                                                        theme.foreground
+                                                    } else {
+                                                        theme.muted_foreground
+                                                    })
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(ActiveSheet::ViewForm(f)) =
+                                                            &mut this.active_sheet
+                                                        {
+                                                            f.gantt_color_col = Some(cn.clone());
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                    .child(disp.clone())
+                                            },
+                                        )),
+                                )
+                            }),
                     )
                 }
             })

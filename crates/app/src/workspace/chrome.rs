@@ -19,7 +19,7 @@ use gpui_kit::{
 };
 use teabloom_core::{
     ChildDeletePolicy, ColType, KanbanViewConfig, SortDirection, SortSpec, ViewType,
-    available_kanban_group_columns, resolve_kanban_card_columns,
+    available_gantt_date_columns, available_kanban_group_columns, resolve_kanban_card_columns,
 };
 
 use crate::date_picker::{DatePickerCallbacks, format_iso_date, render_date_picker_popover};
@@ -468,6 +468,9 @@ impl WorkspaceView {
         let is_kanban = self
             .active_view()
             .is_some_and(|v| v.view_type == ViewType::Kanban);
+        let is_gantt = self
+            .active_view()
+            .is_some_and(|v| v.view_type == ViewType::Gantt);
         let active_sort = self.active_view().and_then(|v| v.config.sort.clone());
         let active_kanban_cfg: KanbanViewConfig = self
             .active_view()
@@ -790,7 +793,7 @@ impl WorkspaceView {
                                             });
                                         }),
                                 )
-                                .when(!is_kanban, |el| {
+                                .when(!is_kanban && !is_gantt, |el| {
                                     el.child(
                                         Button::new("btn-group-by")
                                             .small()
@@ -811,7 +814,7 @@ impl WorkspaceView {
                                     )
                                 })
                             })
-                            .when(!is_kanban && !all_cols.is_empty() && !is_blocking, |el| {
+                            .when(!is_kanban && !is_gantt && !all_cols.is_empty() && !is_blocking, |el| {
                                 let fields_label = locale.fields_label(hidden_count);
                                 let cols_for_menu = all_cols.clone();
                                 let hidden_for_menu = hidden_cols.clone();
@@ -1065,11 +1068,12 @@ impl WorkspaceView {
         let theme = cx.theme();
         let locale = current_locale(cx);
         let active_vid = self.active_view().map(|v| v.id);
-        let (tree_enabled, has_select_col) = {
+        let (tree_enabled, has_select_col, has_date_col) = {
             let schema = &self.table_state.read(cx).delegate().snapshot.schema;
             (
                 schema.tree_enabled,
                 !available_kanban_group_columns(schema).is_empty(),
+                !available_gantt_date_columns(schema).is_empty(),
             )
         };
         let can_delete = views.len() > 1;
@@ -1096,6 +1100,7 @@ impl WorkspaceView {
                         ViewType::TreeGrid => IconName::ListTree,
                         ViewType::Grid => IconName::Table2,
                         ViewType::Kanban => IconName::Kanban,
+                        ViewType::Gantt => IconName::Calendar,
                     };
                     let view_label = if v.name == "Default" {
                         locale.view_default_name().to_string()
@@ -1212,6 +1217,25 @@ impl WorkspaceView {
                                                         }),
                                                     );
                                                 }
+                                                if has_date_col {
+                                                    let ws_g = ws_m.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(
+                                                            locale.menu_switch_gantt(),
+                                                        )
+                                                        .icon(IconName::Calendar)
+                                                        .on_click(move |_, window, cx| {
+                                                            let _ = ws_g.update(cx, |ws, cx| {
+                                                                ws.switch_view_to_type(
+                                                                    vid,
+                                                                    ViewType::Gantt,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                    );
+                                                }
                                             }
                                             ViewType::Grid => {
                                                 if tree_enabled {
@@ -1251,6 +1275,25 @@ impl WorkspaceView {
                                                         }),
                                                     );
                                                 }
+                                                if has_date_col {
+                                                    let ws_g = ws_m.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(
+                                                            locale.menu_switch_gantt(),
+                                                        )
+                                                        .icon(IconName::Calendar)
+                                                        .on_click(move |_, window, cx| {
+                                                            let _ = ws_g.update(cx, |ws, cx| {
+                                                                ws.switch_view_to_type(
+                                                                    vid,
+                                                                    ViewType::Gantt,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                    );
+                                                }
                                             }
                                             ViewType::Kanban => {
                                                 let ws_t = ws_m.clone();
@@ -1270,6 +1313,63 @@ impl WorkspaceView {
                                                         },
                                                     ),
                                                 );
+                                                if has_date_col {
+                                                    let ws_g = ws_m.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(
+                                                            locale.menu_switch_gantt(),
+                                                        )
+                                                        .icon(IconName::Calendar)
+                                                        .on_click(move |_, window, cx| {
+                                                            let _ = ws_g.update(cx, |ws, cx| {
+                                                                ws.switch_view_to_type(
+                                                                    vid,
+                                                                    ViewType::Gantt,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                    );
+                                                }
+                                            }
+                                            ViewType::Gantt => {
+                                                let ws_t = ws_m.clone();
+                                                let (label, target) = if tree_enabled {
+                                                    (locale.menu_switch_tree(), ViewType::TreeGrid)
+                                                } else {
+                                                    (locale.menu_switch_flat(), ViewType::Grid)
+                                                };
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(label).on_click(
+                                                        move |_, window, cx| {
+                                                            let _ = ws_t.update(cx, |ws, cx| {
+                                                                ws.switch_view_to_type(
+                                                                    vid, target, window, cx,
+                                                                );
+                                                            });
+                                                        },
+                                                    ),
+                                                );
+                                                if has_select_col {
+                                                    let ws_k = ws_m.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(
+                                                            locale.menu_switch_kanban(),
+                                                        )
+                                                        .icon(IconName::Kanban)
+                                                        .on_click(move |_, window, cx| {
+                                                            let _ = ws_k.update(cx, |ws, cx| {
+                                                                ws.switch_view_to_type(
+                                                                    vid,
+                                                                    ViewType::Kanban,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                    );
+                                                }
                                             }
                                         }
                                         let ws_d = ws_m.clone();

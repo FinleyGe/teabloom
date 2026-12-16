@@ -3032,6 +3032,195 @@ impl Locale {
     }
 
     // -----------------------------------------------------------------------
+    // Gantt View (P1-3b)
+    // -----------------------------------------------------------------------
+
+    pub fn view_type_gantt(self) -> &'static str {
+        self.pick("Gantt", "甘特图")
+    }
+
+    pub fn menu_switch_gantt(self) -> &'static str {
+        self.pick("Switch to Gantt", "切换为甘特图")
+    }
+
+    pub fn gantt_no_date_columns(self) -> &'static str {
+        self.pick(
+            "Add at least one Date column to create a Gantt view.",
+            "请先添加至少一个「日期」列，再创建甘特图视图。",
+        )
+    }
+
+    pub fn gantt_start_col_label(self) -> &'static str {
+        self.pick("Start:", "开始列：")
+    }
+
+    pub fn gantt_end_col_label(self) -> &'static str {
+        self.pick("End:", "结束列：")
+    }
+
+    pub fn gantt_end_col_none(self) -> &'static str {
+        self.pick("None (Single Date)", "无（单日期模式）")
+    }
+
+    pub fn gantt_color_col_label(self) -> &'static str {
+        self.pick("Color:", "着色列：")
+    }
+
+    pub fn gantt_color_col_none(self) -> &'static str {
+        self.pick("Default", "默认配色")
+    }
+
+    pub fn gantt_scale_day(self) -> &'static str {
+        self.pick("Day", "日")
+    }
+
+    pub fn gantt_scale_week(self) -> &'static str {
+        self.pick("Week", "周")
+    }
+
+    pub fn gantt_scale_month(self) -> &'static str {
+        self.pick("Month", "月")
+    }
+
+    pub fn gantt_today_btn(self) -> &'static str {
+        self.pick("Today", "回到今天")
+    }
+
+    pub fn gantt_settings_btn(self) -> &'static str {
+        self.pick("Gantt", "甘特配置")
+    }
+
+    pub fn gantt_missing_start_title(self) -> &'static str {
+        self.pick("Start Date Column Unavailable", "开始日期列不可用")
+    }
+
+    pub fn gantt_missing_start_desc(self, configured: &str) -> String {
+        if configured.is_empty() {
+            self.pick(
+                "No Date column is configured for this Gantt view.",
+                "当前甘特图尚未配置开始日期列。",
+            )
+            .to_string()
+        } else {
+            match self {
+                Locale::En => format!(
+                    "Column \"{configured}\" was deleted or is no longer a Date column."
+                ),
+                Locale::ZhCn => format!("列「{configured}」已被删除或不再是日期列。"),
+            }
+        }
+    }
+
+    pub fn gantt_pick_start_prompt(self) -> &'static str {
+        self.pick(
+            "Select a Date column to restore this Gantt view:",
+            "请选择一个日期列以恢复甘特图视图：",
+        )
+    }
+
+    pub fn gantt_duration_days(self, days: i64) -> String {
+        match self {
+            Locale::En => {
+                if days == 1 {
+                    "1 day".to_string()
+                } else {
+                    format!("{days} days")
+                }
+            }
+            Locale::ZhCn => format!("{days} 天"),
+        }
+    }
+
+    pub fn gantt_milestone_tag(self) -> &'static str {
+        self.pick("Milestone", "里程碑")
+    }
+
+    pub fn gantt_summary_tag(self) -> &'static str {
+        self.pick("Parent rollup (read-only)", "父项汇总（只读）")
+    }
+
+    pub fn gantt_inverted_warn(self) -> &'static str {
+        self.pick(
+            "Start date is after end date (drag to normalize)",
+            "开始日期晚于结束日期（拖拽可自动修正）",
+        )
+    }
+
+    pub fn gantt_task_col_header(self) -> &'static str {
+        self.pick("Task", "任务")
+    }
+
+    pub fn gantt_empty_rows(self) -> &'static str {
+        self.pick("No rows match the current filter.", "当前筛选条件下暂无数据行。")
+    }
+
+    pub fn gantt_week_short(self, week_num: u32) -> String {
+        match self {
+            Locale::En => format!("W{week_num:02}"),
+            Locale::ZhCn => format!("W{week_num:02}"),
+        }
+    }
+
+    pub fn gantt_month_label(self, year: i32, month: u32) -> String {
+        match self {
+            Locale::En => {
+                let m = match month {
+                    1 => "Jan",
+                    2 => "Feb",
+                    3 => "Mar",
+                    4 => "Apr",
+                    5 => "May",
+                    6 => "Jun",
+                    7 => "Jul",
+                    8 => "Aug",
+                    9 => "Sep",
+                    10 => "Oct",
+                    11 => "Nov",
+                    12 => "Dec",
+                    _ => "",
+                };
+                format!("{m} {year}")
+            }
+            Locale::ZhCn => format!("{year}年{month}月"),
+        }
+    }
+
+    pub fn gantt_month_short(self, month: u32) -> &'static str {
+        match self {
+            Locale::En => match month {
+                1 => "Jan",
+                2 => "Feb",
+                3 => "Mar",
+                4 => "Apr",
+                5 => "May",
+                6 => "Jun",
+                7 => "Jul",
+                8 => "Aug",
+                9 => "Sep",
+                10 => "Oct",
+                11 => "Nov",
+                12 => "Dec",
+                _ => "",
+            },
+            Locale::ZhCn => match month {
+                1 => "1月",
+                2 => "2月",
+                3 => "3月",
+                4 => "4月",
+                5 => "5月",
+                6 => "6月",
+                7 => "7月",
+                8 => "8月",
+                9 => "9月",
+                10 => "10月",
+                11 => "11月",
+                12 => "12月",
+                _ => "",
+            },
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Structured Field Filters & Group By (P1-1)
     // -----------------------------------------------------------------------
 

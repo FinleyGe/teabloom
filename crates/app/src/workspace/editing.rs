@@ -861,6 +861,171 @@ impl WorkspaceView {
         self.commit_cell_value_keeping_editor(row_id, col_name, new_value, false, window, cx);
     }
 
+    /// Atomically update one or more columns on a single row (e.g. Gantt bar drag updating
+    /// start/end dates) using `CoreService::update_row` with optimistic locking, formula
+    /// recomputation, and a single `UndoEntry::RowFieldsEdit` Undo/Redo step.
+    pub fn commit_row_fields(
+        &mut self,
+        row_id: RowId,
+        patch: BTreeMap<String, CellValue>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_writable(cx) || patch.is_empty() {
+            return;
+        }
+        let optimistic = self.table_state.update(cx, |table, cx| {
+            let snap = &mut table.delegate_mut().snapshot;
+            let schema = snap.schema.clone();
+            let prev_row = snap.row(row_id).cloned()?;
+            let mut old_values = BTreeMap::new();
+            let mut changed_patch = BTreeMap::new();
+            for (col, val) in patch {
+                let prev = prev_row.get(&col).clone();
+                if prev != val {
+                    old_values.insert(col.clone(), prev);
+                    changed_patch.insert(col, val);
+                }
+            }
+            if changed_patch.is_empty() {
+                return None;
+            }
+            let mut next_row = prev_row.clone();
+            for (col, val) in &changed_patch {
+                next_row.values.insert(col.clone(), val.clone());
+            }
+            next_row.updated_at = Utc::now();
+            snap.upsert_row(next_row.clone());
+            table.refresh(cx);
+            Some((schema, prev_row, next_row, old_values, changed_patch))
+        });
+
+        let Some((schema, prev_row, mut next_row, old_values, changed_patch)) = optimistic else {
+            return;
+        };
+
+        match &mut self.db {
+            DbBackend::Connecting { .. } => {}
+            DbBackend::DemoInMemory { tables, .. } => {
+                next_row.row_version += 1;
+                self.table_state.update(cx, |table, _| {
+                    table.delegate_mut().snapshot.upsert_row(next_row);
+                });
+                recompute_table_formulas(
+                    &self.formula,
+                    &self.table_state,
+                    &self.selection,
+                    &[row_id],
+                    cx,
+                );
+                let snap = self.table_state.read(cx).delegate().snapshot.clone();
+                tables.insert(self.active_table_name.clone(), snap);
+                self.undo.record(
+                    &schema.name,
+                    UndoEntry::RowFieldsEdit {
+                        row_id,
+                        old_values,
+                        new_values: changed_patch,
+                    },
+                );
+                self.banner = None;
+                cx.notify();
+            }
+            DbBackend::Connected { core, .. } => {
+                recompute_table_formulas(
+                    &self.formula,
+                    &self.table_state,
+                    &self.selection,
+                    &[row_id],
+                    cx,
+                );
+                let core = core.clone();
+                let target_table = schema.name.clone();
+                let schema_c = schema.clone();
+                let patch_c = changed_patch.clone();
+                let expected_version = prev_row.row_version;
+                let rx = self.tokio.spawn(async move {
+                    core.update_row(&schema_c, row_id, &patch_c, expected_version)
+                        .await
+                });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let res = rx.await;
+                    let _ = weak.update_in(cx, |this, _window, cx| {
+                        let same_table = this.active_table_name == target_table;
+                        match res {
+                            Ok(Ok(committed_row)) => {
+                                this.undo.record(
+                                    &target_table,
+                                    UndoEntry::RowFieldsEdit {
+                                        row_id: committed_row.id,
+                                        old_values,
+                                        new_values: changed_patch,
+                                    },
+                                );
+                                if same_table {
+                                    this.table_state.update(cx, |table, _| {
+                                        table.delegate_mut().snapshot.upsert_row(committed_row);
+                                    });
+                                    this.recompute_active_formulas_for(&[row_id], cx);
+                                    this.mirror_active_snapshot_to_cache(false, cx);
+                                } else if let Some(entry) = this.table_cache.get_mut(&target_table)
+                                {
+                                    entry.dirty = true;
+                                }
+                                this.banner = None;
+                            }
+                            Ok(Err(CoreError::VersionConflict {
+                                row_id,
+                                expected_version,
+                                current_row,
+                            })) => {
+                                let restored = current_row.map(|b| *b).unwrap_or(prev_row);
+                                if same_table {
+                                    this.table_state.update(cx, |table, _| {
+                                        table.delegate_mut().snapshot.upsert_row(restored);
+                                    });
+                                    this.recompute_active_formulas_for(&[row_id], cx);
+                                    this.mirror_active_snapshot_to_cache(false, cx);
+                                } else if let Some(entry) = this.table_cache.get_mut(&target_table)
+                                {
+                                    entry.dirty = true;
+                                }
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::VersionConflict,
+                                    text: format!(
+                                        "Conflict on row #{row_id} (expected v{expected_version}): updated by another session. Reverted to latest DB version."
+                                    ),
+                                });
+                            }
+                            Ok(Err(err)) => {
+                                if same_table {
+                                    this.table_state.update(cx, |table, _| {
+                                        table.delegate_mut().snapshot.upsert_row(prev_row);
+                                    });
+                                    this.recompute_active_formulas_for(&[row_id], cx);
+                                }
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Error,
+                                    text: format!("Save failed (reverted): {err}"),
+                                });
+                            }
+                            Err(_) => {
+                                if same_table {
+                                    this.table_state.update(cx, |table, _| {
+                                        table.delegate_mut().snapshot.upsert_row(prev_row);
+                                    });
+                                    this.recompute_active_formulas_for(&[row_id], cx);
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
     pub fn commit_cell_value_keeping_editor(
         &mut self,
         row_id: RowId,

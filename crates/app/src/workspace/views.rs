@@ -2,8 +2,9 @@ use std::time::Duration;
 
 use gpui_kit::{Context, Window};
 use teabloom_core::{
-    CoreError, KanbanViewConfig, SortSpec, ViewConfig, ViewDef, ViewType,
-    available_kanban_group_columns, default_kanban_card_columns,
+    CoreError, GanttScale, GanttViewConfig, KanbanViewConfig, SortSpec, ViewConfig, ViewDef,
+    ViewType, available_gantt_date_columns, available_kanban_group_columns,
+    default_kanban_card_columns,
 };
 
 use crate::sheets::{ActiveSheet, ViewForm, ViewFormMode};
@@ -234,13 +235,17 @@ impl WorkspaceView {
             return;
         }
         self.close_column_popovers(cx);
-        let (tree_enabled, select_columns) = {
+        let (tree_enabled, select_columns, date_columns) = {
             let schema = &self.table_state.read(cx).delegate().snapshot.schema;
             let select_cols = available_kanban_group_columns(schema)
                 .into_iter()
                 .map(|c| (c.name, c.display_name))
                 .collect();
-            (schema.tree_enabled, select_cols)
+            let date_cols = available_gantt_date_columns(schema)
+                .into_iter()
+                .map(|c| (c.name, c.display_name))
+                .collect();
+            (schema.tree_enabled, select_cols, date_cols)
         };
         let default_type = if tree_enabled {
             ViewType::TreeGrid
@@ -250,6 +255,7 @@ impl WorkspaceView {
         self.active_sheet = Some(ActiveSheet::ViewForm(ViewForm::new_create(
             default_type,
             select_columns,
+            date_columns,
             window,
             cx,
         )));
@@ -274,12 +280,17 @@ impl WorkspaceView {
         else {
             return;
         };
-        let select_columns = {
+        let (select_columns, date_columns) = {
             let schema = &self.table_state.read(cx).delegate().snapshot.schema;
-            available_kanban_group_columns(schema)
+            let select_cols = available_kanban_group_columns(schema)
                 .into_iter()
                 .map(|c| (c.name, c.display_name))
-                .collect()
+                .collect();
+            let date_cols = available_gantt_date_columns(schema)
+                .into_iter()
+                .map(|c| (c.name, c.display_name))
+                .collect();
+            (select_cols, date_cols)
         };
         let current_group_by = view
             .config
@@ -292,6 +303,8 @@ impl WorkspaceView {
             view.view_type,
             select_columns,
             current_group_by,
+            date_columns,
+            view.config.gantt.as_ref(),
             window,
             cx,
         )));
@@ -308,19 +321,28 @@ impl WorkspaceView {
         if !self.guard_writable(cx) || self.active_table_name.is_empty() {
             return;
         }
-        let first_select_col = {
+        let (first_select_col, first_date_col, second_date_col) = {
             let schema = &self.table_state.read(cx).delegate().snapshot.schema;
             if target_type == ViewType::TreeGrid && !schema.tree_enabled {
                 return;
             }
-            available_kanban_group_columns(schema)
+            let first_sel = available_kanban_group_columns(schema)
                 .into_iter()
                 .next()
-                .map(|c| c.name)
+                .map(|c| c.name);
+            let date_cols = available_gantt_date_columns(schema);
+            let first_date = date_cols.first().map(|c| c.name.clone());
+            let second_date = date_cols.get(1).map(|c| c.name.clone());
+            (first_sel, first_date, second_date)
         };
         if target_type == ViewType::Kanban && first_select_col.is_none() {
             let locale = current_locale(cx);
             self.set_warning_banner(locale.kanban_no_select_columns().to_string(), cx);
+            return;
+        }
+        if target_type == ViewType::Gantt && first_date_col.is_none() {
+            let locale = current_locale(cx);
+            self.set_warning_banner(locale.gantt_no_date_columns().to_string(), cx);
             return;
         }
         let active_table = self.active_table_name.clone();
@@ -334,6 +356,16 @@ impl WorkspaceView {
                     && let Some(col) = first_select_col
                 {
                     kb.group_by_column = col;
+                }
+            } else if target_type == ViewType::Gantt {
+                let gt = v.config.gantt.get_or_insert_with(GanttViewConfig::default);
+                if gt.start_date_col.trim().is_empty()
+                    && let Some(col) = first_date_col
+                {
+                    gt.start_date_col = col;
+                    if gt.end_date_col.is_none() {
+                        gt.end_date_col = second_date_col;
+                    }
                 }
             }
             Some(v.clone())
@@ -366,15 +398,19 @@ impl WorkspaceView {
         if !self.guard_writable(cx) {
             return;
         }
-        let (mode, name, view_type, kanban_group_by) = match &self.active_sheet {
-            Some(ActiveSheet::ViewForm(form)) => (
-                form.mode,
-                form.name_input.read(cx).value().trim().to_string(),
-                form.view_type,
-                form.kanban_group_by.clone(),
-            ),
-            _ => return,
-        };
+        let (mode, name, view_type, kanban_group_by, gantt_start, gantt_end, gantt_color) =
+            match &self.active_sheet {
+                Some(ActiveSheet::ViewForm(form)) => (
+                    form.mode,
+                    form.name_input.read(cx).value().trim().to_string(),
+                    form.view_type,
+                    form.kanban_group_by.clone(),
+                    form.gantt_start_col.clone(),
+                    form.gantt_end_col.clone(),
+                    form.gantt_color_col.clone(),
+                ),
+                _ => return,
+            };
         let locale = current_locale(cx);
         if name.is_empty() {
             if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
@@ -394,6 +430,17 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
+        if view_type == ViewType::Gantt
+            && gantt_start
+                .as_deref()
+                .is_none_or(|c| c.trim().is_empty())
+        {
+            if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
+                form.error = Some(locale.gantt_no_date_columns().to_string());
+            }
+            cx.notify();
+            return;
+        }
 
         let active_table = self.active_table_name.clone();
         let table_id = self.table_state.read(cx).delegate().snapshot.schema.id;
@@ -408,6 +455,16 @@ impl WorkspaceView {
                         group_by_column: group_col,
                         card_columns: Vec::new(),
                         hide_empty_lanes: false,
+                    });
+                } else if view_type == ViewType::Gantt
+                    && let Some(start_col) = gantt_start
+                {
+                    let end_col = gantt_end.filter(|e| e != &start_col && !e.trim().is_empty());
+                    config.gantt = Some(GanttViewConfig {
+                        start_date_col: start_col,
+                        end_date_col: end_col,
+                        color_by_column: gantt_color.filter(|c| !c.trim().is_empty()),
+                        scale: GanttScale::Week,
                     });
                 }
                 match &self.db {
@@ -503,13 +560,27 @@ impl WorkspaceView {
                     .views_by_table
                     .get(&active_table)
                     .and_then(|vs| vs.iter().find(|v| v.id == view_id))
-                    && view_type == ViewType::Kanban
-                    && let Some(group_col) = kanban_group_by.clone()
                 {
-                    let mut cfg = existing.config.clone();
-                    let kb = cfg.kanban.get_or_insert_with(KanbanViewConfig::default);
-                    kb.group_by_column = group_col;
-                    updated_config = Some(cfg);
+                    if view_type == ViewType::Kanban
+                        && let Some(group_col) = kanban_group_by.clone()
+                    {
+                        let mut cfg = existing.config.clone();
+                        let kb = cfg.kanban.get_or_insert_with(KanbanViewConfig::default);
+                        kb.group_by_column = group_col;
+                        updated_config = Some(cfg);
+                    } else if view_type == ViewType::Gantt
+                        && let Some(start_col) = gantt_start.clone()
+                    {
+                        let mut cfg = existing.config.clone();
+                        let gt = cfg.gantt.get_or_insert_with(GanttViewConfig::default);
+                        gt.start_date_col = start_col.clone();
+                        gt.end_date_col = gantt_end
+                            .clone()
+                            .filter(|e| e != &start_col && !e.trim().is_empty());
+                        gt.color_by_column =
+                            gantt_color.clone().filter(|c| !c.trim().is_empty());
+                        updated_config = Some(cfg);
+                    }
                 }
                 match &self.db {
                     DbBackend::Connecting { .. } => {}
@@ -832,11 +903,111 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    pub fn set_gantt_start_col(
+        &mut self,
+        col_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        let Some(view) = self.active_view_mut() else {
+            return;
+        };
+        let gt = view
+            .config
+            .gantt
+            .get_or_insert_with(GanttViewConfig::default);
+        if gt.start_date_col == col_name {
+            return;
+        }
+        gt.start_date_col = col_name.clone();
+        if gt.end_date_col.as_deref() == Some(col_name.as_str()) {
+            gt.end_date_col = None;
+        }
+        self.schedule_active_view_save(window, cx);
+        cx.notify();
+    }
+
+    pub fn set_gantt_end_col(
+        &mut self,
+        col_name: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        let Some(view) = self.active_view_mut() else {
+            return;
+        };
+        let gt = view
+            .config
+            .gantt
+            .get_or_insert_with(GanttViewConfig::default);
+        let next = col_name.filter(|c| !c.trim().is_empty() && c != &gt.start_date_col);
+        if gt.end_date_col == next {
+            return;
+        }
+        gt.end_date_col = next;
+        self.schedule_active_view_save(window, cx);
+        cx.notify();
+    }
+
+    pub fn set_gantt_color_col(
+        &mut self,
+        col_name: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        let Some(view) = self.active_view_mut() else {
+            return;
+        };
+        let gt = view
+            .config
+            .gantt
+            .get_or_insert_with(GanttViewConfig::default);
+        let next = col_name.filter(|c| !c.trim().is_empty());
+        if gt.color_by_column == next {
+            return;
+        }
+        gt.color_by_column = next;
+        self.schedule_active_view_save(window, cx);
+        cx.notify();
+    }
+
+    pub fn set_gantt_scale(
+        &mut self,
+        scale: GanttScale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.active_view_mut() else {
+            return;
+        };
+        let gt = view
+            .config
+            .gantt
+            .get_or_insert_with(GanttViewConfig::default);
+        if gt.scale == scale {
+            return;
+        }
+        gt.scale = scale;
+        if !self.is_read_only() {
+            self.schedule_active_view_save(window, cx);
+        }
+        cx.notify();
+    }
+
     pub fn switch_to_default_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let fallback_id = self
             .views_for_active_table()
             .iter()
-            .find(|v| v.view_type != ViewType::Kanban)
+            .find(|v| !matches!(v.view_type, ViewType::Kanban | ViewType::Gantt))
             .or_else(|| self.views_for_active_table().first())
             .map(|v| v.id);
         if let Some(vid) = fallback_id {

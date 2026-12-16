@@ -774,6 +774,14 @@ impl WorkspaceView {
         }
     }
 
+    pub fn toggle_row_expanded(&mut self, row_id: RowId, cx: &mut Context<Self>) {
+        self.table_state.update(cx, |table, cx| {
+            table.delegate_mut().snapshot.toggle_expand(row_id);
+            table.refresh(cx);
+        });
+        cx.notify();
+    }
+
     pub fn select_row_by_id(&mut self, row_id: RowId, cx: &mut Context<Self>) {
         let display_ix = self
             .table_state

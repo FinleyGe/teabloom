@@ -946,6 +946,14 @@ pub struct ViewForm {
     pub select_columns: Vec<(String, String)>,
     /// Selected SingleSelect grouping column when `view_type == ViewType::Kanban`.
     pub kanban_group_by: Option<String>,
+    /// Available `(physical_name, display_name)` Date columns on the active table.
+    pub date_columns: Vec<(String, String)>,
+    /// Selected start Date column when `view_type == ViewType::Gantt`.
+    pub gantt_start_col: Option<String>,
+    /// Optional end Date column when `view_type == ViewType::Gantt`.
+    pub gantt_end_col: Option<String>,
+    /// Optional SingleSelect color column when `view_type == ViewType::Gantt`.
+    pub gantt_color_col: Option<String>,
     pub error: Option<String>,
     pub submitting: bool,
 }
@@ -954,6 +962,7 @@ impl ViewForm {
     pub fn new_create(
         default_type: ViewType,
         select_columns: Vec<(String, String)>,
+        date_columns: Vec<(String, String)>,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
@@ -964,23 +973,32 @@ impl ViewForm {
             s
         });
         let kanban_group_by = select_columns.first().map(|(name, _)| name.clone());
+        let gantt_start_col = date_columns.first().map(|(name, _)| name.clone());
+        let gantt_end_col = date_columns.get(1).map(|(name, _)| name.clone());
         Self {
             mode: ViewFormMode::Create,
             name_input,
             view_type: default_type,
             select_columns,
             kanban_group_by,
+            date_columns,
+            gantt_start_col,
+            gantt_end_col,
+            gantt_color_col: None,
             error: None,
             submitting: false,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_rename(
         view_id: i64,
         current_name: &str,
         view_type: ViewType,
         select_columns: Vec<(String, String)>,
         current_kanban_group_by: Option<String>,
+        date_columns: Vec<(String, String)>,
+        current_gantt: Option<&teabloom_core::GanttViewConfig>,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
@@ -994,12 +1012,33 @@ impl ViewForm {
         let kanban_group_by = current_kanban_group_by
             .filter(|col| !col.trim().is_empty())
             .or_else(|| select_columns.first().map(|(name, _)| name.clone()));
+        let gantt_start_col = current_gantt
+            .map(|g| g.start_date_col.clone())
+            .filter(|col| !col.trim().is_empty())
+            .or_else(|| date_columns.first().map(|(name, _)| name.clone()));
+        let gantt_end_col = current_gantt
+            .and_then(|g| g.end_date_col.clone())
+            .filter(|col| !col.trim().is_empty())
+            .or_else(|| {
+                if current_gantt.is_none() {
+                    date_columns.get(1).map(|(name, _)| name.clone())
+                } else {
+                    None
+                }
+            });
+        let gantt_color_col = current_gantt
+            .and_then(|g| g.color_by_column.clone())
+            .filter(|col| !col.trim().is_empty());
         Self {
             mode: ViewFormMode::Rename { view_id },
             name_input,
             view_type,
             select_columns,
             kanban_group_by,
+            date_columns,
+            gantt_start_col,
+            gantt_end_col,
+            gantt_color_col,
             error: None,
             submitting: false,
         }

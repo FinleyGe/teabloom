@@ -17,7 +17,10 @@ use gpui_kit::{
     Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle,
     SharedString, Styled as _, Subscription, Window, div, px,
 };
-use teabloom_core::{KanbanLaneKey, KanbanViewConfig, ViewType, build_default_row_values};
+use teabloom_core::{
+    GanttViewConfig, KanbanLaneKey, KanbanViewConfig, ViewType, build_default_row_values,
+    build_gantt_board,
+};
 
 use crate::i18n::current_locale;
 use crate::widgets::{WidgetFactory, WidgetHostContext};
@@ -29,6 +32,7 @@ use crate::workspace::{
 };
 
 use super::PANEL_TREE_GRID;
+use super::gantt::{GanttPanelState, GanttRenderContext, finish_gantt_drag, render_gantt_view};
 use super::kanban::{KanbanRenderContext, render_kanban_board};
 
 // ---------------------------------------------------------------------------
@@ -48,6 +52,7 @@ pub struct TreeGridPanel {
     kanban_quick_add: Option<KanbanQuickAddState>,
     collapsed_kanban_lanes: HashSet<KanbanLaneKey>,
     kanban_collapse_scope: Option<(String, i64)>,
+    pub(crate) gantt_state: GanttPanelState,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -72,6 +77,7 @@ impl TreeGridPanel {
             kanban_quick_add: None,
             collapsed_kanban_lanes: HashSet::new(),
             kanban_collapse_scope: None,
+            gantt_state: GanttPanelState::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -267,19 +273,51 @@ impl Render for TreeGridPanel {
         let is_kanban = active_view_opt
             .as_ref()
             .is_some_and(|v| v.view_type == ViewType::Kanban);
+        let is_gantt = active_view_opt
+            .as_ref()
+            .is_some_and(|v| v.view_type == ViewType::Gantt);
         if !is_kanban && self.kanban_quick_add.is_some() {
             self.kanban_quick_add = None;
+        }
+        if !is_gantt && self.gantt_state.drag.is_some() {
+            self.gantt_state.cancel_drag();
         }
         let next_collapse_scope = active_view_opt
             .as_ref()
             .filter(|v| v.view_type == ViewType::Kanban)
-            .map(|v| (active_table_name, v.id));
+            .map(|v| (active_table_name.clone(), v.id));
         if self.kanban_collapse_scope != next_collapse_scope {
             self.collapsed_kanban_lanes.clear();
             self.kanban_collapse_scope = next_collapse_scope;
         }
+
+        // Auto-scroll Gantt horizontally to Today once when entering a Gantt view or changing scale.
+        if is_gantt
+            && let Some(view) = active_view_opt.as_ref()
+        {
+            let gantt_cfg = view.config.gantt.clone().unwrap_or_default();
+            let scope = (active_table_name.clone(), view.id, gantt_cfg.scale);
+            if self.gantt_state.auto_scrolled_scope.as_ref() != Some(&scope) {
+                self.gantt_state.auto_scrolled_scope = Some(scope);
+                let today = chrono::Local::now().date_naive();
+                let snap = &self.host.table_state.read(cx).delegate().snapshot;
+                if let teabloom_core::GanttBoardState::Ready {
+                    timeline_start,
+                    scale,
+                    ..
+                } = build_gantt_board(snap, &gantt_cfg, today)
+                {
+                    self.gantt_state
+                        .scroll_horizontal_to_date(today, timeline_start, scale);
+                }
+            }
+        }
+
         let panel_escape = cx.entity().downgrade();
         let panel_cancel = cx.entity().downgrade();
+        let panel_gantt_move = cx.entity().downgrade();
+        let panel_gantt_up = cx.entity().downgrade();
+        let ws_gantt_up = self.host.workspace.clone();
 
         let ws_start = self.host.workspace.clone();
         let ws_cancel = self.host.workspace.clone();
@@ -307,7 +345,21 @@ impl Render for TreeGridPanel {
             .key_context("TeabloomGrid")
             .track_focus(&self.focus_handle)
             .size_full()
+            .on_mouse_move(move |event, _window, cx| {
+                let mouse_x: f32 = event.position.x.into();
+                let _ = panel_gantt_move.update(cx, |p, cx| {
+                    if p.gantt_state.update_drag_mouse_x(mouse_x) {
+                        cx.notify();
+                    }
+                });
+            })
             .on_mouse_up(gpui_kit::MouseButton::Left, move |event, window, cx| {
+                let _ = panel_gantt_up.update(cx, |p, cx| {
+                    if let Some(drag) = p.gantt_state.drag.take() {
+                        finish_gantt_drag(drag, &ws_gantt_up, window, cx);
+                        cx.notify();
+                    }
+                });
                 let series = event.modifiers.alt;
                 let _ = ws_fill_up.update(cx, |ws, cx| {
                     if ws.has_active_fill_drag(cx) {
@@ -320,11 +372,21 @@ impl Render for TreeGridPanel {
                 let _ = ws_start.update(cx, |ws, cx| ws.handle_start_edit_cell(window, cx));
             })
             .on_action(move |_: &CancelEditCell, window, cx| {
-                let _ = panel_cancel.update(cx, |p, cx| p.cancel_kanban_quick_add(cx));
+                let _ = panel_cancel.update(cx, |p, cx| {
+                    p.cancel_kanban_quick_add(cx);
+                    if p.gantt_state.cancel_drag() {
+                        cx.notify();
+                    }
+                });
                 let _ = ws_cancel.update(cx, |ws, cx| ws.handle_grid_escape(window, cx));
             })
             .on_action(move |_: &gpui_kit::component::input::Escape, window, cx| {
-                let _ = panel_escape.update(cx, |p, cx| p.cancel_kanban_quick_add(cx));
+                let _ = panel_escape.update(cx, |p, cx| {
+                    p.cancel_kanban_quick_add(cx);
+                    if p.gantt_state.cancel_drag() {
+                        cx.notify();
+                    }
+                });
                 let _ = ws_escape.update(cx, |ws, cx| ws.handle_grid_escape(window, cx));
             })
             .on_action(move |_: &ToggleExpandSelected, window, cx| {
@@ -447,6 +509,27 @@ impl Render for TreeGridPanel {
                     suppress_context_menu,
                 };
                 render_kanban_board(&kb_ctx, cx)
+            } else if is_gantt {
+                let view = active_view_opt.as_ref().expect("checked is_gantt");
+                let gantt_cfg = view
+                    .config
+                    .gantt
+                    .clone()
+                    .unwrap_or_else(GanttViewConfig::default);
+                let selected_row_id = self.host.selection.read(cx).active_row_id();
+                let panel_weak = cx.entity().downgrade();
+                let table_state = self.host.table_state.clone();
+                let delegate = table_state.read(cx).delegate();
+                let gantt_ctx = GanttRenderContext {
+                    ws_weak: self.host.workspace.clone(),
+                    panel_weak,
+                    state: &self.gantt_state,
+                    delegate,
+                    config: &gantt_cfg,
+                    selected_row_id,
+                    is_read_only,
+                };
+                render_gantt_view(&gantt_ctx, cx)
             } else {
                 DataTable::new(&self.host.table_state)
                     .small()

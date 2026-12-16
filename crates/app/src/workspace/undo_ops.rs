@@ -74,6 +74,23 @@ impl WorkspaceView {
                     cx,
                 );
             }
+            UndoEntry::RowFieldsEdit {
+                row_id,
+                old_values,
+                new_values,
+            } => {
+                let patch = if is_undo { old_values } else { new_values };
+                self.apply_undo_row_fields_edit(
+                    target_table,
+                    schema,
+                    row_id,
+                    patch,
+                    verb,
+                    label,
+                    window,
+                    cx,
+                );
+            }
             UndoEntry::RowCreated { row } => {
                 if is_undo {
                     self.apply_delete_row_for_undo(
@@ -303,6 +320,134 @@ impl WorkspaceView {
                     window,
                     cx,
                 );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_undo_row_fields_edit(
+        &mut self,
+        target_table: String,
+        schema: TableSchema,
+        row_id: RowId,
+        patch: BTreeMap<String, CellValue>,
+        verb: &'static str,
+        label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if patch.is_empty() {
+            return;
+        }
+        match &mut self.db {
+            DbBackend::Connecting { .. } => {}
+            DbBackend::DemoInMemory { tables, .. } => {
+                let updated = self.table_state.update(cx, |table, cx| {
+                    let snap = &mut table.delegate_mut().snapshot;
+                    let Some(mut row) = snap.row(row_id).cloned() else {
+                        return false;
+                    };
+                    for (k, v) in &patch {
+                        row.values.insert(k.clone(), v.clone());
+                    }
+                    row.row_version += 1;
+                    row.updated_at = Utc::now();
+                    snap.upsert_row(row);
+                    table.refresh(cx);
+                    true
+                });
+                if updated {
+                    recompute_table_formulas(
+                        &self.formula,
+                        &self.table_state,
+                        &self.selection,
+                        &[row_id],
+                        cx,
+                    );
+                    let snap = self.table_state.read(cx).delegate().snapshot.clone();
+                    tables.insert(target_table, snap);
+                    self.banner = Some(BannerMessage {
+                        kind: BannerKind::Info,
+                        text: format!("{verb} {label}."),
+                    });
+                }
+                cx.notify();
+            }
+            DbBackend::Connected { core, .. } => {
+                let prev_row = self
+                    .table_state
+                    .read(cx)
+                    .delegate()
+                    .snapshot
+                    .row(row_id)
+                    .cloned();
+                let Some(prev_row) = prev_row else {
+                    return;
+                };
+                let expected_version = prev_row.row_version;
+                self.table_state.update(cx, |table, cx| {
+                    let snap = &mut table.delegate_mut().snapshot;
+                    let mut next = prev_row.clone();
+                    for (k, v) in &patch {
+                        next.values.insert(k.clone(), v.clone());
+                    }
+                    next.updated_at = Utc::now();
+                    snap.upsert_row(next);
+                    table.refresh(cx);
+                });
+                recompute_table_formulas(
+                    &self.formula,
+                    &self.table_state,
+                    &self.selection,
+                    &[row_id],
+                    cx,
+                );
+                let core = core.clone();
+                let schema_c = schema.clone();
+                let patch_c = patch.clone();
+                let rx = self.tokio.spawn(async move {
+                    core.update_row(&schema_c, row_id, &patch_c, expected_version)
+                        .await
+                });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let res = rx.await;
+                    let _ = weak.update_in(cx, |this, _window, cx| {
+                        let same_table = this.active_table_name == target_table;
+                        match res {
+                            Ok(Ok(committed_row)) => {
+                                if same_table {
+                                    this.table_state.update(cx, |table, _| {
+                                        table.delegate_mut().snapshot.upsert_row(committed_row);
+                                    });
+                                    this.recompute_active_formulas_for(&[row_id], cx);
+                                    this.mirror_active_snapshot_to_cache(false, cx);
+                                } else if let Some(entry) = this.table_cache.get_mut(&target_table)
+                                {
+                                    entry.dirty = true;
+                                }
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Info,
+                                    text: format!("{verb} {label}."),
+                                });
+                            }
+                            Ok(Err(err)) => {
+                                if same_table {
+                                    this.table_state.update(cx, |table, _| {
+                                        table.delegate_mut().snapshot.upsert_row(prev_row);
+                                    });
+                                    this.recompute_active_formulas_for(&[row_id], cx);
+                                }
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Error,
+                                    text: format!("{verb} failed: {err}"),
+                                });
+                            }
+                            Err(_) => {}
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
         }
     }

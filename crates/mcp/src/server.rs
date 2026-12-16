@@ -9,8 +9,9 @@ use rmcp::{ErrorData as McpError, ServerHandler, tool, tool_handler, tool_router
 use serde::Serialize;
 use serde_json::json;
 use teabloom_core::{
-    ColType, ColumnUpdatePatch, CoreError, CoreService, GetTreeOptions, KanbanViewConfig,
-    NewTableDef, QueryRowsOptions, SelectOption, TableSchema, ViewConfig, ViewType,
+    ColType, ColumnUpdatePatch, CoreError, CoreService, GanttViewConfig, GetTreeOptions,
+    KanbanViewConfig, NewTableDef, QueryRowsOptions, SelectOption, TableSchema, ViewConfig,
+    ViewType, available_gantt_color_columns, available_gantt_date_columns,
     available_kanban_group_columns,
 };
 
@@ -375,6 +376,13 @@ impl TeabloomMcpServer {
                 .await
                 .map_err(map_core_error)?;
             validate_or_default_kanban_config(&schema, &mut config).map_err(map_core_error)?;
+        } else if view_type == ViewType::Gantt {
+            let schema = self
+                .core
+                .describe_table(&params.table)
+                .await
+                .map_err(map_core_error)?;
+            validate_or_default_gantt_config(&schema, &mut config).map_err(map_core_error)?;
         }
         let view = self
             .core
@@ -386,7 +394,7 @@ impl TeabloomMcpServer {
 
     #[tool(
         name = "update_view",
-        description = "Partially update a saved view's name, view_type (`tree_grid` | `grid` | `kanban`), or configuration (filter_query, structured filters, group_by, sort, hidden_columns, column_order, kanban) while preserving untouched namespaces."
+        description = "Partially update a saved view's name, view_type (`tree_grid` | `grid` | `kanban` | `gantt`), or configuration (filter_query, structured filters, group_by, sort, hidden_columns, column_order, kanban, gantt) while preserving untouched namespaces."
     )]
     async fn update_view(
         &self,
@@ -408,8 +416,11 @@ impl TeabloomMcpServer {
         if let Some(patch) = params.config {
             patch.apply_to(&mut merged_config)?;
         }
-        if effective_type == ViewType::Kanban
-            && (view_type == Some(ViewType::Kanban) || config_updated)
+        let needs_kanban_validation = effective_type == ViewType::Kanban
+            && (view_type == Some(ViewType::Kanban) || config_updated);
+        let needs_gantt_validation = effective_type == ViewType::Gantt
+            && (view_type == Some(ViewType::Gantt) || config_updated);
+        if (needs_kanban_validation || needs_gantt_validation)
             && let Some(table_summary) = self
                 .core
                 .list_tables()
@@ -423,14 +434,21 @@ impl TeabloomMcpServer {
                 .describe_table(&table_summary.name)
                 .await
                 .map_err(map_core_error)?;
-            validate_or_default_kanban_config(&schema, &mut merged_config)
-                .map_err(map_core_error)?;
+            if needs_kanban_validation {
+                validate_or_default_kanban_config(&schema, &mut merged_config)
+                    .map_err(map_core_error)?;
+            }
+            if needs_gantt_validation {
+                validate_or_default_gantt_config(&schema, &mut merged_config)
+                    .map_err(map_core_error)?;
+            }
         }
-        let next_config = if config_updated || view_type == Some(ViewType::Kanban) {
-            Some(&merged_config)
-        } else {
-            None
-        };
+        let next_config =
+            if config_updated || matches!(view_type, Some(ViewType::Kanban | ViewType::Gantt)) {
+                Some(&merged_config)
+            } else {
+                None
+            };
         let view = self
             .core
             .update_view(
@@ -743,6 +761,85 @@ fn validate_or_default_kanban_config(
     Ok(())
 }
 
+fn validate_or_default_gantt_config(
+    schema: &TableSchema,
+    config: &mut ViewConfig,
+) -> std::result::Result<(), CoreError> {
+    let available_dates = available_gantt_date_columns(schema);
+    let available_colors = available_gantt_color_columns(schema);
+    let gt = config.gantt.get_or_insert_with(GanttViewConfig::default);
+
+    let configured_start = gt.start_date_col.trim().to_string();
+    if configured_start.is_empty() {
+        let Some(first) = available_dates.first() else {
+            return Err(CoreError::InvalidValue {
+                column: "gantt.start_date_col".to_string(),
+                expected: "a date column on the table".to_string(),
+                detail: format!(
+                    "table `{}` has no date column for a gantt view",
+                    schema.name
+                ),
+            });
+        };
+        gt.start_date_col = first.name.clone();
+        if gt.end_date_col.is_none()
+            && let Some(second) = available_dates.get(1)
+        {
+            gt.end_date_col = Some(second.name.clone());
+        }
+    } else {
+        if !available_dates.iter().any(|c| c.name == configured_start) {
+            return Err(CoreError::InvalidValue {
+                column: "gantt.start_date_col".to_string(),
+                expected: "an existing non-formula date column".to_string(),
+                detail: format!(
+                    "column `{configured_start}` on table `{}` is missing or not a date column",
+                    schema.name
+                ),
+            });
+        }
+        gt.start_date_col = configured_start;
+    }
+
+    if let Some(ref end_name) = gt.end_date_col.clone() {
+        let trimmed = end_name.trim();
+        if trimmed.is_empty() {
+            gt.end_date_col = None;
+        } else if !available_dates.iter().any(|c| c.name == trimmed) {
+            return Err(CoreError::InvalidValue {
+                column: "gantt.end_date_col".to_string(),
+                expected: "an existing non-formula date column".to_string(),
+                detail: format!(
+                    "column `{trimmed}` on table `{}` is missing or not a date column",
+                    schema.name
+                ),
+            });
+        } else {
+            gt.end_date_col = Some(trimmed.to_string());
+        }
+    }
+
+    if let Some(ref color_name) = gt.color_by_column.clone() {
+        let trimmed = color_name.trim();
+        if trimmed.is_empty() {
+            gt.color_by_column = None;
+        } else if !available_colors.iter().any(|c| c.name == trimmed) {
+            return Err(CoreError::InvalidValue {
+                column: "gantt.color_by_column".to_string(),
+                expected: "an existing non-formula single_select column".to_string(),
+                detail: format!(
+                    "column `{trimmed}` on table `{}` is missing or not a single_select column",
+                    schema.name
+                ),
+            });
+        } else {
+            gt.color_by_column = Some(trimmed.to_string());
+        }
+    }
+
+    Ok(())
+}
+
 fn build_server_info() -> ServerConfig {
     ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
         .with_server_info(Implementation::new(
@@ -973,5 +1070,66 @@ mod tests {
         }))
         .unwrap();
         assert!(bad_agg.into_view_config().is_err());
+    }
+
+    #[test]
+    fn mcp_gantt_config_partial_merge_and_validation() {
+        use crate::params::McpViewConfigParam;
+
+        let mut existing: ViewConfig = serde_json::from_value(json!({
+            "filter_query": "milestone",
+            "kanban": { "group_by_column": "status" },
+            "gantt": {
+                "start_date_col": "due_date",
+                "color_by_column": "status",
+                "scale": "week"
+            },
+            "future_ext": { "v": 1 }
+        }))
+        .unwrap();
+
+        let patch: McpViewConfigParam = serde_json::from_value(json!({
+            "gantt": {
+                "scale": "month",
+                "color_by_column": ""
+            }
+        }))
+        .unwrap();
+        patch.apply_to(&mut existing).unwrap();
+
+        assert_eq!(existing.filter_query, "milestone");
+        assert!(existing.kanban.is_some());
+        assert!(existing.extra.contains_key("future_ext"));
+        let gt = existing.gantt.as_ref().unwrap();
+        assert_eq!(gt.start_date_col, "due_date");
+        assert_eq!(gt.color_by_column, None);
+        assert_eq!(gt.scale, teabloom_core::GanttScale::Month);
+
+        let snap = teabloom_core::build_sample_todos_snapshot();
+        let mut auto_cfg = ViewConfig::default();
+        validate_or_default_gantt_config(&snap.schema, &mut auto_cfg).unwrap();
+        assert_eq!(
+            auto_cfg.gantt.as_ref().map(|g| g.start_date_col.as_str()),
+            Some("due_date")
+        );
+
+        let mut bad_start = ViewConfig {
+            gantt: Some(GanttViewConfig {
+                start_date_col: "title".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(validate_or_default_gantt_config(&snap.schema, &mut bad_start).is_err());
+
+        let mut bad_color = ViewConfig {
+            gantt: Some(GanttViewConfig {
+                start_date_col: "due_date".to_string(),
+                color_by_column: "title".to_string().into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(validate_or_default_gantt_config(&snap.schema, &mut bad_color).is_err());
     }
 }

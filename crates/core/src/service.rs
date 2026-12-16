@@ -740,6 +740,18 @@ impl CoreService {
         self.store.create_row(&schema, &typed, parent_id, order).await
     }
 
+    pub async fn update_row(
+        &self,
+        schema: &TableSchema,
+        row_id: RowId,
+        patch: &BTreeMap<String, CellValue>,
+        expected_row_version: i64,
+    ) -> Result<RowData> {
+        self.store
+            .update_row(schema, row_id, patch, expected_row_version)
+            .await
+    }
+
     pub async fn update_row_json(
         &self,
         table: &str,

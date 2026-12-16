@@ -3,6 +3,7 @@ pub mod config;
 pub mod error;
 pub mod filter;
 pub mod formula;
+pub mod gantt;
 pub mod ident;
 pub mod import_export;
 pub mod kanban;
@@ -30,6 +31,14 @@ pub use formula::{
     FormulaPlan, MAX_DESCENDANT_DEPTH, MAX_DESCENDANTS_PER_ROW, RefTableIndex,
     analyze_formula_deps,
 };
+pub use gantt::{
+    GANTT_HEADER_HEIGHT_PX, GANTT_RESIZE_HANDLE_PX, GANTT_ROW_HEIGHT_PX, GanttBoardState,
+    GanttDragMode, GanttDragOutcome, GanttHeaderGroup, GanttRow, GanttRowBar, GanttTick,
+    available_gantt_color_columns, available_gantt_date_columns, bar_span_px, build_gantt_board,
+    build_header_groups, build_timeline_ticks, compute_gantt_drag_outcome,
+    compute_timeline_bounds, date_to_x, day_width_px, default_gantt_config, delta_px_to_days,
+    parse_cell_date, timeline_total_width_px,
+};
 pub use ident::{qualified_data_table, quote_ident, validate_column_name, validate_table_name};
 pub use import_export::{
     DataFileFormat, ExportOptions, ExportOutput, ExportScope, IMPORT_MAX_COLLECTED_ERRORS,
@@ -51,11 +60,11 @@ pub use model::{
     ActorSource, AuditContext, BatchOpResult, BatchRowOp, BatchWriteResult, CellValue,
     ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch,
     ConditionalStyleRule, FilterCombinator, FilterGroup, FilterOp, FilterRule, FormulaError,
-    GetTreeOptions, GroupAggOp, GroupByConfig, KanbanViewConfig, MAX_BATCH_ROW_OPS, NewColumnDef,
-    NewTableDef, PageLayout, QueryRowsOptions, RollbackResult, RowAuditEntry, RowData, RowId,
-    SelectOption, SortDirection, SortSpec, StyleConditionOp, StyleTarget, TableSchema,
-    TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink, WidgetLinkKind,
-    build_default_row_values,
+    GanttScale, GanttViewConfig, GetTreeOptions, GroupAggOp, GroupByConfig, KanbanViewConfig,
+    MAX_BATCH_ROW_OPS, NewColumnDef, NewTableDef, PageLayout, QueryRowsOptions, RollbackResult,
+    RowAuditEntry, RowData, RowId, SelectOption, SortDirection, SortSpec, StyleConditionOp,
+    StyleTarget, TableSchema, TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink,
+    WidgetLinkKind, build_default_row_values,
 };
 pub use pg::{PgStore, validate_batch_ops_structure};
 pub use realtime::{
