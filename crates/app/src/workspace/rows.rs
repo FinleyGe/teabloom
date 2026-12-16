@@ -775,16 +775,13 @@ impl WorkspaceView {
     }
 
     pub fn select_row_by_id(&mut self, row_id: RowId, cx: &mut Context<Self>) {
-        let vis_ix = self
+        let display_ix = self
             .table_state
             .read(cx)
             .delegate()
             .snapshot
-            .tree
-            .visible_rows
-            .iter()
-            .position(|vr| vr.row_id == row_id);
-        if let Some(ix) = vis_ix {
+            .display_index_of_row(row_id);
+        if let Some(ix) = display_ix {
             self.table_state.update(cx, |table, cx| {
                 table.set_selected_row(ix, cx);
             });

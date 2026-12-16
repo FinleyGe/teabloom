@@ -264,6 +264,13 @@ impl TableSnapshot {
         })
     }
 
+    pub fn visible_index_of_row(&self, row_id: RowId) -> Option<usize> {
+        self.tree
+            .visible_rows
+            .iter()
+            .position(|vr| vr.row_id == row_id)
+    }
+
     pub fn matched_count(&self) -> usize {
         self.matched_row_ids.len()
     }

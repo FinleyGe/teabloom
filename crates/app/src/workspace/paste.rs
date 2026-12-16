@@ -1,7 +1,7 @@
 use gpui_kit::{Context, Window};
 use teabloom_core::{
     CoreError, ImportErrorKind, ImportRowError, MAX_PASTE_CELLS, MAX_PASTE_ROWS, PasteTargetMode,
-    apply_paste_plan_local, parse_tsv_clipboard, validate_and_plan_tsv_paste,
+    TableSnapshot, apply_paste_plan_local, parse_tsv_clipboard, validate_and_plan_tsv_paste,
 };
 
 use crate::i18n::{Locale, current_locale};
@@ -12,7 +12,7 @@ use super::{BannerKind, BannerMessage, DbBackend, WorkspaceView};
 
 impl WorkspaceView {
     /// Multi-layer guard ensuring grid TSV paste never intercepts standard text paste inside
-    /// inline editors, filter inputs, DetailCard inputs, modal sheets, column/batch popovers,
+    /// inline editors, filter/group panels, DetailCard inputs, modal sheets, column/batch popovers,
     /// or the settings page.
     fn can_handle_grid_paste(&self, cx: &Context<Self>) -> bool {
         !self.is_grid_editing(cx)
@@ -21,6 +21,8 @@ impl WorkspaceView {
             && self.quick_add_col_popover.is_none()
             && self.edit_col_popover.is_none()
             && self.batch_edit_popover.is_none()
+            && self.filter_panel.is_none()
+            && !self.group_by_panel_open
     }
 
     /// Entry point for `Cmd/Ctrl+V` and `Edit -> Paste`.
@@ -32,25 +34,21 @@ impl WorkspaceView {
             let table = self.table_state.read(cx);
             let delegate = table.delegate();
             let offset = delegate.data_col_offset();
-            let visible_count = delegate.snapshot.visible_count();
             if let Some((row_ix, col_ix)) = table.selected_cell() {
-                let start_col_idx = col_ix.saturating_sub(offset);
-                if delegate.is_quick_add_row(row_ix)
-                    || visible_count == 0
-                    || row_ix >= visible_count
-                {
-                    PasteTargetMode::AppendRows { start_col_idx }
-                } else {
-                    PasteTargetMode::OverwriteFromAnchor {
-                        anchor_row_ix: row_ix,
-                        start_col_idx,
-                    }
-                }
+                resolve_paste_target_mode(
+                    &delegate.snapshot,
+                    row_ix,
+                    col_ix,
+                    offset,
+                    delegate.is_quick_add_row(row_ix),
+                )
             } else {
-                PasteTargetMode::AppendRows { start_col_idx: 0 }
+                Some(PasteTargetMode::AppendRows { start_col_idx: 0 })
             }
         };
-        self.execute_tsv_paste(mode, window, cx);
+        if let Some(mode) = mode {
+            self.execute_tsv_paste(mode, window, cx);
+        }
     }
 
     /// Entry point for cell context menu "Paste".
@@ -68,17 +66,17 @@ impl WorkspaceView {
             let table = self.table_state.read(cx);
             let delegate = table.delegate();
             let offset = delegate.data_col_offset();
-            let start_col_idx = col_ix.saturating_sub(offset);
-            if delegate.is_quick_add_row(row_ix) || row_ix >= delegate.snapshot.visible_count() {
-                PasteTargetMode::AppendRows { start_col_idx }
-            } else {
-                PasteTargetMode::OverwriteFromAnchor {
-                    anchor_row_ix: row_ix,
-                    start_col_idx,
-                }
-            }
+            resolve_paste_target_mode(
+                &delegate.snapshot,
+                row_ix,
+                col_ix,
+                offset,
+                delegate.is_quick_add_row(row_ix),
+            )
         };
-        self.execute_tsv_paste(mode, window, cx);
+        if let Some(mode) = mode {
+            self.execute_tsv_paste(mode, window, cx);
+        }
     }
 
     /// Entry point for cell/row context menu "Paste as New Rows".
@@ -405,4 +403,136 @@ fn format_paste_validation_errors(
         .collect();
 
     locale.banner_paste_validation_failed(total_errors, &preview.join("; "))
+}
+
+/// Resolve a `DisplayRow` coordinate `(row_ix, col_ix)` into a `PasteTargetMode` whose
+/// `anchor_row_ix` is always in `snapshot.tree.visible_rows` coordinates.
+///
+/// Returns `None` when `row_ix` points at a virtual `DisplayRow::GroupHeader` so pasting
+/// onto a group header never silently overwrites or appends data rows.
+fn resolve_paste_target_mode(
+    snapshot: &TableSnapshot,
+    row_ix: usize,
+    col_ix: usize,
+    data_col_offset: usize,
+    is_quick_add_row: bool,
+) -> Option<PasteTargetMode> {
+    let start_col_idx = col_ix.saturating_sub(data_col_offset);
+    let display_count = snapshot.display_count();
+    if is_quick_add_row || display_count == 0 || row_ix >= display_count {
+        return Some(PasteTargetMode::AppendRows { start_col_idx });
+    }
+    let vis = snapshot.data_row_at(row_ix)?;
+    let anchor_row_ix = snapshot.visible_index_of_row(vis.row_id)?;
+    Some(PasteTargetMode::OverwriteFromAnchor {
+        anchor_row_ix,
+        start_col_idx,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use teabloom_core::{DisplayRow, GroupByConfig, build_sample_todos_snapshot};
+
+    #[test]
+    fn resolve_paste_target_mode_handles_group_by_display_projection() {
+        let mut snap = build_sample_todos_snapshot();
+        snap.set_group_by(Some(GroupByConfig {
+            column: "status".to_string(),
+            aggregations: BTreeMap::new(),
+        }));
+
+        let display_count = snap.display_count();
+        let visible_count = snap.visible_count();
+        assert!(
+            display_count > visible_count,
+            "grouped snapshot must have virtual group headers so display_count > visible_count"
+        );
+
+        let mut group_header_indices = Vec::new();
+        let mut data_indices = Vec::new();
+        for ix in 0..display_count {
+            match snap.display_row(ix) {
+                Some(DisplayRow::GroupHeader(_)) => group_header_indices.push(ix),
+                Some(DisplayRow::Data(vr)) => data_indices.push((ix, vr.row_id)),
+                None => unreachable!(),
+            }
+        }
+        assert!(group_header_indices.len() >= 2);
+        assert_eq!(data_indices.len(), visible_count);
+
+        // 1. Virtual group header rows must be ignored (returns None).
+        for &hdr_ix in &group_header_indices {
+            assert_eq!(
+                resolve_paste_target_mode(&snap, hdr_ix, 2, 2, false),
+                None,
+                "pasting on group header display_ix={hdr_ix} must be a no-op"
+            );
+        }
+
+        // 2. Every real data row (including the tail K rows where display_ix >= visible_count)
+        // must map to its exact `tree.visible_rows` index and overwrite the exact target row_id.
+        let visible_cols: Vec<String> = snap
+            .schema
+            .columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        let parsed = parse_tsv_clipboard("Updated Title").unwrap();
+
+        for (expected_vis_ix, &(disp_ix, expected_row_id)) in data_indices.iter().enumerate() {
+            let mode = resolve_paste_target_mode(&snap, disp_ix, 2, 2, false)
+                .expect("data row must resolve to OverwriteFromAnchor");
+            assert_eq!(
+                mode,
+                PasteTargetMode::OverwriteFromAnchor {
+                    anchor_row_ix: expected_vis_ix,
+                    start_col_idx: 0,
+                }
+            );
+
+            let report = validate_and_plan_tsv_paste(&snap, &visible_cols, &parsed, mode);
+            let plan = report.plan.expect("paste plan should succeed");
+            assert!(
+                plan.inserts.is_empty(),
+                "display_ix={disp_ix} (tail row) must overwrite, not append"
+            );
+            assert_eq!(plan.updates.len(), 1);
+            assert_eq!(plan.updates[0].row_id, expected_row_id);
+        }
+
+        // 3. Quick-add row at display_count still appends.
+        assert_eq!(
+            resolve_paste_target_mode(&snap, display_count, 3, 2, true),
+            Some(PasteTargetMode::AppendRows { start_col_idx: 1 })
+        );
+
+        // 4. Collapsing the first group preserves exact visible_rows mapping for remaining rows.
+        let first_key = match snap.display_row(group_header_indices[0]) {
+            Some(DisplayRow::GroupHeader(h)) => h.key.clone(),
+            _ => unreachable!(),
+        };
+        snap.toggle_group_collapsed(&first_key);
+        for disp_ix in 0..snap.display_count() {
+            match snap.display_row(disp_ix) {
+                Some(DisplayRow::GroupHeader(_)) => {
+                    assert_eq!(resolve_paste_target_mode(&snap, disp_ix, 2, 2, false), None);
+                }
+                Some(DisplayRow::Data(vr)) => {
+                    let mode = resolve_paste_target_mode(&snap, disp_ix, 2, 2, false)
+                        .expect("expanded data row must map");
+                    let PasteTargetMode::OverwriteFromAnchor { anchor_row_ix, .. } = mode else {
+                        panic!("expected OverwriteFromAnchor");
+                    };
+                    assert_eq!(
+                        snap.visible_row(anchor_row_ix).map(|r| r.row_id),
+                        Some(vr.row_id)
+                    );
+                }
+                None => unreachable!(),
+            }
+        }
+    }
 }
