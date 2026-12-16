@@ -287,6 +287,24 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Ensure the right-hand `DetailCardPanel` is open and selected without
+    /// closing it if it is already visible.
+    pub fn open_detail_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(loc) = find_panel_by_name(self.dock_area.read(cx), PANEL_DETAIL_CARD, cx) {
+            if !loc.is_visible {
+                self.dock_area.update(cx, |area, cx| {
+                    if loc.placement != DockPlacement::Center && !area.is_dock_open(loc.placement) {
+                        area.toggle_dock(loc.placement, window, cx);
+                    }
+                    area.select_panel(loc.panel_id, window, cx);
+                });
+                cx.notify();
+            }
+            return;
+        }
+        self.toggle_right_panel(PANEL_DETAIL_CARD, window, cx);
+    }
+
     pub(super) fn toggle_right_panel(
         &mut self,
         panel_name: &'static str,

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use gpui_kit::component::{
@@ -44,6 +45,8 @@ pub struct TreeGridPanel {
     host: WidgetHostContext,
     focus_handle: FocusHandle,
     kanban_quick_add: Option<KanbanQuickAddState>,
+    collapsed_kanban_lanes: HashSet<KanbanLaneKey>,
+    kanban_collapse_scope: Option<(String, i64)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -65,6 +68,8 @@ impl TreeGridPanel {
             host,
             focus_handle: cx.focus_handle(),
             kanban_quick_add: None,
+            collapsed_kanban_lanes: HashSet::new(),
+            kanban_collapse_scope: None,
             _subscriptions: subscriptions,
         }
     }
@@ -75,6 +80,7 @@ impl TreeGridPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.collapsed_kanban_lanes.remove(&lane_key);
         let placeholder = current_locale(cx).kanban_add_card_placeholder();
         let input = cx.new(|cx| {
             let s = InputState::new(window, cx).placeholder(placeholder);
@@ -97,6 +103,43 @@ impl TreeGridPanel {
             _subscription: sub,
         });
         cx.notify();
+    }
+
+    pub(crate) fn toggle_kanban_lane_collapsed(
+        &mut self,
+        lane_key: KanbanLaneKey,
+        cx: &mut Context<Self>,
+    ) {
+        if self.collapsed_kanban_lanes.contains(&lane_key) {
+            self.collapsed_kanban_lanes.remove(&lane_key);
+        } else {
+            if self
+                .kanban_quick_add
+                .as_ref()
+                .is_some_and(|qa| qa.lane_key == lane_key)
+            {
+                self.kanban_quick_add = None;
+            }
+            self.collapsed_kanban_lanes.insert(lane_key);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn expand_kanban_lane(
+        &mut self,
+        lane_key: &KanbanLaneKey,
+        cx: &mut Context<Self>,
+    ) {
+        if self.collapsed_kanban_lanes.remove(lane_key) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn expand_all_kanban_lanes(&mut self, cx: &mut Context<Self>) {
+        if !self.collapsed_kanban_lanes.is_empty() {
+            self.collapsed_kanban_lanes.clear();
+            cx.notify();
+        }
     }
 
     pub(crate) fn cancel_kanban_quick_add(&mut self, cx: &mut Context<Self>) {
@@ -196,19 +239,21 @@ impl Render for TreeGridPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let locale = current_locale(cx);
-        let (loading_phase, is_read_only, active_view_opt) = self
-            .host
-            .workspace
-            .upgrade()
-            .map(|ws| {
-                let ws = ws.read(cx);
-                (
-                    ws.loading_phase().clone(),
-                    ws.is_read_only(),
-                    ws.active_view().cloned(),
-                )
-            })
-            .unwrap_or((LoadingPhase::Idle, false, None));
+        let (loading_phase, is_read_only, active_view_opt, active_table_name, has_blocking_overlay) =
+            self.host
+                .workspace
+                .upgrade()
+                .map(|ws| {
+                    let ws = ws.read(cx);
+                    (
+                        ws.loading_phase().clone(),
+                        ws.is_read_only(),
+                        ws.active_view().cloned(),
+                        ws.active_table_name().to_string(),
+                        ws.has_blocking_overlay(),
+                    )
+                })
+                .unwrap_or((LoadingPhase::Idle, false, None, String::new(), false));
 
         if loading_phase.is_blocking_grid() {
             let status_msg = loading_phase
@@ -222,6 +267,14 @@ impl Render for TreeGridPanel {
             .is_some_and(|v| v.view_type == ViewType::Kanban);
         if !is_kanban && self.kanban_quick_add.is_some() {
             self.kanban_quick_add = None;
+        }
+        let next_collapse_scope = active_view_opt
+            .as_ref()
+            .filter(|v| v.view_type == ViewType::Kanban)
+            .map(|v| (active_table_name, v.id));
+        if self.kanban_collapse_scope != next_collapse_scope {
+            self.collapsed_kanban_lanes.clear();
+            self.kanban_collapse_scope = next_collapse_scope;
         }
         let panel_escape = cx.entity().downgrade();
         let panel_cancel = cx.entity().downgrade();
@@ -373,6 +426,8 @@ impl Render for TreeGridPanel {
                 let delegate = table_state.read(cx).delegate();
                 let qa_lane = self.kanban_quick_add.as_ref().map(|q| &q.lane_key);
                 let qa_input = self.kanban_quick_add.as_ref().map(|q| &q.input);
+                let suppress_context_menu =
+                    has_blocking_overlay || cx.has_active_drag() || self.kanban_quick_add.is_some();
                 let kb_ctx = KanbanRenderContext {
                     ws_weak: self.host.workspace.clone(),
                     panel_weak,
@@ -384,6 +439,8 @@ impl Render for TreeGridPanel {
                     active_filter_non_empty,
                     quick_add_lane: qa_lane,
                     quick_add_input: qa_input,
+                    collapsed_lanes: &self.collapsed_kanban_lanes,
+                    suppress_context_menu,
                 };
                 render_kanban_board(&kb_ctx, cx)
             } else {

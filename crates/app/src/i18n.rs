@@ -2987,6 +2987,50 @@ impl Locale {
         self.pick("Switch to Kanban", "切换为看板视图")
     }
 
+    pub fn kanban_ctx_open_detail(self) -> &'static str {
+        self.pick("Open / Edit Details", "打开 / 编辑详情")
+    }
+
+    pub fn kanban_ctx_move_to_lane(self) -> &'static str {
+        self.pick("Move to Lane", "移动到泳道")
+    }
+
+    pub fn kanban_ctx_copy_title(self) -> &'static str {
+        self.pick("Copy Title", "复制标题")
+    }
+
+    pub fn kanban_ctx_copy_row_tsv(self) -> &'static str {
+        self.pick("Copy Row (TSV)", "复制行 (TSV)")
+    }
+
+    pub fn kanban_ctx_duplicate_card(self) -> &'static str {
+        self.pick("Duplicate Card", "创建副本")
+    }
+
+    pub fn kanban_ctx_delete_card(self) -> &'static str {
+        self.pick("Delete Card", "删除卡片")
+    }
+
+    pub fn kanban_ctx_new_card_in_lane(self) -> &'static str {
+        self.pick("New Card in Lane", "在此泳道新建卡片")
+    }
+
+    pub fn kanban_ctx_collapse_lane(self) -> &'static str {
+        self.pick("Collapse Lane", "折叠此泳道")
+    }
+
+    pub fn kanban_ctx_expand_lane(self) -> &'static str {
+        self.pick("Expand Lane", "展开此泳道")
+    }
+
+    pub fn kanban_ctx_expand_all_lanes(self) -> &'static str {
+        self.pick("Expand All Lanes", "展开全部泳道")
+    }
+
+    pub fn kanban_ctx_refresh(self) -> &'static str {
+        self.pick("Refresh Data", "刷新数据")
+    }
+
     // -----------------------------------------------------------------------
     // Structured Field Filters & Group By (P1-1)
     // -----------------------------------------------------------------------

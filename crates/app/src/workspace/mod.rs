@@ -784,6 +784,23 @@ impl WorkspaceView {
         matches!(self.db, DbBackend::Connecting { .. })
     }
 
+    pub fn active_table_name(&self) -> &str {
+        &self.active_table_name
+    }
+
+    /// True when any modal sheet, full-window settings page, command palette,
+    /// or floating popover is open — used to suppress background context menus.
+    pub fn has_blocking_overlay(&self) -> bool {
+        self.active_sheet.is_some()
+            || self.settings_page.is_some()
+            || self.command_palette.is_some()
+            || self.quick_add_col_popover.is_some()
+            || self.edit_col_popover.is_some()
+            || self.batch_edit_popover.is_some()
+            || self.filter_panel.is_some()
+            || self.group_by_panel_open
+    }
+
     fn cache_key(&self) -> Option<&str> {
         match &self.db {
             DbBackend::Connecting { cache_key, .. } | DbBackend::Connected { cache_key, .. } => {

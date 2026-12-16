@@ -4,23 +4,26 @@
 //! Writes reuse `WorkspaceView::commit_cell_value` (optimistic lock + formula recalc + Undo/Redo)
 //! and `WorkspaceView::create_row_with_values` (`UndoEntry::RowCreated`).
 
+use std::collections::HashSet;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState},
+    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    WeakEntity, Window, div, px,
+    MouseButton, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, WeakEntity, Window, div, px,
 };
 use teabloom_core::{
-    CellValue, ColType, ColumnSchema, KanbanBoardState, KanbanLane, KanbanLaneKey,
-    KanbanViewConfig, RowId, build_kanban_board,
+    CellValue, ChildDeletePolicy, ColType, ColumnSchema, KanbanBoardState, KanbanLane,
+    KanbanLaneKey, KanbanViewConfig, RowId, build_kanban_board,
 };
 
 use crate::delegate::TreeGridDelegate;
@@ -76,6 +79,28 @@ pub(crate) struct KanbanRenderContext<'a> {
     pub active_filter_non_empty: bool,
     pub quick_add_lane: Option<&'a KanbanLaneKey>,
     pub quick_add_input: Option<&'a Entity<InputState>>,
+    pub collapsed_lanes: &'a HashSet<KanbanLaneKey>,
+    pub suppress_context_menu: bool,
+}
+
+/// Pure helper returning ordered target lanes for the "Move to Lane" card submenu:
+/// `Ungrouped` followed by all defined `SelectOption` choices, excluding the card's
+/// current lane and never listing orphan lanes as destinations.
+pub(crate) fn move_to_lane_targets(
+    group_col: &ColumnSchema,
+    current_lane: &KanbanLaneKey,
+) -> Vec<KanbanLaneKey> {
+    let mut targets = Vec::with_capacity(group_col.options.choices.len() + 1);
+    if !matches!(current_lane, KanbanLaneKey::Ungrouped) {
+        targets.push(KanbanLaneKey::Ungrouped);
+    }
+    for choice in &group_col.options.choices {
+        let key = KanbanLaneKey::Option(choice.value.clone());
+        if &key != current_lane {
+            targets.push(key);
+        }
+    }
+    targets
 }
 
 pub(crate) fn render_kanban_board(
@@ -107,25 +132,24 @@ pub(crate) fn render_kanban_board(
             hidden_empty_lane_count,
         } => {
             if lanes.is_empty() && hidden_empty_lane_count > 0 {
-                return render_all_lanes_hidden(
-                    &ctx.ws_weak,
-                    ctx.active_filter_non_empty,
-                    ctx.is_read_only,
-                    locale,
-                    &theme,
-                );
+                return render_all_lanes_hidden(ctx, locale, &theme);
             }
 
             let primary_col = ctx.delegate.snapshot.schema.primary_column().cloned();
-            let group_col_name = group_col.name.clone();
+            let ws_canvas = ctx.ws_weak.clone();
+            let panel_canvas = ctx.panel_weak.clone();
+            let hide_empty = ctx.config.hide_empty_lanes;
+            let has_collapsed = !ctx.collapsed_lanes.is_empty();
+            let read_only = ctx.is_read_only;
 
-            div()
+            let board_el = div()
                 .id("kanban-board-scroll")
                 .size_full()
                 .overflow_x_scroll()
                 .bg(theme.background)
                 .child(
                     h_flex()
+                        .min_w_full()
                         .h_full()
                         .min_h(px(0.0))
                         .p_3()
@@ -135,7 +159,7 @@ pub(crate) fn render_kanban_board(
                             render_lane(
                                 lane_ix,
                                 lane,
-                                &group_col_name,
+                                &group_col,
                                 primary_col.as_ref(),
                                 &card_cols,
                                 ctx,
@@ -144,8 +168,24 @@ pub(crate) fn render_kanban_board(
                                 is_dark,
                             )
                         })),
-                )
-                .into_any_element()
+                );
+            if ctx.suppress_context_menu {
+                board_el.into_any_element()
+            } else {
+                board_el
+                    .context_menu(move |menu, _window, cx| {
+                        build_board_canvas_context_menu(
+                            menu,
+                            &ws_canvas,
+                            &panel_canvas,
+                            hide_empty,
+                            has_collapsed,
+                            read_only,
+                            current_locale(cx),
+                        )
+                    })
+                    .into_any_element()
+            }
         }
     }
 }
@@ -154,7 +194,7 @@ pub(crate) fn render_kanban_board(
 fn render_lane(
     lane_ix: usize,
     lane: &KanbanLane,
-    group_col_name: &str,
+    group_col: &ColumnSchema,
     primary_col: Option<&ColumnSchema>,
     card_cols: &[ColumnSchema],
     ctx: &KanbanRenderContext<'_>,
@@ -162,6 +202,7 @@ fn render_lane(
     theme: &gpui_kit::component::theme::Theme,
     is_dark: bool,
 ) -> AnyElement {
+    let group_col_name = group_col.name.as_str();
     let lane_key = lane.key.clone();
     let lane_title: String = match &lane.key {
         KanbanLaneKey::Ungrouped => locale.kanban_ungrouped_lane().to_string(),
@@ -170,6 +211,7 @@ fn render_lane(
     let card_count = lane.row_ids.len();
     let is_orphan = lane.key.is_orphan();
     let is_ungrouped = lane.key.is_ungrouped();
+    let is_collapsed = ctx.collapsed_lanes.contains(&lane.key);
     let is_quick_adding = ctx.quick_add_lane == Some(&lane.key);
 
     let (dot_color, pill_bg, pill_fg) = if is_ungrouped {
@@ -193,6 +235,107 @@ fn render_lane(
 
     let lane_id = SharedString::from(format!("kanban-lane-{lane_ix}-{}", lane_key.stable_id()));
     let cards_scroll_id = SharedString::from(format!("kanban-lane-cards-{lane_ix}"));
+
+    let ws_lane_menu = ctx.ws_weak.clone();
+    let panel_lane_menu = ctx.panel_weak.clone();
+    let lane_key_for_menu = lane_key.clone();
+    let hide_empty = ctx.config.hide_empty_lanes;
+    let has_collapsed = !ctx.collapsed_lanes.is_empty();
+
+    if is_collapsed {
+        let panel_expand = ctx.panel_weak.clone();
+        let lane_key_for_expand = lane_key.clone();
+        let compact_title: String = lane_title.chars().take(6).collect();
+        let collapsed_el = v_flex()
+            .id(lane_id)
+            .w(px(44.0))
+            .flex_shrink_0()
+            .h_full()
+            .min_h(px(160.0))
+            .py_2()
+            .px_1()
+            .gap_2()
+            .items_center()
+            .rounded(px(10.0))
+            .bg(theme.muted.opacity(0.65))
+            .border_1()
+            .border_color(theme.border)
+            .cursor_pointer()
+            .hover(|s| s.border_color(theme.primary.opacity(0.5)))
+            .on_click(move |_, _window, cx| {
+                let _ = panel_expand.update(cx, |panel, cx| {
+                    panel.expand_kanban_lane(&lane_key_for_expand, cx);
+                });
+            })
+            .when(!read_only, |el| {
+                let primary = theme.primary;
+                el.drag_over::<KanbanDragPayload>(move |style, payload, _window, _cx| {
+                    if payload.source_lane != lane_key_for_drag_over {
+                        style.border_color(primary).bg(primary.opacity(0.08))
+                    } else {
+                        style
+                    }
+                })
+                .on_drop::<KanbanDragPayload>(move |payload, window, cx| {
+                    if payload.source_lane == lane_key_for_drop {
+                        return;
+                    }
+                    let target_val = lane_key_for_drop.target_cell_value();
+                    let col_name = group_col_for_drop.clone();
+                    let row_id = payload.row_id;
+                    let _ = ws_for_drop.update(cx, |ws, cx| {
+                        ws.commit_cell_value(row_id, col_name, target_val, window, cx);
+                    });
+                })
+            })
+            .child(div().size(px(8.0)).rounded_full().flex_shrink_0().bg(dot_color))
+            .child(
+                div()
+                    .px_1()
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(theme.background.opacity(0.85))
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(theme.muted_foreground)
+                    .child(card_count.to_string()),
+            )
+            .child(
+                Icon::new(IconName::ChevronRight)
+                    .size(px(12.0))
+                    .text_color(theme.muted_foreground),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px(px(2.0))
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(pill_fg)
+                    .text_center()
+                    .overflow_hidden()
+                    .child(compact_title),
+            );
+        return if ctx.suppress_context_menu {
+            collapsed_el.into_any_element()
+        } else {
+            collapsed_el
+                .context_menu(move |menu, _window, cx| {
+                    build_lane_context_menu(
+                        menu,
+                        &ws_lane_menu,
+                        &panel_lane_menu,
+                        &lane_key_for_menu,
+                        true,
+                        has_collapsed,
+                        hide_empty,
+                        read_only,
+                        current_locale(cx),
+                    )
+                })
+                .into_any_element()
+        };
+    }
 
     let header = h_flex()
         .w_full()
@@ -285,6 +428,7 @@ fn render_lane(
                     render_card(
                         row_id,
                         &lane_key,
+                        group_col,
                         primary_col,
                         card_cols,
                         ctx,
@@ -366,7 +510,7 @@ fn render_lane(
         )
     };
 
-    v_flex()
+    let lane_el = v_flex()
         .id(lane_id)
         .w(px(288.0))
         .flex_shrink_0()
@@ -398,14 +542,33 @@ fn render_lane(
         })
         .child(header)
         .child(cards_container)
-        .when_some(footer, |el, f| el.child(f))
-        .into_any_element()
+        .when_some(footer, |el, f| el.child(f));
+    if ctx.suppress_context_menu {
+        lane_el.into_any_element()
+    } else {
+        lane_el
+            .context_menu(move |menu, _window, cx| {
+                build_lane_context_menu(
+                    menu,
+                    &ws_lane_menu,
+                    &panel_lane_menu,
+                    &lane_key_for_menu,
+                    false,
+                    has_collapsed,
+                    hide_empty,
+                    read_only,
+                    current_locale(cx),
+                )
+            })
+            .into_any_element()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_card(
     row_id: RowId,
     lane_key: &KanbanLaneKey,
+    group_col: &ColumnSchema,
     primary_col: Option<&ColumnSchema>,
     card_cols: &[ColumnSchema],
     ctx: &KanbanRenderContext<'_>,
@@ -424,6 +587,12 @@ fn render_card(
     };
 
     let ws_click = ctx.ws_weak.clone();
+    let ws_rclick = ctx.ws_weak.clone();
+    let ws_menu = ctx.ws_weak.clone();
+    let group_col_name = group_col.name.clone();
+    let move_targets = move_to_lane_targets(group_col, lane_key);
+    let title_for_menu = title.clone();
+    let read_only = ctx.is_read_only;
     let drag_payload = KanbanDragPayload {
         row_id,
         source_lane: lane_key.clone(),
@@ -467,7 +636,7 @@ fn render_card(
         theme.background
     };
 
-    v_flex()
+    let card_el = v_flex()
         .id(("kanban-card", row_id as usize))
         .w_full()
         .p(px(10.0))
@@ -490,6 +659,15 @@ fn render_card(
                 ws.select_row_by_id(row_id, cx);
             });
         })
+        .when(!ctx.suppress_context_menu, |el| {
+            el.on_mouse_down(MouseButton::Right, move |_, _window, cx| {
+                if !cx.has_active_drag() {
+                    let _ = ws_rclick.update(cx, |ws, cx| {
+                        ws.select_row_by_id(row_id, cx);
+                    });
+                }
+            })
+        })
         .when(!ctx.is_read_only, |el| {
             el.on_drag(drag_payload, |payload, _pos, _window, cx| {
                 cx.new(|_| KanbanDragGhost {
@@ -507,8 +685,27 @@ fn render_card(
         )
         .when(!preview_rows.is_empty(), |el| {
             el.child(v_flex().w_full().gap_1().children(preview_rows))
-        })
-        .into_any_element()
+        });
+
+    if ctx.suppress_context_menu {
+        card_el.into_any_element()
+    } else {
+        card_el
+            .context_menu(move |menu, window, cx| {
+                build_card_context_menu(
+                    menu,
+                    window,
+                    cx,
+                    &ws_menu,
+                    row_id,
+                    &title_for_menu,
+                    &group_col_name,
+                    &move_targets,
+                    read_only,
+                )
+            })
+            .into_any_element()
+    }
 }
 
 fn format_cell_plain(delegate: &TreeGridDelegate, row_id: RowId, col: &ColumnSchema) -> String {
@@ -777,16 +974,257 @@ fn render_missing_group_column(
         .into_any_element()
 }
 
-fn render_all_lanes_hidden(
+#[allow(clippy::too_many_arguments)]
+fn build_card_context_menu(
+    menu: PopupMenu,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
     ws_weak: &WeakEntity<WorkspaceView>,
-    active_filter_non_empty: bool,
-    is_read_only: bool,
+    row_id: RowId,
+    title: &str,
+    group_col_name: &str,
+    move_targets: &[KanbanLaneKey],
+    read_only: bool,
+) -> PopupMenu {
+    let locale = current_locale(cx);
+    let ws_detail = ws_weak.clone();
+    let ws_copy_title = ws_weak.clone();
+    let ws_copy_row = ws_weak.clone();
+    let ws_dup = ws_weak.clone();
+    let ws_del = ws_weak.clone();
+    let title_copy = title.to_string();
+
+    let mut m = menu
+        .item(
+            PopupMenuItem::new(locale.kanban_ctx_open_detail())
+                .icon(IconName::Pencil)
+                .on_click(move |_, window, cx| {
+                    let _ = ws_detail.update(cx, |ws, cx| {
+                        ws.select_row_by_id(row_id, cx);
+                        ws.open_detail_panel(window, cx);
+                    });
+                }),
+        )
+        .separator();
+
+    if read_only || move_targets.is_empty() {
+        m = m.item(
+            PopupMenuItem::new(locale.kanban_ctx_move_to_lane())
+                .icon(IconName::ArrowUpRight)
+                .disabled(true),
+        );
+    } else {
+        let ws_move = ws_weak.clone();
+        let col_name = group_col_name.to_string();
+        let targets = move_targets.to_vec();
+        m = m.submenu_with_icon(
+            Some(Icon::new(IconName::ArrowUpRight)),
+            locale.kanban_ctx_move_to_lane(),
+            window,
+            cx,
+            move |mut sub, _window, cx| {
+                let sub_locale = current_locale(cx);
+                for target in &targets {
+                    let label = match target {
+                        KanbanLaneKey::Ungrouped => sub_locale.kanban_ungrouped_lane().to_string(),
+                        KanbanLaneKey::Option(v) | KanbanLaneKey::Orphan(v) => v.clone(),
+                    };
+                    let ws_t = ws_move.clone();
+                    let col_t = col_name.clone();
+                    let target_val = target.target_cell_value();
+                    sub = sub.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        let _ = ws_t.update(cx, |ws, cx| {
+                            ws.commit_cell_value(row_id, col_t.clone(), target_val.clone(), window, cx);
+                        });
+                    }));
+                }
+                sub
+            },
+        );
+    }
+
+    m.separator()
+        .item(
+            PopupMenuItem::new(locale.kanban_ctx_copy_title())
+                .icon(IconName::Copy)
+                .on_click(move |_, _window, cx| {
+                    let _ = ws_copy_title.update(cx, |ws, cx| {
+                        ws.copy_text_to_clipboard(title_copy.clone(), cx);
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new(locale.kanban_ctx_copy_row_tsv())
+                .icon(IconName::Copy)
+                .on_click(move |_, _window, cx| {
+                    let _ = ws_copy_row.update(cx, |ws, cx| {
+                        ws.copy_rows_to_clipboard(&[row_id], cx);
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new(locale.kanban_ctx_duplicate_card())
+                .icon(IconName::CopyPlus)
+                .disabled(read_only)
+                .on_click(move |_, window, cx| {
+                    let _ = ws_dup.update(cx, |ws, cx| {
+                        ws.duplicate_rows(&[row_id], window, cx);
+                    });
+                }),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(locale.kanban_ctx_delete_card())
+                .icon(IconName::Trash)
+                .disabled(read_only)
+                .on_click(move |_, window, cx| {
+                    let _ = ws_del.update(cx, |ws, cx| {
+                        ws.delete_row_with_policy(row_id, ChildDeletePolicy::Reject, window, cx);
+                    });
+                }),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_lane_context_menu(
+    menu: PopupMenu,
+    ws_weak: &WeakEntity<WorkspaceView>,
+    panel_weak: &WeakEntity<TreeGridPanel>,
+    lane_key: &KanbanLaneKey,
+    is_collapsed: bool,
+    has_collapsed_lanes: bool,
+    hide_empty_lanes: bool,
+    read_only: bool,
+    locale: Locale,
+) -> PopupMenu {
+    let panel_add = panel_weak.clone();
+    let lane_for_add = lane_key.clone();
+    let panel_toggle = panel_weak.clone();
+    let lane_for_toggle = lane_key.clone();
+    let panel_expand_all = panel_weak.clone();
+    let ws_hide_empty = ws_weak.clone();
+
+    let (toggle_label, toggle_icon) = if is_collapsed {
+        (locale.kanban_ctx_expand_lane(), IconName::UnfoldVertical)
+    } else {
+        (locale.kanban_ctx_collapse_lane(), IconName::FoldVertical)
+    };
+    let (empty_label, empty_icon) = if hide_empty_lanes {
+        (locale.kanban_show_empty_lanes(), IconName::Eye)
+    } else {
+        (locale.kanban_hide_empty_lanes(), IconName::EyeOff)
+    };
+
+    menu.item(
+        PopupMenuItem::new(locale.kanban_ctx_new_card_in_lane())
+            .icon(IconName::Plus)
+            .disabled(read_only)
+            .on_click(move |_, window, cx| {
+                let _ = panel_add.update(cx, |panel, cx| {
+                    panel.start_kanban_quick_add(lane_for_add.clone(), window, cx);
+                });
+            }),
+    )
+    .separator()
+    .item(
+        PopupMenuItem::new(toggle_label)
+            .icon(toggle_icon)
+            .on_click(move |_, _window, cx| {
+                let _ = panel_toggle.update(cx, |panel, cx| {
+                    panel.toggle_kanban_lane_collapsed(lane_for_toggle.clone(), cx);
+                });
+            }),
+    )
+    .item(
+        PopupMenuItem::new(locale.kanban_ctx_expand_all_lanes())
+            .icon(IconName::UnfoldVertical)
+            .disabled(!has_collapsed_lanes)
+            .on_click(move |_, _window, cx| {
+                let _ = panel_expand_all.update(cx, |panel, cx| {
+                    panel.expand_all_kanban_lanes(cx);
+                });
+            }),
+    )
+    .separator()
+    .item(
+        PopupMenuItem::new(empty_label)
+            .icon(empty_icon)
+            .disabled(read_only)
+            .on_click(move |_, window, cx| {
+                let _ = ws_hide_empty.update(cx, |ws, cx| {
+                    ws.toggle_kanban_hide_empty_lanes(window, cx);
+                });
+            }),
+    )
+}
+
+fn build_board_canvas_context_menu(
+    menu: PopupMenu,
+    ws_weak: &WeakEntity<WorkspaceView>,
+    panel_weak: &WeakEntity<TreeGridPanel>,
+    hide_empty_lanes: bool,
+    has_collapsed_lanes: bool,
+    read_only: bool,
+    locale: Locale,
+) -> PopupMenu {
+    let panel_expand_all = panel_weak.clone();
+    let ws_hide_empty = ws_weak.clone();
+    let ws_refresh = ws_weak.clone();
+
+    let (empty_label, empty_icon) = if hide_empty_lanes {
+        (locale.kanban_show_empty_lanes(), IconName::Eye)
+    } else {
+        (locale.kanban_hide_empty_lanes(), IconName::EyeOff)
+    };
+
+    menu.item(
+        PopupMenuItem::new(locale.kanban_ctx_expand_all_lanes())
+            .icon(IconName::UnfoldVertical)
+            .disabled(!has_collapsed_lanes)
+            .on_click(move |_, _window, cx| {
+                let _ = panel_expand_all.update(cx, |panel, cx| {
+                    panel.expand_all_kanban_lanes(cx);
+                });
+            }),
+    )
+    .item(
+        PopupMenuItem::new(empty_label)
+            .icon(empty_icon)
+            .disabled(read_only)
+            .on_click(move |_, window, cx| {
+                let _ = ws_hide_empty.update(cx, |ws, cx| {
+                    ws.toggle_kanban_hide_empty_lanes(window, cx);
+                });
+            }),
+    )
+    .separator()
+    .item(
+        PopupMenuItem::new(locale.kanban_ctx_refresh())
+            .icon(IconName::RefreshCw)
+            .on_click(move |_, window, cx| {
+                let _ = ws_refresh.update(cx, |ws, cx| {
+                    ws.refresh_current_table(window, cx);
+                });
+            }),
+    )
+}
+
+fn render_all_lanes_hidden(
+    ctx: &KanbanRenderContext<'_>,
     locale: Locale,
     theme: &gpui_kit::component::theme::Theme,
 ) -> AnyElement {
-    let ws_show = ws_weak.clone();
-    let ws_clear = ws_weak.clone();
-    div()
+    let ws_show = ctx.ws_weak.clone();
+    let ws_clear = ctx.ws_weak.clone();
+    let ws_canvas = ctx.ws_weak.clone();
+    let panel_canvas = ctx.panel_weak.clone();
+    let hide_empty = ctx.config.hide_empty_lanes;
+    let has_collapsed = !ctx.collapsed_lanes.is_empty();
+    let is_read_only = ctx.is_read_only;
+    let active_filter_non_empty = ctx.active_filter_non_empty;
+
+    let empty_el = div()
+        .id("kanban-all-lanes-hidden")
         .size_full()
         .flex()
         .items_center()
@@ -851,6 +1289,155 @@ fn render_all_lanes_hidden(
                             )
                         }),
                 ),
-        )
-        .into_any_element()
+        );
+
+    if ctx.suppress_context_menu {
+        empty_el.into_any_element()
+    } else {
+        empty_el
+            .context_menu(move |menu, _window, cx| {
+                build_board_canvas_context_menu(
+                    menu,
+                    &ws_canvas,
+                    &panel_canvas,
+                    hide_empty,
+                    has_collapsed,
+                    is_read_only,
+                    current_locale(cx),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use teabloom_core::{ColumnOptions, SelectOption};
+
+    fn sample_status_col(choices: &[&str]) -> ColumnSchema {
+        ColumnSchema {
+            id: 1,
+            table_id: 1,
+            name: "status".to_string(),
+            display_name: "Status".to_string(),
+            col_type: ColType::SingleSelect,
+            is_formula: false,
+            formula_expr: None,
+            formula_version: 0,
+            options: ColumnOptions {
+                choices: choices
+                    .iter()
+                    .map(|v| SelectOption::new(*v, None))
+                    .collect(),
+                ..Default::default()
+            },
+            width_px: 140.0,
+            position: 1,
+        }
+    }
+
+    #[test]
+    fn move_to_lane_targets_excludes_current_option_and_keeps_ungrouped_first() {
+        let col = sample_status_col(&["Todo", "Doing", "Done"]);
+        let targets = move_to_lane_targets(&col, &KanbanLaneKey::Option("Doing".to_string()));
+        assert_eq!(
+            targets,
+            vec![
+                KanbanLaneKey::Ungrouped,
+                KanbanLaneKey::Option("Todo".to_string()),
+                KanbanLaneKey::Option("Done".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn move_to_lane_targets_excludes_ungrouped_when_card_is_ungrouped() {
+        let col = sample_status_col(&["Todo", "Done"]);
+        let targets = move_to_lane_targets(&col, &KanbanLaneKey::Ungrouped);
+        assert_eq!(
+            targets,
+            vec![
+                KanbanLaneKey::Option("Todo".to_string()),
+                KanbanLaneKey::Option("Done".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn move_to_lane_targets_allows_orphan_cards_to_migrate_out_without_listing_orphans() {
+        let col = sample_status_col(&["Todo", "Done"]);
+        let targets = move_to_lane_targets(&col, &KanbanLaneKey::Orphan("Legacy".to_string()));
+        assert_eq!(
+            targets,
+            vec![
+                KanbanLaneKey::Ungrouped,
+                KanbanLaneKey::Option("Todo".to_string()),
+                KanbanLaneKey::Option("Done".to_string()),
+            ]
+        );
+        assert!(targets.iter().all(|k| !k.is_orphan()));
+    }
+
+    #[test]
+    fn move_to_lane_targets_is_empty_for_ungrouped_card_when_column_has_no_choices() {
+        let col = sample_status_col(&[]);
+        let targets = move_to_lane_targets(&col, &KanbanLaneKey::Ungrouped);
+        assert!(targets.is_empty());
+    }
+
+    #[test]
+    fn kanban_context_menu_labels_are_localized_in_en_and_zh() {
+        let pairs = [
+            (
+                Locale::En.kanban_ctx_open_detail(),
+                Locale::ZhCn.kanban_ctx_open_detail(),
+            ),
+            (
+                Locale::En.kanban_ctx_move_to_lane(),
+                Locale::ZhCn.kanban_ctx_move_to_lane(),
+            ),
+            (
+                Locale::En.kanban_ctx_copy_title(),
+                Locale::ZhCn.kanban_ctx_copy_title(),
+            ),
+            (
+                Locale::En.kanban_ctx_copy_row_tsv(),
+                Locale::ZhCn.kanban_ctx_copy_row_tsv(),
+            ),
+            (
+                Locale::En.kanban_ctx_duplicate_card(),
+                Locale::ZhCn.kanban_ctx_duplicate_card(),
+            ),
+            (
+                Locale::En.kanban_ctx_delete_card(),
+                Locale::ZhCn.kanban_ctx_delete_card(),
+            ),
+            (
+                Locale::En.kanban_ctx_new_card_in_lane(),
+                Locale::ZhCn.kanban_ctx_new_card_in_lane(),
+            ),
+            (
+                Locale::En.kanban_ctx_collapse_lane(),
+                Locale::ZhCn.kanban_ctx_collapse_lane(),
+            ),
+            (
+                Locale::En.kanban_ctx_expand_lane(),
+                Locale::ZhCn.kanban_ctx_expand_lane(),
+            ),
+            (
+                Locale::En.kanban_ctx_expand_all_lanes(),
+                Locale::ZhCn.kanban_ctx_expand_all_lanes(),
+            ),
+            (
+                Locale::En.kanban_ctx_refresh(),
+                Locale::ZhCn.kanban_ctx_refresh(),
+            ),
+        ];
+        for (en, zh) in pairs {
+            assert!(!en.is_empty());
+            assert!(!zh.is_empty());
+            assert_ne!(en, zh);
+        }
+    }
 }
