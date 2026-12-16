@@ -23,9 +23,10 @@ use gpui_kit::{
     Subscription, WeakEntity, Window, div, px,
 };
 use teabloom_core::{
-    CellValue, ColType, ColumnSchema, DisplayRow, GroupAggValue, GroupHeaderRow, RefTableIndex,
-    RowId, SelectOption, SortDirection, SortSpec, StyleTarget, TableSchema, TableSnapshot,
-    build_default_row_values,
+    CellValue, ColType, ColumnSchema, DisplayRow, GroupAggValue, GroupHeaderRow,
+    MAX_COLUMN_WIDTH_PX, MIN_COLUMN_WIDTH_PX, RefTableIndex, RowId, SelectOption, SortDirection,
+    SortSpec, StyleTarget, TableSchema, TableSnapshot, build_default_row_values,
+    clamp_column_width, sanitize_column_widths,
 };
 
 use crate::date_picker::{
@@ -153,6 +154,8 @@ pub struct TreeGridDelegate {
     column_order: Vec<String>,
     visible_col_indices: Vec<usize>,
     show_row_numbers: bool,
+    freeze_first_column: bool,
+    column_widths: BTreeMap<String, f32>,
     read_only: bool,
     show_add_column: bool,
     workspace: WeakEntity<WorkspaceView>,
@@ -181,6 +184,8 @@ impl TreeGridDelegate {
             column_order: Vec::new(),
             visible_col_indices: Vec::new(),
             show_row_numbers: true,
+            freeze_first_column: true,
+            column_widths: BTreeMap::new(),
             read_only: false,
             show_add_column: false,
             workspace,
@@ -216,13 +221,30 @@ impl TreeGridDelegate {
         hidden_columns: &[String],
         column_order: &[String],
         show_row_numbers: bool,
+        freeze_first_column: bool,
+        column_widths: &BTreeMap<String, f32>,
         read_only: bool,
     ) {
         self.hidden_columns = hidden_columns.iter().cloned().collect();
         self.column_order = column_order.to_vec();
         self.show_row_numbers = show_row_numbers;
+        self.freeze_first_column = freeze_first_column;
+        self.column_widths = sanitize_column_widths(column_widths);
         self.read_only = read_only;
         self.rebuild_visible_columns();
+    }
+
+    pub fn set_column_widths(&mut self, column_widths: &BTreeMap<String, f32>) {
+        self.column_widths = sanitize_column_widths(column_widths);
+    }
+
+    pub fn resolved_column_width(&self, col: &ColumnSchema) -> f32 {
+        self.column_widths
+            .get(&col.name)
+            .copied()
+            .and_then(clamp_column_width)
+            .or_else(|| clamp_column_width(col.width_px))
+            .unwrap_or(160.0)
     }
 
     pub fn set_read_only(&mut self, read_only: bool) {
@@ -1726,12 +1748,14 @@ impl TreeGridDelegate {
         &self,
         menu: PopupMenu,
         col_name: String,
-        read_only: bool,
-        can_hide: bool,
-        can_delete: bool,
+        is_primary: bool,
         cx: &App,
     ) -> PopupMenu {
         let locale = current_locale(cx);
+        let read_only = self.read_only;
+        let can_hide = self.visible_col_indices.len() > 1;
+        let can_delete = !read_only && self.snapshot.schema.columns.len() > 1;
+        let has_custom_width = self.column_widths.contains_key(&col_name);
         let ws = self.workspace.clone();
         let ws_rename = ws.clone();
         let col_rename = col_name.clone();
@@ -1746,96 +1770,129 @@ impl TreeGridDelegate {
         let ws_desc = ws.clone();
         let col_desc = col_name.clone();
         let ws_clear = ws.clone();
+        let ws_freeze = ws.clone();
+        let ws_reset_width = ws.clone();
+        let col_reset_width = col_name.clone();
         let ws_hide = ws.clone();
         let col_hide = col_name.clone();
         let ws_del = ws.clone();
         let col_del = col_name;
+        let is_frozen = self.freeze_first_column;
+
+        let mut menu = menu
+            .item(
+                PopupMenuItem::new(locale.pick("Rename", "重命名"))
+                    .icon(IconName::Type)
+                    .disabled(read_only)
+                    .on_click(move |_, window, cx| {
+                        let _ = ws_rename.update(cx, |ws, cx| {
+                            ws.begin_edit_column_header(col_rename.clone(), window, cx);
+                        });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(locale.col_menu_edit())
+                    .icon(IconName::Settings2)
+                    .disabled(read_only)
+                    .on_click(move |_, window, cx| {
+                        let _ = ws_edit.update(cx, |ws, cx| {
+                            ws.open_edit_column(col_edit.clone(), window, cx);
+                        });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(locale.col_menu_styles())
+                    .icon(IconName::SlidersHorizontal)
+                    .disabled(read_only)
+                    .on_click(move |_, window, cx| {
+                        let _ = ws_styles.update(cx, |ws, cx| {
+                            ws.open_edit_column_tab(
+                                col_styles.clone(),
+                                EditColumnTab::Styles,
+                                window,
+                                cx,
+                            );
+                        });
+                    }),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new(locale.col_menu_filter_by())
+                    .icon(IconName::SlidersHorizontal)
+                    .on_click(move |_, window, cx| {
+                        let _ = ws_filter.update(cx, |ws, cx| {
+                            ws.open_filter_for_column(col_filter.clone(), window, cx);
+                        });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(locale.col_menu_sort_asc())
+                    .icon(IconName::SortAscending)
+                    .on_click(move |_, window, cx| {
+                        let _ = ws_asc.update(cx, |ws, cx| {
+                            ws.set_view_sort(
+                                Some(SortSpec {
+                                    column_name: col_asc.clone(),
+                                    direction: SortDirection::Ascending,
+                                }),
+                                window,
+                                cx,
+                            );
+                        });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(locale.col_menu_sort_desc())
+                    .icon(IconName::SortDescending)
+                    .on_click(move |_, window, cx| {
+                        let _ = ws_desc.update(cx, |ws, cx| {
+                            ws.set_view_sort(
+                                Some(SortSpec {
+                                    column_name: col_desc.clone(),
+                                    direction: SortDirection::Descending,
+                                }),
+                                window,
+                                cx,
+                            );
+                        });
+                    }),
+            )
+            .item(PopupMenuItem::new(locale.col_menu_clear_sort()).on_click(
+                move |_, window, cx| {
+                    let _ = ws_clear.update(cx, |ws, cx| {
+                        ws.set_view_sort(None, window, cx);
+                    });
+                },
+            ))
+            .separator();
+
+        if is_primary {
+            let freeze_label = if is_frozen {
+                locale.col_menu_unfreeze_first_column()
+            } else {
+                locale.col_menu_freeze_first_column()
+            };
+            menu = menu.item(
+                PopupMenuItem::new(freeze_label)
+                    .icon(IconName::PanelLeft)
+                    .on_click(move |_, window, cx| {
+                        let _ = ws_freeze.update(cx, |ws, cx| {
+                            ws.toggle_freeze_first_column(window, cx);
+                        });
+                    }),
+            );
+        }
 
         menu.item(
-            PopupMenuItem::new(locale.pick("Rename", "重命名"))
-                .icon(IconName::Type)
-                .disabled(read_only)
+            PopupMenuItem::new(locale.col_menu_reset_width())
+                .icon(IconName::RefreshCw)
+                .disabled(!has_custom_width)
                 .on_click(move |_, window, cx| {
-                    let _ = ws_rename.update(cx, |ws, cx| {
-                        ws.begin_edit_column_header(col_rename.clone(), window, cx);
+                    let _ = ws_reset_width.update(cx, |ws, cx| {
+                        ws.reset_column_width(col_reset_width.clone(), window, cx);
                     });
                 }),
         )
-        .item(
-            PopupMenuItem::new(locale.col_menu_edit())
-                .icon(IconName::Settings2)
-                .disabled(read_only)
-                .on_click(move |_, window, cx| {
-                    let _ = ws_edit.update(cx, |ws, cx| {
-                        ws.open_edit_column(col_edit.clone(), window, cx);
-                    });
-                }),
-        )
-        .item(
-            PopupMenuItem::new(locale.col_menu_styles())
-                .icon(IconName::SlidersHorizontal)
-                .disabled(read_only)
-                .on_click(move |_, window, cx| {
-                    let _ = ws_styles.update(cx, |ws, cx| {
-                        ws.open_edit_column_tab(
-                            col_styles.clone(),
-                            EditColumnTab::Styles,
-                            window,
-                            cx,
-                        );
-                    });
-                }),
-        )
-        .separator()
-        .item(
-            PopupMenuItem::new(locale.col_menu_filter_by())
-                .icon(IconName::SlidersHorizontal)
-                .on_click(move |_, window, cx| {
-                    let _ = ws_filter.update(cx, |ws, cx| {
-                        ws.open_filter_for_column(col_filter.clone(), window, cx);
-                    });
-                }),
-        )
-        .item(
-            PopupMenuItem::new(locale.col_menu_sort_asc())
-                .icon(IconName::SortAscending)
-                .on_click(move |_, window, cx| {
-                    let _ = ws_asc.update(cx, |ws, cx| {
-                        ws.set_view_sort(
-                            Some(SortSpec {
-                                column_name: col_asc.clone(),
-                                direction: SortDirection::Ascending,
-                            }),
-                            window,
-                            cx,
-                        );
-                    });
-                }),
-        )
-        .item(
-            PopupMenuItem::new(locale.col_menu_sort_desc())
-                .icon(IconName::SortDescending)
-                .on_click(move |_, window, cx| {
-                    let _ = ws_desc.update(cx, |ws, cx| {
-                        ws.set_view_sort(
-                            Some(SortSpec {
-                                column_name: col_desc.clone(),
-                                direction: SortDirection::Descending,
-                            }),
-                            window,
-                            cx,
-                        );
-                    });
-                }),
-        )
-        .item(PopupMenuItem::new(locale.col_menu_clear_sort()).on_click(
-            move |_, window, cx| {
-                let _ = ws_clear.update(cx, |ws, cx| {
-                    ws.set_view_sort(None, window, cx);
-                });
-            },
-        ))
-        .separator()
         .item(
             PopupMenuItem::new(locale.col_menu_hide())
                 .icon(IconName::EyeOff)
@@ -2112,22 +2169,28 @@ impl TableDelegate for TreeGridDelegate {
 
     fn column(&self, col_ix: usize, _cx: &App) -> Column {
         if self.is_selection_col(col_ix) {
-            return Column::new("__select__", "")
+            let mut c = Column::new("__select__", "")
                 .width(px(34.0))
                 .min_width(px(34.0))
                 .max_width(px(34.0))
                 .resizable(false)
-                .movable(false)
-                .fixed_left();
+                .movable(false);
+            if self.freeze_first_column {
+                c = c.fixed_left();
+            }
+            return c;
         }
         if self.is_row_num_col(col_ix) {
-            return Column::new("__row_num__", "#")
+            let mut c = Column::new("__row_num__", "#")
                 .width(px(40.0))
                 .min_width(px(40.0))
                 .max_width(px(40.0))
                 .resizable(false)
-                .movable(false)
-                .fixed_left();
+                .movable(false);
+            if self.freeze_first_column {
+                c = c.fixed_left();
+            }
+            return c;
         }
         if self.is_add_column_slot(col_ix) {
             return Column::new("__add_column__", "+")
@@ -2141,13 +2204,15 @@ impl TableDelegate for TreeGridDelegate {
             return Column::new("unknown", "");
         };
 
+        let resolved_width = self.resolved_column_width(col);
         let mut c = Column::new(col.name.clone(), col.display_name.clone())
-            .width(col.width_px)
-            .min_width(px(64.0))
+            .width(px(resolved_width))
+            .min_width(px(MIN_COLUMN_WIDTH_PX))
+            .max_width(px(MAX_COLUMN_WIDTH_PX))
             .resizable(true)
             .movable(false);
 
-        if self.is_primary_data_col(col_ix) {
+        if self.freeze_first_column && self.is_primary_data_col(col_ix) {
             c = c.fixed_left();
         }
         if col.col_type.is_numeric() || col.is_formula {
@@ -2301,7 +2366,6 @@ impl TableDelegate for TreeGridDelegate {
         let is_formula = col.is_formula || col.col_type == ColType::Formula;
         let icon_name = col_type_icon(&col);
         let read_only = self.read_only;
-        let can_hide = self.visible_col_indices.len() > 1;
         let can_delete = !read_only && self.snapshot.schema.columns.len() > 1;
         let ws = self.workspace.clone();
 
@@ -2408,6 +2472,7 @@ impl TableDelegate for TreeGridDelegate {
         };
 
         let col_ctx_name = col.name.clone();
+        let is_primary = self.is_primary_data_col(col_ix);
         let table_ent = cx.entity();
         h_flex()
             .id(("col-hdr-wrap", col.id as usize))
@@ -2421,9 +2486,7 @@ impl TableDelegate for TreeGridDelegate {
                 table_ent.read(cx).delegate().build_column_menu(
                     menu,
                     col_ctx_name.clone(),
-                    read_only,
-                    can_hide,
-                    can_delete,
+                    is_primary,
                     cx,
                 )
             })
@@ -3377,8 +3440,173 @@ impl TableDelegate for TreeGridDelegate {
         _cx: &mut Context<TableState<Self>>,
     ) -> Option<Pixels> {
         let col = self.visible_column(col_ix)?;
-        Some(px(col.width_px.max(100.0)))
+        let is_primary = self.is_primary_data_col(col_ix);
+        let width = estimate_fit_column_content_width_px(
+            &self.snapshot,
+            &self.ref_index,
+            &self.ref_schemas,
+            col,
+            is_primary,
+        );
+        Some(px(width))
     }
+}
+
+const FIT_COLUMN_MAX_SAMPLE_ROWS: usize = 500;
+
+/// Fast, deterministic logical-pixel width estimate for single-line text (ASCII + CJK aware).
+fn estimate_text_width_px(text: &str, font_px: f32) -> f32 {
+    text.chars()
+        .map(|ch| {
+            if ch.is_ascii() {
+                match ch {
+                    'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | ' ' => {
+                        font_px * 0.32
+                    }
+                    'm' | 'w' | 'M' | 'W' => font_px * 0.82,
+                    _ if ch.is_ascii_uppercase() => font_px * 0.66,
+                    _ => font_px * 0.56,
+                }
+            } else {
+                // CJK ideographs, emoji, and full-width symbols.
+                font_px * 1.02
+            }
+        })
+        .sum()
+}
+
+/// Measure the desired inner content width (excluding `TableState` cell padding) for `col`,
+/// sampling header + up to `FIT_COLUMN_MAX_SAMPLE_ROWS` visible rows, clamped to `[64, 960]`.
+pub(crate) fn estimate_fit_column_content_width_px(
+    snapshot: &TableSnapshot,
+    ref_index: &RefTableIndex,
+    ref_schemas: &HashMap<String, TableSchema>,
+    col: &ColumnSchema,
+    is_primary: bool,
+) -> f32 {
+    // Header: type icon (12px) + gap (6px) + label + sort/popover margin (28px).
+    let mut best = estimate_text_width_px(&col.display_name, 12.5) + 46.0;
+    let is_tree = snapshot.is_tree_view();
+
+    for vis in snapshot
+        .tree
+        .visible_rows
+        .iter()
+        .take(FIT_COLUMN_MAX_SAMPLE_ROWS)
+    {
+        let val = snapshot.cell_value(vis.row_id, col);
+        let mut cell_w = match col.col_type {
+            ColType::Boolean => 28.0,
+            ColType::SingleSelect => {
+                let s = val.display_string();
+                if s.is_empty() {
+                    0.0
+                } else {
+                    estimate_text_width_px(&s, 12.0) + 22.0
+                }
+            }
+            ColType::MultiSelect => {
+                if let CellValue::MultiSelect(items) = val {
+                    if items.is_empty() {
+                        0.0
+                    } else {
+                        let pills: f32 = items
+                            .iter()
+                            .map(|s| estimate_text_width_px(s, 12.0) + 18.0)
+                            .sum();
+                        let gaps = (items.len().saturating_sub(1) as f32) * 4.0;
+                        pills + gaps
+                    }
+                } else {
+                    0.0
+                }
+            }
+            ColType::Reference => {
+                let label = val
+                    .as_row_id()
+                    .map(|id| resolve_ref_label(col, id, ref_index, ref_schemas))
+                    .unwrap_or_default();
+                if label.is_empty() {
+                    0.0
+                } else {
+                    estimate_text_width_px(&label, 12.5) + 26.0
+                }
+            }
+            ColType::Formula => {
+                let s = format_formula_display(val, col.options.unit.as_deref());
+                estimate_text_width_px(&s, 13.0) + 8.0
+            }
+            ColType::Number | ColType::Integer => {
+                let s = if col.is_formula {
+                    format_formula_display(val, col.options.unit.as_deref())
+                } else {
+                    val.display_string()
+                };
+                let stepper_extra = if col.options.stepper && !col.is_formula {
+                    48.0
+                } else {
+                    0.0
+                };
+                estimate_text_width_px(&s, 13.0) + stepper_extra + 8.0
+            }
+            ColType::Text | ColType::Date => {
+                let s = if col.is_formula {
+                    format_formula_display(val, col.options.unit.as_deref())
+                } else {
+                    val.display_string()
+                };
+                estimate_text_width_px(&s, 13.0) + 8.0
+            }
+        };
+
+        if is_primary && is_tree {
+            // Tree indentation (depth * 18px) + chevron (22px) + hover quick-add `+` button (26px).
+            cell_w += (vis.depth as f32) * 18.0 + 48.0;
+        }
+        if cell_w > best {
+            best = cell_w;
+        }
+    }
+
+    // Reserve a modest breathing margin and clamp within valid logical bounds.
+    // (`gpui-component` adds cell horizontal padding and clamps again to `[64, 960]`.)
+    best.ceil().clamp(MIN_COLUMN_WIDTH_PX, MAX_COLUMN_WIDTH_PX)
+}
+
+fn resolve_ref_label(
+    col: &ColumnSchema,
+    row_id: RowId,
+    ref_index: &RefTableIndex,
+    ref_schemas: &HashMap<String, TableSchema>,
+) -> String {
+    let Some(ref_table) = col.options.ref_table.as_deref() else {
+        return format!("#{row_id}");
+    };
+    let Some(target_row) = ref_index
+        .tables
+        .get(ref_table)
+        .and_then(|rows| rows.get(&row_id))
+    else {
+        return format!("#{row_id}");
+    };
+    if let Some(display_col) = col.options.ref_display_col.as_deref()
+        && let Some(val) = target_row.get(display_col)
+    {
+        let s = val.display_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    if let Some(target_schema) = ref_schemas.get(ref_table)
+        && let Some(primary) = target_schema.primary_column()
+        && let Some(val) = target_row.get(&primary.name)
+    {
+        let s = val.display_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    format!("#{row_id}")
 }
 
 pub fn format_group_agg(
@@ -3504,4 +3732,107 @@ fn render_selection_box(
                     .bg(theme.primary_foreground),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use teabloom_core::{ColumnOptions, RowData};
+
+    #[test]
+    fn estimate_fit_column_accounts_for_tree_indent_cjk_and_clamps() {
+        let now = Utc::now();
+        let schema = TableSchema {
+            id: 1,
+            name: "t".into(),
+            display_name: "T".into(),
+            tree_enabled: true,
+            primary_col_id: Some(1),
+            columns: vec![
+                ColumnSchema {
+                    id: 1,
+                    table_id: 1,
+                    name: "title".into(),
+                    display_name: "Title".into(),
+                    col_type: ColType::Text,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 0,
+                    options: ColumnOptions::default(),
+                    width_px: 160.0,
+                    position: 0,
+                },
+                ColumnSchema {
+                    id: 2,
+                    table_id: 1,
+                    name: "notes".into(),
+                    display_name: "N".into(),
+                    col_type: ColType::Text,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 0,
+                    options: ColumnOptions::default(),
+                    width_px: 160.0,
+                    position: 1,
+                },
+            ],
+        };
+        let rows = vec![
+            RowData {
+                id: 1,
+                parent_id: None,
+                sort_order: 1.0,
+                row_version: 1,
+                values: BTreeMap::from([
+                    ("title".into(), CellValue::Text("Root".into())),
+                    ("notes".into(), CellValue::Text("x".into())),
+                ]),
+                created_at: now,
+                updated_at: now,
+            },
+            RowData {
+                id: 2,
+                parent_id: Some(1),
+                sort_order: 1.0,
+                row_version: 1,
+                values: BTreeMap::from([
+                    ("title".into(), CellValue::Text("子任务冻结首列测算".into())),
+                    ("notes".into(), CellValue::Text("a".repeat(500))),
+                ]),
+                created_at: now,
+                updated_at: now,
+            },
+        ];
+        let mut snap = TableSnapshot::new(schema.clone(), rows);
+        snap.expand_all();
+
+        let refs = RefTableIndex::default();
+        let ref_schemas = HashMap::new();
+        let primary_w = estimate_fit_column_content_width_px(
+            &snap,
+            &refs,
+            &ref_schemas,
+            &schema.columns[0],
+            true,
+        );
+        let non_primary_w = estimate_fit_column_content_width_px(
+            &snap,
+            &refs,
+            &ref_schemas,
+            &schema.columns[0],
+            false,
+        );
+        assert!(primary_w > non_primary_w);
+        assert!((MIN_COLUMN_WIDTH_PX..=MAX_COLUMN_WIDTH_PX).contains(&primary_w));
+
+        let long_w = estimate_fit_column_content_width_px(
+            &snap,
+            &refs,
+            &ref_schemas,
+            &schema.columns[1],
+            false,
+        );
+        assert_eq!(long_w, MAX_COLUMN_WIDTH_PX);
+    }
 }

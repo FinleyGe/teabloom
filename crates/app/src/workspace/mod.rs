@@ -96,6 +96,7 @@ gpui_kit::actions!(
         ExpandAllRows,
         CollapseAllRows,
         ToggleRowNumbers,
+        ToggleFreezeFirstColumn,
         ToggleDarkMode
     ]
 );
@@ -641,6 +642,9 @@ impl WorkspaceView {
                     this.sync_selection_from_row_ix(None, cx);
                     cx.notify();
                 }
+                TableEvent::ColumnWidthsChanged(widths) => {
+                    this.handle_column_widths_changed(widths, window, cx);
+                }
                 _ => {}
             },
         ));
@@ -909,6 +913,9 @@ impl Render for WorkspaceView {
             }))
             .on_action(cx.listener(|this, _: &ToggleRowNumbers, window, cx| {
                 this.toggle_row_numbers(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleFreezeFirstColumn, window, cx| {
+                this.toggle_freeze_first_column(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleDarkMode, window, cx| {
                 this.toggle_dark_mode(window, cx);

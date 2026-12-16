@@ -821,6 +821,12 @@ impl WorkspaceView {
                                 let show_row_nums = self
                                     .active_view()
                                     .is_none_or(|v| v.config.show_row_numbers);
+                                let freeze_first_col = self
+                                    .active_view()
+                                    .is_none_or(|v| v.config.freeze_first_column);
+                                let has_custom_widths = self
+                                    .active_view()
+                                    .is_some_and(|v| !v.config.column_widths.is_empty());
                                 let ws_fields = ws_weak.clone();
                                 el.child(
                                     Button::new("btn-fields-visibility")
@@ -834,6 +840,7 @@ impl WorkspaceView {
                                         .label(fields_label)
                                         .dropdown_menu(move |mut menu, _window, _cx| {
                                             let ws_rn = ws_fields.clone();
+                                            let ws_frz = ws_fields.clone();
                                             menu = menu
                                                 .item(
                                                     PopupMenuItem::new(locale.menu_row_numbers())
@@ -843,6 +850,19 @@ impl WorkspaceView {
                                                                 ws.toggle_row_numbers(window, cx);
                                                             });
                                                         }),
+                                                )
+                                                .item(
+                                                    PopupMenuItem::new(
+                                                        locale.menu_freeze_first_column(),
+                                                    )
+                                                    .checked(freeze_first_col)
+                                                    .on_click(move |_, window, cx| {
+                                                        let _ = ws_frz.update(cx, |ws, cx| {
+                                                            ws.toggle_freeze_first_column(
+                                                                window, cx,
+                                                            );
+                                                        });
+                                                    }),
                                                 )
                                                 .separator();
                                             for (col_name, col_title) in &cols_for_menu {
@@ -874,6 +894,19 @@ impl WorkspaceView {
                                                         }),
                                                 );
                                             }
+                                            let ws_reset_all = ws_fields.clone();
+                                            menu = menu.separator().item(
+                                                PopupMenuItem::new(
+                                                    locale.menu_reset_all_column_widths(),
+                                                )
+                                                .icon(IconName::RefreshCw)
+                                                .disabled(!has_custom_widths)
+                                                .on_click(move |_, window, cx| {
+                                                    let _ = ws_reset_all.update(cx, |ws, cx| {
+                                                        ws.reset_all_column_widths(window, cx);
+                                                    });
+                                                }),
+                                            );
                                             menu
                                         }),
                                 )

@@ -118,6 +118,8 @@ impl WorkspaceView {
                 &view.config.hidden_columns,
                 &view.config.column_order,
                 view.config.show_row_numbers,
+                view.config.freeze_first_column,
+                &view.config.column_widths,
                 is_read_only,
             );
             table.refresh(cx);
@@ -130,6 +132,109 @@ impl WorkspaceView {
         };
         view.config.show_row_numbers = !view.config.show_row_numbers;
         self.apply_active_view_to_grid(cx);
+        self.schedule_active_view_save(window, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_freeze_first_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.active_view_mut() else {
+            return;
+        };
+        if matches!(view.view_type, ViewType::Kanban | ViewType::Gantt) {
+            return;
+        }
+        view.config.freeze_first_column = !view.config.freeze_first_column;
+        self.apply_active_view_to_grid(cx);
+        self.schedule_active_view_save(window, cx);
+        cx.notify();
+    }
+
+    pub fn reset_column_width(
+        &mut self,
+        col_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.active_view_mut() else {
+            return;
+        };
+        if view.config.column_widths.remove(&col_name).is_none() {
+            return;
+        }
+        self.apply_active_view_to_grid(cx);
+        self.schedule_active_view_save(window, cx);
+        cx.notify();
+    }
+
+    pub fn reset_all_column_widths(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.active_view_mut() else {
+            return;
+        };
+        if view.config.column_widths.is_empty() {
+            return;
+        }
+        view.config.column_widths.clear();
+        self.apply_active_view_to_grid(cx);
+        self.schedule_active_view_save(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn handle_column_widths_changed(
+        &mut self,
+        widths: &[gpui_kit::Pixels],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .active_view()
+            .is_none_or(|v| matches!(v.view_type, ViewType::Kanban | ViewType::Gantt))
+        {
+            return;
+        }
+        let candidates: Vec<(String, f32, f32)> = {
+            let delegate = self.table_state.read(cx).delegate();
+            widths
+                .iter()
+                .enumerate()
+                .filter_map(|(col_ix, &w_px)| {
+                    let col = delegate.visible_column(col_ix)?;
+                    let rounded = f32::from(w_px).round();
+                    let clamped = teabloom_core::clamp_column_width(rounded)?;
+                    let default_w = teabloom_core::clamp_column_width(col.width_px).unwrap_or(160.0);
+                    Some((col.name.clone(), clamped, default_w))
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            return;
+        }
+
+        let mut changed = false;
+        let updated_map = {
+            let Some(view) = self.active_view_mut() else {
+                return;
+            };
+            for (col_name, new_w, default_w) in candidates {
+                let prev_w = view
+                    .config
+                    .column_widths
+                    .get(&col_name)
+                    .copied()
+                    .unwrap_or(default_w);
+                if (new_w - prev_w).abs() >= 0.5 {
+                    view.config.column_widths.insert(col_name, new_w);
+                    changed = true;
+                }
+            }
+            if !changed {
+                return;
+            }
+            view.config.column_widths.clone()
+        };
+
+        self.table_state.update(cx, |table, _| {
+            table.delegate_mut().set_column_widths(&updated_map);
+        });
         self.schedule_active_view_save(window, cx);
         cx.notify();
     }

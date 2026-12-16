@@ -358,6 +358,22 @@ impl Locale {
         self.pick("Hide in this view", "在此视图隐藏")
     }
 
+    pub fn col_menu_freeze_first_column(self) -> &'static str {
+        self.pick("Freeze first column", "冻结首列")
+    }
+
+    pub fn col_menu_unfreeze_first_column(self) -> &'static str {
+        self.pick("Unfreeze first column", "取消冻结首列")
+    }
+
+    pub fn col_menu_reset_width(self) -> &'static str {
+        self.pick("Reset column width", "重置列宽")
+    }
+
+    pub fn menu_reset_all_column_widths(self) -> &'static str {
+        self.pick("Reset all column widths", "重置全部列宽")
+    }
+
     pub fn col_menu_delete(self) -> &'static str {
         self.pick("Delete column", "删除列")
     }
@@ -1788,6 +1804,10 @@ impl Locale {
         self.pick("Row Numbers (#)", "显示行号 (#)")
     }
 
+    pub fn menu_freeze_first_column(self) -> &'static str {
+        self.pick("Freeze First Column", "冻结首列")
+    }
+
     pub fn ph_default_value(self) -> &'static str {
         self.pick("Default value (optional)", "默认值（可选）")
     }
@@ -2834,6 +2854,10 @@ impl Locale {
 
     pub fn palette_act_toggle_row_numbers(self) -> &'static str {
         self.pick("Toggle Row Numbers (#)", "切换行号列（#）")
+    }
+
+    pub fn palette_act_toggle_freeze_first_column(self) -> &'static str {
+        self.pick("Toggle Freeze First Column", "切换冻结首列")
     }
 
     pub fn palette_act_focus_filter(self) -> &'static str {

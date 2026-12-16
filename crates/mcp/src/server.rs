@@ -1132,4 +1132,61 @@ mod tests {
         };
         assert!(validate_or_default_gantt_config(&snap.schema, &mut bad_color).is_err());
     }
+
+    #[test]
+    fn mcp_view_config_freeze_and_column_widths_merge_clamp_and_validate() {
+        use crate::params::McpViewConfigParam;
+
+        let mut cfg: ViewConfig = serde_json::from_value(json!({
+            "filter_query": "tea",
+            "freeze_first_column": true,
+            "column_widths": { "title": 240.0, "status": 130.0 },
+            "future_view": { "zoom": "week" }
+        }))
+        .unwrap();
+
+        // Partial update merges column_widths, clamps bounds, and preserves untouched keys + extra.
+        let patch: McpViewConfigParam = serde_json::from_value(json!({
+            "freeze_first_column": false,
+            "column_widths": { "title": 30.0, "notes": 1500.0 }
+        }))
+        .unwrap();
+        patch.apply_to(&mut cfg).unwrap();
+
+        assert!(!cfg.freeze_first_column);
+        assert_eq!(cfg.filter_query, "tea");
+        assert_eq!(
+            cfg.column_widths.get("title"),
+            Some(&teabloom_core::MIN_COLUMN_WIDTH_PX)
+        );
+        assert_eq!(cfg.column_widths.get("status"), Some(&130.0));
+        assert_eq!(
+            cfg.column_widths.get("notes"),
+            Some(&teabloom_core::MAX_COLUMN_WIDTH_PX)
+        );
+        assert!(cfg.extra.contains_key("future_view"));
+
+        // clear_column_widths resets all widths while preserving freeze_first_column and extra.
+        let clear_patch: McpViewConfigParam = serde_json::from_value(json!({
+            "clear_column_widths": true
+        }))
+        .unwrap();
+        clear_patch.apply_to(&mut cfg).unwrap();
+        assert!(cfg.column_widths.is_empty());
+        assert!(!cfg.freeze_first_column);
+        assert!(cfg.extra.contains_key("future_view"));
+
+        // Invalid widths and synthetic column keys are rejected.
+        let bad_width: McpViewConfigParam = serde_json::from_value(json!({
+            "column_widths": { "title": 0.0 }
+        }))
+        .unwrap();
+        assert!(bad_width.into_view_config().is_err());
+
+        let bad_key: McpViewConfigParam = serde_json::from_value(json!({
+            "column_widths": { "__select__": 40.0 }
+        }))
+        .unwrap();
+        assert!(bad_key.into_view_config().is_err());
+    }
 }

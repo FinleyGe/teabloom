@@ -127,7 +127,11 @@ impl WorkspaceView {
     }
 
     fn palette_action_context(&self, cx: &App) -> PaletteActionContext {
+        let is_kanban_view = self
+            .active_view()
+            .is_some_and(|v| matches!(v.view_type, ViewType::Kanban | ViewType::Gantt));
         let is_tree_view = !self.active_table_name.is_empty()
+            && !is_kanban_view
             && self
                 .table_state
                 .read(cx)
@@ -139,6 +143,7 @@ impl WorkspaceView {
             is_blocking_grid: self.loading_phase.is_blocking_grid(),
             has_active_table: !self.active_table_name.is_empty(),
             is_tree_view,
+            is_kanban_view,
             can_undo: self.undo.can_undo(&self.active_table_name),
             can_redo: self.undo.can_redo(&self.active_table_name),
             is_macos: cfg!(target_os = "macos"),
@@ -468,6 +473,10 @@ impl WorkspaceView {
             }
             PaletteActionId::ToggleRowNumbers => {
                 self.toggle_row_numbers(window, cx);
+                self.focus_grid(window, cx);
+            }
+            PaletteActionId::ToggleFreezeFirstColumn => {
+                self.toggle_freeze_first_column(window, cx);
                 self.focus_grid(window, cx);
             }
             PaletteActionId::FocusFilter => self.focus_filter_input(window, cx),
@@ -935,6 +944,7 @@ fn palette_item_icon(cmd: &PaletteCommand, ws: &WorkspaceView, _cx: &App) -> Ico
             PaletteActionId::ToggleLeftSidebar => IconName::PanelLeft,
             PaletteActionId::ToggleRightDock => IconName::PanelRight,
             PaletteActionId::ToggleRowNumbers => IconName::Hash,
+            PaletteActionId::ToggleFreezeFirstColumn => IconName::PanelLeft,
             PaletteActionId::FocusFilter => IconName::Search,
             PaletteActionId::OpenSettings => IconName::Settings,
             PaletteActionId::CheckForUpdates => IconName::Download,

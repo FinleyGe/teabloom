@@ -35,6 +35,7 @@ pub enum PaletteActionId {
     ToggleLeftSidebar,
     ToggleRightDock,
     ToggleRowNumbers,
+    ToggleFreezeFirstColumn,
     FocusFilter,
     OpenSettings,
     CheckForUpdates,
@@ -90,6 +91,7 @@ pub struct PaletteActionContext {
     pub is_blocking_grid: bool,
     pub has_active_table: bool,
     pub is_tree_view: bool,
+    pub is_kanban_view: bool,
     pub can_undo: bool,
     pub can_redo: bool,
     pub is_macos: bool,
@@ -334,6 +336,12 @@ const ACTION_SPECS: &[ActionSpec] = &[
         shortcut_other: None,
     },
     ActionSpec {
+        id: PaletteActionId::ToggleFreezeFirstColumn,
+        aliases: "toggle freeze unfreeze pin first primary column sticky 冻结 取消冻结 首列 主列 固定",
+        shortcut_macos: None,
+        shortcut_other: None,
+    },
+    ActionSpec {
         id: PaletteActionId::FocusFilter,
         aliases: "focus filter search find toolbar 过滤 筛选 搜索",
         shortcut_macos: Some("⌘F"),
@@ -384,6 +392,9 @@ pub fn action_title(id: PaletteActionId, locale: Locale) -> &'static str {
         PaletteActionId::ToggleLeftSidebar => locale.palette_act_toggle_left_sidebar(),
         PaletteActionId::ToggleRightDock => locale.palette_act_toggle_right_dock(),
         PaletteActionId::ToggleRowNumbers => locale.palette_act_toggle_row_numbers(),
+        PaletteActionId::ToggleFreezeFirstColumn => {
+            locale.palette_act_toggle_freeze_first_column()
+        }
         PaletteActionId::FocusFilter => locale.palette_act_focus_filter(),
         PaletteActionId::OpenSettings => locale.palette_act_open_settings(),
         PaletteActionId::CheckForUpdates => locale.palette_act_check_updates(),
@@ -425,6 +436,17 @@ pub fn action_disabled_reason(
                 Some(PaletteDisabledReason::Loading)
             } else if !ctx.has_active_table {
                 Some(PaletteDisabledReason::NoActiveTable)
+            } else {
+                None
+            }
+        }
+        PaletteActionId::ToggleFreezeFirstColumn => {
+            if ctx.is_blocking_grid {
+                Some(PaletteDisabledReason::Loading)
+            } else if !ctx.has_active_table {
+                Some(PaletteDisabledReason::NoActiveTable)
+            } else if ctx.is_kanban_view {
+                Some(PaletteDisabledReason::Unavailable)
             } else {
                 None
             }
@@ -495,6 +517,9 @@ pub fn filter_static_items(
 
     let mut actions = Vec::new();
     for spec in ACTION_SPECS {
+        if spec.id == PaletteActionId::ToggleFreezeFirstColumn && action_ctx.is_kanban_view {
+            continue;
+        }
         let title = action_title(spec.id, locale);
         let disabled_reason = action_disabled_reason(spec.id, action_ctx);
         let score = if is_empty {
@@ -1008,6 +1033,7 @@ mod tests {
             is_blocking_grid: false,
             has_active_table: true,
             is_tree_view: true,
+            is_kanban_view: false,
             can_undo: true,
             can_redo: false,
             is_macos: false,
@@ -1079,6 +1105,7 @@ mod tests {
             is_blocking_grid: false,
             has_active_table: true,
             is_tree_view: false,
+            is_kanban_view: false,
             can_undo: true,
             can_redo: true,
             is_macos: true,
@@ -1199,6 +1226,7 @@ mod tests {
             is_blocking_grid: false,
             has_active_table: true,
             is_tree_view: true,
+            is_kanban_view: false,
             can_undo: false,
             can_redo: false,
             is_macos: true,
@@ -1240,6 +1268,7 @@ mod tests {
             is_blocking_grid: false,
             has_active_table: true,
             is_tree_view: true,
+            is_kanban_view: false,
             can_undo: false,
             can_redo: false,
             is_macos: false,
@@ -1253,5 +1282,35 @@ mod tests {
             row_hits_to_items(&row_hits, Locale::ZhCn),
         );
         assert!(merged.is_empty());
+    }
+
+    #[test]
+    fn freeze_first_column_action_hidden_in_kanban_and_searchable_in_grid() {
+        let grid_ctx = PaletteActionContext {
+            is_read_only: false,
+            is_blocking_grid: false,
+            has_active_table: true,
+            is_tree_view: true,
+            is_kanban_view: false,
+            can_undo: false,
+            can_redo: false,
+            is_macos: false,
+        };
+        let grid_hits = filter_static_items("冻结", Locale::ZhCn, grid_ctx, &[], "todos", &[], None);
+        assert!(grid_hits.iter().any(|i| matches!(
+            i.command,
+            PaletteCommand::Action(PaletteActionId::ToggleFreezeFirstColumn)
+        )));
+
+        let kanban_ctx = PaletteActionContext {
+            is_kanban_view: true,
+            ..grid_ctx
+        };
+        let kanban_hits =
+            filter_static_items("freeze", Locale::En, kanban_ctx, &[], "todos", &[], None);
+        assert!(!kanban_hits.iter().any(|i| matches!(
+            i.command,
+            PaletteCommand::Action(PaletteActionId::ToggleFreezeFirstColumn)
+        )));
     }
 }

@@ -61,10 +61,11 @@ pub use model::{
     ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch,
     ConditionalStyleRule, FilterCombinator, FilterGroup, FilterOp, FilterRule, FormulaError,
     GanttScale, GanttViewConfig, GetTreeOptions, GroupAggOp, GroupByConfig, KanbanViewConfig,
-    MAX_BATCH_ROW_OPS, NewColumnDef, NewTableDef, PageLayout, QueryRowsOptions, RollbackResult,
-    RowAuditEntry, RowData, RowId, SelectOption, SortDirection, SortSpec, StyleConditionOp,
-    StyleTarget, TableSchema, TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink,
-    WidgetLinkKind, build_default_row_values,
+    MAX_BATCH_ROW_OPS, MAX_COLUMN_WIDTH_PX, MIN_COLUMN_WIDTH_PX, NewColumnDef, NewTableDef,
+    PageLayout, QueryRowsOptions, RollbackResult, RowAuditEntry, RowData, RowId, SelectOption,
+    SortDirection, SortSpec, StyleConditionOp, StyleTarget, TableSchema, TableSummary, ViewConfig,
+    ViewDef, ViewType, WidgetLink, WidgetLinkKind, build_default_row_values, clamp_column_width,
+    sanitize_column_widths,
 };
 pub use pg::{PgStore, validate_batch_ops_structure};
 pub use realtime::{

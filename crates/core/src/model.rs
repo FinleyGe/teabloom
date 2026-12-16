@@ -1111,6 +1111,46 @@ pub struct GroupByConfig {
     pub aggregations: BTreeMap<String, GroupAggOp>,
 }
 
+pub const MIN_COLUMN_WIDTH_PX: f32 = 64.0;
+pub const MAX_COLUMN_WIDTH_PX: f32 = 960.0;
+
+/// Clamp a logical pixel column width into `[64.0, 960.0]`, returning `None`
+/// for non-finite or non-positive values.
+pub fn clamp_column_width(width: f32) -> Option<f32> {
+    if !width.is_finite() || width <= 0.0 {
+        return None;
+    }
+    Some(width.clamp(MIN_COLUMN_WIDTH_PX, MAX_COLUMN_WIDTH_PX))
+}
+
+/// Sanitize a column-width map: drop empty/synthetic keys (`__*`) and non-finite/non-positive
+/// widths, clamping valid widths into `[64.0, 960.0]`.
+pub fn sanitize_column_widths(widths: &BTreeMap<String, f32>) -> BTreeMap<String, f32> {
+    widths
+        .iter()
+        .filter_map(|(k, &v)| {
+            let key = k.trim();
+            if key.is_empty() || key.starts_with("__") {
+                return None;
+            }
+            clamp_column_width(v).map(|clamped| (key.to_string(), clamped))
+        })
+        .collect()
+}
+
+fn deserialize_column_widths<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, f32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<BTreeMap<String, f32>>::deserialize(deserializer)?;
+    Ok(raw
+        .as_ref()
+        .map(sanitize_column_widths)
+        .unwrap_or_default())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ViewConfig {
     #[serde(default)]
@@ -1123,6 +1163,16 @@ pub struct ViewConfig {
     pub column_order: Vec<String>,
     #[serde(default = "default_true")]
     pub show_row_numbers: bool,
+    /// Freeze the left gutter (selection + row numbers) and primary column while scrolling horizontally.
+    #[serde(default = "default_true")]
+    pub freeze_first_column: bool,
+    /// Per-view persisted logical pixel column widths keyed by physical column name.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_column_widths",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub column_widths: BTreeMap<String, f32>,
     /// Kanban-specific view settings (isolated top-level namespace).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kanban: Option<KanbanViewConfig>,
@@ -1141,6 +1191,18 @@ pub struct ViewConfig {
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
+impl ViewConfig {
+    /// Resolve the effective logical width for `col`: view override (clamped) -> schema default (clamped) -> 160px.
+    pub fn resolved_column_width(&self, col: &ColumnSchema) -> f32 {
+        self.column_widths
+            .get(&col.name)
+            .copied()
+            .and_then(clamp_column_width)
+            .or_else(|| clamp_column_width(col.width_px))
+            .unwrap_or(160.0)
+    }
+}
+
 impl Default for ViewConfig {
     fn default() -> Self {
         Self {
@@ -1149,6 +1211,8 @@ impl Default for ViewConfig {
             hidden_columns: Vec::new(),
             column_order: Vec::new(),
             show_row_numbers: true,
+            freeze_first_column: true,
+            column_widths: BTreeMap::new(),
             kanban: None,
             gantt: None,
             filters: None,
@@ -1436,6 +1500,8 @@ mod tests {
     fn view_config_deserializes_legacy_json_with_row_numbers_enabled() {
         let cfg: ViewConfig = serde_json::from_str(r#"{"filter_query":"abc"}"#).unwrap();
         assert!(cfg.show_row_numbers);
+        assert!(cfg.freeze_first_column);
+        assert!(cfg.column_widths.is_empty());
         assert_eq!(cfg.filter_query, "abc");
         assert!(cfg.gantt.is_none());
     }
@@ -1465,6 +1531,48 @@ mod tests {
         assert_eq!(reparsed, cfg);
         assert_eq!(ViewType::parse("gantt").unwrap(), ViewType::Gantt);
         assert_eq!(ViewType::Gantt.as_str(), "gantt");
+    }
+
+    #[test]
+    fn view_config_column_widths_sanitizes_clamps_and_preserves_extra() {
+        let cfg: ViewConfig = serde_json::from_str(
+            r#"{
+                "freeze_first_column": false,
+                "column_widths": {
+                    "title": 32.0,
+                    "notes": 2400.0,
+                    "status": 180.0,
+                    "zero": 0.0,
+                    "neg": -10.0,
+                    "__select__": 40.0
+                },
+                "future_ns": {"v": 1}
+            }"#,
+        )
+        .unwrap();
+        assert!(!cfg.freeze_first_column);
+        assert_eq!(cfg.column_widths.get("title"), Some(&MIN_COLUMN_WIDTH_PX));
+        assert_eq!(cfg.column_widths.get("notes"), Some(&MAX_COLUMN_WIDTH_PX));
+        assert_eq!(cfg.column_widths.get("status"), Some(&180.0));
+        assert!(!cfg.column_widths.contains_key("zero"));
+        assert!(!cfg.column_widths.contains_key("neg"));
+        assert!(!cfg.column_widths.contains_key("__select__"));
+        assert!(cfg.extra.contains_key("future_ns"));
+
+        let default_json = serde_json::to_value(ViewConfig::default()).unwrap();
+        assert!(default_json.get("column_widths").is_none());
+        assert_eq!(default_json.get("freeze_first_column"), Some(&serde_json::Value::Bool(true)));
+    }
+
+    #[test]
+    fn clamp_column_width_filters_invalid_values() {
+        assert_eq!(clamp_column_width(f32::NAN), None);
+        assert_eq!(clamp_column_width(f32::INFINITY), None);
+        assert_eq!(clamp_column_width(0.0), None);
+        assert_eq!(clamp_column_width(-5.0), None);
+        assert_eq!(clamp_column_width(20.0), Some(MIN_COLUMN_WIDTH_PX));
+        assert_eq!(clamp_column_width(220.0), Some(220.0));
+        assert_eq!(clamp_column_width(2000.0), Some(MAX_COLUMN_WIDTH_PX));
     }
 
     #[test]

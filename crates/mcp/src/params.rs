@@ -8,7 +8,7 @@ use teabloom_core::{
     ActorSource, BatchRowOp, ChildDeletePolicy, ColType, ColumnOptions, FilterCombinator,
     FilterGroup, FilterOp, FilterRule, GanttScale, GanttViewConfig, GroupAggOp, GroupByConfig,
     KanbanViewConfig, NewColumnDef, RowId, SelectOption, SortDirection, SortSpec, ViewConfig,
-    ViewType,
+    ViewType, clamp_column_width,
 };
 
 use crate::server::map_core_error;
@@ -663,6 +663,15 @@ pub(crate) struct McpViewConfigParam {
     /// Optional toggle for showing row numbers (`#` gutter column).
     #[serde(default)]
     pub(crate) show_row_numbers: Option<bool>,
+    /// Optional toggle for freezing the left gutter and primary column when scrolling horizontally.
+    #[serde(default)]
+    pub(crate) freeze_first_column: Option<bool>,
+    /// Optional per-column logical pixel width overrides (`column_name -> px`, clamped to `[64, 960]`).
+    #[serde(default)]
+    pub(crate) column_widths: Option<BTreeMap<String, f32>>,
+    /// Set to `true` to clear all saved column width overrides on `update_view`.
+    #[serde(default)]
+    pub(crate) clear_column_widths: Option<bool>,
     /// Optional Kanban view configuration (`group_by_column`, `card_columns`, `hide_empty_lanes`).
     #[serde(default)]
     pub(crate) kanban: Option<McpKanbanViewConfigParam>,
@@ -702,6 +711,34 @@ impl McpViewConfigParam {
         }
         if let Some(show) = self.show_row_numbers {
             base.show_row_numbers = show;
+        }
+        if let Some(freeze) = self.freeze_first_column {
+            base.freeze_first_column = freeze;
+        }
+        if self.clear_column_widths == Some(true) {
+            base.column_widths.clear();
+        }
+        if let Some(widths) = self.column_widths {
+            for (raw_col, raw_w) in widths {
+                let col = raw_col.trim();
+                if col.is_empty() || col.starts_with("__") {
+                    return Err(McpError::invalid_params(
+                        format!(
+                            "invalid column_widths key `{raw_col}`; expected a physical column name"
+                        ),
+                        None,
+                    ));
+                }
+                let Some(clamped) = clamp_column_width(raw_w) else {
+                    return Err(McpError::invalid_params(
+                        format!(
+                            "invalid column width `{raw_w}` for column `{col}`; expected a finite positive number"
+                        ),
+                        None,
+                    ));
+                };
+                base.column_widths.insert(col.to_string(), clamped);
+            }
         }
         if let Some(kb_patch) = self.kanban {
             let kb = base

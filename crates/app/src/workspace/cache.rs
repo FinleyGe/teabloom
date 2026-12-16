@@ -358,6 +358,8 @@ impl WorkspaceView {
             hidden_columns,
             column_order,
             show_row_numbers,
+            freeze_first_column,
+            column_widths,
         ) = if let Some(view) = active_view {
             (
                 view.view_type == ViewType::Grid,
@@ -368,6 +370,8 @@ impl WorkspaceView {
                 view.config.hidden_columns,
                 view.config.column_order,
                 view.config.show_row_numbers,
+                view.config.freeze_first_column,
+                view.config.column_widths,
             )
         } else {
             (
@@ -379,6 +383,8 @@ impl WorkspaceView {
                 Vec::new(),
                 Vec::new(),
                 true,
+                true,
+                BTreeMap::new(),
             )
         };
 
@@ -440,6 +446,8 @@ impl WorkspaceView {
                 &hidden_columns,
                 &column_order,
                 show_row_numbers,
+                freeze_first_column,
+                &column_widths,
                 is_read_only,
             );
             table.refresh(cx);
