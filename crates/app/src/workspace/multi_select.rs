@@ -100,7 +100,7 @@ impl WorkspaceView {
             .read(cx)
             .delegate()
             .snapshot
-            .visible_row(row_ix)
+            .data_row_at(row_ix)
             .map(|v| v.row_id);
         if let Some(id) = row_id {
             self.toggle_row_selection_by_id(id, seed_from_active, cx);
@@ -129,7 +129,7 @@ impl WorkspaceView {
             .read(cx)
             .delegate()
             .snapshot
-            .visible_row(row_ix)
+            .data_row_at(row_ix)
             .map(|v| v.row_id);
         if let Some(id) = row_id {
             self.select_row_range_to_id(id, cx);
@@ -213,22 +213,31 @@ impl WorkspaceView {
                     let r = table
                         .selected_row()
                         .or_else(|| {
-                            self.selection.read(cx).active_row_id().and_then(|id| {
-                                delegate
-                                    .snapshot
-                                    .tree
-                                    .visible_rows
-                                    .iter()
-                                    .position(|v| v.row_id == id)
-                            })
+                            self.selection
+                                .read(cx)
+                                .active_row_id()
+                                .and_then(|id| delegate.snapshot.display_index_of_row(id))
                         })
                         .unwrap_or(0);
                     (r, delegate.data_col_offset())
                 }
             };
-            let next_row = (cur_row as isize + delta).clamp(0, (count - 1) as isize) as usize;
-            let rid = delegate.snapshot.visible_row(next_row).map(|v| v.row_id);
-            (count, next_row, cur_col, rid)
+            let display_total = delegate.snapshot.display_count();
+            let mut next_row = cur_row as isize + delta;
+            let mut found = None;
+            while next_row >= 0 && (next_row as usize) < display_total {
+                let candidate = next_row as usize;
+                if let Some(v) = delegate.snapshot.data_row_at(candidate) {
+                    found = Some((candidate, v.row_id));
+                    break;
+                }
+                next_row += if delta >= 0 { 1 } else { -1 };
+            }
+            let (target_ix, rid) = match found {
+                Some((ix, id)) => (ix, Some(id)),
+                None => (cur_row, None),
+            };
+            (display_total, target_ix, cur_col, rid)
         };
         if rows_count == 0 {
             return;
@@ -342,7 +351,7 @@ impl WorkspaceView {
             let delegate = table.delegate();
             table.selected_cell().and_then(|(row_ix, col_ix)| {
                 let col = delegate.visible_column(col_ix)?;
-                let vis = delegate.snapshot.visible_row(row_ix)?;
+                let vis = delegate.snapshot.data_row_at(row_ix)?;
                 Some(format_cell_for_clipboard(delegate, vis.row_id, col))
             })
         };

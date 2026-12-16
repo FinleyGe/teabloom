@@ -70,7 +70,7 @@ impl WorkspaceView {
             if col.is_formula || col.col_type == ColType::Formula {
                 return;
             }
-            let Some(vis) = delegate.snapshot.visible_row(anchor_row_ix) else {
+            let Some(vis) = delegate.snapshot.data_row_at(anchor_row_ix) else {
                 return;
             };
             (col.name.clone(), vis.row_id)
@@ -94,7 +94,7 @@ impl WorkspaceView {
     pub fn update_fill_drag(&mut self, target_row_ix: usize, cx: &mut Context<Self>) {
         self.table_state.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
-            let max_row = delegate.snapshot.visible_count().saturating_sub(1);
+            let max_row = delegate.snapshot.display_count().saturating_sub(1);
             let clamped = target_row_ix.min(max_row);
             if let Some(drag) = &mut delegate.fill_drag
                 && drag.current_row_ix != clamped
@@ -169,7 +169,7 @@ impl WorkspaceView {
         let plan = {
             let table = self.table_state.read(cx);
             let delegate = table.delegate();
-            let total = delegate.snapshot.visible_count();
+            let total = delegate.snapshot.display_count();
             if total == 0 || anchor_row_ix + 1 >= total {
                 return;
             }
@@ -252,7 +252,7 @@ impl WorkspaceView {
             if col.is_formula || col.col_type == ColType::Formula {
                 return;
             }
-            let Some(anchor_vis) = snap.visible_row(anchor_row_ix) else {
+            let Some(anchor_vis) = snap.data_row_at(anchor_row_ix) else {
                 return;
             };
             let Some(anchor_row) = snap.row(anchor_vis.row_id) else {
@@ -268,7 +268,7 @@ impl WorkspaceView {
 
             let target_ids: Vec<RowId> = target_indices
                 .into_iter()
-                .filter_map(|ix| snap.visible_row(ix).map(|v| v.row_id))
+                .filter_map(|ix| snap.data_row_at(ix).map(|v| v.row_id))
                 .collect();
             if target_ids.is_empty() {
                 return;

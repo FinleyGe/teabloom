@@ -16,8 +16,8 @@ P0 全部 4 项已完成并合入主线，详见实施记录 [docs/plans/mcp-and
 
 个人工作流迁移上 Teabloom 后，优先按实际高频摩擦排序拉取：
 
-- [ ] **结构化字段筛选与分组汇总（Group By）**
-  - 在全文过滤之外补齐字段级条件筛选（等于/包含/范围/为空）与按单选列分组折叠 + 每组小计（计数/求和/均值）。
+- [x] **结构化字段筛选与分组汇总（Group By）**
+  - 已交付：全 9 类列（`text`/`number`/`integer`/`boolean`/`date`/`single_select`/`multi_select`/`reference`/`formula`）字段级结构化筛选（`= / ≠ / 包含 / > / ≥ / < / ≤ / 闭区间范围 / 为真 / 为假 / 为空 / 非空`、顶层 `AND`/`OR` 切换、与全文搜索 `filter_query` 和外键过滤 AND 交集叠加、未分组 TreeGrid 保留祖先上下文、未完成/非法草稿与已删列静默跳过）；按任意 `single_select` 列 1 层分组折叠（1A 扁平归组、关闭即刻恢复树形视图与展开态；选项定义顺序→遗留值字典序→底部「未分类」；隐藏 0 行空组）与 2A 分组头行内嵌列对齐小计（非空 `Count` / `Sum` / `Avg`，忽略 `Null` 与公式 `#ERR`，无有效值显示 `—`）；`DisplayRow` 投影层隔离虚拟分组头行（免疫多选、TSV 复制、编辑、填充柄与导出）；`ViewConfig` 向后兼容扩展 `filters`/`group_by` 并通过 `extra` 保留未知顶层键，MCP `list_views`/`create_view`/`update_view` 与 `query_rows(view_id=...)` 全链路打通。
 - [x] **多选批量操作与剪贴板 / 导入导出**（已完成）
   - 已交付：勾选列 + `Cmd/Ctrl+Click` / `Shift+Click` / `Shift+↑↓` / `Shift+Space` / `Cmd+A` / `Esc` 多行选择、批量字段编辑 / 批量删除（含子树保护）/ 批量复制行（`Cmd+D`）/ 批量树缩进与上下移动（单事务 `CoreService::batch_write_rows` + 一步 Undo/Redo）、TSV 复制（`Cmd+C`）、行右键菜单、`Cmd+F` / `Cmd+R` / `F2` / `Cmd+Shift+E/C` 常用快捷键、**CSV（RFC 4180 + UTF-8 BOM）/ JSON 导入导出**（视图/全表导出含公式值与树层级列、导入预览与列映射、全 8 种物理列与 1A/2A 严格校验、3 层树乱序拓扑还原与防环、10 MiB / 5,000 行护栏、单 PostgreSQL 事务原子写入 `CoreService::import_rows` + `batch_id` 审计归因 + 单事务 `Cmd+Z` 撤销/重做与 `DemoInMemory` 兼容），以及 **TSV / Excel 直接粘贴进表格**（`Cmd/Ctrl+V` 仅绑 `TeabloomGrid && !Input` + 多层编辑/弹窗/写队列守卫、`Edit → Paste` 与单元格/行右键「粘贴 / 粘贴为新行」、Excel 引号转义/BOM/尾随换行纯 Rust 解析器、表内自复制首行表头自动识别、公式列静默跳过、1A 表尾溢出自动追加与 2A 右侧超列截断提示、10 MiB / 5,000 行 / 50,000 格护栏、单 PostgreSQL 事务 `CoreService::paste_rows` + `batch_id`/`paste_tsv` 审计归因 + `UndoEntry::BatchPaste` 一步原子撤销/重做与 `DemoInMemory` 一致性）。
 - [ ] **更多视图类型（复用 `teabloom_meta.views`）**（看板视图 Kanban 已交付；剩余日历/时间线视图）

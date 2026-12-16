@@ -1,10 +1,13 @@
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::error::{CoreError, Result};
+use crate::filter::{
+    cell_as_f64, count_active_filter_rules, evaluate_filter_group, is_cell_empty,
+};
 use crate::model::{
-    CellValue, ChildDeletePolicy, ColId, ColType, ColumnSchema, ColumnUpdatePatch, RowData, RowId,
-    SortDirection, SortSpec, TableSchema,
+    CellValue, ChildDeletePolicy, ColId, ColType, ColumnSchema, ColumnUpdatePatch, FilterGroup,
+    GroupAggOp, GroupByConfig, RowData, RowId, SortDirection, SortSpec, TableSchema,
 };
 
 pub const SORT_ORDER_STEP: f64 = 1000.0;
@@ -37,6 +40,34 @@ pub enum SortOrderPlan {
     },
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum GroupAggValue {
+    Empty,
+    Count(usize),
+    Sum(f64),
+    Avg(f64),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupHeaderRow {
+    /// `None` represents the bottom "Uncategorized" bucket (Null or blank single-select values).
+    pub key: Option<String>,
+    /// Option label for named buckets (empty string for Uncategorized; UI localizes when `key.is_none()`).
+    pub label: String,
+    pub color: Option<String>,
+    pub bg_color: Option<String>,
+    pub text_color: Option<String>,
+    pub row_count: usize,
+    pub collapsed: bool,
+    pub aggregates: BTreeMap<String, GroupAggValue>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DisplayRow {
+    GroupHeader(GroupHeaderRow),
+    Data(VisibleRow),
+}
+
 #[derive(Debug, Clone)]
 pub struct TableSnapshot {
     pub schema: TableSchema,
@@ -45,6 +76,11 @@ pub struct TableSnapshot {
     pub tree: TreeIndex,
     pub sort: Option<SortSpec>,
     pub filter_query: String,
+    pub structured_filters: Option<FilterGroup>,
+    pub group_by: Option<GroupByConfig>,
+    pub collapsed_groups: HashSet<Option<String>>,
+    pub display_rows: Vec<DisplayRow>,
+    pub matched_row_ids: Vec<RowId>,
     pub foreign_key_filter: Option<(String, RowId)>,
     /// When true, flatten tree tables into a flat list view without mutating `schema.tree_enabled`.
     pub flat_mode: bool,
@@ -93,6 +129,11 @@ impl TableSnapshot {
             },
             sort: None,
             filter_query: String::new(),
+            structured_filters: None,
+            group_by: None,
+            collapsed_groups: HashSet::new(),
+            display_rows: Vec::new(),
+            matched_row_ids: Vec::new(),
             foreign_key_filter: None,
             flat_mode: false,
         };
@@ -199,13 +240,55 @@ impl TableSnapshot {
         self.tree.visible_rows.len()
     }
 
+    pub fn display_row(&self, display_ix: usize) -> Option<&DisplayRow> {
+        self.display_rows.get(display_ix)
+    }
+
+    pub fn display_count(&self) -> usize {
+        self.display_rows.len()
+    }
+
+    /// Return the underlying real `VisibleRow` if `display_ix` points to a data row (returns
+    /// `None` for virtual group header rows or out-of-bounds indices).
+    pub fn data_row_at(&self, display_ix: usize) -> Option<&VisibleRow> {
+        match self.display_rows.get(display_ix) {
+            Some(DisplayRow::Data(vr)) => Some(vr),
+            _ => None,
+        }
+    }
+
+    pub fn display_index_of_row(&self, row_id: RowId) -> Option<usize> {
+        self.display_rows.iter().position(|dr| match dr {
+            DisplayRow::Data(vr) => vr.row_id == row_id,
+            DisplayRow::GroupHeader(_) => false,
+        })
+    }
+
+    pub fn matched_count(&self) -> usize {
+        self.matched_row_ids.len()
+    }
+
     pub fn total_rows(&self) -> usize {
         self.rows.len()
     }
 
+    /// Returns the active grouping column if `group_by` references an existing `SingleSelect`
+    /// column. Automatically falls back to `None` on schema drift (dropped or re-typed column).
+    pub fn effective_group_by_column(&self) -> Option<&ColumnSchema> {
+        let gb = self.group_by.as_ref()?;
+        self.schema
+            .column_by_name(&gb.column)
+            .filter(|c| c.col_type == ColType::SingleSelect)
+    }
+
+    pub fn is_grouped(&self) -> bool {
+        self.effective_group_by_column().is_some()
+    }
+
     /// True when the active view should render as a tree hierarchy.
+    /// Per Gate 1 decision 1A, enabling Group By flattens rows without mutating `schema.tree_enabled`.
     pub fn is_tree_view(&self) -> bool {
-        self.schema.tree_enabled && !self.flat_mode
+        self.schema.tree_enabled && !self.flat_mode && !self.is_grouped()
     }
 
     pub fn set_flat_mode(&mut self, flat: bool) {
@@ -213,6 +296,35 @@ impl TableSnapshot {
             self.flat_mode = flat;
             self.rebuild_index();
         }
+    }
+
+    pub fn set_structured_filters(&mut self, filters: Option<FilterGroup>) {
+        if self.structured_filters != filters {
+            self.structured_filters = filters;
+            self.rebuild_visible_rows();
+        }
+    }
+
+    pub fn set_group_by(&mut self, group_by: Option<GroupByConfig>) {
+        if self.group_by != group_by {
+            let prev_col = self.group_by.as_ref().map(|g| g.column.as_str());
+            let next_col = group_by.as_ref().map(|g| g.column.as_str());
+            if prev_col != next_col {
+                self.collapsed_groups.clear();
+            }
+            self.group_by = group_by;
+            self.rebuild_index();
+        }
+    }
+
+    pub fn toggle_group_collapsed(&mut self, key: &Option<String>) {
+        if !self.is_grouped() {
+            return;
+        }
+        if !self.collapsed_groups.remove(key) {
+            self.collapsed_groups.insert(key.clone());
+        }
+        self.rebuild_visible_rows();
     }
 
     pub fn toggle_expand(&mut self, row_id: RowId) {
@@ -238,6 +350,11 @@ impl TableSnapshot {
     }
 
     pub fn expand_all(&mut self) {
+        if self.is_grouped() {
+            self.collapsed_groups.clear();
+            self.rebuild_visible_rows();
+            return;
+        }
         if !self.is_tree_view() {
             return;
         }
@@ -252,6 +369,15 @@ impl TableSnapshot {
     }
 
     pub fn collapse_all(&mut self) {
+        if self.is_grouped() {
+            for dr in &self.display_rows {
+                if let DisplayRow::GroupHeader(h) = dr {
+                    self.collapsed_groups.insert(h.key.clone());
+                }
+            }
+            self.rebuild_visible_rows();
+            return;
+        }
         self.tree.expanded.clear();
         self.rebuild_visible_rows();
     }
@@ -850,7 +976,13 @@ impl TableSnapshot {
         let query = self.filter_query.trim().to_lowercase();
         let has_text_filter = !query.is_empty();
         let fk_filter = self.foreign_key_filter.clone();
-        let filter_active = has_text_filter || fk_filter.is_some();
+        let active_structured = self
+            .structured_filters
+            .as_ref()
+            .filter(|fg| count_active_filter_rules(&self.schema, fg) > 0)
+            .cloned();
+        let filter_active =
+            has_text_filter || fk_filter.is_some() || active_structured.is_some();
 
         let (matched, included): (HashSet<RowId>, HashSet<RowId>) = if filter_active {
             let mut matched = HashSet::new();
@@ -872,7 +1004,14 @@ impl TableSnapshot {
                 } else {
                     true
                 };
-                if text_ok {
+                if !text_ok {
+                    continue;
+                }
+                let structured_ok = match &active_structured {
+                    Some(group) => evaluate_filter_group(self, id, group),
+                    None => true,
+                };
+                if structured_ok {
                     matched.insert(id);
                 }
             }
@@ -895,6 +1034,151 @@ impl TableSnapshot {
             (HashSet::new(), HashSet::new())
         };
 
+        if let Some(group_col) = self.effective_group_by_column().cloned() {
+            let aggregations = self
+                .group_by
+                .as_ref()
+                .map(|g| g.aggregations.clone())
+                .unwrap_or_default();
+
+            let mut buckets: HashMap<Option<String>, Vec<RowId>> = HashMap::new();
+            if let Some(flat_ids) = self.tree.children_by_parent.get(&None) {
+                for &row_id in flat_ids {
+                    if filter_active && !matched.contains(&row_id) {
+                        continue;
+                    }
+                    let key = match self.cell_value(row_id, &group_col) {
+                        CellValue::Text(s) if !s.trim().is_empty() => Some(s.clone()),
+                        _ => None,
+                    };
+                    buckets.entry(key).or_default().push(row_id);
+                }
+            }
+
+            struct GroupBucket {
+                key: Option<String>,
+                label: String,
+                color: Option<String>,
+                bg_color: Option<String>,
+                text_color: Option<String>,
+                ids: Vec<RowId>,
+            }
+            let mut ordered_groups: Vec<GroupBucket> = Vec::new();
+
+            // 1. Defined choice order.
+            for choice in &group_col.options.choices {
+                if let Some(ids) = buckets.remove(&Some(choice.value.clone()))
+                    && !ids.is_empty()
+                {
+                    ordered_groups.push(GroupBucket {
+                        key: Some(choice.value.clone()),
+                        label: choice.value.clone(),
+                        color: choice.color.clone(),
+                        bg_color: choice.bg_color.clone(),
+                        text_color: choice.text_color.clone(),
+                        ids,
+                    });
+                }
+            }
+
+            // 2. Legacy/undefined values sorted lexicographically.
+            let uncategorized = buckets.remove(&None);
+            let mut legacy: Vec<(String, Vec<RowId>)> = buckets
+                .into_iter()
+                .filter_map(|(k, ids)| {
+                    let label = k?;
+                    if ids.is_empty() {
+                        None
+                    } else {
+                        Some((label, ids))
+                    }
+                })
+                .collect();
+            legacy.sort_by(|a, b| a.0.cmp(&b.0));
+            for (label, ids) in legacy {
+                ordered_groups.push(GroupBucket {
+                    key: Some(label.clone()),
+                    label,
+                    color: None,
+                    bg_color: None,
+                    text_color: None,
+                    ids,
+                });
+            }
+
+            // 3. Uncategorized (Null / blank) fixed at the bottom.
+            if let Some(ids) = uncategorized
+                && !ids.is_empty()
+            {
+                ordered_groups.push(GroupBucket {
+                    key: None,
+                    label: String::new(),
+                    color: None,
+                    bg_color: None,
+                    text_color: None,
+                    ids,
+                });
+            }
+
+            let mut visible = Vec::with_capacity(self.rows.len());
+            let mut display = Vec::with_capacity(self.rows.len() + ordered_groups.len());
+            let mut matched_ids = Vec::with_capacity(self.rows.len());
+
+            for GroupBucket {
+                key,
+                label,
+                color,
+                bg_color,
+                text_color,
+                ids,
+            } in ordered_groups
+            {
+                let collapsed = self.collapsed_groups.contains(&key);
+                let mut agg_map = BTreeMap::new();
+                for (col_name, &op) in &aggregations {
+                    if op == GroupAggOp::None {
+                        continue;
+                    }
+                    let Some(col) = self.schema.column_by_name(col_name) else {
+                        continue;
+                    };
+                    let val = self.compute_group_aggregation(&ids, col, op);
+                    agg_map.insert(col_name.clone(), val);
+                }
+
+                display.push(DisplayRow::GroupHeader(GroupHeaderRow {
+                    key,
+                    label,
+                    color,
+                    bg_color,
+                    text_color,
+                    row_count: ids.len(),
+                    collapsed,
+                    aggregates: agg_map,
+                }));
+
+                for row_id in ids {
+                    matched_ids.push(row_id);
+                    if !collapsed {
+                        let vr = VisibleRow {
+                            row_id,
+                            depth: 0,
+                            has_children: false,
+                            is_expanded: false,
+                            is_context_ancestor: false,
+                        };
+                        visible.push(vr.clone());
+                        display.push(DisplayRow::Data(vr));
+                    }
+                }
+            }
+
+            self.tree.visible_rows = visible;
+            self.display_rows = display;
+            self.matched_row_ids = matched_ids;
+            return;
+        }
+
         let mut visible = Vec::with_capacity(self.rows.len());
         let mut visited = HashSet::with_capacity(self.rows.len());
         self.flatten_subtree(
@@ -906,7 +1190,64 @@ impl TableSnapshot {
             &mut visited,
             &mut visible,
         );
+        self.display_rows = visible.iter().cloned().map(DisplayRow::Data).collect();
+        self.matched_row_ids = visible
+            .iter()
+            .filter(|vr| !vr.is_context_ancestor)
+            .map(|vr| vr.row_id)
+            .collect();
         self.tree.visible_rows = visible;
+    }
+
+    fn compute_group_aggregation(
+        &self,
+        row_ids: &[RowId],
+        col: &ColumnSchema,
+        op: GroupAggOp,
+    ) -> GroupAggValue {
+        match op {
+            GroupAggOp::None => GroupAggValue::Empty,
+            GroupAggOp::CountNonEmpty => {
+                let count = row_ids
+                    .iter()
+                    .filter(|&&rid| {
+                        let cell = self.cell_value(rid, col);
+                        !is_cell_empty(cell) && !matches!(cell, CellValue::Error(_))
+                    })
+                    .count();
+                GroupAggValue::Count(count)
+            }
+            GroupAggOp::Sum => {
+                let mut sum = 0.0_f64;
+                let mut count = 0usize;
+                for &rid in row_ids {
+                    if let Some(n) = cell_as_f64(self.cell_value(rid, col)) {
+                        sum += n;
+                        count += 1;
+                    }
+                }
+                if count == 0 {
+                    GroupAggValue::Empty
+                } else {
+                    GroupAggValue::Sum(sum)
+                }
+            }
+            GroupAggOp::Avg => {
+                let mut sum = 0.0_f64;
+                let mut count = 0usize;
+                for &rid in row_ids {
+                    if let Some(n) = cell_as_f64(self.cell_value(rid, col)) {
+                        sum += n;
+                        count += 1;
+                    }
+                }
+                if count == 0 {
+                    GroupAggValue::Empty
+                } else {
+                    GroupAggValue::Avg(sum / (count as f64))
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

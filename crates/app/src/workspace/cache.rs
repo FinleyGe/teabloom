@@ -309,7 +309,7 @@ impl WorkspaceView {
                 .read(cx)
                 .delegate()
                 .snapshot
-                .visible_row(ix)
+                .data_row_at(ix)
                 .map(|v| v.row_id)
         });
         let table_name = self.active_table_name.clone();
@@ -324,6 +324,9 @@ impl WorkspaceView {
         let snap = &self.table_state.read(cx).delegate().snapshot;
         PreservedViewState {
             filter_query: snap.filter_query.clone(),
+            structured_filters: snap.structured_filters.clone(),
+            group_by: snap.group_by.clone(),
+            collapsed_groups: snap.collapsed_groups.clone(),
             sort: snap.sort.clone(),
             expanded_ids: snap.tree.expanded.clone(),
         }
@@ -346,23 +349,45 @@ impl WorkspaceView {
             );
         }
         let active_view = self.active_view_for(&table_name).cloned();
-        let (flat_mode, view_filter, view_sort, hidden_columns, column_order, show_row_numbers) =
-            if let Some(view) = active_view {
-                (
-                    view.view_type == ViewType::Grid,
-                    view.config.filter_query,
-                    view.config.sort,
-                    view.config.hidden_columns,
-                    view.config.column_order,
-                    view.config.show_row_numbers,
-                )
-            } else {
-                (false, String::new(), None, Vec::new(), Vec::new(), true)
-            };
+        let (
+            flat_mode,
+            view_filter,
+            view_structured_filters,
+            view_group_by,
+            view_sort,
+            hidden_columns,
+            column_order,
+            show_row_numbers,
+        ) = if let Some(view) = active_view {
+            (
+                view.view_type == ViewType::Grid,
+                view.config.filter_query,
+                view.config.filters,
+                view.config.group_by,
+                view.config.sort,
+                view.config.hidden_columns,
+                view.config.column_order,
+                view.config.show_row_numbers,
+            )
+        } else {
+            (
+                false,
+                String::new(),
+                None,
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+                true,
+            )
+        };
 
         snap.set_flat_mode(flat_mode);
         if let Some(prev) = preserved {
             snap.filter_query = prev.filter_query;
+            snap.structured_filters = prev.structured_filters;
+            snap.group_by = prev.group_by;
+            snap.collapsed_groups = prev.collapsed_groups;
             snap.sort = prev.sort;
             snap.tree.expanded = prev
                 .expanded_ids
@@ -371,6 +396,8 @@ impl WorkspaceView {
                 .collect();
         } else {
             snap.filter_query = view_filter;
+            snap.structured_filters = view_structured_filters;
+            snap.group_by = view_group_by;
             snap.sort = view_sort;
         }
         snap.rebuild_index();
@@ -382,6 +409,16 @@ impl WorkspaceView {
 
         let existing_ids: HashSet<RowId> = snap.rows.keys().copied().collect();
         let is_read_only = self.is_read_only();
+        if self.active_table_name != table_name {
+            self.filter_panel = None;
+            self.group_by_panel_open = false;
+        } else if self
+            .filter_panel
+            .as_ref()
+            .is_some_and(|p| p.table_name != table_name)
+        {
+            self.filter_panel = None;
+        }
         self.active_table_name = table_name.clone();
         if self
             .active_sheet

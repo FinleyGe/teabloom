@@ -398,7 +398,19 @@ impl WorkspaceView {
         let theme = cx.theme();
         let locale = current_locale(cx);
         let is_dark = theme.is_dark();
-        let (title, is_tree_view, visible, total, all_cols, primary_col_name, select_cols, active_card_col_names) = {
+        let (
+            title,
+            is_tree_view,
+            is_grouped,
+            active_filter_count,
+            active_group_title,
+            visible,
+            total,
+            all_cols,
+            primary_col_name,
+            select_cols,
+            active_card_col_names,
+        ) = {
             let snap = &self.table_state.read(cx).delegate().snapshot;
             let kb_cfg = self
                 .active_view()
@@ -417,10 +429,26 @@ impl WorkspaceView {
             .into_iter()
             .map(|c| c.name)
             .collect();
+            let active_filters = snap
+                .structured_filters
+                .as_ref()
+                .map(|fg| teabloom_core::count_active_filter_rules(&snap.schema, fg))
+                .unwrap_or(0);
+            let group_title = snap
+                .effective_group_by_column()
+                .map(|c| c.display_name.clone());
+            let vis = if snap.is_grouped() {
+                snap.matched_count()
+            } else {
+                snap.visible_count()
+            };
             (
                 snap.schema.display_name.clone(),
                 snap.is_tree_view(),
-                snap.visible_count(),
+                snap.is_grouped(),
+                active_filters,
+                group_title,
+                vis,
                 snap.total_rows(),
                 snap.schema
                     .columns
@@ -443,6 +471,8 @@ impl WorkspaceView {
             .active_view()
             .and_then(|v| v.config.kanban.clone())
             .unwrap_or_default();
+        let filter_panel_open = self.filter_panel.is_some();
+        let group_panel_open = self.group_by_panel_open;
         let hidden_cols: HashSet<String> = self
             .active_view()
             .map(|v| v.config.hidden_columns.iter().cloned().collect())
@@ -741,6 +771,44 @@ impl WorkspaceView {
                                         }),
                                 )
                             })
+                            .when(!all_cols.is_empty() && !is_blocking, |el| {
+                                let filter_active = active_filter_count > 0 || filter_panel_open;
+                                let group_active = is_grouped || group_panel_open;
+                                let ws_flt = ws_weak.clone();
+                                let ws_grp = ws_weak.clone();
+                                el.child(
+                                    Button::new("btn-structured-filter")
+                                        .small()
+                                        .map(|b| if filter_active { b.primary() } else { b.ghost() })
+                                        .icon(IconName::SlidersHorizontal)
+                                        .label(locale.btn_filter(active_filter_count))
+                                        .on_click(move |_, window, cx| {
+                                            let _ = ws_flt.update(cx, |ws, cx| {
+                                                ws.toggle_filter_panel(window, cx);
+                                            });
+                                        }),
+                                )
+                                .when(!is_kanban, |el| {
+                                    el.child(
+                                        Button::new("btn-group-by")
+                                            .small()
+                                            .map(|b| {
+                                                if group_active {
+                                                    b.primary()
+                                                } else {
+                                                    b.ghost()
+                                                }
+                                            })
+                                            .icon(IconName::Tags)
+                                            .label(locale.btn_group_by(active_group_title.as_deref()))
+                                            .on_click(move |_, _window, cx| {
+                                                let _ = ws_grp.update(cx, |ws, cx| {
+                                                    ws.toggle_group_by_panel(cx);
+                                                });
+                                            }),
+                                    )
+                                })
+                            })
                             .when(!is_kanban && !all_cols.is_empty() && !is_blocking, |el| {
                                 let fields_label = locale.fields_label(hidden_count);
                                 let cols_for_menu = all_cols.clone();
@@ -805,7 +873,7 @@ impl WorkspaceView {
                                         }),
                                 )
                             })
-                            .when(is_tree_view && !is_blocking, |el| {
+                            .when((is_tree_view || is_grouped) && !is_blocking, |el| {
                                 let ws_fold = ws_weak.clone();
                                 el.child(
                                     Button::new("btn-tree-fold")
@@ -1894,7 +1962,7 @@ impl WorkspaceView {
             let delegate = table.delegate();
             let snap = &delegate.snapshot;
             if let Some((r, c)) = table.selected_cell() {
-                if let Some(vis) = snap.visible_row(r) {
+                if let Some(vis) = snap.data_row_at(r) {
                     let ver = snap.row(vis.row_id).map(|row| row.row_version).unwrap_or(0);
                     let col_name = if delegate.is_selection_col(c) {
                         "✓"

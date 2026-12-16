@@ -3,8 +3,8 @@
 
 use gpui_kit::{App, Global};
 use teabloom_core::{
-    ColType, ImportErrorKind, ImportRowError, RuntimeInstallCapability, UpdateChannel,
-    UpdateErrorKind,
+    ColType, FilterCombinator, FilterOp, GroupAggOp, ImportErrorKind, ImportRowError,
+    RuntimeInstallCapability, UpdateChannel, UpdateErrorKind,
 };
 
 /// User-selected language preference persisted in `config.toml`.
@@ -2986,6 +2986,175 @@ impl Locale {
     pub fn menu_switch_kanban(self) -> &'static str {
         self.pick("Switch to Kanban", "切换为看板视图")
     }
+
+    // -----------------------------------------------------------------------
+    // Structured Field Filters & Group By (P1-1)
+    // -----------------------------------------------------------------------
+
+    pub fn btn_filter(self, active_count: usize) -> String {
+        if active_count == 0 {
+            self.pick("Filter", "筛选").to_string()
+        } else {
+            match self {
+                Locale::En => format!("Filter ({active_count})"),
+                Locale::ZhCn => format!("筛选 ({active_count})"),
+            }
+        }
+    }
+
+    pub fn btn_group_by(self, active_col_title: Option<&str>) -> String {
+        match active_col_title {
+            None => self.pick("Group", "分组").to_string(),
+            Some(title) => match self {
+                Locale::En => format!("Group: {title}"),
+                Locale::ZhCn => format!("分组: {title}"),
+            },
+        }
+    }
+
+    pub fn col_menu_filter_by(self) -> &'static str {
+        self.pick("Filter by this column…", "按此列筛选…")
+    }
+
+    pub fn filter_panel_title(self) -> &'static str {
+        self.pick("Structured Filters", "字段条件筛选")
+    }
+
+    pub fn filter_match_prefix(self) -> &'static str {
+        self.pick("Match", "满足")
+    }
+
+    pub fn filter_combinator_label(self, c: FilterCombinator) -> &'static str {
+        match c {
+            FilterCombinator::And => self.pick("All (AND)", "全部条件 (AND)"),
+            FilterCombinator::Or => self.pick("Any (OR)", "任一条件 (OR)"),
+        }
+    }
+
+    pub fn filter_op_label(self, op: FilterOp) -> &'static str {
+        match op {
+            FilterOp::Eq => self.pick("equals (=)", "等于 (=)"),
+            FilterOp::Ne => self.pick("not equals (≠)", "不等于 (≠)"),
+            FilterOp::Contains => self.pick("contains", "包含"),
+            FilterOp::Gt => self.pick("greater than (>)", "大于 (>)"),
+            FilterOp::Gte => self.pick("at least (≥)", "大于等于 (≥)"),
+            FilterOp::Lt => self.pick("less than (<)", "小于 (<)"),
+            FilterOp::Lte => self.pick("at most (≤)", "小于等于 (≤)"),
+            FilterOp::Between => self.pick("between", "介于区间"),
+            FilterOp::IsTrue => self.pick("is true", "为真"),
+            FilterOp::IsFalse => self.pick("is false", "为假"),
+            FilterOp::IsEmpty => self.pick("is empty", "为空"),
+            FilterOp::IsNotEmpty => self.pick("is not empty", "非空"),
+        }
+    }
+
+    pub fn filter_add_rule(self) -> &'static str {
+        self.pick("Add rule", "添加条件")
+    }
+
+    pub fn filter_clear_all(self) -> &'static str {
+        self.pick("Clear all", "清空")
+    }
+
+    pub fn filter_empty_hint(self) -> &'static str {
+        self.pick(
+            "No field filter rules yet. Click \"Add rule\" to filter rows by any column.",
+            "暂无字段筛选规则。点击「添加条件」按任意列筛选数据行。",
+        )
+    }
+
+    pub fn filter_value_placeholder(self, col_type: ColType) -> &'static str {
+        match col_type {
+            ColType::Date => self.pick("YYYY-MM-DD", "YYYY-MM-DD"),
+            ColType::Integer | ColType::Number => self.pick("Number…", "输入数值…"),
+            _ => self.pick("Value…", "输入值…"),
+        }
+    }
+
+    pub fn filter_range_start_placeholder(self, col_type: ColType) -> &'static str {
+        match col_type {
+            ColType::Date => self.pick("Start YYYY-MM-DD", "起始 YYYY-MM-DD"),
+            _ => self.pick("Min", "最小值"),
+        }
+    }
+
+    pub fn filter_range_end_placeholder(self, col_type: ColType) -> &'static str {
+        match col_type {
+            ColType::Date => self.pick("End YYYY-MM-DD", "截止 YYYY-MM-DD"),
+            _ => self.pick("Max", "最大值"),
+        }
+    }
+
+    pub fn filter_select_option_placeholder(self) -> &'static str {
+        self.pick("Select option…", "选择选项…")
+    }
+
+    pub fn filter_select_ref_placeholder(self) -> &'static str {
+        self.pick("Select linked row…", "选择关联记录…")
+    }
+
+    pub fn filter_invalid_format_hint(self) -> &'static str {
+        self.pick("Invalid format (skipped)", "格式无效（已跳过）")
+    }
+
+    pub fn filter_incomplete_hint(self) -> &'static str {
+        self.pick("Incomplete (skipped)", "未填写（已跳过）")
+    }
+
+    pub fn group_panel_title(self) -> &'static str {
+        self.pick("Group By & Subtotals", "分组与每组小计")
+    }
+
+    pub fn group_by_column_label(self) -> &'static str {
+        self.pick("Group by single-select column", "按单选列分组")
+    }
+
+    pub fn group_none(self) -> &'static str {
+        self.pick("None (Ungrouped)", "不分组")
+    }
+
+    pub fn group_clear(self) -> &'static str {
+        self.pick("Clear grouping", "取消分组")
+    }
+
+    pub fn group_no_single_select_hint(self) -> &'static str {
+        self.pick(
+            "This table has no Single Select column yet. Add a Single Select column to enable grouping.",
+            "当前表暂无单选列，请先添加单选列后再开启分组。",
+        )
+    }
+
+    pub fn group_subtotals_label(self) -> &'static str {
+        self.pick("Column subtotals (shown on group header row)", "各列小计（展示在分组头行）")
+    }
+
+    pub fn group_agg_label(self, op: GroupAggOp) -> &'static str {
+        match op {
+            GroupAggOp::None => self.pick("None", "无"),
+            GroupAggOp::CountNonEmpty => self.pick("Count", "计数"),
+            GroupAggOp::Sum => self.pick("Sum (Σ)", "求和 (Σ)"),
+            GroupAggOp::Avg => self.pick("Avg", "均值"),
+        }
+    }
+
+    pub fn group_agg_prefix_count(self) -> &'static str {
+        self.pick("Cnt", "计数")
+    }
+
+    pub fn group_agg_prefix_avg(self) -> &'static str {
+        self.pick("Avg", "均值")
+    }
+
+    pub fn group_uncategorized(self) -> &'static str {
+        self.pick("Uncategorized", "未分类")
+    }
+
+    pub fn banner_group_mode_hierarchy_disabled(self) -> &'static str {
+        self.pick(
+            "Tree hierarchy editing is disabled while Group By is active. Clear grouping to restore tree indentation.",
+            "分组模式下不可调整树层级，取消分组后即刻恢复原树形视图。",
+        )
+    }
 }
 
 #[cfg(test)]
@@ -3081,6 +3250,39 @@ mod tests {
             assert!(!en.is_empty(), "empty EN message for {kind:?}");
             assert!(!zh.is_empty(), "empty ZH message for {kind:?}");
             assert_ne!(en, zh, "EN and ZH should differ for {kind:?}");
+        }
+    }
+
+    #[test]
+    fn filter_and_group_labels_are_localized_in_en_and_zh() {
+        let ops = [
+            FilterOp::Eq,
+            FilterOp::Ne,
+            FilterOp::Contains,
+            FilterOp::Gt,
+            FilterOp::Gte,
+            FilterOp::Lt,
+            FilterOp::Lte,
+            FilterOp::Between,
+            FilterOp::IsTrue,
+            FilterOp::IsFalse,
+            FilterOp::IsEmpty,
+            FilterOp::IsNotEmpty,
+        ];
+        for op in ops {
+            let en = Locale::En.filter_op_label(op);
+            let zh = Locale::ZhCn.filter_op_label(op);
+            assert!(!en.is_empty());
+            assert!(!zh.is_empty());
+            assert_ne!(en, zh);
+        }
+        for agg in [
+            GroupAggOp::None,
+            GroupAggOp::CountNonEmpty,
+            GroupAggOp::Sum,
+            GroupAggOp::Avg,
+        ] {
+            assert_ne!(Locale::En.group_agg_label(agg), Locale::ZhCn.group_agg_label(agg));
         }
     }
 }

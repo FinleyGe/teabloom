@@ -366,17 +366,21 @@ mod tests {
         assert!(legacy.kanban.is_none());
         assert!(legacy.extra.is_empty());
 
-        // Parallel P1-1 (`filters`, `group_by`) + P1-3a (`kanban`) coexist without loss.
+        // Parallel P1-1 (`filters`, `group_by`) + P1-3a (`kanban`) + unknown future namespaces coexist without loss.
         let combined_json = serde_json::json!({
             "filter_query": "urgent",
             "show_row_numbers": true,
-            "filters": [{"column": "priority", "op": "eq", "value": "High"}],
-            "group_by": {"column": "status", "collapsed": ["Done"]},
+            "filters": {
+                "combinator": "and",
+                "rules": [{"column": "priority", "op": "eq", "value": "High"}]
+            },
+            "group_by": {"column": "status"},
             "kanban": {
                 "group_by_column": "status",
                 "card_columns": ["priority", "due_date"],
                 "hide_empty_lanes": true
-            }
+            },
+            "future_view": {"zoom": "week"}
         });
         let parsed: ViewConfig = serde_json::from_value(combined_json).unwrap();
         assert_eq!(parsed.filter_query, "urgent");
@@ -388,20 +392,22 @@ mod tests {
                 hide_empty_lanes: true,
             })
         );
-        assert!(parsed.extra.contains_key("filters"));
-        assert!(parsed.extra.contains_key("group_by"));
+        assert!(parsed.filters.is_some());
+        assert_eq!(
+            parsed.group_by.as_ref().map(|g| g.column.as_str()),
+            Some("status")
+        );
+        assert!(parsed.extra.contains_key("future_view"));
 
         let reserialized = serde_json::to_value(&parsed).unwrap();
         assert_eq!(
-            reserialized["filters"],
-            serde_json::json!([{"column": "priority", "op": "eq", "value": "High"}])
+            reserialized["filters"]["rules"][0]["column"],
+            serde_json::json!("priority")
         );
-        assert_eq!(
-            reserialized["group_by"],
-            serde_json::json!({"column": "status", "collapsed": ["Done"]})
-        );
+        assert_eq!(reserialized["group_by"]["column"], serde_json::json!("status"));
         assert_eq!(reserialized["kanban"]["group_by_column"], "status");
         assert_eq!(reserialized["kanban"]["hide_empty_lanes"], true);
+        assert_eq!(reserialized["future_view"]["zoom"], "week");
     }
 
     #[test]

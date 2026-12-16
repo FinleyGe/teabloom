@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod config;
 pub mod error;
+pub mod filter;
 pub mod formula;
 pub mod ident;
 pub mod import_export;
@@ -19,6 +20,11 @@ pub use cache::{
 };
 pub use config::{ConfigSource, TeabloomConfig, UpdatePreferences};
 pub use error::{CoreError, Result};
+pub use filter::{
+    FilterRuleStatus, allowed_filter_ops, check_filter_rule_status, count_active_filter_rules,
+    default_filter_op, evaluate_filter_group, evaluate_filter_rule, has_formula_filter_rule,
+    is_cell_empty,
+};
 pub use formula::{
     DEFAULT_BATCH_TIMEOUT_MS, DEFAULT_CELL_TIMEOUT_MS, FormulaColPlan, FormulaDeps, FormulaEngine,
     FormulaPlan, MAX_DESCENDANT_DEPTH, MAX_DESCENDANTS_PER_ROW, RefTableIndex,
@@ -44,10 +50,11 @@ pub use kanban::{
 pub use model::{
     ActorSource, AuditContext, BatchOpResult, BatchRowOp, BatchWriteResult, CellValue,
     ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch,
-    ConditionalStyleRule, FormulaError, GetTreeOptions, KanbanViewConfig, MAX_BATCH_ROW_OPS,
-    NewColumnDef, NewTableDef, PageLayout, QueryRowsOptions, RollbackResult, RowAuditEntry,
-    RowData, RowId, SelectOption, SortDirection, SortSpec, StyleConditionOp, StyleTarget,
-    TableSchema, TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink, WidgetLinkKind,
+    ConditionalStyleRule, FilterCombinator, FilterGroup, FilterOp, FilterRule, FormulaError,
+    GetTreeOptions, GroupAggOp, GroupByConfig, KanbanViewConfig, MAX_BATCH_ROW_OPS, NewColumnDef,
+    NewTableDef, PageLayout, QueryRowsOptions, RollbackResult, RowAuditEntry, RowData, RowId,
+    SelectOption, SortDirection, SortSpec, StyleConditionOp, StyleTarget, TableSchema,
+    TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink, WidgetLinkKind,
     build_default_row_values,
 };
 pub use pg::{PgStore, validate_batch_ops_structure};
@@ -64,7 +71,9 @@ pub use service::{
     CommandHandler, CoreService, EvaluatedRow, LoadedSnapshotWithRefs, QueryRowsResult,
     TreeNodeResult, UpsertFormulaResult,
 };
-pub use tree::{SortOrderPlan, TableSnapshot, TreeIndex, VisibleRow};
+pub use tree::{
+    DisplayRow, GroupAggValue, GroupHeaderRow, SortOrderPlan, TableSnapshot, TreeIndex, VisibleRow,
+};
 pub use updater::{
     ALLOWED_UPDATE_HOSTS, AUTO_CHECK_INTERVAL_SECS, DEFAULT_STARTUP_CHECK_DELAY_SECS,
     DownloadProgress, MANIFEST_SCHEMA_VERSION, REPO_NAME, REPO_OWNER, ReleaseAsset, ReleaseAssets,

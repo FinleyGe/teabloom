@@ -5,6 +5,7 @@ mod connection;
 mod dock;
 mod editing;
 mod fill_handle;
+mod filter_group;
 mod import_export;
 mod modals;
 mod multi_select;
@@ -37,9 +38,9 @@ use gpui_kit::{
     px,
 };
 use teabloom_core::{
-    CoreService, DiskCache, FormulaEngine, RefTableIndex, RowId, SortSpec, TableSchema,
-    TableSnapshot, TableSummary, TeabloomConfig, ViewConfig, ViewDef, ViewType,
-    cache_key_for_database_url,
+    CoreService, DiskCache, DisplayRow, FilterGroup, FormulaEngine, GroupByConfig, RefTableIndex,
+    RowId, SortSpec, TableSchema, TableSnapshot, TableSummary, TeabloomConfig, ViewConfig, ViewDef,
+    ViewType, cache_key_for_database_url,
 };
 
 use crate::delegate::TreeGridDelegate;
@@ -209,6 +210,9 @@ struct BannerMessage {
 #[derive(Clone)]
 struct PreservedViewState {
     filter_query: String,
+    structured_filters: Option<FilterGroup>,
+    group_by: Option<GroupByConfig>,
+    collapsed_groups: HashSet<Option<String>>,
     sort: Option<SortSpec>,
     expanded_ids: HashSet<RowId>,
 }
@@ -248,6 +252,8 @@ pub struct WorkspaceView {
     quick_add_col_popover: Option<QuickAddColumnForm>,
     edit_col_popover: Option<EditColumnForm>,
     batch_edit_popover: Option<BatchEditForm>,
+    filter_panel: Option<filter_group::FilterPanelState>,
+    group_by_panel_open: bool,
     settings_page: Option<SettingsForm>,
     command_palette: Option<CommandPaletteState>,
     undo: UndoManager,
@@ -529,10 +535,18 @@ impl WorkspaceView {
             window,
             |this, table, event, window, cx| match event {
                 TableEvent::DoubleClickedCell(row_ix, col_ix) => {
-                    let (is_gutter, is_qa) = {
+                    let (is_gutter, is_qa, group_key) = {
                         let d = table.read(cx).delegate();
-                        (d.is_gutter_col(*col_ix), d.is_quick_add_row(*row_ix))
+                        let gk = match d.snapshot.display_row(*row_ix) {
+                            Some(DisplayRow::GroupHeader(h)) => Some(h.key.clone()),
+                            _ => None,
+                        };
+                        (d.is_gutter_col(*col_ix), d.is_quick_add_row(*row_ix), gk)
                     };
+                    if let Some(key) = group_key {
+                        this.toggle_group_collapsed(key, cx);
+                        return;
+                    }
                     if is_gutter {
                         return;
                     }
@@ -546,17 +560,26 @@ impl WorkspaceView {
                         return;
                     }
                     this.close_picker_if_open(window, cx);
-                    let (is_gutter, is_qa, cell_key) = {
+                    let (is_gutter, is_qa, is_group_hdr, cell_key) = {
                         let d = table.read(cx).delegate();
-                        let key = d.snapshot.visible_row(*row_ix).and_then(|v| {
+                        let is_gh = matches!(
+                            d.snapshot.display_row(*row_ix),
+                            Some(DisplayRow::GroupHeader(_))
+                        );
+                        let key = d.snapshot.data_row_at(*row_ix).and_then(|v| {
                             d.visible_column(*col_ix).map(|c| (v.row_id, c.name.clone()))
                         });
-                        (d.is_gutter_col(*col_ix), d.is_quick_add_row(*row_ix), key)
+                        (
+                            d.is_gutter_col(*col_ix),
+                            d.is_quick_add_row(*row_ix),
+                            is_gh,
+                            key,
+                        )
                     };
                     table.update(cx, |tbl, _| {
                         tbl.delegate_mut().active_cell = cell_key;
                     });
-                    if is_gutter || is_qa {
+                    if is_gutter || is_qa || is_group_hdr {
                         return;
                     }
                     let mods = window.modifiers();
@@ -582,8 +605,12 @@ impl WorkspaceView {
                     table.update(cx, |tbl, _| {
                         tbl.delegate_mut().active_cell = None;
                     });
-                    if table.read(cx).delegate().is_quick_add_row(*row_ix) {
-                        return;
+                    {
+                        let d = table.read(cx).delegate();
+                        if d.is_quick_add_row(*row_ix) || d.snapshot.data_row_at(*row_ix).is_none()
+                        {
+                            return;
+                        }
                     }
                     let mods = window.modifiers();
                     let is_secondary = if cfg!(target_os = "macos") {
@@ -704,6 +731,8 @@ impl WorkspaceView {
             quick_add_col_popover: None,
             edit_col_popover: None,
             batch_edit_popover: None,
+            filter_panel: None,
+            group_by_panel_open: false,
             settings_page: None,
             command_palette: None,
             undo: UndoManager::new(),
@@ -889,6 +918,8 @@ impl Render for WorkspaceView {
                             .overflow_hidden()
                             .child(self.render_toolbar(cx))
                             .children(self.render_view_bar(cx))
+                            .children(self.render_filter_panel(cx))
+                            .children(self.render_group_by_panel(cx))
                             .children(self.render_banner(cx))
                             .children(self.render_active_sheet(cx))
                             .child(

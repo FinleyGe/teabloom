@@ -503,21 +503,25 @@ impl WorkspaceView {
             let snap = &mut table.delegate_mut().snapshot;
             snap.row(row_id)?;
 
-            let has_filter =
-                !snap.filter_query.trim().is_empty() || snap.foreign_key_filter.is_some();
-            let currently_visible = snap
-                .tree
-                .visible_rows
-                .iter()
-                .any(|vr| vr.row_id == row_id);
+            let has_structured = snap
+                .structured_filters
+                .as_ref()
+                .is_some_and(|fg| teabloom_core::count_active_filter_rules(&snap.schema, fg) > 0);
+            let has_filter = !snap.filter_query.trim().is_empty()
+                || snap.foreign_key_filter.is_some()
+                || has_structured;
+            let currently_visible = snap.display_index_of_row(row_id).is_some();
 
             if has_filter && (hint_hidden_by_filter || !currently_visible) {
                 snap.set_filter("");
+                snap.set_structured_filters(None);
                 snap.set_foreign_key_filter(None);
                 cleared_filter = true;
             }
 
-            if snap.is_tree_view() {
+            if snap.is_grouped() && snap.display_index_of_row(row_id).is_none() {
+                snap.expand_all();
+            } else if snap.is_tree_view() {
                 let ancestors = snap.ancestor_chain(row_id);
                 for anc_id in ancestors {
                     snap.set_expanded(anc_id, true);
@@ -525,28 +529,27 @@ impl WorkspaceView {
             }
 
             // Re-check visibility in case a filter was still hiding it after ancestor expansion.
-            let mut pos = snap
-                .tree
-                .visible_rows
-                .iter()
-                .position(|vr| vr.row_id == row_id);
-            if pos.is_none()
-                && (!snap.filter_query.trim().is_empty() || snap.foreign_key_filter.is_some())
-            {
+            let mut pos = snap.display_index_of_row(row_id);
+            let still_filtered = !snap.filter_query.trim().is_empty()
+                || snap.foreign_key_filter.is_some()
+                || snap
+                    .structured_filters
+                    .as_ref()
+                    .is_some_and(|fg| teabloom_core::count_active_filter_rules(&snap.schema, fg) > 0);
+            if pos.is_none() && still_filtered {
                 snap.set_filter("");
+                snap.set_structured_filters(None);
                 snap.set_foreign_key_filter(None);
                 cleared_filter = true;
-                if snap.is_tree_view() {
+                if snap.is_grouped() {
+                    snap.expand_all();
+                } else if snap.is_tree_view() {
                     let ancestors = snap.ancestor_chain(row_id);
                     for anc_id in ancestors {
                         snap.set_expanded(anc_id, true);
                     }
                 }
-                pos = snap
-                    .tree
-                    .visible_rows
-                    .iter()
-                    .position(|vr| vr.row_id == row_id);
+                pos = snap.display_index_of_row(row_id);
             }
 
             table.refresh(cx);
@@ -565,6 +568,10 @@ impl WorkspaceView {
             self.suppress_filter_sync = false;
             if let Some(view) = self.active_view_mut() {
                 view.config.filter_query.clear();
+                view.config.filters = None;
+            }
+            if self.filter_panel.is_some() {
+                self.rebuild_filter_panel_inputs(window, cx);
             }
             self.schedule_active_view_save(window, cx);
             self.banner = Some(BannerMessage {

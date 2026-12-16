@@ -226,7 +226,7 @@ impl WorkspaceView {
                 return;
             }
             let snap = &delegate.snapshot;
-            let Some(visible) = snap.visible_row(row_ix) else {
+            let Some(visible) = snap.data_row_at(row_ix) else {
                 return;
             };
             let Some(col) = delegate.visible_column(col_ix) else {

@@ -980,6 +980,85 @@ pub struct KanbanViewConfig {
     pub hide_empty_lanes: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterCombinator {
+    #[default]
+    And,
+    Or,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterOp {
+    Eq,
+    Ne,
+    Contains,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    Between,
+    IsTrue,
+    IsFalse,
+    IsEmpty,
+    IsNotEmpty,
+}
+
+impl FilterOp {
+    pub fn needs_value(self) -> bool {
+        !matches!(
+            self,
+            Self::IsTrue | Self::IsFalse | Self::IsEmpty | Self::IsNotEmpty
+        )
+    }
+
+    pub fn is_between(self) -> bool {
+        matches!(self, Self::Between)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FilterRule {
+    pub column: String,
+    pub op: FilterOp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_end: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct FilterGroup {
+    #[serde(default)]
+    pub combinator: FilterCombinator,
+    #[serde(default)]
+    pub rules: Vec<FilterRule>,
+}
+
+impl FilterGroup {
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupAggOp {
+    #[default]
+    None,
+    CountNonEmpty,
+    Sum,
+    Avg,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupByConfig {
+    pub column: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aggregations: BTreeMap<String, GroupAggOp>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ViewConfig {
     #[serde(default)]
@@ -995,8 +1074,14 @@ pub struct ViewConfig {
     /// Kanban-specific view settings (isolated top-level namespace).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kanban: Option<KanbanViewConfig>,
-    /// Unknown/parallel top-level view config namespaces (e.g. `filters`, `group_by`, future view types)
-    /// preserved across read/write round-trips so concurrent features never overwrite each other.
+    /// Structured field filter group persisted with the view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filters: Option<FilterGroup>,
+    /// Single-select Group By & per-column subtotal aggregations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_by: Option<GroupByConfig>,
+    /// Unknown/parallel top-level view config namespaces preserved across read/write round-trips
+    /// so concurrent or future view types never overwrite each other.
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -1010,6 +1095,8 @@ impl Default for ViewConfig {
             column_order: Vec::new(),
             show_row_numbers: true,
             kanban: None,
+            filters: None,
+            group_by: None,
             extra: BTreeMap::new(),
         }
     }

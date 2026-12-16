@@ -777,7 +777,11 @@ impl WorkspaceView {
             (
                 snap.schema.display_name.clone(),
                 snap.schema.tree_enabled,
-                snap.visible_count(),
+                if snap.is_grouped() {
+                    snap.matched_count()
+                } else {
+                    snap.visible_count()
+                },
                 snap.total_rows(),
             )
         };

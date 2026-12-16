@@ -1,10 +1,13 @@
+use std::collections::BTreeMap;
+
 use rmcp::ErrorData as McpError;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use teabloom_core::{
-    ActorSource, BatchRowOp, ChildDeletePolicy, ColType, ColumnOptions, KanbanViewConfig,
-    NewColumnDef, RowId, SelectOption, SortDirection, SortSpec, ViewConfig, ViewType,
+    ActorSource, BatchRowOp, ChildDeletePolicy, ColType, ColumnOptions, FilterCombinator,
+    FilterGroup, FilterOp, FilterRule, GroupAggOp, GroupByConfig, KanbanViewConfig, NewColumnDef,
+    RowId, SelectOption, SortDirection, SortSpec, ViewConfig, ViewType,
 };
 
 use crate::server::map_core_error;
@@ -507,6 +510,122 @@ pub(crate) struct McpKanbanViewConfigParam {
     pub(crate) hide_empty_lanes: Option<bool>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct McpFilterRuleParam {
+    /// Physical column name to filter on.
+    pub(crate) column: String,
+    /// Operator: `eq`, `ne`, `contains`, `gt`, `gte`, `lt`, `lte`, `between`, `is_true`, `is_false`, `is_empty`, `is_not_empty`.
+    pub(crate) op: String,
+    /// Optional primary comparison value (string, number, or reference RowId).
+    #[serde(default)]
+    pub(crate) value: Option<Value>,
+    /// Optional upper bound for `between` operator (inclusive).
+    #[serde(default)]
+    pub(crate) value_end: Option<Value>,
+}
+
+impl McpFilterRuleParam {
+    fn into_filter_rule(self) -> Result<FilterRule, McpError> {
+        let op = match self.op.as_str() {
+            "eq" => FilterOp::Eq,
+            "ne" => FilterOp::Ne,
+            "contains" => FilterOp::Contains,
+            "gt" => FilterOp::Gt,
+            "gte" => FilterOp::Gte,
+            "lt" => FilterOp::Lt,
+            "lte" => FilterOp::Lte,
+            "between" => FilterOp::Between,
+            "is_true" => FilterOp::IsTrue,
+            "is_false" => FilterOp::IsFalse,
+            "is_empty" => FilterOp::IsEmpty,
+            "is_not_empty" => FilterOp::IsNotEmpty,
+            other => {
+                return Err(McpError::invalid_params(
+                    format!(
+                        "invalid filter op `{other}`; expected eq|ne|contains|gt|gte|lt|lte|between|is_true|is_false|is_empty|is_not_empty"
+                    ),
+                    None,
+                ));
+            }
+        };
+        Ok(FilterRule {
+            column: self.column,
+            op,
+            value: self.value,
+            value_end: self.value_end,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct McpFilterGroupParam {
+    /// Top-level combinator: `"and"` (default) or `"or"`.
+    #[serde(default)]
+    pub(crate) combinator: Option<String>,
+    /// Structured field filter rules.
+    #[serde(default)]
+    pub(crate) rules: Vec<McpFilterRuleParam>,
+}
+
+impl McpFilterGroupParam {
+    fn into_filter_group(self) -> Result<FilterGroup, McpError> {
+        let combinator = match self.combinator.as_deref().unwrap_or("and") {
+            "and" => FilterCombinator::And,
+            "or" => FilterCombinator::Or,
+            other => {
+                return Err(McpError::invalid_params(
+                    format!("invalid filter combinator `{other}`; expected `and` or `or`"),
+                    None,
+                ));
+            }
+        };
+        let rules = self
+            .rules
+            .into_iter()
+            .map(McpFilterRuleParam::into_filter_rule)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(FilterGroup { combinator, rules })
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct McpGroupByConfigParam {
+    /// Physical name of the `single_select` column to group rows by.
+    pub(crate) column: String,
+    /// Optional per-column subtotal aggregations (`none` | `count_non_empty` | `sum` | `avg`).
+    #[serde(default)]
+    pub(crate) aggregations: BTreeMap<String, String>,
+}
+
+impl McpGroupByConfigParam {
+    fn into_group_by_config(self) -> Result<GroupByConfig, McpError> {
+        let mut aggregations = BTreeMap::new();
+        for (col, op_str) in self.aggregations {
+            let op = match op_str.as_str() {
+                "none" => GroupAggOp::None,
+                "count_non_empty" => GroupAggOp::CountNonEmpty,
+                "sum" => GroupAggOp::Sum,
+                "avg" => GroupAggOp::Avg,
+                other => {
+                    return Err(McpError::invalid_params(
+                        format!(
+                            "invalid group aggregation `{other}` for column `{col}`; expected none|count_non_empty|sum|avg"
+                        ),
+                        None,
+                    ));
+                }
+            };
+            if op != GroupAggOp::None {
+                aggregations.insert(col, op);
+            }
+        }
+        Ok(GroupByConfig {
+            column: self.column,
+            aggregations,
+        })
+    }
+}
+
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub(crate) struct McpViewConfigParam {
     /// Optional search / filter query string applied to the view.
@@ -530,6 +649,18 @@ pub(crate) struct McpViewConfigParam {
     /// Optional Kanban view configuration (`group_by_column`, `card_columns`, `hide_empty_lanes`).
     #[serde(default)]
     pub(crate) kanban: Option<McpKanbanViewConfigParam>,
+    /// Optional structured field filter group persisted with the view.
+    #[serde(default)]
+    pub(crate) filters: Option<McpFilterGroupParam>,
+    /// Set to `true` to clear existing structured filters on `update_view`.
+    #[serde(default)]
+    pub(crate) clear_filters: Option<bool>,
+    /// Optional single-select Group By & subtotal aggregation configuration.
+    #[serde(default)]
+    pub(crate) group_by: Option<McpGroupByConfigParam>,
+    /// Set to `true` to clear existing Group By configuration on `update_view`.
+    #[serde(default)]
+    pub(crate) clear_group_by: Option<bool>,
 }
 
 impl McpViewConfigParam {
@@ -565,6 +696,18 @@ impl McpViewConfigParam {
             if let Some(hide) = kb_patch.hide_empty_lanes {
                 kb.hide_empty_lanes = hide;
             }
+        }
+        if self.clear_filters == Some(true) {
+            base.filters = None;
+        }
+        if let Some(filters_param) = self.filters {
+            base.filters = Some(filters_param.into_filter_group()?);
+        }
+        if self.clear_group_by == Some(true) {
+            base.group_by = None;
+        }
+        if let Some(group_by_param) = self.group_by {
+            base.group_by = Some(group_by_param.into_group_by_config()?);
         }
         Ok(())
     }

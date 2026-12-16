@@ -22,7 +22,7 @@ impl WorkspaceView {
             .map(|(r, _)| r)
             .or_else(|| table.selected_row());
         row_ix
-            .and_then(|ix| table.delegate().snapshot.visible_row(ix).map(|v| v.row_id))
+            .and_then(|ix| table.delegate().snapshot.data_row_at(ix).map(|v| v.row_id))
             .or_else(|| self.selection.read(cx).active_row_id())
     }
 
@@ -409,6 +409,20 @@ impl WorkspaceView {
         }
         let selected = self.table_state.read(cx).selected_cell();
         if let Some((row_ix, col_ix)) = selected {
+            let group_key = match self
+                .table_state
+                .read(cx)
+                .delegate()
+                .snapshot
+                .display_row(row_ix)
+            {
+                Some(DisplayRow::GroupHeader(h)) => Some(h.key.clone()),
+                _ => None,
+            };
+            if let Some(key) = group_key {
+                self.toggle_group_collapsed(key, cx);
+                return;
+            }
             if self.table_state.read(cx).delegate().is_gutter_col(col_ix) {
                 self.toggle_row_selection_at(row_ix, false, cx);
                 return;
@@ -417,7 +431,7 @@ impl WorkspaceView {
                 let table = self.table_state.read(cx);
                 let delegate = table.delegate();
                 let snap = &delegate.snapshot;
-                let vis = snap.visible_row(row_ix).cloned();
+                let vis = snap.data_row_at(row_ix).cloned();
                 let col = delegate.visible_column(col_ix).cloned();
                 let is_tree = snap.is_tree_view();
                 vis.zip(col).map(|(v, c)| {
@@ -519,6 +533,16 @@ impl WorkspaceView {
         if !self.guard_writable(cx) {
             return;
         }
+        {
+            let snap = &self.table_state.read(cx).delegate().snapshot;
+            if snap.is_grouped() && snap.schema.tree_enabled {
+                let msg = current_locale(cx)
+                    .banner_group_mode_hierarchy_disabled()
+                    .to_string();
+                self.set_warning_banner(msg, cx);
+                return;
+            }
+        }
         if self.multi_selected_count(cx) > 1 {
             self.batch_indent_selected(window, cx);
             return;
@@ -564,6 +588,16 @@ impl WorkspaceView {
     pub fn outdent_selected_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.guard_writable(cx) {
             return;
+        }
+        {
+            let snap = &self.table_state.read(cx).delegate().snapshot;
+            if snap.is_grouped() && snap.schema.tree_enabled {
+                let msg = current_locale(cx)
+                    .banner_group_mode_hierarchy_disabled()
+                    .to_string();
+                self.set_warning_banner(msg, cx);
+                return;
+            }
         }
         if self.multi_selected_count(cx) > 1 {
             self.batch_outdent_selected(window, cx);

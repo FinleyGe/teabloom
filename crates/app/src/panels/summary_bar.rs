@@ -316,7 +316,11 @@ impl Render for SummaryBarPanel {
             let table = self.host.table_state.read(cx);
             let snap = &table.delegate().snapshot;
             let total = snap.total_rows();
-            let visible = snap.visible_count();
+            let visible = if snap.is_grouped() {
+                snap.matched_count()
+            } else {
+                snap.visible_count()
+            };
             let roots = snap
                 .tree
                 .children_by_parent
@@ -348,8 +352,10 @@ impl Render for SummaryBarPanel {
                     continue;
                 }
                 let ids: Vec<RowId> =
-                    if col.is_formula && snap.schema.tree_enabled && !roots.is_empty() {
+                    if col.is_formula && snap.is_tree_view() && !roots.is_empty() {
                         roots.clone()
+                    } else if snap.is_grouped() {
+                        snap.matched_row_ids.clone()
                     } else {
                         snap.tree.visible_rows.iter().map(|v| v.row_id).collect()
                     };

@@ -21,8 +21,9 @@ use gpui_kit::{
     Styled as _, Subscription, WeakEntity, Window, div, px,
 };
 use teabloom_core::{
-    CellValue, ColType, ColumnSchema, RefTableIndex, RowId, SortDirection, SortSpec, StyleTarget,
-    TableSchema, TableSnapshot, build_default_row_values,
+    CellValue, ColType, ColumnSchema, DisplayRow, GroupAggValue, GroupHeaderRow, RefTableIndex,
+    RowId, SelectOption, SortDirection, SortSpec, StyleTarget, TableSchema, TableSnapshot,
+    build_default_row_values,
 };
 
 use crate::i18n::current_locale;
@@ -222,7 +223,7 @@ impl TreeGridDelegate {
     }
 
     pub fn is_quick_add_row(&self, row_ix: usize) -> bool {
-        self.show_quick_add_row() && row_ix == self.snapshot.visible_count()
+        self.show_quick_add_row() && row_ix == self.snapshot.display_count()
     }
 
     pub fn visible_column(&self, col_ix: usize) -> Option<&ColumnSchema> {
@@ -1301,6 +1302,156 @@ impl TreeGridDelegate {
             .into_any_element()
     }
 
+    fn render_group_header_td(
+        &self,
+        row_ix: usize,
+        col_ix: usize,
+        header: &GroupHeaderRow,
+        cx: &mut Context<TableState<Self>>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let locale = current_locale(cx);
+        let is_dark = theme.is_dark();
+        let ws = self.workspace.clone();
+        let key_click = header.key.clone();
+
+        let make_clickable = move |id_prefix: &'static str| {
+            let ws_c = ws.clone();
+            let k_c = key_click.clone();
+            h_flex()
+                .id((id_prefix, row_ix * 256 + col_ix))
+                .w_full()
+                .h_full()
+                .items_center()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let _ = ws_c.update(cx, |ws, cx| {
+                        ws.toggle_group_collapsed(k_c.clone(), cx);
+                    });
+                })
+        };
+
+        if self.is_selection_col(col_ix) {
+            let chevron = if header.collapsed {
+                IconName::ChevronRight
+            } else {
+                IconName::ChevronDown
+            };
+            return make_clickable("grp-hdr-toggle")
+                .justify_center()
+                .child(
+                    Icon::new(chevron)
+                        .size(px(14.0))
+                        .text_color(theme.muted_foreground),
+                )
+                .into_any_element();
+        }
+
+        if self.is_row_num_col(col_ix) || self.is_add_column_slot(col_ix) {
+            return make_clickable("grp-hdr-spacer").into_any_element();
+        }
+
+        let Some(col) = self.visible_column(col_ix) else {
+            return make_clickable("grp-hdr-empty").into_any_element();
+        };
+
+        let agg_el = header.aggregates.get(&col.name).map(|agg| {
+            let formatted = format_group_agg(agg, locale, col.options.unit.as_deref());
+            let is_empty = matches!(agg, GroupAggValue::Empty);
+            div()
+                .flex_shrink_0()
+                .font_family(theme.mono_font_family.clone())
+                .text_xs()
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(if is_empty {
+                    theme.muted_foreground.opacity(0.6)
+                } else {
+                    theme.foreground.opacity(0.85)
+                })
+                .child(formatted)
+        });
+
+        if self.is_primary_data_col(col_ix) {
+            let badge_el = if header.key.is_some() {
+                let opt = SelectOption {
+                    value: header.label.clone(),
+                    color: header.color.clone(),
+                    bg_color: header.bg_color.clone(),
+                    text_color: header.text_color.clone(),
+                };
+                let (dot, bg, fg) = theme::resolve_option_colors(Some(&opt), is_dark);
+                h_flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .px(px(7.0))
+                    .py(px(1.5))
+                    .rounded(px(999.0))
+                    .bg(bg)
+                    .child(div().size(px(6.0)).rounded(px(999.0)).bg(dot))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(fg)
+                            .child(header.label.clone()),
+                    )
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .items_center()
+                    .px(px(7.0))
+                    .py(px(1.5))
+                    .rounded(px(999.0))
+                    .bg(theme.muted.opacity(0.75))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .child(locale.group_uncategorized()),
+                    )
+                    .into_any_element()
+            };
+
+            let count_badge = div()
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded(px(999.0))
+                .bg(theme.background.opacity(0.7))
+                .font_family(theme.mono_font_family.clone())
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(crate::i18n::format_usize(header.row_count));
+
+            return make_clickable("grp-hdr-primary")
+                .justify_between()
+                .gap_2()
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(6.0))
+                        .overflow_hidden()
+                        .child(badge_el)
+                        .child(count_badge),
+                )
+                .children(agg_el)
+                .into_any_element();
+        }
+
+        let align_right = col.col_type.is_numeric() || col.is_formula;
+        make_clickable("grp-hdr-agg")
+            .when(align_right, |el| el.justify_end())
+            .overflow_hidden()
+            .children(agg_el)
+            .into_any_element()
+    }
+
     fn build_column_menu(
         &self,
         menu: PopupMenu,
@@ -1318,6 +1469,8 @@ impl TreeGridDelegate {
         let col_edit = col_name.clone();
         let ws_styles = ws.clone();
         let col_styles = col_name.clone();
+        let ws_filter = ws.clone();
+        let col_filter = col_name.clone();
         let ws_asc = ws.clone();
         let col_asc = col_name.clone();
         let ws_desc = ws.clone();
@@ -1364,6 +1517,15 @@ impl TreeGridDelegate {
                 }),
         )
         .separator()
+        .item(
+            PopupMenuItem::new(locale.col_menu_filter_by())
+                .icon(IconName::SlidersHorizontal)
+                .on_click(move |_, window, cx| {
+                    let _ = ws_filter.update(cx, |ws, cx| {
+                        ws.open_filter_for_column(col_filter.clone(), window, cx);
+                    });
+                }),
+        )
         .item(
             PopupMenuItem::new(locale.col_menu_sort_asc())
                 .icon(IconName::SortAscending)
@@ -1675,7 +1837,7 @@ impl TableDelegate for TreeGridDelegate {
     }
 
     fn rows_count(&self, _cx: &App) -> usize {
-        self.snapshot.visible_count() + usize::from(self.show_quick_add_row())
+        self.snapshot.display_count() + usize::from(self.show_quick_add_row())
     }
 
     fn column(&self, col_ix: usize, _cx: &App) -> Column {
@@ -2013,24 +2175,30 @@ impl TableDelegate for TreeGridDelegate {
             }
             return row;
         }
-        if self.fill_drag.is_some() {
-            let ws_move = self.workspace.clone();
-            row = row.on_mouse_move(move |_, _, cx| {
-                let _ = ws_move.update(cx, |ws, cx| ws.update_fill_drag(row_ix, cx));
-            });
-        }
-        let Some(vis) = self.snapshot.visible_row(row_ix) else {
-            return row;
-        };
-        if self.selected_rows.contains(&vis.row_id) {
-            row = row.bg(cx.theme().primary.opacity(0.11));
-        } else {
-            let row_style = self.resolve_row_style(vis.row_id, cx.theme().is_dark());
-            if let Some(bg) = row_style.bg {
-                row = row.bg(bg);
+        match self.snapshot.display_row(row_ix) {
+            Some(DisplayRow::GroupHeader(_)) => row
+                .bg(cx.theme().secondary.opacity(0.65))
+                .border_b_1()
+                .border_color(cx.theme().border.opacity(0.65)),
+            Some(DisplayRow::Data(vis)) => {
+                if self.fill_drag.is_some() {
+                    let ws_move = self.workspace.clone();
+                    row = row.on_mouse_move(move |_, _, cx| {
+                        let _ = ws_move.update(cx, |ws, cx| ws.update_fill_drag(row_ix, cx));
+                    });
+                }
+                if self.selected_rows.contains(&vis.row_id) {
+                    row = row.bg(cx.theme().primary.opacity(0.11));
+                } else {
+                    let row_style = self.resolve_row_style(vis.row_id, cx.theme().is_dark());
+                    if let Some(bg) = row_style.bg {
+                        row = row.bg(bg);
+                    }
+                }
+                row
             }
+            None => row,
         }
-        row
     }
     fn context_menu(
         &mut self,
@@ -2039,7 +2207,7 @@ impl TableDelegate for TreeGridDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> gpui_kit::component::menu::PopupMenu {
-        let Some(visible) = self.snapshot.visible_row(row_ix).cloned() else {
+        let Some(visible) = self.snapshot.data_row_at(row_ix).cloned() else {
             return menu;
         };
         let row_id = visible.row_id;
@@ -2248,8 +2416,11 @@ impl TableDelegate for TreeGridDelegate {
         if self.is_quick_add_row(row_ix) {
             return self.render_quick_add_row_td(col_ix, cx);
         }
+        if let Some(DisplayRow::GroupHeader(header)) = self.snapshot.display_row(row_ix).cloned() {
+            return self.render_group_header_td(row_ix, col_ix, &header, cx);
+        }
         if self.is_selection_col(col_ix) {
-            let Some(visible) = self.snapshot.visible_row(row_ix).cloned() else {
+            let Some(visible) = self.snapshot.data_row_at(row_ix).cloned() else {
                 return div().into_any_element();
             };
             let row_id = visible.row_id;
@@ -2303,10 +2474,21 @@ impl TableDelegate for TreeGridDelegate {
                 .into_any_element();
         }
         if self.is_row_num_col(col_ix) {
-            let Some(visible) = self.snapshot.visible_row(row_ix).cloned() else {
+            let Some(visible) = self.snapshot.data_row_at(row_ix).cloned() else {
                 return div().into_any_element();
             };
             let row_id = visible.row_id;
+            let data_num = if self.snapshot.is_grouped() {
+                self.snapshot
+                    .tree
+                    .visible_rows
+                    .iter()
+                    .position(|v| v.row_id == row_id)
+                    .map(|i| i + 1)
+                    .unwrap_or(row_ix + 1)
+            } else {
+                row_ix + 1
+            };
             let table_ent = cx.entity();
             let is_tree = self.snapshot.is_tree_view();
             let read_only = self.read_only;
@@ -2339,13 +2521,13 @@ impl TableDelegate for TreeGridDelegate {
                         cx,
                     )
                 })
-                .child(format!("{}", row_ix + 1))
+                .child(format!("{data_num}"))
                 .into_any_element();
         }
         if self.is_add_column_slot(col_ix) {
             return div().into_any_element();
         }
-        let Some(visible) = self.snapshot.visible_row(row_ix).cloned() else {
+        let Some(visible) = self.snapshot.data_row_at(row_ix).cloned() else {
             return div().into_any_element();
         };
         let Some(col) = self.visible_column(col_ix).cloned() else {
@@ -2726,7 +2908,7 @@ impl TableDelegate for TreeGridDelegate {
     }
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, _cx: &App) -> Option<SharedString> {
-        let visible = self.snapshot.visible_row(row_ix)?;
+        let visible = self.snapshot.data_row_at(row_ix)?;
         let col = self.visible_column(col_ix)?;
         let val = self.snapshot.cell_value(visible.row_id, col);
         let text = if col.col_type == ColType::Reference {
@@ -2753,6 +2935,52 @@ impl TableDelegate for TreeGridDelegate {
     ) -> Option<Pixels> {
         let col = self.visible_column(col_ix)?;
         Some(px(col.width_px.max(100.0)))
+    }
+}
+
+pub fn format_group_agg(
+    val: &GroupAggValue,
+    locale: crate::i18n::Locale,
+    unit: Option<&str>,
+) -> String {
+    let unit_suffix = unit
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(|u| format!(" {u}"))
+        .unwrap_or_default();
+    match val {
+        GroupAggValue::Empty => "—".to_string(),
+        GroupAggValue::Count(n) => {
+            format!(
+                "{} {}",
+                locale.group_agg_prefix_count(),
+                crate::i18n::format_usize(*n)
+            )
+        }
+        GroupAggValue::Sum(v) => format!("Σ {}{}", format_agg_number(*v), unit_suffix),
+        GroupAggValue::Avg(v) => format!(
+            "{} {}{}",
+            locale.group_agg_prefix_avg(),
+            format_agg_number(*v),
+            unit_suffix
+        ),
+    }
+}
+
+fn format_agg_number(v: f64) -> String {
+    if !v.is_finite() {
+        return "—".to_string();
+    }
+    if (v - v.round()).abs() < 1e-9 && v.abs() < 1e15 {
+        let i = v.round() as i64;
+        if i < 0 {
+            format!("-{}", crate::i18n::format_usize(i.unsigned_abs() as usize))
+        } else {
+            crate::i18n::format_usize(i as usize)
+        }
+    } else {
+        let s = format!("{v:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
     }
 }
 

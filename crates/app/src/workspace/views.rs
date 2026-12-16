@@ -108,6 +108,10 @@ impl WorkspaceView {
             let delegate = table.delegate_mut();
             delegate.snapshot.set_flat_mode(flat);
             delegate.snapshot.set_filter(view.config.filter_query);
+            delegate
+                .snapshot
+                .set_structured_filters(view.config.filters);
+            delegate.snapshot.set_group_by(view.config.group_by);
             delegate.snapshot.set_sort(view.config.sort);
             delegate.set_view_projection(
                 &view.config.hidden_columns,
@@ -219,6 +223,9 @@ impl WorkspaceView {
             .insert(self.active_table_name.clone(), view_id);
         self.sync_filter_input_from_active_view(window, cx);
         self.apply_active_view_to_grid(cx);
+        if self.filter_panel.is_some() {
+            self.rebuild_filter_panel_inputs(window, cx);
+        }
         cx.notify();
     }
 

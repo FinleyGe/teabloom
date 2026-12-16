@@ -514,6 +514,7 @@ impl CoreService {
             options.filters.as_ref(),
             effective_sort.as_ref(),
             view.as_ref().map(|v| v.config.filter_query.as_str()),
+            view.as_ref().and_then(|v| v.config.filters.as_ref()),
         );
 
         let (mut snapshot, _, _) = if need_formulas {
@@ -530,6 +531,9 @@ impl CoreService {
             if !v.config.filter_query.trim().is_empty() {
                 snapshot.set_filter(&v.config.filter_query);
             }
+            if v.config.filters.is_some() {
+                snapshot.set_structured_filters(v.config.filters.clone());
+            }
         }
         if effective_sort.is_some() {
             snapshot.set_sort(effective_sort);
@@ -538,6 +542,9 @@ impl CoreService {
 
         let mut matched_ids: Vec<RowId> = Vec::new();
         for vr in &snapshot.tree.visible_rows {
+            if vr.is_context_ancestor {
+                continue;
+            }
             if let Some(ref filter_map) = options.filters
                 && !row_matches_structured_filters(&snapshot, vr.row_id, filter_map)
             {
@@ -601,6 +608,7 @@ impl CoreService {
             &schema,
             options.include_formulas,
             projected_columns.as_ref(),
+            None,
             None,
             None,
             None,
@@ -944,6 +952,7 @@ fn should_evaluate_formulas(
     filters: Option<&serde_json::Map<String, serde_json::Value>>,
     sort: Option<&SortSpec>,
     view_filter_query: Option<&str>,
+    view_structured_filters: Option<&crate::model::FilterGroup>,
 ) -> bool {
     let formula_cols: HashSet<&str> = schema
         .columns
@@ -955,6 +964,11 @@ fn should_evaluate_formulas(
         return false;
     }
     if view_filter_query.is_some_and(|q| !q.trim().is_empty()) {
+        return true;
+    }
+    if view_structured_filters
+        .is_some_and(|fg| crate::filter::has_formula_filter_rule(schema, fg))
+    {
         return true;
     }
     if let Some(s) = sort
@@ -1311,7 +1325,28 @@ mod tests {
             projected.as_ref(),
             None,
             None,
-            None
+            None,
+            None,
+        ));
+
+        // When a view's structured filter targets a formula column, formulas MUST be evaluated.
+        let formula_filter = crate::model::FilterGroup {
+            combinator: crate::model::FilterCombinator::And,
+            rules: vec![crate::model::FilterRule {
+                column: "progress".into(),
+                op: crate::model::FilterOp::Gt,
+                value: Some(serde_json::json!(50)),
+                value_end: None,
+            }],
+        };
+        assert!(should_evaluate_formulas(
+            &snap.schema,
+            false,
+            projected.as_ref(),
+            None,
+            None,
+            None,
+            Some(&formula_filter),
         ));
 
         let first_id = snap.tree.visible_rows[0].row_id;

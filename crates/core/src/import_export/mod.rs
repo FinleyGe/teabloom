@@ -347,12 +347,18 @@ pub(crate) fn resolve_export_row_ids(
     options: &ExportOptions,
 ) -> Vec<RowId> {
     match options.scope {
-        ExportScope::CurrentView => snapshot
-            .tree
-            .visible_rows
-            .iter()
-            .map(|vr| vr.row_id)
-            .collect(),
+        ExportScope::CurrentView => {
+            if snapshot.is_grouped() {
+                snapshot.matched_row_ids.clone()
+            } else {
+                snapshot
+                    .tree
+                    .visible_rows
+                    .iter()
+                    .map(|vr| vr.row_id)
+                    .collect()
+            }
+        }
         ExportScope::AllRows => {
             if !snapshot.schema.tree_enabled {
                 let mut rows: Vec<&RowData> = snapshot.rows.values().collect();

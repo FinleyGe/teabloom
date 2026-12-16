@@ -335,7 +335,7 @@ impl TeabloomMcpServer {
 
     #[tool(
         name = "list_views",
-        description = "List all saved views (TreeGrid / Grid) for a table including their filter_query, default sort, hidden_columns, and column_order."
+        description = "List all saved views (TreeGrid / Grid) for a table including their filter_query, structured filters, group_by, default sort, hidden_columns, and column_order."
     )]
     async fn list_views(
         &self,
@@ -354,7 +354,7 @@ impl TeabloomMcpServer {
 
     #[tool(
         name = "create_view",
-        description = "Create a new saved view (`tree_grid`, `grid`, or `kanban`) on a table with optional filter_query, default sort, hidden_columns, column_order, and kanban settings."
+        description = "Create a new saved view (`tree_grid`, `grid`, or `kanban`) on a table with optional filter_query, structured filters, group_by, default sort, hidden_columns, column_order, and kanban settings."
     )]
     async fn create_view(
         &self,
@@ -386,7 +386,7 @@ impl TeabloomMcpServer {
 
     #[tool(
         name = "update_view",
-        description = "Partially update a saved view's name, view_type (`tree_grid` | `grid` | `kanban`), or configuration (filter_query, sort, hidden_columns, column_order, kanban) while preserving untouched namespaces."
+        description = "Partially update a saved view's name, view_type (`tree_grid` | `grid` | `kanban`), or configuration (filter_query, structured filters, group_by, sort, hidden_columns, column_order, kanban) while preserving untouched namespaces."
     )]
     async fn update_view(
         &self,
@@ -846,13 +846,17 @@ mod tests {
         let mut existing: ViewConfig = serde_json::from_value(json!({
             "filter_query": "tea",
             "show_row_numbers": false,
-            "filters": [{"column": "priority", "op": "eq", "value": "High"}],
+            "filters": {
+                "combinator": "and",
+                "rules": [{"column": "priority", "op": "eq", "value": "High"}]
+            },
             "group_by": {"column": "status"},
             "kanban": {
                 "group_by_column": "status",
                 "card_columns": ["priority"],
                 "hide_empty_lanes": false
-            }
+            },
+            "future_view": {"zoom": "week"}
         }))
         .unwrap();
 
@@ -874,8 +878,12 @@ mod tests {
                 hide_empty_lanes: true,
             })
         );
-        assert!(existing.extra.contains_key("filters"));
-        assert!(existing.extra.contains_key("group_by"));
+        assert!(existing.filters.is_some());
+        assert_eq!(
+            existing.group_by.as_ref().map(|g| g.column.as_str()),
+            Some("status")
+        );
+        assert!(existing.extra.contains_key("future_view"));
     }
 
     #[test]
@@ -916,5 +924,54 @@ mod tests {
         for op in p.ops {
             assert!(op.into_core().is_ok());
         }
+    }
+
+    #[test]
+    fn mcp_view_config_param_parses_structured_filters_and_group_by() {
+        use crate::params::McpViewConfigParam;
+        let param: McpViewConfigParam = serde_json::from_value(json!({
+            "filter_query": "sprint",
+            "filters": {
+                "combinator": "or",
+                "rules": [
+                    { "column": "status", "op": "eq", "value": "Doing" },
+                    { "column": "est_hours", "op": "between", "value": 1, "value_end": 8 }
+                ]
+            },
+            "group_by": {
+                "column": "status",
+                "aggregations": {
+                    "est_hours": "sum",
+                    "title": "count_non_empty"
+                }
+            }
+        }))
+        .unwrap();
+        let cfg = param.into_view_config().unwrap();
+        let fg = cfg.filters.expect("filters should be present");
+        assert_eq!(fg.combinator, teabloom_core::FilterCombinator::Or);
+        assert_eq!(fg.rules.len(), 2);
+        let gb = cfg.group_by.expect("group_by should be present");
+        assert_eq!(gb.column, "status");
+        assert_eq!(
+            gb.aggregations.get("est_hours"),
+            Some(&teabloom_core::GroupAggOp::Sum)
+        );
+        assert_eq!(
+            gb.aggregations.get("title"),
+            Some(&teabloom_core::GroupAggOp::CountNonEmpty)
+        );
+
+        let bad_op: McpViewConfigParam = serde_json::from_value(json!({
+            "filters": { "rules": [{ "column": "status", "op": "regex", "value": ".*" }] }
+        }))
+        .unwrap();
+        assert!(bad_op.into_view_config().is_err());
+
+        let bad_agg: McpViewConfigParam = serde_json::from_value(json!({
+            "group_by": { "column": "status", "aggregations": { "est_hours": "median" } }
+        }))
+        .unwrap();
+        assert!(bad_agg.into_view_config().is_err());
     }
 }

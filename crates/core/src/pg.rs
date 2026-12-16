@@ -1439,7 +1439,18 @@ impl PgStore {
             None => existing.name,
         };
         let next_type = view_type.unwrap_or(existing.view_type);
-        let next_config = config.cloned().unwrap_or(existing.config);
+        let next_config = match config {
+            Some(incoming) => {
+                let mut merged = incoming.clone();
+                // Preserve unknown top-level keys (e.g. `kanban`) from the persisted config
+                // when the caller did not explicitly overwrite them.
+                for (k, v) in existing.config.extra {
+                    merged.extra.entry(k).or_insert(v);
+                }
+                merged
+            }
+            None => existing.config,
+        };
         let config_json = serde_json::to_value(&next_config)?;
 
         let updated = sqlx::query(
