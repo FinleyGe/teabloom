@@ -311,6 +311,7 @@ impl Render for TreeGridPanel {
                     if ws.has_active_fill_drag(cx) {
                         ws.finish_fill_drag(series, window, cx);
                     }
+                    ws.clear_row_drag_target(cx);
                 });
             })
             .on_action(move |_: &StartEditCell, window, cx| {

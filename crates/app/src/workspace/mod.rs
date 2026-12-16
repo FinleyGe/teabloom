@@ -10,6 +10,7 @@ mod import_export;
 mod modals;
 mod multi_select;
 mod paste;
+mod row_drag;
 mod rows;
 mod schema_ops;
 mod settings;
@@ -51,6 +52,7 @@ use crate::undo::UndoManager;
 use crate::widgets::{DockHostRegistry, SelectionChannel, WidgetHostContext, dock_area_entity_id};
 use self::command_palette::CommandPaletteState;
 pub use self::fill_handle::FillDragState;
+pub use self::row_drag::{RowDragPayload, RowDropPosition, RowDropTarget, count_descendants};
 use self::updater::{UpdaterPhase, UpdaterState, download_percentage};
 use self::write_queue::RowWriteCoordinator;
 
@@ -265,6 +267,7 @@ pub struct WorkspaceView {
     _view_save_task: Option<Task<()>>,
     url_override: Option<String>,
     rolling_back_audit_id: Option<i64>,
+    quick_add_child_in_flight: bool,
     row_writes: RowWriteCoordinator,
     updater: UpdaterState,
     suppress_table_select_sync: bool,
@@ -744,6 +747,7 @@ impl WorkspaceView {
             _view_save_task: None,
             url_override: None,
             rolling_back_audit_id: None,
+            quick_add_child_in_flight: false,
             row_writes: RowWriteCoordinator::new(),
             updater: UpdaterState::from_config(),
             suppress_table_select_sync: false,

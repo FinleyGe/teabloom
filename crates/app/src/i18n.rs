@@ -3199,6 +3199,21 @@ impl Locale {
             "分组模式下不可调整树层级，取消分组后即刻恢复原树形视图。",
         )
     }
+
+    pub fn tooltip_add_child_item(self) -> &'static str {
+        self.pick("Add child item", "添加子项")
+    }
+
+    pub fn banner_switched_to_manual_order(self) -> &'static str {
+        self.pick("Switched to manual order", "已切换为手动排序")
+    }
+
+    pub fn banner_child_created_hidden_by_filter(self) -> &'static str {
+        self.pick(
+            "Child item created (hidden by current filter)",
+            "已创建子项（受当前筛选条件隐藏）",
+        )
+    }
 }
 
 #[cfg(test)]
@@ -3328,5 +3343,17 @@ mod tests {
         ] {
             assert_ne!(Locale::En.group_agg_label(agg), Locale::ZhCn.group_agg_label(agg));
         }
+        assert_ne!(
+            Locale::En.tooltip_add_child_item(),
+            Locale::ZhCn.tooltip_add_child_item()
+        );
+        assert_ne!(
+            Locale::En.banner_switched_to_manual_order(),
+            Locale::ZhCn.banner_switched_to_manual_order()
+        );
+        assert_ne!(
+            Locale::En.banner_child_created_hidden_by_filter(),
+            Locale::ZhCn.banner_child_created_hidden_by_filter()
+        );
     }
 }

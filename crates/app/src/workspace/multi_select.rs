@@ -258,6 +258,9 @@ impl WorkspaceView {
 
     /// Handle `Escape` inside the grid: cancel edit -> close batch edit -> clear multi-selection.
     pub fn handle_grid_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_row_drag(window, cx) {
+            return;
+        }
         if self.cancel_fill_drag(cx) {
             return;
         }

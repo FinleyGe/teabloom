@@ -16,6 +16,8 @@ P0 全部 4 项已完成并合入主线，详见实施记录 [docs/plans/mcp-and
 
 个人工作流迁移上 Teabloom 后，优先按实际高频摩擦排序拉取：
 
+- [x] **树状视图交互优化：行拖拽手动排序 + Hover 快速添加子项**（P0）
+  - 已交付：复用行号列（`row-num-cell`）作为 Hover 拖拽抓手（`GripVertical`）与带主列标题及 `+N` 子树角标的拖拽 Ghost；树状视图三段式落点判定（顶部 25% Before / 中间 50% Into 自动展开父行 / 底部 25% After 已展开有子项时插为首子项且缩进 `depth + 1`）与平铺视图 50%/50% 同级重排；防成环（`would_create_cycle`）与原位静默 No-op、`Esc` 取消、列排序激活落位自动清排序并 Info 提示、筛选上下文祖先占位行仅允许 `Into`、分组/只读/编辑/填充柄禁用保护，复用 `CoreService::move_node_with_rebalance` 单事务持久化、公式重算、`UndoEntry::RowMoved` 一步撤销/重做与 `DemoInMemory` 兼容；树状视图 Hover 数据行在主列右侧展示 `20×20` `+` 快速添加子项按钮（双语 Tooltip、`stop_propagation` 零冲突、防连点与切表保护、自动展开父行、按默认值建子行、选中并进入主列/首个可编辑列内联编辑且全选默认文本、筛选隐藏温和 Info 提示）。
 - [x] **结构化字段筛选与分组汇总（Group By）**
   - 已交付：全 9 类列（`text`/`number`/`integer`/`boolean`/`date`/`single_select`/`multi_select`/`reference`/`formula`）字段级结构化筛选（`= / ≠ / 包含 / > / ≥ / < / ≤ / 闭区间范围 / 为真 / 为假 / 为空 / 非空`、顶层 `AND`/`OR` 切换、与全文搜索 `filter_query` 和外键过滤 AND 交集叠加、未分组 TreeGrid 保留祖先上下文、未完成/非法草稿与已删列静默跳过）；按任意 `single_select` 列 1 层分组折叠（1A 扁平归组、关闭即刻恢复树形视图与展开态；选项定义顺序→遗留值字典序→底部「未分类」；隐藏 0 行空组）与 2A 分组头行内嵌列对齐小计（非空 `Count` / `Sum` / `Avg`，忽略 `Null` 与公式 `#ERR`，无有效值显示 `—`）；`DisplayRow` 投影层隔离虚拟分组头行（免疫多选、TSV 复制、编辑、填充柄与导出）；`ViewConfig` 向后兼容扩展 `filters`/`group_by` 并通过 `extra` 保留未知顶层键，MCP `list_views`/`create_view`/`update_view` 与 `query_rows(view_id=...)` 全链路打通。
 - [x] **多选批量操作与剪贴板 / 导入导出**（已完成）
