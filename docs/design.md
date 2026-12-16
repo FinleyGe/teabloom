@@ -99,9 +99,9 @@ CREATE TABLE teabloom_meta.tables (
 CREATE TABLE teabloom_meta.columns (
     id              BIGSERIAL PRIMARY KEY,
     table_id        BIGINT NOT NULL REFERENCES teabloom_meta.tables(id) ON DELETE CASCADE,
-    name            TEXT NOT NULL,             -- 物理列名（公式列为逻辑标识）
+    name            TEXT NOT NULL,             -- 物理列名（公式列与系统时间戳投影列为逻辑标识）
     display_name    TEXT NOT NULL,
-    col_type        TEXT NOT NULL,             -- text|number|integer|boolean|date|datetime|single_select|multi_select|reference|formula
+    col_type        TEXT NOT NULL,             -- text|url|number|integer|boolean|date|created_at|updated_at|single_select|multi_select|reference|formula
     is_formula      BOOLEAN NOT NULL DEFAULT FALSE,
     formula_expr    TEXT,                      -- QuickJS 表达式 / 函数体
     formula_version INT NOT NULL DEFAULT 1,    -- 修改公式时自增，用于精确失效缓存
@@ -153,6 +153,9 @@ updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 ```
 
 - **同级排序（`sort_order`）**：拖拽或插入节点时取前后相邻节点 `sort_order` 的中点；当精度接近下限（差值 `< 1e-9`）时，仅对当前同一 `parent_id` 下的兄弟节点做一次事务内等距重排（`1000.0, 2000.0, ...`），避免全表重算。
+- **实用列类型（`url` 与虚拟系统时间戳 `created_at` / `updated_at`）**：
+  - `ColType::Url` 复用物理 `TEXT` 列与 `CellValue::Text`，在 `crates/core` 单点执行协议白名单（仅 `http`/`https`/`mailto`，拒绝 `javascript:`/`file:`/`data:` 等危险 scheme 与控制字符；无 scheme 域名自动补全 `https://`），桌面端触发 `cx.open_url` 前经 `is_safe_url` 二次拦截；与 `ColType::Text` 支持元数据级无损互转。
+  - `ColType::CreatedAt` / `ColType::UpdatedAt` 为零 DB Migration 的虚拟只读投影列：仅写入 `teabloom_meta.columns`，`create_table` / `add_column` / `drop_column` 跳过 `teabloom_data.*` DDL，读取时直接将每张物理表已有的 `created_at` / `updated_at` 投影为 `CellValue::Timestamp(DateTime<Utc>)`；MCP/CSV/JSON/QuickJS 统一输出 RFC 3339 UTC，桌面端按本机时区格式化展示（单元格 `YYYY-MM-DD HH:mm`，Tooltip/DetailCard 含秒与时区偏移），全写路径与 `DemoInMemory` 自动维护且严格禁止显式写入与类型互转。
 
 ### 3.4 并发写竞争解决策略
 

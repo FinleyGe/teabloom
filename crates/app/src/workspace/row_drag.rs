@@ -199,7 +199,7 @@ pub fn resolve_row_drop_target(
 /// Prefers the primary (first visible) column when editable; if it is a formula column,
 /// falls back to the first non-formula non-boolean column, and finally any non-formula column.
 pub fn find_preferred_edit_col(visible_cols: &[&ColumnSchema]) -> Option<usize> {
-    let is_formula = |c: &ColumnSchema| c.is_formula || c.col_type == ColType::Formula;
+    let is_formula = |c: &ColumnSchema| c.is_virtual();
 
     if let Some(first) = visible_cols.first()
         && !is_formula(first)

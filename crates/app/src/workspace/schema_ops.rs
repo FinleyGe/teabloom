@@ -88,10 +88,28 @@ impl WorkspaceView {
         }
     }
 
-    pub fn set_quick_add_col_type(&mut self, ty: ColType, cx: &mut Context<Self>) {
+    pub fn set_quick_add_col_type(
+        &mut self,
+        ty: ColType,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(form) = &mut self.quick_add_col_popover {
+            let prev_ty = form.col_type;
             form.col_type = ty;
             form.error = None;
+            if ty.is_system_timestamp() {
+                let locale = current_locale(cx);
+                let cur_val = form.display_name_input.read(cx).value().trim().to_string();
+                let is_prev_default = prev_ty.is_system_timestamp()
+                    && cur_val == locale.col_type_label(prev_ty);
+                if cur_val.is_empty() || is_prev_default {
+                    let default_label = locale.col_type_label(ty).to_string();
+                    form.display_name_input.update(cx, |input, cx| {
+                        input.set_value(default_label, window, cx);
+                    });
+                }
+            }
             self.table_state.update(cx, |_, cx| cx.notify());
             cx.notify();
         }

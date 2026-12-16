@@ -4,7 +4,7 @@ use teabloom_core::{
     CellValue, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch, ConditionalStyleRule,
     DataFileFormat, ExportScope, ImportMappingConfig, ImportValidationReport, NewColumnDef,
     NewTableDef, ParsedImportTable, RowId, SelectOption, StyleConditionOp, StyleTarget,
-    TeabloomConfig, ViewType, validate_column_name, validate_table_name,
+    TeabloomConfig, ViewType, validate_column_name_for_type, validate_table_name,
 };
 
 use crate::date_picker::DatePickerState;
@@ -12,10 +12,25 @@ use crate::i18n::{Locale, current_locale};
 
 pub const PHYSICAL_COL_TYPES: &[ColType] = &[
     ColType::Text,
+    ColType::Url,
     ColType::Integer,
     ColType::Number,
     ColType::Boolean,
     ColType::Date,
+    ColType::SingleSelect,
+    ColType::MultiSelect,
+    ColType::Reference,
+];
+
+pub const ADDABLE_COL_TYPES: &[ColType] = &[
+    ColType::Text,
+    ColType::Url,
+    ColType::Integer,
+    ColType::Number,
+    ColType::Boolean,
+    ColType::Date,
+    ColType::CreatedAt,
+    ColType::UpdatedAt,
     ColType::SingleSelect,
     ColType::MultiSelect,
     ColType::Reference,
@@ -379,7 +394,7 @@ impl DraftColumnInput {
                 )
                 .to_string());
         }
-        validate_column_name(&name).map_err(|e| e.to_string())?;
+        validate_column_name_for_type(&name, self.col_type).map_err(|e| e.to_string())?;
         let display_name = if raw_title.is_empty() {
             name.clone()
         } else {
@@ -412,10 +427,11 @@ impl DraftColumnInput {
         }
 
         let width_px = match self.col_type {
-            ColType::Text => 220.0,
+            ColType::Text | ColType::Url => 220.0,
             ColType::Boolean => 76.0,
             ColType::Integer | ColType::Number => 110.0,
             ColType::Date => 120.0,
+            ColType::CreatedAt | ColType::UpdatedAt => 148.0,
             ColType::SingleSelect | ColType::MultiSelect | ColType::Reference => 140.0,
             ColType::Formula => 120.0,
         };
@@ -602,21 +618,31 @@ impl QuickAddColumnForm {
 
     pub fn build_column_def(&self, cx: &App) -> Result<NewColumnDef, String> {
         let locale = current_locale(cx);
-        let raw_title = self.display_name_input.read(cx).value().trim().to_string();
+        let mut raw_title = self.display_name_input.read(cx).value().trim().to_string();
         if raw_title.is_empty() {
-            return Err(locale
-                .pick("Enter a column name.", "请输入列名。")
-                .to_string());
+            if self.col_type.is_system_timestamp() {
+                raw_title = locale.col_type_label(self.col_type).to_string();
+            } else {
+                return Err(locale
+                    .pick("Enter a column name.", "请输入列名。")
+                    .to_string());
+            }
         }
         let mut name = slugify_identifier(&raw_title);
         if name.is_empty() {
-            // Non-ASCII column names (e.g. Chinese) get a deterministic safe SQL identifier.
-            let hash = raw_title
-                .bytes()
-                .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
-            name = format!("col_{:06x}", hash & 0x00ff_ffff);
+            if self.col_type == ColType::CreatedAt {
+                name = "created_time".to_string();
+            } else if self.col_type == ColType::UpdatedAt {
+                name = "updated_time".to_string();
+            } else {
+                // Non-ASCII column names (e.g. Chinese) get a deterministic safe SQL identifier.
+                let hash = raw_title
+                    .bytes()
+                    .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
+                name = format!("col_{:06x}", hash & 0x00ff_ffff);
+            }
         }
-        validate_column_name(&name).map_err(|e| e.to_string())?;
+        validate_column_name_for_type(&name, self.col_type).map_err(|e| e.to_string())?;
 
         let unit = {
             let u = self.unit_input.read(cx).value().trim().to_string();
@@ -653,20 +679,24 @@ impl QuickAddColumnForm {
             _ => {}
         }
 
-        let raw_default = self.default_value_input.read(cx).value().trim().to_string();
-        if !raw_default.is_empty() {
-            let parsed = CellValue::parse_from_input(&name, self.col_type, &raw_default, &options)
-                .map_err(|e| e.to_string())?;
-            if !parsed.is_null() {
-                options.default_value = Some(parsed);
+        if !self.col_type.is_virtual() {
+            let raw_default = self.default_value_input.read(cx).value().trim().to_string();
+            if !raw_default.is_empty() {
+                let parsed =
+                    CellValue::parse_from_input(&name, self.col_type, &raw_default, &options)
+                        .map_err(|e| e.to_string())?;
+                if !parsed.is_null() {
+                    options.default_value = Some(parsed);
+                }
             }
         }
 
         let width_px = match self.col_type {
-            ColType::Text => 200.0,
+            ColType::Text | ColType::Url => 200.0,
             ColType::Boolean => 80.0,
             ColType::Integer | ColType::Number => 110.0,
             ColType::Date => 120.0,
+            ColType::CreatedAt | ColType::UpdatedAt => 148.0,
             ColType::SingleSelect | ColType::MultiSelect | ColType::Reference => 140.0,
             ColType::Formula => 120.0,
         };
@@ -878,7 +908,8 @@ impl EditColumnForm {
             style_rules: self.style_rules.clone(),
             ..Default::default()
         };
-        if !self.is_formula {
+        let is_virtual = self.is_formula || self.original_type.is_virtual();
+        if !is_virtual {
             match self.col_type {
                 ColType::SingleSelect | ColType::MultiSelect => {
                     options.choices = self.choices.clone();
@@ -921,7 +952,7 @@ impl EditColumnForm {
         }
         Ok(ColumnUpdatePatch {
             display_name: Some(title),
-            col_type: if !self.is_formula && self.col_type != self.original_type {
+            col_type: if !is_virtual && self.col_type != self.original_type {
                 Some(self.col_type)
             } else {
                 None
@@ -1340,7 +1371,7 @@ mod tests {
         let deduped = deduplicate_column_name(&base, |n| n == base);
         assert!(deduped.len() <= 60);
         assert!(deduped.ends_with("_2"));
-        assert!(validate_column_name(&deduped).is_ok());
+        assert!(teabloom_core::validate_column_name(&deduped).is_ok());
     }
 
     #[test]

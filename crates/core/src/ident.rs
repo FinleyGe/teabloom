@@ -1,4 +1,5 @@
 use crate::error::{CoreError, Result};
+use crate::model::ColType;
 
 /// System columns present on every user table in `teabloom_data`.
 pub const RESERVED_COLUMNS: &[&str] = &[
@@ -38,6 +39,25 @@ pub fn validate_table_name(name: &str) -> Result<()> {
 
 pub fn validate_column_name(name: &str) -> Result<()> {
     validate_ident(name)?;
+    if RESERVED_COLUMNS.contains(&name) {
+        return Err(CoreError::InvalidIdentifier(format!(
+            "`{name}` is a reserved system column name"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a column identifier with awareness of virtual system timestamp columns:
+/// - `ColType::CreatedAt` is allowed to use the logical name `"created_at"` (or any non-reserved ident).
+/// - `ColType::UpdatedAt` is allowed to use the logical name `"updated_at"` (or any non-reserved ident).
+/// - All other column types reject every `RESERVED_COLUMNS` name.
+pub fn validate_column_name_for_type(name: &str, col_type: ColType) -> Result<()> {
+    validate_ident(name)?;
+    if (col_type == ColType::CreatedAt && name == "created_at")
+        || (col_type == ColType::UpdatedAt && name == "updated_at")
+    {
+        return Ok(());
+    }
     if RESERVED_COLUMNS.contains(&name) {
         return Err(CoreError::InvalidIdentifier(format!(
             "`{name}` is a reserved system column name"

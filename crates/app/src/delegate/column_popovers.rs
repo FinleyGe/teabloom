@@ -16,7 +16,7 @@ use gpui_kit::{
 use teabloom_core::{ColType, StyleConditionOp, StyleTarget};
 
 use crate::i18n::{Locale, current_locale};
-use crate::sheets::{EditColumnTab, PHYSICAL_COL_TYPES, col_type_label};
+use crate::sheets::{ADDABLE_COL_TYPES, EditColumnTab, PHYSICAL_COL_TYPES, col_type_label};
 use crate::theme::{self, STYLE_COLOR_PRESETS};
 use crate::workspace::WorkspaceView;
 
@@ -24,6 +24,7 @@ use super::icon_for_col_type;
 
 fn render_col_type_grid(
     id_prefix: &'static str,
+    types: &'static [ColType],
     cur_type: ColType,
     locale: Locale,
     on_select: impl Fn(ColType, &mut Window, &mut Context<PopoverState>) + Clone + 'static,
@@ -31,7 +32,7 @@ fn render_col_type_grid(
 ) -> AnyElement {
     let theme = cx.theme().clone();
     let mut grid = v_flex().w_full().gap(px(5.0));
-    for pair in PHYSICAL_COL_TYPES.chunks(2) {
+    for pair in types.chunks(2) {
         let mut row = h_flex().w_full().gap(px(5.0));
         for &ty in pair {
             let selected = ty == cur_type;
@@ -212,10 +213,11 @@ pub(super) fn render_quick_add_col_popover(
     let ws_type = ws.clone();
     let type_grid = render_col_type_grid(
         "qac-pop-type",
+        ADDABLE_COL_TYPES,
         cur_type,
         locale,
-        move |ty, _window, cx| {
-            let _ = ws_type.update(cx, |ws, cx| ws.set_quick_add_col_type(ty, cx));
+        move |ty, window, cx| {
+            let _ = ws_type.update(cx, |ws, cx| ws.set_quick_add_col_type(ty, window, cx));
             cx.notify();
         },
         cx,
@@ -339,18 +341,28 @@ pub(super) fn render_quick_add_col_popover(
                     ),
             )
         })
-        .child(
-            v_flex()
-                .w_full()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(locale.field_default_value()),
-                )
-                .child(Input::new(&default_value_input).small()),
-        )
+        .when(cur_type.is_system_timestamp(), |el| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(locale.readonly_system_timestamp_hint()),
+            )
+        })
+        .when(!cur_type.is_virtual(), |el| {
+            el.child(
+                v_flex()
+                    .w_full()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(locale.field_default_value()),
+                    )
+                    .child(Input::new(&default_value_input).small()),
+            )
+        })
         .when_some(error_text, |el, msg| {
             el.child(div().text_xs().text_color(err_color).child(msg))
         })
@@ -465,8 +477,11 @@ pub(super) fn render_edit_col_popover(
     let locale = current_locale(cx);
     let err_color = theme::error_color(is_dark);
     let warn_color = theme::warning_color(is_dark);
-    let type_changed = !is_formula && cur_type != original_type;
-    let is_select_type = !is_formula && matches!(cur_type, ColType::SingleSelect | ColType::MultiSelect);
+    let is_system_ts = cur_type.is_system_timestamp() || original_type.is_system_timestamp();
+    let is_locked_type = is_formula || is_system_ts;
+    let type_changed = !is_locked_type && cur_type != original_type;
+    let is_select_type =
+        !is_locked_type && matches!(cur_type, ColType::SingleSelect | ColType::MultiSelect);
 
     // Tab strip: General | Options (select only) | Styles
     let mut tab_strip = h_flex().w_full().gap(px(4.0));
@@ -498,9 +513,10 @@ pub(super) fn render_edit_col_popover(
     let body: AnyElement = match active_tab {
         EditColumnTab::General => {
             let ws_type = ws.clone();
-            let type_grid = if !is_formula {
+            let type_grid = if !is_locked_type {
                 Some(render_col_type_grid(
                     "ec-pop-type",
+                    PHYSICAL_COL_TYPES,
                     cur_type,
                     locale,
                     move |ty, _window, cx| {
@@ -643,7 +659,15 @@ pub(super) fn render_edit_col_popover(
                             ),
                     )
                 })
-                .when(!is_formula, |el| {
+                .when(is_system_ts, |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(locale.readonly_system_timestamp_hint()),
+                    )
+                })
+                .when(!is_locked_type, |el| {
                     el.child(
                         v_flex()
                             .w_full()

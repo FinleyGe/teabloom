@@ -4,8 +4,8 @@ mod subtree_highlight;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
+use chrono::{DateTime, Local, Utc};
 use subtree_highlight::{ActiveSubtreeBlock, compute_active_subtree_block};
-
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _,
@@ -16,6 +16,7 @@ use gpui_kit::component::{
     menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     popover::Popover,
     table::{Column, ColumnSort, TableDelegate, TableState},
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -29,7 +30,7 @@ use teabloom_core::{
     CellValue, ColType, ColumnSchema, DisplayRow, GroupAggValue, GroupHeaderRow,
     MAX_COLUMN_WIDTH_PX, MIN_COLUMN_WIDTH_PX, RefTableIndex, RowId, SelectOption, SortDirection,
     SortSpec, StyleTarget, TableSchema, TableSnapshot, build_default_row_values,
-    clamp_column_width, sanitize_column_widths,
+    clamp_column_width, display_url_text, is_safe_url, sanitize_column_widths,
 };
 
 use crate::date_picker::{
@@ -789,6 +790,111 @@ impl TreeGridDelegate {
                         .child(text)
                         .into_any_element()
                 }
+            }
+            ColType::Url => {
+                let raw = match value {
+                    CellValue::Text(s) => s.trim(),
+                    _ => "",
+                };
+                if raw.is_empty() {
+                    return div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground.opacity(0.5))
+                        .child("—")
+                        .into_any_element();
+                }
+                if is_safe_url(raw) {
+                    let full_url = raw.to_string();
+                    let label = display_url_text(raw).to_string();
+                    let tip_url = full_url.clone();
+                    let open_url = full_url.clone();
+                    let link_color = if is_context_ancestor {
+                        theme.primary.opacity(0.7)
+                    } else {
+                        theme.primary
+                    };
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(4.0))
+                        .overflow_hidden()
+                        .child(
+                            h_flex()
+                                .id(("cell-url-link", (row_id as usize) * 131 + col.id as usize))
+                                .max_w_full()
+                                .items_center()
+                                .gap(px(4.0))
+                                .overflow_hidden()
+                                .cursor_pointer()
+                                .text_sm()
+                                .text_color(link_color)
+                                .hover(|s| s.underline())
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tip_url.clone()).build(window, cx)
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    if is_safe_url(&open_url) {
+                                        cx.open_url(&open_url);
+                                    }
+                                })
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(label),
+                                )
+                                .child(
+                                    Icon::new(IconName::ExternalLink)
+                                        .size(px(11.0))
+                                        .flex_shrink_0()
+                                        .text_color(link_color.opacity(0.8)),
+                                ),
+                        )
+                        .into_any_element()
+                } else {
+                    // Legacy dirty text converted to URL: safely degrade to non-clickable plain text.
+                    let color = if is_context_ancestor {
+                        theme.muted_foreground
+                    } else {
+                        theme.foreground
+                    };
+                    div()
+                        .w_full()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_sm()
+                        .text_color(color)
+                        .child(raw.to_string())
+                        .into_any_element()
+                }
+            }
+            ColType::CreatedAt | ColType::UpdatedAt => {
+                let CellValue::Timestamp(dt) = value else {
+                    return div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground.opacity(0.5))
+                        .child("—")
+                        .into_any_element();
+                };
+                let short_text = format_timestamp_local_short(dt);
+                let full_tip = format_timestamp_local_full(dt);
+                div()
+                    .id(("cell-ts", (row_id as usize) * 131 + col.id as usize))
+                    .w_full()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .tooltip(move |window, cx| Tooltip::new(full_tip.clone()).build(window, cx))
+                    .child(short_text)
+                    .into_any_element()
             }
             ColType::Date | ColType::Text | ColType::Formula => {
                 let text = value.display_string();
@@ -3169,6 +3275,16 @@ impl TableDelegate for TreeGridDelegate {
         let cell_col_name = col.name.clone();
         let cell_col_title = col.display_name.clone();
         let cell_is_formula = col.is_formula || col.col_type == ColType::Formula;
+        let cell_is_virtual = col.is_virtual();
+        let cell_is_url = col.col_type == ColType::Url;
+        let cell_safe_url = if cell_is_url {
+            match &value {
+                CellValue::Text(s) if is_safe_url(s.trim()) => Some(s.trim().to_string()),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let cell_read_only = self.read_only;
         let cell_is_tree = self.snapshot.is_tree_view();
         let cell_has_children = visible.has_children;
@@ -3200,26 +3316,47 @@ impl TableDelegate for TreeGridDelegate {
             let col_clear = cell_col_name.clone();
             let col_style = cell_col_name.clone();
 
-            let mut m = menu
-                .item(
-                    PopupMenuItem::new(locale.ctx_edit_cell())
-                        .icon(IconName::Pencil)
-                        .disabled(cell_read_only || cell_is_formula)
-                        .on_click(move |_, window, cx| {
-                            let _ = ws_edit.update(cx, |ws, cx| {
-                                ws.begin_edit_at(row_ix, col_ix, window, cx);
-                            });
+            let mut m = menu;
+            if let Some(ref safe_url) = cell_safe_url {
+                let open_target = safe_url.clone();
+                m = m.item(
+                    PopupMenuItem::new(locale.ctx_open_link())
+                        .icon(IconName::ExternalLink)
+                        .on_click(move |_, _, cx| {
+                            if is_safe_url(&open_target) {
+                                cx.open_url(&open_target);
+                            }
                         }),
+                );
+            }
+            m = m
+                .item(
+                    PopupMenuItem::new(if cell_is_url {
+                        locale.ctx_edit_link()
+                    } else {
+                        locale.ctx_edit_cell()
+                    })
+                    .icon(IconName::Pencil)
+                    .disabled(cell_read_only || cell_is_virtual)
+                    .on_click(move |_, window, cx| {
+                        let _ = ws_edit.update(cx, |ws, cx| {
+                            ws.begin_edit_at(row_ix, col_ix, window, cx);
+                        });
+                    }),
                 )
                 .item(
-                    PopupMenuItem::new(locale.ctx_copy_cell())
-                        .icon(IconName::Copy)
-                        .disabled(cell_is_empty)
-                        .on_click(move |_, _, cx| {
-                            let _ = ws_copy.update(cx, |ws, cx| {
-                                ws.copy_text_to_clipboard(text_copy.clone(), cx);
-                            });
-                        }),
+                    PopupMenuItem::new(if cell_is_url {
+                        locale.ctx_copy_link()
+                    } else {
+                        locale.ctx_copy_cell()
+                    })
+                    .icon(IconName::Copy)
+                    .disabled(cell_is_empty)
+                    .on_click(move |_, _, cx| {
+                        let _ = ws_copy.update(cx, |ws, cx| {
+                            ws.copy_text_to_clipboard(text_copy.clone(), cx);
+                        });
+                    }),
                 )
                 .item(
                     PopupMenuItem::new(locale.ctx_paste())
@@ -3244,7 +3381,7 @@ impl TableDelegate for TreeGridDelegate {
                 .item(
                     PopupMenuItem::new(locale.ctx_clear_cell())
                         .icon(IconName::Close)
-                        .disabled(cell_read_only || cell_is_formula || cell_is_empty)
+                        .disabled(cell_read_only || cell_is_virtual || cell_is_empty)
                         .on_click(move |_, window, cx| {
                             let _ = ws_clear.update(cx, |ws, cx| {
                                 ws.commit_cell_value(
@@ -3710,6 +3847,21 @@ pub(crate) fn estimate_fit_column_content_width_px(
                 };
                 estimate_text_width_px(&s, 13.0) + stepper_extra + 8.0
             }
+            ColType::Url => match val {
+                CellValue::Text(raw) if !raw.trim().is_empty() => {
+                    let label = display_url_text(raw);
+                    let icon_extra = if is_safe_url(raw) { 20.0 } else { 0.0 };
+                    estimate_text_width_px(label, 13.0) + icon_extra + 8.0
+                }
+                _ => 0.0,
+            },
+            ColType::CreatedAt | ColType::UpdatedAt => match val {
+                CellValue::Timestamp(ts) => {
+                    let s = format_timestamp_local_short(ts);
+                    estimate_text_width_px(&s, 12.5) + 10.0
+                }
+                _ => 0.0,
+            },
             ColType::Text | ColType::Date => {
                 let s = if col.is_formula {
                     format_formula_display(val, col.options.unit.as_deref())
@@ -3816,15 +3968,30 @@ fn format_agg_number(v: f64) -> String {
     }
 }
 
+pub fn format_timestamp_local_short(dt: &DateTime<Utc>) -> String {
+    dt.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string()
+}
+
+pub fn format_timestamp_local_full(dt: &DateTime<Utc>) -> String {
+    let local = dt.with_timezone(&Local);
+    format!(
+        "{} (UTC{})",
+        local.format("%Y-%m-%d %H:%M:%S"),
+        local.format("%:z")
+    )
+}
+
 pub fn icon_for_col_type(col_type: ColType, is_formula: bool) -> IconName {
     if is_formula || col_type == ColType::Formula {
         return IconName::SquareFunction;
     }
     match col_type {
         ColType::Text => IconName::Type,
+        ColType::Url => IconName::Link2,
         ColType::Integer | ColType::Number => IconName::Hash,
         ColType::Boolean => IconName::SquareCheck,
         ColType::Date => IconName::Calendar,
+        ColType::CreatedAt | ColType::UpdatedAt => IconName::Clock,
         ColType::SingleSelect => IconName::CircleDot,
         ColType::MultiSelect => IconName::Tags,
         ColType::Reference => IconName::ArrowUpRight,
@@ -3898,7 +4065,7 @@ fn render_selection_box(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use chrono::{TimeZone, Utc};
     use teabloom_core::{ColumnOptions, RowData};
 
     #[test]
@@ -3995,5 +4162,22 @@ mod tests {
             false,
         );
         assert_eq!(long_w, MAX_COLUMN_WIDTH_PX);
+    }
+
+    #[test]
+    fn local_timestamp_formatters_match_expected_layouts() {
+        let dt = Utc.with_ymd_and_hms(2026, 12, 16, 8, 5, 9).unwrap();
+        let short = format_timestamp_local_short(&dt);
+        let full = format_timestamp_local_full(&dt);
+        // YYYY-MM-DD HH:mm -> 16 chars
+        assert_eq!(short.len(), 16, "unexpected short format: {short}");
+        assert_eq!(&short[4..5], "-");
+        assert_eq!(&short[7..8], "-");
+        assert_eq!(&short[10..11], " ");
+        assert_eq!(&short[13..14], ":");
+        // YYYY-MM-DD HH:mm:ss (UTC+XX:XX)
+        assert!(full.starts_with(&short), "full `{full}` should start with `{short}`");
+        assert!(full.contains(" (UTC"), "full `{full}` should include UTC offset");
+        assert!(full.ends_with(')'), "full `{full}` should close offset paren");
     }
 }

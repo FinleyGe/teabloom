@@ -5,7 +5,10 @@ use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 
 use crate::error::{CoreError, Result};
-use crate::ident::{qualified_data_table, quote_ident, validate_column_name, validate_table_name};
+use crate::ident::{
+    qualified_data_table, quote_ident, validate_column_name, validate_column_name_for_type,
+    validate_ident, validate_table_name,
+};
 use crate::import_export::{
     ImportCommitPlan, ImportCommitResult, MAX_IMPORT_ROWS, MAX_PASTE_ROWS, PasteCommitPlan,
     PasteCommitResult, PasteUndoRedoResult,
@@ -105,7 +108,7 @@ impl PgStore {
             });
         }
         for col in &def.columns {
-            validate_column_name(&col.name)?;
+            validate_column_name_for_type(&col.name, col.col_type)?;
         }
 
         let mut tx = self.pool.begin().await?;
@@ -191,7 +194,7 @@ impl PgStore {
         ];
 
         for col in &def.columns {
-            if col.is_formula || col.col_type == ColType::Formula {
+            if col.is_formula || col.col_type.is_virtual() {
                 continue;
             }
             let quoted = quote_ident(&col.name)?;
@@ -752,7 +755,7 @@ impl PgStore {
     /// `teabloom_meta.columns`.
     pub async fn add_column(&self, table_name: &str, def: &NewColumnDef) -> Result<ColumnSchema> {
         validate_table_name(table_name)?;
-        validate_column_name(&def.name)?;
+        validate_column_name_for_type(&def.name, def.col_type)?;
 
         if def.is_formula || def.col_type == ColType::Formula {
             return Err(CoreError::InvalidValue {
@@ -814,13 +817,15 @@ impl PgStore {
         .fetch_one(&mut *tx)
         .await?;
 
-        let fq_table = qualified_data_table(table_name)?;
-        let qcol = quote_ident(&def.name)?;
-        let alter_sql = format!(
-            "ALTER TABLE {fq_table} ADD COLUMN {qcol} {}",
-            def.col_type.pg_sql_type()
-        );
-        sqlx::query(&alter_sql).execute(&mut *tx).await?;
+        if !def.col_type.is_virtual() {
+            let fq_table = qualified_data_table(table_name)?;
+            let qcol = quote_ident(&def.name)?;
+            let alter_sql = format!(
+                "ALTER TABLE {fq_table} ADD COLUMN {qcol} {}",
+                def.col_type.pg_sql_type()
+            );
+            sqlx::query(&alter_sql).execute(&mut *tx).await?;
+        }
 
         let display_name = if def.display_name.trim().is_empty() {
             def.name.clone()
@@ -879,7 +884,7 @@ impl PgStore {
     /// `primary_col_id` if the primary column was dropped.
     pub async fn drop_column(&self, table_name: &str, col_name: &str) -> Result<()> {
         validate_table_name(table_name)?;
-        validate_column_name(col_name)?;
+        validate_ident(col_name)?;
 
         let mut tx = self.pool.begin().await?;
 
@@ -896,7 +901,7 @@ impl PgStore {
 
         let cols = sqlx::query(
             r#"
-            SELECT id, name, is_formula
+            SELECT id, name, col_type, is_formula
             FROM teabloom_meta.columns
             WHERE table_id = $1
             ORDER BY position ASC, id ASC
@@ -911,15 +916,18 @@ impl PgStore {
         for row in &cols {
             let cid: ColId = row.try_get("id")?;
             let cname: String = row.try_get("name")?;
+            let ctype_str: String = row.try_get("col_type")?;
+            let ctype = ColType::parse(&ctype_str)?;
             let is_formula: bool = row.try_get("is_formula")?;
+            let is_virtual = is_formula || ctype.is_virtual();
             if cname == col_name {
-                target = Some((cid, is_formula));
+                target = Some((cid, is_virtual));
             } else {
-                remaining.push((cid, is_formula));
+                remaining.push((cid, is_virtual));
             }
         }
 
-        let Some((col_id, is_formula)) = target else {
+        let Some((col_id, is_virtual)) = target else {
             return Err(CoreError::UnknownColumn {
                 table: table_name.to_string(),
                 column: col_name.to_string(),
@@ -932,7 +940,7 @@ impl PgStore {
             )));
         }
 
-        if !is_formula {
+        if !is_virtual {
             let fq_table = qualified_data_table(table_name)?;
             let qcol = quote_ident(col_name)?;
             let alter_sql = format!("ALTER TABLE {fq_table} DROP COLUMN IF EXISTS {qcol}");
@@ -1039,7 +1047,7 @@ impl PgStore {
         patch: &ColumnUpdatePatch,
     ) -> Result<ColumnSchema> {
         validate_table_name(table_name)?;
-        validate_column_name(col_name)?;
+        validate_ident(col_name)?;
 
         let mut tx = self.pool.begin().await?;
         let table_id: i64 =
@@ -1095,9 +1103,10 @@ impl PgStore {
 
         let next_type = patch.col_type.unwrap_or(cur_type);
         if next_type != cur_type {
-            if is_formula || next_type == ColType::Formula {
+            if is_formula || cur_type.is_virtual() || next_type.is_virtual() {
                 return Err(CoreError::ConstraintViolation(
-                    "cannot convert between physical and formula column types".to_string(),
+                    "cannot convert between physical, formula, and system timestamp column types"
+                        .to_string(),
                 ));
             }
             let old_sql = cur_type.pg_sql_type();
@@ -1106,10 +1115,15 @@ impl PgStore {
                 let fq_table = qualified_data_table(table_name)?;
                 let qcol = quote_ident(col_name)?;
                 let using_expr = match (cur_type, next_type) {
-                    (ColType::MultiSelect, ColType::Text | ColType::SingleSelect) => {
+                    (
+                        ColType::MultiSelect,
+                        ColType::Text | ColType::Url | ColType::SingleSelect,
+                    ) => {
                         format!("array_to_string({qcol}, ', ')")
                     }
-                    (_, ColType::Text | ColType::SingleSelect) => format!("{qcol}::TEXT"),
+                    (_, ColType::Text | ColType::Url | ColType::SingleSelect) => {
+                        format!("{qcol}::TEXT")
+                    }
                     (ColType::Number, ColType::Integer | ColType::Reference) => {
                         format!("ROUND({qcol})::BIGINT")
                     }
@@ -1146,7 +1160,9 @@ impl PgStore {
                              THEN ARRAY[]::TEXT[] ELSE string_to_array({qcol}::TEXT, ',') END"
                         )
                     }
-                    (_, ColType::Formula) => unreachable!(),
+                    (_, ColType::Formula | ColType::CreatedAt | ColType::UpdatedAt) => {
+                        unreachable!()
+                    }
                 };
                 let alter_sql = format!(
                     "ALTER TABLE {fq_table} ALTER COLUMN {qcol} TYPE {new_sql} USING {using_expr}"
@@ -1220,7 +1236,7 @@ impl PgStore {
             ];
             let mut bound_cols: Vec<(&ColumnSchema, CellValue)> = Vec::new();
             for col in &schema.columns {
-                if col.is_formula {
+                if col.is_virtual() {
                     continue;
                 }
                 if let Some(val) = row.values.get(&col.name) {
@@ -2020,7 +2036,7 @@ impl PgStore {
         let phys_cols: Vec<&ColumnSchema> = schema
             .columns
             .iter()
-            .filter(|c| !c.is_formula && c.col_type != ColType::Formula)
+            .filter(|c| !c.is_virtual())
             .collect();
 
         let mut insert_col_names = Vec::with_capacity(2 + phys_cols.len());
@@ -2233,7 +2249,7 @@ impl PgStore {
         let phys_cols: Vec<&ColumnSchema> = schema
             .columns
             .iter()
-            .filter(|c| !c.is_formula && c.col_type != ColType::Formula)
+            .filter(|c| !c.is_virtual())
             .collect();
 
         let audit = audit_override
@@ -2360,7 +2376,7 @@ impl PgStore {
                 let Some(col) = schema.column_by_name(name) else {
                     continue;
                 };
-                if col.is_formula || col.col_type == ColType::Formula {
+                if col.is_virtual() {
                     continue;
                 }
                 if !first {
@@ -2650,7 +2666,7 @@ impl PgStore {
             qb.push_bind(sort_order);
             for (col_name, val) in typed_values {
                 if let Some(col) = schema.column_by_name(&col_name)
-                    && !col.is_formula
+                    && !col.is_virtual()
                 {
                     qb.push(format!(", {} = ", quote_ident(&col.name)?));
                     push_cell_bind(&mut qb, col, val)?;
@@ -2669,7 +2685,7 @@ impl PgStore {
             ];
             let mut bound_cols: Vec<(&ColumnSchema, CellValue)> = Vec::new();
             for col in &schema.columns {
-                if col.is_formula {
+                if col.is_virtual() {
                     continue;
                 }
                 if let Some(val) = typed_values.get(&col.name) {
@@ -2809,6 +2825,13 @@ async fn create_row_in_tx(
         if col.is_formula {
             continue;
         }
+        if col.is_system_timestamp() {
+            return Err(CoreError::InvalidValue {
+                column: col.name.clone(),
+                expected: "writable column".to_string(),
+                detail: "system timestamp columns are read-only".to_string(),
+            });
+        }
         col_names.push(quote_ident(&col.name)?);
         bound_cols.push((col, val.clone()));
     }
@@ -2854,6 +2877,13 @@ async fn update_row_in_tx(
                 column: col.name.clone(),
                 expected: "writable column".to_string(),
                 detail: "formula columns are read-only".to_string(),
+            });
+        }
+        if col.is_system_timestamp() {
+            return Err(CoreError::InvalidValue {
+                column: col.name.clone(),
+                expected: "writable column".to_string(),
+                detail: "system timestamp columns are read-only".to_string(),
             });
         }
         if !first {
@@ -3393,7 +3423,7 @@ fn extract_audit_row_values(
             skipped.push(key.clone());
             continue;
         };
-        if col.is_formula {
+        if col.is_virtual() {
             continue;
         }
         // Allow historical SingleSelect / MultiSelect values even if a choice option was later removed.
@@ -3425,7 +3455,7 @@ fn build_select_list(schema: &TableSchema) -> Result<String> {
         "updated_at".to_string(),
     ];
     for col in &schema.columns {
-        if !col.is_formula {
+        if !col.is_virtual() {
             cols.push(quote_ident(&col.name)?);
         }
     }
@@ -3438,10 +3468,10 @@ fn push_cell_bind(
     val: CellValue,
 ) -> Result<()> {
     match (col.col_type, val) {
-        (ColType::Text | ColType::SingleSelect, CellValue::Null) => {
+        (ColType::Text | ColType::Url | ColType::SingleSelect, CellValue::Null) => {
             qb.push_bind(None::<String>);
         }
-        (ColType::Text | ColType::SingleSelect, CellValue::Text(s)) => {
+        (ColType::Text | ColType::Url | ColType::SingleSelect, CellValue::Text(s)) => {
             qb.push_bind(Some(s));
         }
         (ColType::Number, CellValue::Null) => {
@@ -3484,6 +3514,13 @@ fn push_cell_bind(
                 detail: "formula columns are read-only".to_string(),
             });
         }
+        (ColType::CreatedAt | ColType::UpdatedAt, _) => {
+            return Err(CoreError::InvalidValue {
+                column: col.name.clone(),
+                expected: "writable column".to_string(),
+                detail: "system timestamp columns are read-only".to_string(),
+            });
+        }
         (_, other) => {
             return Err(CoreError::InvalidValue {
                 column: col.name.clone(),
@@ -3496,13 +3533,15 @@ fn push_cell_bind(
 }
 
 fn decode_row(pg_row: &PgRow, schema: &TableSchema) -> Result<RowData> {
+    let created_at = pg_row.try_get::<DateTime<Utc>, _>("created_at")?;
+    let updated_at = pg_row.try_get::<DateTime<Utc>, _>("updated_at")?;
     let mut values = BTreeMap::new();
     for col in &schema.columns {
         if col.is_formula {
             continue;
         }
         let val = match col.col_type {
-            ColType::Text | ColType::SingleSelect => pg_row
+            ColType::Text | ColType::Url | ColType::SingleSelect => pg_row
                 .try_get::<Option<String>, _>(col.name.as_str())?
                 .map(CellValue::Text)
                 .unwrap_or(CellValue::Null),
@@ -3522,6 +3561,8 @@ fn decode_row(pg_row: &PgRow, schema: &TableSchema) -> Result<RowData> {
                 .try_get::<Option<NaiveDate>, _>(col.name.as_str())?
                 .map(CellValue::Date)
                 .unwrap_or(CellValue::Null),
+            ColType::CreatedAt => CellValue::Timestamp(created_at),
+            ColType::UpdatedAt => CellValue::Timestamp(updated_at),
             ColType::MultiSelect => pg_row
                 .try_get::<Option<Vec<String>>, _>(col.name.as_str())?
                 .map(CellValue::MultiSelect)
@@ -3537,8 +3578,8 @@ fn decode_row(pg_row: &PgRow, schema: &TableSchema) -> Result<RowData> {
         sort_order: pg_row.try_get("sort_order")?,
         row_version: pg_row.try_get("row_version")?,
         values,
-        created_at: pg_row.try_get::<DateTime<Utc>, _>("created_at")?,
-        updated_at: pg_row.try_get::<DateTime<Utc>, _>("updated_at")?,
+        created_at,
+        updated_at,
     })
 }
 

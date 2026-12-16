@@ -23,7 +23,7 @@ use teabloom_core::{
 use crate::i18n::{Locale, current_locale};
 use crate::sheets::{
     ActiveSheet, CreateTableForm, DraftColumnInput, ExportTableForm, ImportTableForm,
-    PHYSICAL_COL_TYPES, RenameTableForm, ViewForm, ViewFormMode, col_type_label,
+    ADDABLE_COL_TYPES, RenameTableForm, ViewForm, ViewFormMode, col_type_label,
 };
 use crate::theme;
 
@@ -80,7 +80,7 @@ impl WorkspaceView {
             let cur_stepper = draft.stepper;
 
             let mut type_pills = h_flex().flex_wrap().gap_1();
-            for &ty in PHYSICAL_COL_TYPES {
+            for &ty in ADDABLE_COL_TYPES {
                 let selected = ty == cur_type;
                 type_pills = type_pills.child(
                     div()
@@ -1587,7 +1587,7 @@ impl WorkspaceView {
         let writable_cols: Vec<(String, String)> = schema
             .columns
             .iter()
-            .filter(|c| !c.is_formula && c.col_type != ColType::Formula)
+            .filter(|c| !c.is_virtual())
             .map(|c| (c.name.clone(), c.display_name.clone()))
             .collect();
 

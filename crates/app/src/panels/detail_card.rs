@@ -28,7 +28,7 @@ use crate::date_picker::{
     DatePickerCallbacks, DatePickerState, format_iso_date, parse_iso_date,
     render_date_picker_popover,
 };
-use crate::delegate::{col_type_icon, format_formula_display};
+use crate::delegate::{col_type_icon, format_formula_display, format_timestamp_local_full};
 use crate::i18n::{Locale, current_locale};
 use crate::theme;
 use crate::widgets::{WidgetFactory, WidgetHostContext};
@@ -510,7 +510,7 @@ impl DetailCardPanel {
                 .columns
                 .iter()
                 .filter(|c| {
-                    !c.is_formula
+                    !c.is_virtual()
                         && !matches!(
                             c.col_type,
                             ColType::Boolean
@@ -518,6 +518,8 @@ impl DetailCardPanel {
                                 | ColType::MultiSelect
                                 | ColType::Reference
                                 | ColType::Formula
+                                | ColType::CreatedAt
+                                | ColType::UpdatedAt
                         )
                 })
                 .map(|c| (c.name.clone(), c.col_type, row.get(&c.name).clone()))
@@ -528,6 +530,7 @@ impl DetailCardPanel {
             let initial_text = initial_val.display_string();
             let placeholder = match col_type {
                 ColType::Date => "YYYY-MM-DD",
+                ColType::Url => locale.url_placeholder(),
                 ColType::MultiSelect => locale.pick("tag1, tag2", "标签1, 标签2"),
                 ColType::Integer => locale.col_type_label(ColType::Integer),
                 ColType::Number => locale.col_type_label(ColType::Number),
@@ -1539,6 +1542,88 @@ impl Render for DetailCardPanel {
                                 .child(val.display_string())
                                 .into_any_element()
                         }
+                    }
+                    ColType::CreatedAt | ColType::UpdatedAt => {
+                        let formatted = match &val {
+                            CellValue::Timestamp(dt) => format_timestamp_local_full(dt),
+                            _ => "—".to_string(),
+                        };
+                        div()
+                            .w_full()
+                            .px_2()
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(theme.muted)
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(formatted)
+                            .into_any_element()
+                    }
+                    ColType::Url => {
+                        let safe_url = match &val {
+                            CellValue::Text(s) if teabloom_core::is_safe_url(s.trim()) => {
+                                Some(s.trim().to_string())
+                            }
+                            _ => None,
+                        };
+                        let input_el: AnyElement = if let Some(cached) = self.field_inputs.get(&col.name) {
+                            Input::new(&cached.input)
+                                .small()
+                                .w_full()
+                                .disabled(is_read_only)
+                                .into_any_element()
+                        } else {
+                            div()
+                                .text_sm()
+                                .text_color(theme.foreground)
+                                .child(val.display_string())
+                                .into_any_element()
+                        };
+                        let ws_copy = self.host.workspace.clone();
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_1()
+                            .child(div().flex_1().min_w_0().child(input_el))
+                            .when_some(safe_url, |el, url_str| {
+                                let open_u = url_str.clone();
+                                let copy_u = url_str.clone();
+                                el.child(
+                                    Button::new(("detail-url-open", col.id as usize))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(
+                                            Icon::new(IconName::ExternalLink)
+                                                .size(px(12.0))
+                                                .text_color(theme.primary),
+                                        )
+                                        .tooltip(locale.ctx_open_link())
+                                        .on_click(move |_, _, cx| {
+                                            if teabloom_core::is_safe_url(&open_u) {
+                                                cx.open_url(&open_u);
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    Button::new(("detail-url-copy", col.id as usize))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(
+                                            Icon::new(IconName::Copy)
+                                                .size(px(12.0))
+                                                .text_color(theme.muted_foreground),
+                                        )
+                                        .tooltip(locale.ctx_copy_link())
+                                        .on_click(move |_, _, cx| {
+                                            let _ = ws_copy.update(cx, |ws, cx| {
+                                                ws.copy_text_to_clipboard(copy_u.clone(), cx);
+                                            });
+                                        }),
+                                )
+                            })
+                            .into_any_element()
                     }
                     _ => {
                         if let Some(cached) = self.field_inputs.get(&col.name) {

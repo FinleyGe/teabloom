@@ -198,15 +198,41 @@ impl Locale {
     pub fn col_type_label(self, ty: ColType) -> &'static str {
         match ty {
             ColType::Text => self.pick("Text", "文本"),
+            ColType::Url => self.pick("URL", "链接"),
             ColType::Integer => self.pick("Integer", "整数"),
             ColType::Number => self.pick("Number", "小数"),
             ColType::Boolean => self.pick("Checkbox", "复选框"),
             ColType::Date => self.pick("Date", "日期"),
+            ColType::CreatedAt => self.pick("Created Time", "创建时间"),
+            ColType::UpdatedAt => self.pick("Updated Time", "更新时间"),
             ColType::SingleSelect => self.pick("Select", "单选"),
             ColType::MultiSelect => self.pick("Multi-select", "多选"),
             ColType::Reference => self.pick("Reference", "关联"),
             ColType::Formula => self.pick("Formula", "公式"),
         }
+    }
+
+    pub fn ctx_open_link(self) -> &'static str {
+        self.pick("Open link", "打开链接")
+    }
+
+    pub fn ctx_copy_link(self) -> &'static str {
+        self.pick("Copy link", "复制链接")
+    }
+
+    pub fn ctx_edit_link(self) -> &'static str {
+        self.pick("Edit link", "编辑链接")
+    }
+
+    pub fn url_placeholder(self) -> &'static str {
+        "https://example.com"
+    }
+
+    pub fn readonly_system_timestamp_hint(self) -> &'static str {
+        self.pick(
+            "Automatically maintained by the system (read-only)",
+            "由系统自动维护时间戳（只读）",
+        )
     }
 
     // --- Connection & sidebar ---
@@ -3380,6 +3406,10 @@ impl Locale {
     pub fn filter_value_placeholder(self, col_type: ColType) -> &'static str {
         match col_type {
             ColType::Date => self.pick("YYYY-MM-DD", "YYYY-MM-DD"),
+            ColType::CreatedAt | ColType::UpdatedAt => {
+                self.pick("YYYY-MM-DD or YYYY-MM-DD HH:mm", "YYYY-MM-DD 或 YYYY-MM-DD HH:mm")
+            }
+            ColType::Url => self.pick("https://example.com", "https://example.com"),
             ColType::Integer | ColType::Number => self.pick("Number…", "输入数值…"),
             _ => self.pick("Value…", "输入值…"),
         }
@@ -3388,6 +3418,9 @@ impl Locale {
     pub fn filter_range_start_placeholder(self, col_type: ColType) -> &'static str {
         match col_type {
             ColType::Date => self.pick("Start YYYY-MM-DD", "起始 YYYY-MM-DD"),
+            ColType::CreatedAt | ColType::UpdatedAt => {
+                self.pick("Start YYYY-MM-DD HH:mm", "起始 YYYY-MM-DD HH:mm")
+            }
             _ => self.pick("Min", "最小值"),
         }
     }
@@ -3395,6 +3428,9 @@ impl Locale {
     pub fn filter_range_end_placeholder(self, col_type: ColType) -> &'static str {
         match col_type {
             ColType::Date => self.pick("End YYYY-MM-DD", "截止 YYYY-MM-DD"),
+            ColType::CreatedAt | ColType::UpdatedAt => {
+                self.pick("End YYYY-MM-DD HH:mm", "截止 YYYY-MM-DD HH:mm")
+            }
             _ => self.pick("Max", "最大值"),
         }
     }

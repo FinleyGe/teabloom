@@ -318,6 +318,7 @@ fn group_key_for_cell(cell: Option<&CellValue>) -> Option<String> {
         CellValue::Integer(i) => Some(i.to_string()),
         CellValue::Number(n) if n.is_finite() => Some(format_compact_number(*n)),
         CellValue::Date(d) => Some(d.format("%Y-%m-%d").to_string()),
+        CellValue::Timestamp(ts) => Some(ts.format("%Y-%m-%d").to_string()),
         CellValue::MultiSelect(items) => {
             if items.is_empty() {
                 None

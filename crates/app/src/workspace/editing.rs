@@ -236,7 +236,7 @@ impl WorkspaceView {
             let Some(row) = snap.row(visible.row_id) else {
                 return;
             };
-            if col.is_formula || col.col_type == ColType::Formula {
+            if col.is_virtual() {
                 return;
             }
             let ref_choice_count = if col.col_type == ColType::Reference {
@@ -1395,17 +1395,17 @@ impl WorkspaceView {
             let target_col = col_name_opt
                 .as_deref()
                 .and_then(|n| snap.schema.column_by_name(n))
-                .filter(|c| !c.is_formula && c.col_type != ColType::Formula)
+                .filter(|c| !c.is_virtual())
                 .or_else(|| {
                     snap.schema
                         .primary_column()
-                        .filter(|c| !c.is_formula && c.col_type != ColType::Formula)
+                        .filter(|c| !c.is_virtual())
                 })
                 .or_else(|| {
                     snap.schema
                         .columns
                         .iter()
-                        .find(|c| !c.is_formula && c.col_type != ColType::Formula)
+                        .find(|c| !c.is_virtual())
                 })
                 .cloned();
             target_col.map(|col| (snap.schema.clone(), col))

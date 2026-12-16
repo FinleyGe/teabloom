@@ -5,7 +5,7 @@ use chrono::Utc;
 use crate::error::CoreError;
 use crate::ident::RESERVED_COLUMNS;
 use crate::model::{
-    CellValue, ColType, ColumnSchema, RowData, RowId, TableSchema, build_default_row_values,
+    CellValue, ColumnSchema, RowData, RowId, TableSchema, build_default_row_values,
 };
 use crate::tree::{SORT_ORDER_STEP, TableSnapshot};
 
@@ -29,7 +29,7 @@ pub fn auto_map_columns(
     let writable_cols: Vec<&ColumnSchema> = schema
         .columns
         .iter()
-        .filter(|c| !c.is_formula && c.col_type != ColType::Formula)
+        .filter(|c| !c.is_virtual())
         .filter(|c| !RESERVED_COLUMNS.contains(&c.name.as_str()))
         .collect();
 
@@ -281,7 +281,7 @@ pub fn validate_and_plan_import(
                     continue;
                 }
                 match schema.column_by_name(col_name) {
-                    Some(col) if !col.is_formula && col.col_type != ColType::Formula => {
+                    Some(col) if !col.is_virtual() => {
                         mapped_data_cols.push((m.source_index, col));
                     }
                     Some(col) => {
@@ -294,10 +294,17 @@ pub fn validate_and_plan_import(
                                 column: Some(col.name.clone()),
                                 raw_value: Some(m.source_header.clone()),
                                 expected: Some("writable physical column".to_string()),
-                                message: format!(
-                                    "formula column `{}` is read-only and cannot be imported",
-                                    col.name
-                                ),
+                                message: if col.is_system_timestamp() {
+                                    format!(
+                                        "system timestamp column `{}` is read-only and cannot be imported",
+                                        col.name
+                                    )
+                                } else {
+                                    format!(
+                                        "formula column `{}` is read-only and cannot be imported",
+                                        col.name
+                                    )
+                                },
                             },
                         );
                     }
@@ -673,7 +680,7 @@ pub fn apply_import_plan_local(
             source_to_db_id.insert(sk.clone(), row_id);
         }
 
-        let row = RowData {
+        let mut row = RowData {
             id: row_id,
             parent_id,
             sort_order,
@@ -682,6 +689,7 @@ pub fn apply_import_plan_local(
             created_at: now,
             updated_at: now,
         };
+        row.sync_system_timestamps(&snapshot.schema);
 
         if let Some(pid) = parent_id {
             snapshot.tree.expanded.insert(pid);

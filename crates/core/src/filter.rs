@@ -4,7 +4,7 @@ use chrono::NaiveDate;
 
 use crate::model::{
     CellValue, ColType, ColumnSchema, FilterCombinator, FilterGroup, FilterOp, FilterRule, RowId,
-    TableSchema,
+    TableSchema, TimestampFilterRange, parse_timestamp_filter_range,
 };
 use crate::tree::TableSnapshot;
 
@@ -24,7 +24,7 @@ pub fn is_cell_empty(cell: &CellValue) -> bool {
 /// Operators supported by a given column type in the structured filter builder.
 pub fn allowed_filter_ops(col_type: ColType) -> &'static [FilterOp] {
     match col_type {
-        ColType::Text | ColType::SingleSelect => &[
+        ColType::Text | ColType::Url | ColType::SingleSelect => &[
             FilterOp::Eq,
             FilterOp::Ne,
             FilterOp::Contains,
@@ -37,7 +37,11 @@ pub fn allowed_filter_ops(col_type: ColType) -> &'static [FilterOp] {
             FilterOp::IsEmpty,
             FilterOp::IsNotEmpty,
         ],
-        ColType::Integer | ColType::Number | ColType::Date => &[
+        ColType::Integer
+        | ColType::Number
+        | ColType::Date
+        | ColType::CreatedAt
+        | ColType::UpdatedAt => &[
             FilterOp::Eq,
             FilterOp::Ne,
             FilterOp::Gt,
@@ -120,6 +124,15 @@ pub fn check_filter_rule_status(rule: &FilterRule, col: &ColumnSchema) -> Filter
                     }
                     FilterRuleStatus::Active
                 }
+                ColType::CreatedAt | ColType::UpdatedAt => {
+                    if (!start_blank && json_as_timestamp_range(rule.value.as_ref()).is_none())
+                        || (!end_blank
+                            && json_as_timestamp_range(rule.value_end.as_ref()).is_none())
+                    {
+                        return FilterRuleStatus::InvalidFormat;
+                    }
+                    FilterRuleStatus::Active
+                }
                 ColType::Formula => {
                     let num_ok = (start_blank || json_as_f64(rule.value.as_ref()).is_some())
                         && (end_blank || json_as_f64(rule.value_end.as_ref()).is_some());
@@ -153,6 +166,13 @@ pub fn check_filter_rule_status(rule: &FilterRule, col: &ColumnSchema) -> Filter
                         FilterRuleStatus::InvalidFormat
                     }
                 }
+                ColType::CreatedAt | ColType::UpdatedAt => {
+                    if json_as_timestamp_range(rule.value.as_ref()).is_some() {
+                        FilterRuleStatus::Active
+                    } else {
+                        FilterRuleStatus::InvalidFormat
+                    }
+                }
                 ColType::Formula => {
                     if json_as_f64(rule.value.as_ref()).is_some()
                         || json_as_date(rule.value.as_ref()).is_some()
@@ -179,6 +199,13 @@ pub fn check_filter_rule_status(rule: &FilterRule, col: &ColumnSchema) -> Filter
                 }
                 ColType::Date => {
                     if json_as_date(rule.value.as_ref()).is_some() {
+                        FilterRuleStatus::Active
+                    } else {
+                        FilterRuleStatus::InvalidFormat
+                    }
+                }
+                ColType::CreatedAt | ColType::UpdatedAt => {
+                    if json_as_timestamp_range(rule.value.as_ref()).is_some() {
                         FilterRuleStatus::Active
                     } else {
                         FilterRuleStatus::InvalidFormat
@@ -256,6 +283,10 @@ pub fn evaluate_filter_rule(
                     let target = json_as_date(rule.value.as_ref())?;
                     matches!(cell, CellValue::Date(d) if *d == target)
                 }
+                ColType::CreatedAt | ColType::UpdatedAt => {
+                    let range = json_as_timestamp_range(rule.value.as_ref())?;
+                    matches!(cell, CellValue::Timestamp(dt) if *dt >= range.start && *dt <= range.end)
+                }
                 ColType::Reference => {
                     let target = json_as_row_id(rule.value.as_ref())?;
                     cell.as_row_id() == Some(target)
@@ -269,7 +300,7 @@ pub fn evaluate_filter_rule(
                         _ => false,
                     }
                 }
-                ColType::Text | ColType::SingleSelect => {
+                ColType::Text | ColType::Url | ColType::SingleSelect => {
                     let target = json_as_nonempty_str(rule.value.as_ref())?;
                     match cell {
                         CellValue::Text(s) => s == &target,
@@ -325,6 +356,17 @@ pub fn evaluate_filter_rule(
                         CellValue::Date(d) => Some(d.cmp(&target)),
                         _ => None,
                     }
+                }
+                ColType::CreatedAt | ColType::UpdatedAt => {
+                    let range = json_as_timestamp_range(rule.value.as_ref())?;
+                    let matched = match (cell, rule.op) {
+                        (CellValue::Timestamp(dt), FilterOp::Gt) => *dt > range.end,
+                        (CellValue::Timestamp(dt), FilterOp::Gte) => *dt >= range.start,
+                        (CellValue::Timestamp(dt), FilterOp::Lt) => *dt < range.start,
+                        (CellValue::Timestamp(dt), FilterOp::Lte) => *dt <= range.end,
+                        _ => false,
+                    };
+                    return Some(matched);
                 }
                 ColType::Formula => {
                     if let Some(target) = json_as_f64(rule.value.as_ref()) {
@@ -389,6 +431,24 @@ pub fn evaluate_filter_rule(
                     Some(match cell {
                         CellValue::Date(d) => {
                             lo.is_none_or(|a| *d >= a) && hi.is_none_or(|b| *d <= b)
+                        }
+                        _ => false,
+                    })
+                }
+                ColType::CreatedAt | ColType::UpdatedAt => {
+                    let lo = if start_blank {
+                        None
+                    } else {
+                        Some(json_as_timestamp_range(rule.value.as_ref())?)
+                    };
+                    let hi = if end_blank {
+                        None
+                    } else {
+                        Some(json_as_timestamp_range(rule.value_end.as_ref())?)
+                    };
+                    Some(match cell {
+                        CellValue::Timestamp(dt) => {
+                            lo.is_none_or(|a| *dt >= a.start) && hi.is_none_or(|b| *dt <= b.end)
                         }
                         _ => false,
                     })
@@ -539,6 +599,13 @@ fn json_as_f64(v: Option<&serde_json::Value>) -> Option<f64> {
 fn json_as_date(v: Option<&serde_json::Value>) -> Option<NaiveDate> {
     match v? {
         serde_json::Value::String(s) => NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok(),
+        _ => None,
+    }
+}
+
+fn json_as_timestamp_range(v: Option<&serde_json::Value>) -> Option<TimestampFilterRange> {
+    match v? {
+        serde_json::Value::String(s) => parse_timestamp_filter_range(s),
         _ => None,
     }
 }

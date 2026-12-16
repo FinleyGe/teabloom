@@ -27,7 +27,7 @@ use teabloom_core::{
     KanbanLaneKey, KanbanViewConfig, RowId, build_kanban_board,
 };
 
-use crate::delegate::TreeGridDelegate;
+use crate::delegate::{TreeGridDelegate, format_timestamp_local_short};
 use crate::i18n::{Locale, current_locale};
 use crate::theme;
 use crate::workspace::WorkspaceView;
@@ -891,6 +891,53 @@ fn render_card_field_row(
                 )
                 .into_any_element()
         }
+        (ColType::Url, CellValue::Text(raw)) if teabloom_core::is_safe_url(raw.trim()) => {
+            let full_url = raw.trim().to_string();
+            let label = teabloom_core::display_url_text(&full_url).to_string();
+            let open_url = full_url.clone();
+            h_flex()
+                .id(("kb-url-link", (row_id as usize) * 131 + col.id as usize))
+                .min_w_0()
+                .items_center()
+                .gap(px(3.0))
+                .cursor_pointer()
+                .text_xs()
+                .text_color(theme.primary)
+                .hover(|s| s.underline())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    if teabloom_core::is_safe_url(&open_url) {
+                        cx.open_url(&open_url);
+                    }
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(label),
+                )
+                .child(
+                    Icon::new(IconName::ExternalLink)
+                        .size(px(10.0))
+                        .flex_shrink_0()
+                        .text_color(theme.primary.opacity(0.8)),
+                )
+                .into_any_element()
+        }
+        (ColType::CreatedAt | ColType::UpdatedAt, CellValue::Timestamp(dt)) => div()
+            .min_w_0()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .child(format_timestamp_local_short(dt))
+            .into_any_element(),
         _ => {
             let text = format_cell_plain(delegate, row_id, col);
             div()

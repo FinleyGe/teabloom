@@ -1,22 +1,286 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::error::{CoreError, Result};
 
 pub type RowId = i64;
 pub type ColId = i64;
 
+/// Allowed URL schemes for `ColType::Url` columns.
+pub const ALLOWED_URL_SCHEMES: &[&str] = &["http", "https", "mailto"];
+
+/// Check whether `raw` is a safe, already-normalized URL with an allowed scheme
+/// (`http`, `https`, or `mailto`) and no control characters or whitespace.
+///
+/// Desktop UI MUST call this right before invoking `cx.open_url(...)` as a second line of defense.
+pub fn is_safe_url(raw: &str) -> bool {
+    if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "http" | "https" => parsed.host_str().is_some_and(|h| !h.is_empty()),
+        "mailto" => is_valid_mailto_path(parsed.path()),
+        _ => false,
+    }
+}
+
+fn is_valid_mailto_path(path: &str) -> bool {
+    if path.is_empty() || path.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Some((local, domain)) = path.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+}
+
+fn has_explicit_scheme(s: &str) -> bool {
+    let Some(colon) = s.find(':') else {
+        return false;
+    };
+    if colon == 0 {
+        return false;
+    }
+    let before = &s[..colon];
+    if before.contains('/') || before.contains('?') || before.contains('#') {
+        return false;
+    }
+    let mut bytes = before.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    if !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+        return false;
+    }
+    // Distinguish `example.com:8080/path` (host:port without scheme) from `scheme:rest`.
+    let after = &s[colon + 1..];
+    if before.contains('.') {
+        let port_part = after
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("");
+        if !port_part.is_empty() && port_part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn looks_like_bare_domain(s: &str) -> bool {
+    if s.is_empty() || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let host_port = s.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host_port.split(':').next().unwrap_or("");
+    if host.is_empty()
+        || !host.contains('.')
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+    {
+        return false;
+    }
+    host.split('.')
+        .all(|label| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-'))
+}
+
+/// Validate and normalize user/MCP/import input for a `ColType::Url` column.
+///
+/// - Blank/whitespace-only input becomes `Ok(None)` (`CellValue::Null`).
+/// - Control characters or embedded whitespace are rejected.
+/// - Explicit schemes must be in `http` / `https` / `mailto` (case-insensitive, normalized to lowercase).
+/// - Dangerous schemes (`javascript:`, `file:`, `data:`, `vbscript:`, `ftp:`, `tel:`, etc.) are rejected.
+/// - Scheme-less domain inputs (e.g. `example.com/docs`) are auto-prefixed with `https://`.
+pub fn validate_and_normalize_url(column_name: &str, raw: &str) -> Result<Option<String>> {
+    if raw.chars().any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r')) {
+        return Err(CoreError::InvalidValue {
+            column: column_name.to_string(),
+            expected: "valid http://, https://, or mailto: URL".to_string(),
+            detail: "URL cannot contain control characters".to_string(),
+        });
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(CoreError::InvalidValue {
+            column: column_name.to_string(),
+            expected: "valid http://, https://, or mailto: URL".to_string(),
+            detail: "URL cannot contain whitespace or control characters".to_string(),
+        });
+    }
+
+    let candidate = if has_explicit_scheme(trimmed) {
+        trimmed.to_string()
+    } else if looks_like_bare_domain(trimmed) {
+        format!("https://{trimmed}")
+    } else {
+        return Err(CoreError::InvalidValue {
+            column: column_name.to_string(),
+            expected: "valid http://, https://, or mailto: URL".to_string(),
+            detail: format!("`{trimmed}` is not a valid URL"),
+        });
+    };
+
+    let parsed = Url::parse(&candidate).map_err(|e| CoreError::InvalidValue {
+        column: column_name.to_string(),
+        expected: "valid http://, https://, or mailto: URL".to_string(),
+        detail: format!("invalid URL `{trimmed}`: {e}"),
+    })?;
+
+    let scheme = parsed.scheme();
+    if !ALLOWED_URL_SCHEMES.contains(&scheme) {
+        return Err(CoreError::InvalidValue {
+            column: column_name.to_string(),
+            expected: "http, https, or mailto URL".to_string(),
+            detail: format!("disallowed URL scheme `{scheme}:`"),
+        });
+    }
+
+    match scheme {
+        "http" | "https" => {
+            if parsed.host_str().is_none_or(|h| h.is_empty()) {
+                return Err(CoreError::InvalidValue {
+                    column: column_name.to_string(),
+                    expected: "valid http:// or https:// URL with host".to_string(),
+                    detail: format!("URL `{trimmed}` is missing a host"),
+                });
+            }
+        }
+        "mailto" => {
+            if !is_valid_mailto_path(parsed.path()) {
+                return Err(CoreError::InvalidValue {
+                    column: column_name.to_string(),
+                    expected: "valid mailto:user@domain address".to_string(),
+                    detail: format!("invalid mailto URL `{trimmed}`"),
+                });
+            }
+        }
+        _ => unreachable!(),
+    }
+
+    let normalized = parsed.as_str().to_string();
+    if !is_safe_url(&normalized) {
+        return Err(CoreError::InvalidValue {
+            column: column_name.to_string(),
+            expected: "valid http://, https://, or mailto: URL".to_string(),
+            detail: format!("URL `{trimmed}` failed safety validation"),
+        });
+    }
+    Ok(Some(normalized))
+}
+
+/// Compact display label for a URL in table cells / cards: strips `https://`, `http://`, or `mailto:`
+/// prefix and a lone trailing slash when there is no path/query/fragment.
+pub fn display_url_text(raw: &str) -> &str {
+    let stripped = if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("https://") {
+        &raw[8..]
+    } else if raw.len() >= 7
+        && (raw[..7].eq_ignore_ascii_case("http://") || raw[..7].eq_ignore_ascii_case("mailto:"))
+    {
+        &raw[7..]
+    } else {
+        raw
+    };
+    if let Some(without_slash) = stripped.strip_suffix('/')
+        && !without_slash.contains('/')
+        && !without_slash.contains('?')
+        && !without_slash.contains('#')
+    {
+        return without_slash;
+    }
+    stripped
+}
+
+/// Inclusive UTC timestamp range parsed from a filter input string.
+///
+/// - RFC 3339 (`2026-12-16T08:00:00Z`, `2026-12-16T16:00:00+08:00`): exact instant (`start == end`).
+/// - Local `YYYY-MM-DD HH:mm:ss`: `[ts, ts + 999_999_999ns]`.
+/// - Local `YYYY-MM-DD HH:mm`: `[ts, ts + 59.999_999_999s]`.
+/// - Local `YYYY-MM-DD`: `[00:00:00, 23:59:59.999_999_999]` in local timezone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimestampFilterRange {
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+}
+
+pub fn parse_timestamp_filter_range(raw: &str) -> Option<TimestampFilterRange> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        let utc = dt.with_timezone(&Utc);
+        return Some(TimestampFilterRange {
+            start: utc,
+            end: utc,
+        });
+    }
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+        let start = local_naive_to_utc(ndt)?;
+        let end = start + chrono::Duration::nanoseconds(999_999_999);
+        return Some(TimestampFilterRange { start, end });
+    }
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S") {
+        let start = local_naive_to_utc(ndt)?;
+        let end = start + chrono::Duration::nanoseconds(999_999_999);
+        return Some(TimestampFilterRange { start, end });
+    }
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M") {
+        let start = local_naive_to_utc(ndt)?;
+        let end = start + chrono::Duration::seconds(59) + chrono::Duration::nanoseconds(999_999_999);
+        return Some(TimestampFilterRange { start, end });
+    }
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M") {
+        let start = local_naive_to_utc(ndt)?;
+        let end = start + chrono::Duration::seconds(59) + chrono::Duration::nanoseconds(999_999_999);
+        return Some(TimestampFilterRange { start, end });
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        let start_naive = date.and_hms_opt(0, 0, 0)?;
+        let end_naive = date.and_hms_nano_opt(23, 59, 59, 999_999_999)?;
+        let start = local_naive_to_utc(start_naive)?;
+        let end = local_naive_to_utc(end_naive)?;
+        return Some(TimestampFilterRange { start, end });
+    }
+    None
+}
+
+fn local_naive_to_utc(ndt: NaiveDateTime) -> Option<DateTime<Utc>> {
+    Local
+        .from_local_datetime(&ndt)
+        .earliest()
+        .or_else(|| Local.from_local_datetime(&ndt).latest())
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ColType {
     Text,
+    Url,
     Number,
     Integer,
     Boolean,
     Date,
+    CreatedAt,
+    UpdatedAt,
     SingleSelect,
     MultiSelect,
     Reference,
@@ -27,10 +291,13 @@ impl ColType {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Text => "text",
+            Self::Url => "url",
             Self::Number => "number",
             Self::Integer => "integer",
             Self::Boolean => "boolean",
             Self::Date => "date",
+            Self::CreatedAt => "created_at",
+            Self::UpdatedAt => "updated_at",
             Self::SingleSelect => "single_select",
             Self::MultiSelect => "multi_select",
             Self::Reference => "reference",
@@ -41,10 +308,13 @@ impl ColType {
     pub fn parse(s: &str) -> Result<Self> {
         match s {
             "text" => Ok(Self::Text),
+            "url" => Ok(Self::Url),
             "number" => Ok(Self::Number),
             "integer" => Ok(Self::Integer),
             "boolean" => Ok(Self::Boolean),
             "date" => Ok(Self::Date),
+            "created_at" => Ok(Self::CreatedAt),
+            "updated_at" => Ok(Self::UpdatedAt),
             "single_select" => Ok(Self::SingleSelect),
             "multi_select" => Ok(Self::MultiSelect),
             "reference" => Ok(Self::Reference),
@@ -59,11 +329,12 @@ impl ColType {
 
     pub fn pg_sql_type(&self) -> &'static str {
         match self {
-            Self::Text | Self::SingleSelect | Self::Formula => "TEXT",
+            Self::Text | Self::Url | Self::SingleSelect | Self::Formula => "TEXT",
             Self::Number => "DOUBLE PRECISION",
             Self::Integer | Self::Reference => "BIGINT",
             Self::Boolean => "BOOLEAN",
             Self::Date => "DATE",
+            Self::CreatedAt | Self::UpdatedAt => "TIMESTAMPTZ",
             Self::MultiSelect => "TEXT[]",
         }
     }
@@ -74,6 +345,22 @@ impl ColType {
 
     pub fn is_formula_type(&self) -> bool {
         matches!(self, Self::Formula)
+    }
+
+    /// True for zero-migration read-only system timestamp projection columns.
+    pub fn is_system_timestamp(&self) -> bool {
+        matches!(self, Self::CreatedAt | Self::UpdatedAt)
+    }
+
+    /// True for columns that have no dedicated user-owned physical column in `teabloom_data.*`
+    /// (formula columns and system timestamp projection columns).
+    pub fn is_virtual(&self) -> bool {
+        matches!(self, Self::Formula | Self::CreatedAt | Self::UpdatedAt)
+    }
+
+    /// True for read-only columns that reject direct user/MCP edits.
+    pub fn is_read_only(&self) -> bool {
+        self.is_virtual()
     }
 }
 
@@ -268,6 +555,15 @@ fn compare_cell_with_str(cell: &CellValue, target: &str) -> Option<Ordering> {
         CellValue::Date(d) => NaiveDate::parse_from_str(target, "%Y-%m-%d")
             .ok()
             .map(|b| d.cmp(&b)),
+        CellValue::Timestamp(dt) => parse_timestamp_filter_range(target).map(|range| {
+            if *dt < range.start {
+                Ordering::Less
+            } else if *dt > range.end {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        }),
         CellValue::Text(s) => Some(s.as_str().cmp(target)),
         _ => None,
     }
@@ -307,7 +603,7 @@ pub fn build_default_row_values(
     let mut values = BTreeMap::new();
     let primary_name = schema.primary_column().map(|c| c.name.as_str());
     for col in &schema.columns {
-        if col.is_formula || col.col_type == ColType::Formula {
+        if col.is_virtual() {
             continue;
         }
         if let Some(default_val) = &col.options.default_value
@@ -354,6 +650,20 @@ pub struct ColumnSchema {
     pub options: ColumnOptions,
     pub width_px: f32,
     pub position: i32,
+}
+
+impl ColumnSchema {
+    pub fn is_system_timestamp(&self) -> bool {
+        self.col_type.is_system_timestamp()
+    }
+
+    pub fn is_virtual(&self) -> bool {
+        self.is_formula || self.col_type.is_virtual()
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.is_virtual()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -452,6 +762,7 @@ pub enum CellValue {
     Integer(i64),
     Boolean(bool),
     Date(NaiveDate),
+    Timestamp(DateTime<Utc>),
     MultiSelect(Vec<String>),
     Error(FormulaError),
 }
@@ -500,6 +811,7 @@ impl CellValue {
                 }
             }
             Self::Date(d) => d.format("%Y-%m-%d").to_string(),
+            Self::Timestamp(dt) => dt.to_rfc3339_opts(SecondsFormat::AutoSi, true),
             Self::MultiSelect(items) => items.join(", "),
             Self::Error(err) => err.badge().to_string(),
         }
@@ -515,6 +827,9 @@ impl CellValue {
             Self::Integer(i) => serde_json::Value::Number((*i).into()),
             Self::Boolean(b) => serde_json::Value::Bool(*b),
             Self::Date(d) => serde_json::Value::String(d.format("%Y-%m-%d").to_string()),
+            Self::Timestamp(dt) => {
+                serde_json::Value::String(dt.to_rfc3339_opts(SecondsFormat::AutoSi, true))
+            }
             Self::MultiSelect(items) => serde_json::Value::Array(
                 items
                     .iter()
@@ -529,6 +844,13 @@ impl CellValue {
     }
 
     pub fn from_json_for_column(col: &ColumnSchema, raw: &serde_json::Value) -> Result<Self> {
+        if col.col_type.is_system_timestamp() {
+            return Err(CoreError::InvalidValue {
+                column: col.name.clone(),
+                expected: "writable column".to_string(),
+                detail: "system timestamp columns are read-only".to_string(),
+            });
+        }
         if raw.is_null() {
             return Ok(Self::Null);
         }
@@ -540,6 +862,18 @@ impl CellValue {
                     Self::Text(s.clone())
                 }),
                 other => Ok(Self::Text(other.to_string())),
+            },
+            ColType::Url => match raw {
+                serde_json::Value::String(s) => {
+                    Ok(validate_and_normalize_url(&col.name, s)?
+                        .map(Self::Text)
+                        .unwrap_or(Self::Null))
+                }
+                _ => Err(CoreError::InvalidValue {
+                    column: col.name.clone(),
+                    expected: "valid http://, https://, or mailto: URL string".to_string(),
+                    detail: format!("unexpected JSON value `{raw}`"),
+                }),
             },
             ColType::Number => match raw {
                 serde_json::Value::Number(n) => {
@@ -651,6 +985,11 @@ impl CellValue {
                 expected: "writable column".to_string(),
                 detail: "formula columns are read-only".to_string(),
             }),
+            ColType::CreatedAt | ColType::UpdatedAt => Err(CoreError::InvalidValue {
+                column: col.name.clone(),
+                expected: "writable column".to_string(),
+                detail: "system timestamp columns are read-only".to_string(),
+            }),
         }
     }
 
@@ -669,6 +1008,9 @@ impl CellValue {
                     Ok(Self::Text(raw.to_string()))
                 }
             }
+            ColType::Url => Ok(validate_and_normalize_url(column_name, raw)?
+                .map(Self::Text)
+                .unwrap_or(Self::Null)),
             ColType::Number => {
                 if trimmed.is_empty() {
                     Ok(Self::Null)
@@ -784,6 +1126,11 @@ impl CellValue {
                 expected: "writable column".to_string(),
                 detail: "formula columns are read-only".to_string(),
             }),
+            ColType::CreatedAt | ColType::UpdatedAt => Err(CoreError::InvalidValue {
+                column: column_name.to_string(),
+                expected: "writable column".to_string(),
+                detail: "system timestamp columns are read-only".to_string(),
+            }),
         }
     }
 
@@ -809,6 +1156,7 @@ impl CellValue {
             (Self::Integer(a), Self::Number(b)) => (*a as f64).total_cmp(b),
             (Self::Boolean(a), Self::Boolean(b)) => a.cmp(b),
             (Self::Date(a), Self::Date(b)) => a.cmp(b),
+            (Self::Timestamp(a), Self::Timestamp(b)) => a.cmp(b),
             (Self::MultiSelect(a), Self::MultiSelect(b)) => a.cmp(b),
             (a, b) => a.display_string().cmp(&b.display_string()),
         }
@@ -829,6 +1177,24 @@ pub struct RowData {
 impl RowData {
     pub fn get(&self, col_name: &str) -> &CellValue {
         self.values.get(col_name).unwrap_or(&CellValue::Null)
+    }
+
+    /// Synchronize projected `ColType::CreatedAt` / `ColType::UpdatedAt` cell values in
+    /// `self.values` from `self.created_at` and `self.updated_at`.
+    pub fn sync_system_timestamps(&mut self, schema: &TableSchema) {
+        for col in &schema.columns {
+            match col.col_type {
+                ColType::CreatedAt => {
+                    self.values
+                        .insert(col.name.clone(), CellValue::Timestamp(self.created_at));
+                }
+                ColType::UpdatedAt => {
+                    self.values
+                        .insert(col.name.clone(), CellValue::Timestamp(self.updated_at));
+                }
+                _ => {}
+            }
+        }
     }
 }
 

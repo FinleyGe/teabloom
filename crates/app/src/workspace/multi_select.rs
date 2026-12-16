@@ -417,7 +417,7 @@ impl WorkspaceView {
                 .schema
                 .columns
                 .iter()
-                .find(|c| !c.is_formula && c.col_type != ColType::Formula)
+                .find(|c| !c.is_virtual())
                 .cloned()
         };
         let Some(col) = first_editable else {
@@ -480,7 +480,7 @@ impl WorkspaceView {
         let Some(col) = col else {
             return;
         };
-        if col.is_formula || col.col_type == ColType::Formula {
+        if col.is_virtual() {
             return;
         }
 
@@ -504,7 +504,11 @@ impl WorkspaceView {
                     Some(id) => CellValue::Integer(id),
                     None => CellValue::Null,
                 },
-                ColType::Text | ColType::Integer | ColType::Number | ColType::Date => {
+                ColType::Text
+                | ColType::Url
+                | ColType::Integer
+                | ColType::Number
+                | ColType::Date => {
                     match CellValue::parse_from_input(&col.name, col.col_type, &raw_text, &col.options)
                     {
                         Ok(v) => v,
@@ -517,7 +521,7 @@ impl WorkspaceView {
                         }
                     }
                 }
-                ColType::Formula => return,
+                ColType::Formula | ColType::CreatedAt | ColType::UpdatedAt => return,
             }
         };
 
@@ -921,7 +925,7 @@ impl WorkspaceView {
                 .schema
                 .columns
                 .iter()
-                .filter(|c| !c.is_formula && c.col_type != ColType::Formula)
+                .filter(|c| !c.is_virtual())
                 .map(|c| c.name.as_str())
                 .collect();
             let mut next_order_by_parent: HashMap<Option<RowId>, f64> = HashMap::new();
@@ -1462,7 +1466,7 @@ fn format_cell_for_clipboard(
         val.as_row_id()
             .map(|id| delegate.reference_display_label(col, id))
             .unwrap_or_default()
-    } else if col.is_formula || col.col_type == ColType::Formula {
+    } else if col.is_virtual() {
         format_formula_display(val, col.options.unit.as_deref())
     } else {
         val.display_string()

@@ -92,7 +92,8 @@ impl TableSnapshot {
     pub fn new(schema: TableSchema, rows: Vec<RowData>) -> Self {
         let mut row_map = HashMap::with_capacity(rows.len());
         let mut parent_ids_with_children = HashSet::new();
-        for row in rows {
+        for mut row in rows {
+            row.sync_system_timestamps(&schema);
             if let Some(pid) = row.parent_id {
                 parent_ids_with_children.insert(pid);
             }
@@ -405,7 +406,8 @@ impl TableSnapshot {
         }
     }
 
-    pub fn upsert_row(&mut self, row: RowData) {
+    pub fn upsert_row(&mut self, mut row: RowData) {
+        row.sync_system_timestamps(&self.schema);
         if let Some(pid) = row.parent_id {
             self.tree.expanded.insert(pid);
         }
@@ -701,6 +703,7 @@ impl TableSnapshot {
         row.sort_order = new_order;
         row.row_version += 1;
         row.updated_at = chrono::Utc::now();
+        row.sync_system_timestamps(&self.schema);
         if let Some(pid) = new_parent_id {
             self.tree.expanded.insert(pid);
         }
@@ -713,7 +716,19 @@ impl TableSnapshot {
         if self.schema.primary_col_id.is_none() {
             self.schema.primary_col_id = Some(col.id);
         }
+        let col_type = col.col_type;
+        let col_name = col.name.clone();
         self.schema.columns.push(col);
+        if col_type.is_system_timestamp() {
+            for row in self.rows.values_mut() {
+                let ts = match col_type {
+                    ColType::CreatedAt => row.created_at,
+                    ColType::UpdatedAt => row.updated_at,
+                    _ => unreachable!(),
+                };
+                row.values.insert(col_name.clone(), CellValue::Timestamp(ts));
+            }
+        }
         self.rebuild_index();
     }
 
@@ -753,22 +768,29 @@ impl TableSnapshot {
         if let Some(next_ty) = patch.col_type
             && next_ty != old_type
         {
-            if is_formula || next_ty == ColType::Formula {
+            if is_formula || old_type.is_virtual() || next_ty.is_virtual() {
                 return Err(CoreError::ConstraintViolation(
-                    "cannot convert between physical and formula column types".to_string(),
+                    "cannot convert between physical, formula, and system timestamp column types"
+                        .to_string(),
                 ));
             }
             self.schema.columns[pos].col_type = next_ty;
-            let opts = patch
-                .options
-                .clone()
-                .unwrap_or_else(|| self.schema.columns[pos].options.clone());
-            for row in self.rows.values_mut() {
-                if let Some(val) = row.values.get(col_name) {
-                    let raw = val.display_string();
-                    let converted = CellValue::parse_from_input(col_name, next_ty, &raw, &opts)
-                        .unwrap_or(CellValue::Null);
-                    row.values.insert(col_name.to_string(), converted);
+            let lossless_text_swap = matches!(
+                (old_type, next_ty),
+                (ColType::Text, ColType::Url) | (ColType::Url, ColType::Text)
+            );
+            if !lossless_text_swap {
+                let opts = patch
+                    .options
+                    .clone()
+                    .unwrap_or_else(|| self.schema.columns[pos].options.clone());
+                for row in self.rows.values_mut() {
+                    if let Some(val) = row.values.get(col_name) {
+                        let raw = val.display_string();
+                        let converted = CellValue::parse_from_input(col_name, next_ty, &raw, &opts)
+                            .unwrap_or(CellValue::Null);
+                        row.values.insert(col_name.to_string(), converted);
+                    }
                 }
             }
         }
@@ -792,14 +814,18 @@ impl TableSnapshot {
         reparented_children: &[(RowId, Option<RowId>, Option<RowId>)],
     ) {
         for row in rows {
-            if let Some(pid) = row.parent_id {
+            let mut cloned = row.clone();
+            cloned.sync_system_timestamps(&self.schema);
+            if let Some(pid) = cloned.parent_id {
                 self.tree.expanded.insert(pid);
             }
-            self.rows.insert(row.id, row.clone());
+            self.rows.insert(cloned.id, cloned);
         }
         for &(child_id, old_parent_id, _) in reparented_children {
             if let Some(child) = self.rows.get_mut(&child_id) {
                 child.parent_id = old_parent_id;
+                child.updated_at = chrono::Utc::now();
+                child.sync_system_timestamps(&self.schema);
             }
             if let Some(pid) = old_parent_id {
                 self.tree.expanded.insert(pid);
@@ -832,7 +858,7 @@ impl TableSnapshot {
                 .schema
                 .columns
                 .iter()
-                .find(|c| !c.is_formula)
+                .find(|c| !c.is_virtual())
                 .or_else(|| self.schema.columns.first())
                 .map(|c| c.id);
         }
@@ -923,6 +949,16 @@ impl TableSnapshot {
     }
 
     pub fn rebuild_index(&mut self) {
+        if self
+            .schema
+            .columns
+            .iter()
+            .any(|c| c.is_system_timestamp())
+        {
+            for row in self.rows.values_mut() {
+                row.sync_system_timestamps(&self.schema);
+            }
+        }
         let mut children_by_parent: HashMap<Option<RowId>, Vec<RowId>> = HashMap::new();
         let tree_view = self.is_tree_view();
         for (&id, row) in &self.rows {

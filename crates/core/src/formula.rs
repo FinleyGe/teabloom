@@ -1594,6 +1594,12 @@ fn cell_to_js_value<'js>(ctx: &Ctx<'js>, val: &CellValue) -> std::result::Result
         CellValue::Date(d) => rquickjs::String::from_str(ctx.clone(), &d.format("%Y-%m-%d").to_string())
             .map(JsValue::from_string)
             .map_err(|e| e.to_string()),
+        CellValue::Timestamp(dt) => rquickjs::String::from_str(
+            ctx.clone(),
+            &dt.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+        )
+        .map(JsValue::from_string)
+        .map_err(|e| e.to_string()),
         CellValue::MultiSelect(items) => {
             let arr = rquickjs::Array::new(ctx.clone()).map_err(|e| e.to_string())?;
             for (idx, item) in items.iter().enumerate() {

@@ -67,7 +67,7 @@ impl WorkspaceView {
             let Some(col) = delegate.visible_column(col_ix) else {
                 return;
             };
-            if col.is_formula || col.col_type == ColType::Formula {
+            if col.is_virtual() {
                 return;
             }
             let Some(vis) = delegate.snapshot.data_row_at(anchor_row_ix) else {
@@ -176,7 +176,7 @@ impl WorkspaceView {
             let Some(col) = delegate.visible_column(col_ix) else {
                 return;
             };
-            if col.is_formula || col.col_type == ColType::Formula {
+            if col.is_virtual() {
                 return;
             }
             (col.name.clone(), total - 1)
@@ -205,7 +205,7 @@ impl WorkspaceView {
             let Some(col) = snap.schema.column_by_name(&col_name) else {
                 return;
             };
-            if col.is_formula || col.col_type == ColType::Formula {
+            if col.is_virtual() {
                 return;
             }
             let Some(src_row) = snap.row(source_row_id) else {
@@ -249,7 +249,7 @@ impl WorkspaceView {
             let Some(col) = snap.schema.column_by_name(&col_name) else {
                 return;
             };
-            if col.is_formula || col.col_type == ColType::Formula {
+            if col.is_virtual() {
                 return;
             }
             let Some(anchor_vis) = snap.data_row_at(anchor_row_ix) else {

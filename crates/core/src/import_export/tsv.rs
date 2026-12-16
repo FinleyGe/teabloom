@@ -5,7 +5,7 @@ use chrono::Utc;
 use crate::error::CoreError;
 use crate::ident::RESERVED_COLUMNS;
 use crate::model::{
-    CellValue, ColType, ColumnSchema, RowData, RowId, build_default_row_values,
+    CellValue, ColumnSchema, RowData, RowId, build_default_row_values,
 };
 use crate::tree::{SORT_ORDER_STEP, TableSnapshot};
 
@@ -452,10 +452,7 @@ pub fn validate_and_plan_tsv_paste(
         }
         let usable = row.cells.len().min(target_cols.len());
         for col in &target_cols[..usable] {
-            if col.is_formula
-                || col.col_type == ColType::Formula
-                || RESERVED_COLUMNS.contains(&col.name.as_str())
-            {
+            if col.is_virtual() || RESERVED_COLUMNS.contains(&col.name.as_str()) {
                 skipped_formula_cells += 1;
             } else {
                 target_cell_count += 1;
@@ -546,10 +543,7 @@ pub fn validate_and_plan_tsv_paste(
         let mut patch: BTreeMap<String, CellValue> = BTreeMap::new();
 
         for (cell_idx, col) in target_cols[..usable].iter().enumerate() {
-            if col.is_formula
-                || col.col_type == ColType::Formula
-                || RESERVED_COLUMNS.contains(&col.name.as_str())
-            {
+            if col.is_virtual() || RESERVED_COLUMNS.contains(&col.name.as_str()) {
                 continue;
             }
             let raw_str = &row.cells[cell_idx];
@@ -650,6 +644,7 @@ pub fn apply_paste_plan_local(
             }
             row.row_version += 1;
             row.updated_at = now;
+            row.sync_system_timestamps(&snapshot.schema);
             updated_rows.push(row.clone());
         }
     }
@@ -670,7 +665,7 @@ pub fn apply_paste_plan_local(
         let id = *next_id;
         *next_id += 1;
         next_root_sort += SORT_ORDER_STEP;
-        let row = RowData {
+        let mut row = RowData {
             id,
             parent_id: None,
             sort_order: next_root_sort,
@@ -679,6 +674,7 @@ pub fn apply_paste_plan_local(
             updated_at: now,
             values: ins.values.clone(),
         };
+        row.sync_system_timestamps(&snapshot.schema);
         snapshot.rows.insert(id, row.clone());
         inserted_rows.push(row);
     }

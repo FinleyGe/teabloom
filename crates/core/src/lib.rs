@@ -40,7 +40,10 @@ pub use gantt::{
     compute_timeline_bounds, date_to_x, day_width_px, default_gantt_config, delta_px_to_days,
     parse_cell_date, timeline_total_width_px,
 };
-pub use ident::{qualified_data_table, quote_ident, validate_column_name, validate_table_name};
+pub use ident::{
+    qualified_data_table, quote_ident, validate_column_name, validate_column_name_for_type,
+    validate_ident, validate_table_name,
+};
 pub use import_export::{
     DataFileFormat, ExportOptions, ExportOutput, ExportScope, IMPORT_MAX_COLLECTED_ERRORS,
     IMPORT_MAX_DISPLAY_ERRORS, IMPORT_PREVIEW_SAMPLE_ROWS, ImportColumnMapping, ImportColumnTarget,
@@ -58,15 +61,16 @@ pub use kanban::{
     resolve_kanban_card_columns,
 };
 pub use model::{
-    ActorSource, AuditContext, BatchOpResult, BatchRowOp, BatchWriteResult, CellValue,
-    ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch,
+    ALLOWED_URL_SCHEMES, ActorSource, AuditContext, BatchOpResult, BatchRowOp, BatchWriteResult,
+    CellValue, ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch,
     ConditionalStyleRule, FilterCombinator, FilterGroup, FilterOp, FilterRule, FormulaError,
     GanttScale, GanttViewConfig, GetTreeOptions, GroupAggOp, GroupByConfig, KanbanViewConfig,
     MAX_BATCH_ROW_OPS, MAX_COLUMN_WIDTH_PX, MIN_COLUMN_WIDTH_PX, NewColumnDef, NewTableDef,
     PageLayout, QueryRowsOptions, RollbackResult, RowAuditEntry, RowData, RowId, SelectOption,
-    SortDirection, SortSpec, StyleConditionOp, StyleTarget, TableSchema, TableSummary, ViewConfig,
-    ViewDef, ViewType, WidgetLink, WidgetLinkKind, build_default_row_values, clamp_column_width,
-    sanitize_column_widths,
+    SortDirection, SortSpec, StyleConditionOp, StyleTarget, TableSchema, TableSummary,
+    TimestampFilterRange, ViewConfig, ViewDef, ViewType, WidgetLink, WidgetLinkKind,
+    build_default_row_values, clamp_column_width, display_url_text, is_safe_url,
+    parse_timestamp_filter_range, sanitize_column_widths, validate_and_normalize_url,
 };
 pub use pg::{PgStore, validate_batch_ops_structure};
 pub use realtime::{
@@ -179,5 +183,346 @@ mod tests {
             .max()
             .unwrap_or(0);
         assert_eq!(max_depth, 3); // 4 levels: depth 0, 1, 2, 3
+    }
+
+    #[test]
+    fn url_validation_enforces_safe_scheme_allowlist_and_normalization() {
+        // Allowed schemes + normalization
+        assert_eq!(
+            validate_and_normalize_url("link", "https://example.com/docs?a=1#top").unwrap(),
+            Some("https://example.com/docs?a=1#top".to_string())
+        );
+        assert_eq!(
+            validate_and_normalize_url("link", "http://localhost:3000/api").unwrap(),
+            Some("http://localhost:3000/api".to_string())
+        );
+        assert_eq!(
+            validate_and_normalize_url("link", "HTTPS://Example.COM/Path").unwrap(),
+            Some("https://example.com/Path".to_string())
+        );
+        assert_eq!(
+            validate_and_normalize_url("link", "mailto:ops@example.com").unwrap(),
+            Some("mailto:ops@example.com".to_string())
+        );
+        // Auto-prefix https:// for bare domains and host:port
+        assert_eq!(
+            validate_and_normalize_url("link", "example.com/docs").unwrap(),
+            Some("https://example.com/docs".to_string())
+        );
+        assert_eq!(
+            validate_and_normalize_url("link", "example.com:8080/health").unwrap(),
+            Some("https://example.com:8080/health".to_string())
+        );
+        // Blank -> Null
+        assert_eq!(validate_and_normalize_url("link", "").unwrap(), None);
+        assert_eq!(validate_and_normalize_url("link", "   ").unwrap(), None);
+
+        // Dangerous schemes & malformed URLs rejected
+        for bad in [
+            "javascript:alert(1)",
+            "JAVASCRIPT:void(0)",
+            "file:///etc/passwd",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "ftp://files.example.com/a.zip",
+            "tel:+1234567890",
+            "https://example.com/with space",
+            "https://example.com/\nline",
+            "https://example.com/\0nul",
+            "https://",
+            "mailto:not-an-email",
+            "mailto:@example.com",
+            "not a url",
+            "localhost",
+        ] {
+            assert!(
+                validate_and_normalize_url("link", bad).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+            assert!(!is_safe_url(bad), "expected is_safe_url(`{bad}`) == false");
+        }
+
+        assert!(is_safe_url("https://example.com/docs"));
+        assert!(is_safe_url("http://example.com/"));
+        assert!(is_safe_url("mailto:user@example.com"));
+        assert!(!is_safe_url("example.com/docs")); // un-normalized bare domain
+
+        assert_eq!(display_url_text("https://example.com/"), "example.com");
+        assert_eq!(
+            display_url_text("https://example.com/docs"),
+            "example.com/docs"
+        );
+        assert_eq!(display_url_text("http://example.com/a"), "example.com/a");
+        assert_eq!(
+            display_url_text("mailto:ops@example.com"),
+            "ops@example.com"
+        );
+
+        // CellValue::parse_from_input & from_json_for_column share the same URL rules
+        let url_col = ColumnSchema {
+            id: 1,
+            table_id: 1,
+            name: "website".into(),
+            display_name: "Website".into(),
+            col_type: ColType::Url,
+            is_formula: false,
+            formula_expr: None,
+            formula_version: 1,
+            options: ColumnOptions::default(),
+            width_px: 200.0,
+            position: 0,
+        };
+        assert_eq!(
+            CellValue::from_json_for_column(&url_col, &serde_json::json!("docs.rs/url")).unwrap(),
+            CellValue::Text("https://docs.rs/url".into())
+        );
+        assert_eq!(
+            CellValue::from_json_for_column(&url_col, &serde_json::json!("  ")).unwrap(),
+            CellValue::Null
+        );
+        assert!(
+            CellValue::from_json_for_column(&url_col, &serde_json::json!("javascript:alert(1)"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn system_timestamp_virtual_columns_project_protect_filter_sort_and_eval_formula() {
+        use chrono::{TimeZone, Utc};
+        use std::collections::BTreeMap;
+
+        // Identifier validation allows matching reserved timestamp names only for their ColType
+        assert!(validate_column_name_for_type("created_at", ColType::CreatedAt).is_ok());
+        assert!(validate_column_name_for_type("updated_at", ColType::UpdatedAt).is_ok());
+        assert!(validate_column_name_for_type("created_time", ColType::CreatedAt).is_ok());
+        assert!(validate_column_name_for_type("created_at", ColType::Text).is_err());
+        assert!(validate_column_name_for_type("created_at", ColType::UpdatedAt).is_err());
+        assert!(validate_column_name_for_type("id", ColType::CreatedAt).is_err());
+
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 10, 8, 0, 0).unwrap();
+        let t2 = Utc.with_ymd_and_hms(2026, 12, 12, 12, 30, 0).unwrap();
+        let t3 = Utc.with_ymd_and_hms(2026, 12, 15, 18, 45, 0).unwrap();
+
+        let schema = TableSchema {
+            id: 1,
+            name: "tasks".into(),
+            display_name: "Tasks".into(),
+            tree_enabled: false,
+            primary_col_id: Some(1),
+            columns: vec![
+                ColumnSchema {
+                    id: 1,
+                    table_id: 1,
+                    name: "title".into(),
+                    display_name: "Title".into(),
+                    col_type: ColType::Text,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 1,
+                    options: ColumnOptions::default(),
+                    width_px: 200.0,
+                    position: 0,
+                },
+                ColumnSchema {
+                    id: 2,
+                    table_id: 1,
+                    name: "link".into(),
+                    display_name: "Link".into(),
+                    col_type: ColType::Url,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 1,
+                    options: ColumnOptions::default(),
+                    width_px: 200.0,
+                    position: 1,
+                },
+            ],
+        };
+
+        let make_row = |id: RowId, title: &str, link: Option<&str>, c: chrono::DateTime<Utc>, u: chrono::DateTime<Utc>| {
+            let mut values = BTreeMap::new();
+            values.insert("title".into(), CellValue::Text(title.into()));
+            if let Some(l) = link {
+                values.insert("link".into(), CellValue::Text(l.into()));
+            }
+            RowData {
+                id,
+                parent_id: None,
+                sort_order: id as f64 * 1000.0,
+                row_version: 1,
+                values,
+                created_at: c,
+                updated_at: u,
+            }
+        };
+
+        let mut snap = TableSnapshot::new(
+            schema,
+            vec![
+                make_row(1, "Alpha", Some("https://alpha.example.com"), t1, t2),
+                make_row(2, "Beta", Some("https://beta.example.com"), t3, t3),
+                make_row(3, "Gamma", None, t2, t2),
+            ],
+        );
+
+        // Add CreatedAt & UpdatedAt dynamically to existing table: historical rows immediately project
+        let created_col = ColumnSchema {
+            id: 3,
+            table_id: 1,
+            name: "created_at".into(),
+            display_name: "Created".into(),
+            col_type: ColType::CreatedAt,
+            is_formula: false,
+            formula_expr: None,
+            formula_version: 1,
+            options: ColumnOptions::default(),
+            width_px: 148.0,
+            position: 2,
+        };
+        let updated_col = ColumnSchema {
+            id: 4,
+            table_id: 1,
+            name: "updated_at".into(),
+            display_name: "Updated".into(),
+            col_type: ColType::UpdatedAt,
+            is_formula: false,
+            formula_expr: None,
+            formula_version: 1,
+            options: ColumnOptions::default(),
+            width_px: 148.0,
+            position: 3,
+        };
+        snap.add_column_local(created_col.clone());
+        snap.add_column_local(updated_col.clone());
+
+        assert_eq!(
+            snap.cell_value_by_name(1, "created_at"),
+            &CellValue::Timestamp(t1)
+        );
+        assert_eq!(
+            snap.cell_value_by_name(1, "updated_at"),
+            &CellValue::Timestamp(t2)
+        );
+
+        // Read-only protection on explicit writes (including JSON null)
+        assert!(
+            CellValue::from_json_for_column(&created_col, &serde_json::json!("2026-12-16T00:00:00Z"))
+                .is_err()
+        );
+        assert!(
+            CellValue::from_json_for_column(&created_col, &serde_json::Value::Null).is_err()
+        );
+        assert!(
+            CellValue::parse_from_input("updated_at", ColType::UpdatedAt, "2026-12-16", &ColumnOptions::default())
+                .is_err()
+        );
+
+        // Type conversion protection: physical <-> system timestamp forbidden, Text <-> Url lossless
+        assert!(
+            snap.update_column_local(
+                "created_at",
+                &ColumnUpdatePatch {
+                    col_type: Some(ColType::Text),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            snap.update_column_local(
+                "title",
+                &ColumnUpdatePatch {
+                    col_type: Some(ColType::CreatedAt),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        // Drop & re-add preserves underlying RowData.created_at
+        snap.drop_column_local("created_at").unwrap();
+        snap.add_column_local(created_col.clone());
+        assert_eq!(
+            snap.cell_value_by_name(1, "created_at"),
+            &CellValue::Timestamp(t1)
+        );
+
+        // Sorting by created_at Descending puts t3 (row 2) first, then t2 (row 3), then t1 (row 1)
+        snap.set_sort(Some(SortSpec {
+            column_name: "created_at".into(),
+            direction: SortDirection::Descending,
+        }));
+        let sorted_ids: Vec<RowId> = snap.tree.visible_rows.iter().map(|v| v.row_id).collect();
+        assert_eq!(sorted_ids, vec![2, 3, 1]);
+
+        // Structured filtering on CreatedAt (Gt, Between) and Url (Contains)
+        let gt_rule = FilterRule {
+            column: "created_at".into(),
+            op: FilterOp::Gt,
+            value: Some(serde_json::json!("2026-12-12T00:00:00Z")),
+            value_end: None,
+        };
+        assert_eq!(
+            evaluate_filter_rule(&CellValue::Timestamp(t1), &created_col, &gt_rule),
+            Some(false)
+        );
+        assert_eq!(
+            evaluate_filter_rule(&CellValue::Timestamp(t3), &created_col, &gt_rule),
+            Some(true)
+        );
+
+        let between_rule = FilterRule {
+            column: "created_at".into(),
+            op: FilterOp::Between,
+            value: Some(serde_json::json!("2026-12-10T00:00:00Z")),
+            value_end: Some(serde_json::json!("2026-12-13T00:00:00Z")),
+        };
+        assert_eq!(
+            evaluate_filter_rule(&CellValue::Timestamp(t2), &created_col, &between_rule),
+            Some(true)
+        );
+        assert_eq!(
+            evaluate_filter_rule(&CellValue::Timestamp(t3), &created_col, &between_rule),
+            Some(false)
+        );
+
+        let url_col = snap.schema.column_by_name("link").unwrap().clone();
+        let url_contains = FilterRule {
+            column: "link".into(),
+            op: FilterOp::Contains,
+            value: Some(serde_json::json!("beta.example")),
+            value_end: None,
+        };
+        assert_eq!(
+            evaluate_filter_rule(snap.cell_value_by_name(2, "link"), &url_col, &url_contains),
+            Some(true)
+        );
+        assert_eq!(
+            evaluate_filter_rule(snap.cell_value_by_name(1, "link"), &url_col, &url_contains),
+            Some(false)
+        );
+
+        // QuickJS formula reads both Url and CreatedAt (RFC 3339 UTC string)
+        let formula_col = ColumnSchema {
+            id: 5,
+            table_id: 1,
+            name: "summary".into(),
+            display_name: "Summary".into(),
+            col_type: ColType::Formula,
+            is_formula: true,
+            formula_expr: Some("`${row.link || 'none'}@${row.created_at}`".into()),
+            formula_version: 1,
+            options: ColumnOptions::default(),
+            width_px: 200.0,
+            position: 4,
+        };
+        snap.add_column_local(formula_col);
+        let engine = FormulaEngine::new();
+        engine
+            .evaluate_snapshot(&mut snap, &RefTableIndex::default())
+            .expect("formula evaluation succeeds");
+        assert_eq!(
+            snap.cell_value_by_name(1, "summary"),
+            &CellValue::Text("https://alpha.example.com@2026-12-10T08:00:00Z".into())
+        );
     }
 }

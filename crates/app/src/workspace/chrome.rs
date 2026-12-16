@@ -1454,7 +1454,7 @@ impl WorkspaceView {
                 .schema
                 .columns
                 .iter()
-                .filter(|c| !c.is_formula && c.col_type != ColType::Formula)
+                .filter(|c| !c.is_virtual())
                 .cloned()
                 .collect();
             let active = self
@@ -1669,7 +1669,13 @@ impl WorkspaceView {
                             ))
                             .into_any_element()
                     }
-                    ColType::Text | ColType::Integer | ColType::Number | ColType::Formula => {
+                    ColType::Text
+                    | ColType::Url
+                    | ColType::Integer
+                    | ColType::Number
+                    | ColType::CreatedAt
+                    | ColType::UpdatedAt
+                    | ColType::Formula => {
                         div()
                             .w(px(220.0))
                             .child(Input::new(&value_input).xsmall())

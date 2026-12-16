@@ -202,12 +202,16 @@ impl CoreService {
         for row in &plan.rows {
             for col_name in row.values.keys() {
                 match schema.column_by_name(col_name) {
-                    Some(col) if !col.is_formula && col.col_type != ColType::Formula => {}
-                    Some(_) => {
+                    Some(col) if !col.is_virtual() => {}
+                    Some(col) => {
                         return Err(CoreError::InvalidValue {
                             column: col_name.clone(),
                             expected: "writable physical column".to_string(),
-                            detail: format!("formula column `{col_name}` is read-only"),
+                            detail: if col.is_system_timestamp() {
+                                format!("system timestamp column `{col_name}` is read-only")
+                            } else {
+                                format!("formula column `{col_name}` is read-only")
+                            },
                         });
                     }
                     None => {
@@ -259,12 +263,16 @@ impl CoreService {
         let validate_cols = |keys: std::collections::btree_map::Keys<'_, String, CellValue>| -> Result<()> {
             for col_name in keys {
                 match schema.column_by_name(col_name) {
-                    Some(col) if !col.is_formula && col.col_type != ColType::Formula => {}
-                    Some(_) => {
+                    Some(col) if !col.is_virtual() => {}
+                    Some(col) => {
                         return Err(CoreError::InvalidValue {
                             column: col_name.clone(),
                             expected: "writable physical column".to_string(),
-                            detail: format!("formula column `{col_name}` is read-only"),
+                            detail: if col.is_system_timestamp() {
+                                format!("system timestamp column `{col_name}` is read-only")
+                            } else {
+                                format!("formula column `{col_name}` is read-only")
+                            },
                         });
                     }
                     None => {
@@ -1127,6 +1135,8 @@ fn cell_equals_json(actual: &CellValue, expected: &serde_json::Value) -> bool {
         serde_json::Value::String(s) => match actual {
             CellValue::Text(t) => t == s,
             CellValue::Date(d) => d.format("%Y-%m-%d").to_string() == *s,
+            CellValue::Timestamp(dt) => crate::model::parse_timestamp_filter_range(s)
+                .is_some_and(|range| *dt >= range.start && *dt <= range.end),
             CellValue::MultiSelect(items) => items.iter().any(|item| item == s),
             _ => false,
         },
@@ -1175,6 +1185,16 @@ fn compare_ordered_cell(actual: &CellValue, expected: &serde_json::Value, op: &s
                 "gte" => *d >= e,
                 "lt" => *d < e,
                 "lte" => *d <= e,
+                _ => false,
+            }),
+        CellValue::Timestamp(dt) => expected
+            .as_str()
+            .and_then(crate::model::parse_timestamp_filter_range)
+            .is_some_and(|range| match op {
+                "gt" => *dt > range.end,
+                "gte" => *dt >= range.start,
+                "lt" => *dt < range.start,
+                "lte" => *dt <= range.end,
                 _ => false,
             }),
         _ => false,

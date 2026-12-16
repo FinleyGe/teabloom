@@ -38,12 +38,12 @@ pub(crate) struct McpSelectChoiceParam {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct McpColumnDefParam {
-    /// Physical column identifier (`[a-z][a-z0-9_]*`, non-reserved).
+    /// Column identifier (`[a-z][a-z0-9_]*`, non-reserved; `"created_at"` / `"updated_at"` allowed for matching system timestamp columns).
     pub(crate) name: String,
     /// Human-readable column title (defaults to `name` if omitted).
     #[serde(default)]
     pub(crate) display_name: Option<String>,
-    /// Column type: `"text"`, `"number"`, `"integer"`, `"boolean"`, `"date"`, `"single_select"`, `"multi_select"`, `"reference"`, or `"formula"`.
+    /// Column type: `"text"`, `"url"`, `"number"`, `"integer"`, `"boolean"`, `"date"`, `"created_at"`, `"updated_at"`, `"single_select"`, `"multi_select"`, `"reference"`, or `"formula"`.
     pub(crate) col_type: String,
     /// Formula JS expression (only when `col_type` is `"formula"`).
     #[serde(default)]
@@ -124,7 +124,7 @@ pub(crate) struct CreateTableParams {
 pub(crate) struct AddColumnParams {
     /// Registered table name.
     pub(crate) table: String,
-    /// Physical column definition to add (for formulas, use `upsert_formula_column`).
+    /// Column definition to add (physical column, `"url"`, or read-only virtual `"created_at"`/`"updated_at"`; for formulas, use `upsert_formula_column`).
     pub(crate) column: McpColumnDefParam,
 }
 

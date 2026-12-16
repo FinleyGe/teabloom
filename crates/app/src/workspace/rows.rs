@@ -87,7 +87,7 @@ impl WorkspaceView {
         // Ensure non-empty fallback title only if primary column is Text and completely missing/empty.
         if let Some(primary) = schema.primary_column()
             && primary.col_type == ColType::Text
-            && !primary.is_formula
+            && !primary.is_virtual()
             && values
                 .get(&primary.name)
                 .is_none_or(|v| v.display_string().trim().is_empty())

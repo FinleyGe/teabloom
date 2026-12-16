@@ -1182,3 +1182,111 @@ fn tsv_plan_only_updates_visible_rows_under_collapsed_tree_and_filter() {
         "collapsed hidden child must never be overwritten"
     );
 }
+
+#[test]
+fn url_and_system_timestamps_import_export_and_tsv_paste() {
+    use chrono::TimeZone;
+
+    let mut snap = build_paste_test_snapshot();
+    snap.add_column_local(ColumnSchema {
+        id: 20,
+        table_id: 1,
+        name: "website".into(),
+        display_name: "Website".into(),
+        col_type: ColType::Url,
+        is_formula: false,
+        formula_expr: None,
+        formula_version: 1,
+        options: ColumnOptions::default(),
+        width_px: 200.0,
+        position: 10,
+    });
+    snap.add_column_local(ColumnSchema {
+        id: 21,
+        table_id: 1,
+        name: "created_at".into(),
+        display_name: "Created".into(),
+        col_type: ColType::CreatedAt,
+        is_formula: false,
+        formula_expr: None,
+        formula_version: 1,
+        options: ColumnOptions::default(),
+        width_px: 148.0,
+        position: 11,
+    });
+    let fixed_ts = Utc.with_ymd_and_hms(2026, 12, 16, 8, 0, 0).unwrap();
+    for row in snap.rows.values_mut() {
+        row.created_at = fixed_ts;
+        row.updated_at = fixed_ts;
+        row.values.insert(
+            "website".into(),
+            CellValue::Text("https://teabloom.dev".into()),
+        );
+    }
+    snap.rebuild_index();
+
+    // CSV export emits URL and RFC 3339 UTC timestamp
+    let csv_out = export_snapshot_to_bytes(
+        &snap,
+        &ExportOptions {
+            format: DataFileFormat::Csv,
+            scope: ExportScope::AllRows,
+            include_hierarchy: false,
+            include_formulas: false,
+            exclude_hidden_columns: false,
+            visible_columns: Vec::new(),
+            utf8_bom: false,
+        },
+    )
+    .unwrap();
+    let csv_str = String::from_utf8(csv_out.bytes).unwrap();
+    assert!(csv_str.contains("https://teabloom.dev"));
+    assert!(csv_str.contains("2026-12-16T08:00:00Z"));
+
+    // CSV import auto-maps `website` (normalizing bare domain) and auto-skips `created_at`
+    let import_csv = "title,website,created_at\nDocs,example.com/guide,2020-01-01T00:00:00Z\n";
+    let parsed_csv = parse_import_bytes(import_csv.as_bytes(), DataFileFormat::Csv).unwrap();
+    let auto_cfg = auto_map_columns(&snap.schema, &parsed_csv.headers, false);
+    let created_mapping = auto_cfg
+        .mappings
+        .iter()
+        .find(|m| m.source_header == "created_at")
+        .unwrap();
+    assert_eq!(created_mapping.target, ImportColumnTarget::Ignore);
+    let report = validate_and_plan_import(&snap.schema, &parsed_csv, &auto_cfg);
+    let plan = report.plan.expect("valid import plan");
+    assert_eq!(
+        plan.rows[0].values.get("website"),
+        Some(&CellValue::Text("https://example.com/guide".into()))
+    );
+    assert!(!plan.rows[0].values.contains_key("created_at"));
+
+    // CSV import rejects dangerous javascript: URL
+    let bad_csv = "title,website\nEvil,javascript:alert(1)\n";
+    let parsed_bad = parse_import_bytes(bad_csv.as_bytes(), DataFileFormat::Csv).unwrap();
+    let bad_cfg = auto_map_columns(&snap.schema, &parsed_bad.headers, false);
+    let bad_report = validate_and_plan_import(&snap.schema, &parsed_bad, &bad_cfg);
+    assert!(bad_report.plan.is_none());
+    assert_eq!(bad_report.errors[0].kind, ImportErrorKind::InvalidCellValue);
+
+    // TSV paste normalizes URL and silently skips created_at column
+    let visible_cols = vec!["website".to_string(), "created_at".to_string()];
+    let tsv = "rust-lang.org/learn\t2020-01-01T00:00:00Z\n";
+    let parsed_tsv = parse_tsv_clipboard(tsv).unwrap();
+    let paste_report = validate_and_plan_tsv_paste(
+        &snap,
+        &visible_cols,
+        &parsed_tsv,
+        PasteTargetMode::OverwriteFromAnchor {
+            anchor_row_ix: 0,
+            start_col_idx: 0,
+        },
+    );
+    assert_eq!(paste_report.skipped_formula_cells, 1);
+    let paste_plan = paste_report.plan.expect("valid paste plan");
+    assert_eq!(
+        paste_plan.updates[0].patch.get("website"),
+        Some(&CellValue::Text("https://rust-lang.org/learn".into()))
+    );
+    assert!(!paste_plan.updates[0].patch.contains_key("created_at"));
+}
