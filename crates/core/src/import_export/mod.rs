@@ -1,6 +1,7 @@
 pub mod csv;
 pub mod json;
 pub mod planner;
+pub mod tsv;
 
 #[cfg(test)]
 mod tests;
@@ -16,6 +17,12 @@ use crate::model::{ColumnSchema, RowData, RowId};
 use crate::tree::TableSnapshot;
 
 pub use planner::{apply_import_plan_local, auto_map_columns, validate_and_plan_import};
+pub use tsv::{
+    MAX_PASTE_BYTES, MAX_PASTE_CELLS, MAX_PASTE_ROWS, ParsedTsvGrid, ParsedTsvRow,
+    PasteCommitPlan, PasteCommitResult, PasteTargetMode, PasteUndoRedoResult,
+    PasteValidationReport, PlannedPasteInsert, PlannedPasteUpdate, apply_paste_plan_local,
+    parse_tsv_clipboard, validate_and_plan_tsv_paste,
+};
 
 /// Hard file-size guardrail for desktop CSV/JSON import (10 MiB).
 pub const MAX_IMPORT_BYTES: usize = 10 * 1024 * 1024;
@@ -180,11 +187,13 @@ pub struct ImportMappingConfig {
 pub enum ImportErrorKind {
     FileTooLarge,
     RowLimitExceeded,
+    CellLimitExceeded,
     InvalidUtf8,
     ParseSyntax,
     EmptyFile,
     DuplicateTargetMapping,
     ReadOnlyOrReservedTarget,
+    AllTargetColumnsReadOnly,
     NoMappedColumns,
     MissingHierarchyColumn,
     InvalidCellValue,

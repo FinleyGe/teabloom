@@ -6,7 +6,10 @@ use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 
 use crate::error::{CoreError, Result};
 use crate::ident::{qualified_data_table, quote_ident, validate_column_name, validate_table_name};
-use crate::import_export::{ImportCommitPlan, ImportCommitResult, MAX_IMPORT_ROWS};
+use crate::import_export::{
+    ImportCommitPlan, ImportCommitResult, MAX_IMPORT_ROWS, MAX_PASTE_ROWS, PasteCommitPlan,
+    PasteCommitResult, PasteUndoRedoResult,
+};
 use crate::model::{
     ActorSource, AuditContext, BatchOpResult, BatchRowOp, BatchWriteResult, CellValue,
     ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch,
@@ -2170,6 +2173,266 @@ impl PgStore {
 
         tx.commit().await?;
         Ok(deleted)
+    }
+
+    /// Atomically execute a validated TSV/Excel paste plan (existing row updates with optimistic
+    /// locking + bottom-of-table root row inserts) inside a single audited PostgreSQL transaction.
+    ///
+    /// Any `VersionConflict`, constraint failure, or SQL error drops the transaction and rolls
+    /// back every update, insert, and audit log entry together.
+    pub async fn paste_rows_atomic(
+        &self,
+        schema: &TableSchema,
+        plan: &PasteCommitPlan,
+        audit_override: Option<&AuditContext>,
+    ) -> Result<PasteCommitResult> {
+        let total_rows = plan.updates.len() + plan.inserts.len();
+        if total_rows == 0 {
+            return Err(CoreError::InvalidValue {
+                column: "rows".to_string(),
+                expected: format!("1..={MAX_PASTE_ROWS} rows"),
+                detail: "paste plan contains no updates or inserts".to_string(),
+            });
+        }
+        if total_rows > MAX_PASTE_ROWS {
+            return Err(CoreError::InvalidValue {
+                column: "rows".to_string(),
+                expected: format!("at most {MAX_PASTE_ROWS} rows"),
+                detail: format!("paste plan has {total_rows} rows"),
+            });
+        }
+
+        let fq_table = qualified_data_table(&schema.name)?;
+        let select_cols = build_select_list(schema)?;
+        let phys_cols: Vec<&ColumnSchema> = schema
+            .columns
+            .iter()
+            .filter(|c| !c.is_formula && c.col_type != ColType::Formula)
+            .collect();
+
+        let audit = audit_override
+            .cloned()
+            .unwrap_or_else(|| self.default_audit.clone());
+        let (mut tx, batch_id) = self.begin_audited_batch_tx(&audit).await?;
+
+        let mut updated_rows = Vec::with_capacity(plan.updates.len());
+        for upd in &plan.updates {
+            if upd.patch.is_empty() {
+                continue;
+            }
+            let row = update_row_in_tx(
+                &mut tx,
+                schema,
+                upd.row_id,
+                &upd.patch,
+                upd.expected_row_version,
+            )
+            .await?;
+            updated_rows.push(row);
+        }
+
+        let mut inserted_rows = Vec::with_capacity(plan.inserts.len());
+        if !plan.inserts.is_empty() {
+            let mut insert_col_names = Vec::with_capacity(2 + phys_cols.len());
+            insert_col_names.push("parent_id".to_string());
+            insert_col_names.push("sort_order".to_string());
+            for col in &phys_cols {
+                insert_col_names.push(quote_ident(&col.name)?);
+            }
+            let insert_cols_sql = insert_col_names.join(", ");
+
+            let params_per_row = (2 + phys_cols.len()).max(1);
+            let chunk_size = (60_000 / params_per_row).clamp(1, 100);
+            let mut sort_cache: HashMap<Option<RowId>, f64> = HashMap::new();
+
+            for chunk in plan.inserts.chunks(chunk_size) {
+                let mut orders = Vec::with_capacity(chunk.len());
+                for _ in chunk {
+                    let order =
+                        next_sort_order_in_tx(&mut tx, &fq_table, None, &mut sort_cache).await?;
+                    orders.push(order);
+                }
+
+                let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!(
+                    "INSERT INTO {fq_table} ({insert_cols_sql}) VALUES "
+                ));
+                for (row_pos, (planned, &sort_order)) in
+                    chunk.iter().zip(orders.iter()).enumerate()
+                {
+                    if row_pos > 0 {
+                        qb.push(", ");
+                    }
+                    qb.push("(");
+                    qb.push_bind(None::<RowId>);
+                    qb.push(", ");
+                    qb.push_bind(sort_order);
+                    for col in &phys_cols {
+                        qb.push(", ");
+                        let val = planned
+                            .values
+                            .get(&col.name)
+                            .cloned()
+                            .unwrap_or(CellValue::Null);
+                        push_cell_bind(&mut qb, col, val)?;
+                    }
+                    qb.push(")");
+                }
+                qb.push(format!(" RETURNING {select_cols}"));
+
+                let pg_rows = qb.build().fetch_all(&mut *tx).await?;
+                if pg_rows.len() != chunk.len() {
+                    return Err(CoreError::ConstraintViolation(format!(
+                        "expected {} inserted rows from RETURNING, got {}",
+                        chunk.len(),
+                        pg_rows.len()
+                    )));
+                }
+                for pg_row in &pg_rows {
+                    inserted_rows.push(decode_row(pg_row, schema)?);
+                }
+            }
+        }
+
+        tx.commit().await?;
+
+        Ok(PasteCommitResult {
+            table: schema.name.clone(),
+            batch_id,
+            updated_rows,
+            inserted_rows,
+        })
+    }
+
+    /// Atomically undo or redo a composite `BatchPaste` operation inside a single audited
+    /// PostgreSQL transaction:
+    /// - Reverts/reapplies multi-column cell updates on existing rows.
+    /// - Deletes appended rows (Undo) or restores them with original `RowId`s (Redo).
+    pub async fn apply_paste_undo_redo_atomic(
+        &self,
+        schema: &TableSchema,
+        updates: &[(RowId, BTreeMap<String, CellValue>)],
+        delete_ids: &[RowId],
+        restore_rows: &[RowData],
+        audit_override: Option<&AuditContext>,
+    ) -> Result<PasteUndoRedoResult> {
+        let fq_table = qualified_data_table(&schema.name)?;
+        let select_cols = build_select_list(schema)?;
+        let audit = audit_override
+            .cloned()
+            .unwrap_or_else(|| self.default_audit.clone());
+        let (mut tx, _) = self.begin_audited_batch_tx(&audit).await?;
+
+        let mut updated_rows = Vec::with_capacity(updates.len());
+        for (row_id, patch) in updates {
+            if patch.is_empty() {
+                continue;
+            }
+            let mut qb: QueryBuilder<'_, Postgres> =
+                QueryBuilder::new(format!("UPDATE {fq_table} SET "));
+            let mut first = true;
+            for (name, val) in patch {
+                let Some(col) = schema.column_by_name(name) else {
+                    continue;
+                };
+                if col.is_formula || col.col_type == ColType::Formula {
+                    continue;
+                }
+                if !first {
+                    qb.push(", ");
+                }
+                first = false;
+                qb.push(format!("{} = ", quote_ident(&col.name)?));
+                push_cell_bind(&mut qb, col, val.clone())?;
+            }
+            if first {
+                continue;
+            }
+            qb.push(", row_version = row_version + 1, updated_at = now() WHERE id = ");
+            qb.push_bind(*row_id);
+            qb.push(format!(" RETURNING {select_cols}"));
+            if let Some(pg_row) = qb.build().fetch_optional(&mut *tx).await? {
+                updated_rows.push(decode_row(&pg_row, schema)?);
+            }
+        }
+
+        let deleted_count = if !delete_ids.is_empty() {
+            let del_sql = format!(
+                r#"
+                WITH RECURSIVE sub(id) AS (
+                    SELECT id FROM {fq_table} WHERE id = ANY($1)
+                    UNION ALL
+                    SELECT t.id FROM {fq_table} t JOIN sub s ON t.parent_id = s.id
+                )
+                DELETE FROM {fq_table} WHERE id IN (SELECT id FROM sub)
+                "#
+            );
+            sqlx::query(&del_sql)
+                .bind(delete_ids)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+        } else {
+            0
+        };
+
+        let mut restored_rows = Vec::with_capacity(restore_rows.len());
+        if !restore_rows.is_empty() {
+            for row in restore_rows {
+                let mut col_names = vec![
+                    "id".to_string(),
+                    "parent_id".to_string(),
+                    "sort_order".to_string(),
+                ];
+                let mut bound_cols: Vec<(&ColumnSchema, CellValue)> = Vec::new();
+                for col in &schema.columns {
+                    if col.is_formula || col.col_type == ColType::Formula {
+                        continue;
+                    }
+                    if let Some(val) = row.values.get(&col.name) {
+                        col_names.push(quote_ident(&col.name)?);
+                        bound_cols.push((col, val.clone()));
+                    }
+                }
+
+                let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!(
+                    "INSERT INTO {fq_table} ({}) VALUES (",
+                    col_names.join(", ")
+                ));
+                qb.push_bind(row.id);
+                qb.push(", ");
+                qb.push_bind(row.parent_id);
+                qb.push(", ");
+                qb.push_bind(row.sort_order);
+                for (col, val) in bound_cols {
+                    qb.push(", ");
+                    push_cell_bind(&mut qb, col, val)?;
+                }
+                qb.push(format!(
+                    ") ON CONFLICT (id) DO NOTHING RETURNING {select_cols}"
+                ));
+
+                if let Some(pg_row) = qb.build().fetch_optional(&mut *tx).await? {
+                    restored_rows.push(decode_row(&pg_row, schema)?);
+                }
+            }
+
+            let seq_sql = format!(
+                "SELECT setval(pg_get_serial_sequence($1, 'id'), \
+                 COALESCE((SELECT MAX(id) FROM {fq_table}), 1), true)"
+            );
+            let _ = sqlx::query_scalar::<_, Option<i64>>(&seq_sql)
+                .bind(&fq_table)
+                .fetch_one(&mut *tx)
+                .await?;
+        }
+
+        tx.commit().await?;
+
+        Ok(PasteUndoRedoResult {
+            updated_rows,
+            restored_rows,
+            deleted_count,
+        })
     }
 
     // -----------------------------------------------------------------------

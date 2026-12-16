@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use teabloom_core::{CellValue, ChildDeletePolicy, RowData, RowId};
 
@@ -13,6 +13,13 @@ pub struct BatchRowMove {
     pub new_parent_id: Option<RowId>,
     pub new_sort_order: f64,
 }
+
+/// `(row_id, old_values, new_values)` for one overwritten row inside a [`UndoEntry::BatchPaste`].
+pub type PasteRowDiff = (
+    RowId,
+    BTreeMap<String, CellValue>,
+    BTreeMap<String, CellValue>,
+);
 
 #[derive(Debug, Clone)]
 pub enum UndoEntry {
@@ -60,6 +67,12 @@ pub enum UndoEntry {
     BatchRowsMoved {
         moves: Vec<BatchRowMove>,
     },
+    BatchPaste {
+        /// `(row_id, old_values, new_values)` for overwritten existing rows.
+        updated_cells: Vec<PasteRowDiff>,
+        /// Newly appended rows (with their assigned IDs for atomic Undo delete & Redo restore).
+        inserted_rows: Vec<RowData>,
+    },
 }
 
 impl UndoEntry {
@@ -79,6 +92,7 @@ impl UndoEntry {
             }
             Self::BatchRowsDeleted { .. } => "batch delete",
             Self::BatchRowsMoved { .. } => "batch move",
+            Self::BatchPaste { .. } => "paste",
         }
     }
 }
@@ -206,5 +220,25 @@ mod tests {
 
         mgr.clear_table("b");
         assert!(!mgr.can_undo("b"));
+    }
+
+    #[test]
+    fn batch_paste_undo_redo_lifecycle() {
+        let mut mgr = UndoManager::new();
+        let entry = UndoEntry::BatchPaste {
+            updated_cells: vec![(
+                1,
+                BTreeMap::from([("title".to_string(), CellValue::Text("Old".to_string()))]),
+                BTreeMap::from([("title".to_string(), CellValue::Text("New".to_string()))]),
+            )],
+            inserted_rows: Vec::new(),
+        };
+        assert_eq!(entry.label(), "paste");
+        mgr.record("items", entry);
+        assert!(mgr.can_undo("items"));
+        let popped = mgr.pop_undo("items").expect("pop paste");
+        assert_eq!(popped.label(), "paste");
+        mgr.push_redo("items", popped);
+        assert!(mgr.can_redo("items"));
     }
 }

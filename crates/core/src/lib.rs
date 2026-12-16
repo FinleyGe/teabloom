@@ -27,9 +27,12 @@ pub use import_export::{
     DataFileFormat, ExportOptions, ExportOutput, ExportScope, IMPORT_MAX_COLLECTED_ERRORS,
     IMPORT_MAX_DISPLAY_ERRORS, IMPORT_PREVIEW_SAMPLE_ROWS, ImportColumnMapping, ImportColumnTarget,
     ImportCommitPlan, ImportCommitResult, ImportErrorKind, ImportMappingConfig, ImportRawCell,
-    ImportRowError, ImportValidationReport, MAX_IMPORT_BYTES, MAX_IMPORT_ROWS, ParsedImportRow,
-    ParsedImportTable, PlannedImportRow, UTF8_BOM, apply_import_plan_local, auto_map_columns,
-    export_snapshot_to_bytes, parse_import_bytes, validate_and_plan_import,
+    ImportRowError, ImportValidationReport, MAX_IMPORT_BYTES, MAX_IMPORT_ROWS, MAX_PASTE_BYTES,
+    MAX_PASTE_CELLS, MAX_PASTE_ROWS, ParsedImportRow, ParsedImportTable, ParsedTsvGrid,
+    ParsedTsvRow, PasteCommitPlan, PasteCommitResult, PasteTargetMode, PasteUndoRedoResult,
+    PasteValidationReport, PlannedImportRow, PlannedPasteInsert, PlannedPasteUpdate, UTF8_BOM,
+    apply_import_plan_local, apply_paste_plan_local, auto_map_columns, export_snapshot_to_bytes,
+    parse_import_bytes, parse_tsv_clipboard, validate_and_plan_import, validate_and_plan_tsv_paste,
 };
 pub use model::{
     ActorSource, AuditContext, BatchOpResult, BatchRowOp, BatchWriteResult, CellValue,

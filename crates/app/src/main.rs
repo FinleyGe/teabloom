@@ -31,6 +31,7 @@ assets::icon_assets!(
         ChevronRight,
         ChevronsUpDown,
         CircleDot,
+        ClipboardPaste,
         Copy,
         CopyPlus,
         CornerDownRight,
@@ -102,9 +103,9 @@ use crate::workspace::{
     AddChildRow, AddSiblingRow, CancelEditCell, CheckForUpdates, CloseSettings, CollapseAllRows,
     CopySelection, DeleteSelectedRow, DuplicateSelectedRows, ExpandAllRows, ExtendSelectionDown,
     ExtendSelectionUp, FocusFilter, IndentRow, MoveRowDown, MoveRowUp, OpenSettings, OutdentRow,
-    QuitApp, RedoAction, RefreshTable, SelectAllRows, StartEditCell, ToggleDarkMode,
-    ToggleExpandSelected, ToggleLeftSidebar, ToggleRightDock, ToggleRowNumbers, ToggleRowSelection,
-    UndoAction, WorkspaceView,
+    PasteSelection, QuitApp, RedoAction, RefreshTable, SelectAllRows, StartEditCell,
+    ToggleDarkMode, ToggleExpandSelected, ToggleLeftSidebar, ToggleRightDock, ToggleRowNumbers,
+    ToggleRowSelection, UndoAction, WorkspaceView,
 };
 
 pub fn build_app_menus(locale: Locale) -> Vec<Menu> {
@@ -120,6 +121,7 @@ pub fn build_app_menus(locale: Locale) -> Vec<Menu> {
             MenuItem::action(locale.menu_redo(), RedoAction),
             MenuItem::separator(),
             MenuItem::action(locale.btn_copy(), CopySelection),
+            MenuItem::action(locale.btn_paste(), PasteSelection),
             MenuItem::action(locale.btn_duplicate(), DuplicateSelectedRows),
             MenuItem::action(locale.menu_select_all(), SelectAllRows),
             MenuItem::separator(),
@@ -229,6 +231,8 @@ fn main() {
                 ),
                 KeyBinding::new("cmd-c", CopySelection, Some("TeabloomGrid && !Input")),
                 KeyBinding::new("ctrl-c", CopySelection, Some("TeabloomGrid && !Input")),
+                KeyBinding::new("cmd-v", PasteSelection, Some("TeabloomGrid && !Input")),
+                KeyBinding::new("ctrl-v", PasteSelection, Some("TeabloomGrid && !Input")),
                 KeyBinding::new(
                     "cmd-d",
                     DuplicateSelectedRows,

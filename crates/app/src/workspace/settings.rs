@@ -621,7 +621,7 @@ impl WorkspaceView {
             (LocalePreference::En, "English"),
             (LocalePreference::ZhCn, "简体中文"),
         ];
-        let shortcuts: [(&str, &str); 20] = if cfg!(target_os = "macos") {
+        let shortcuts: [(&str, &str); 21] = if cfg!(target_os = "macos") {
             [
                 (locale.shortcut_new_row(), "⌘N"),
                 (locale.shortcut_new_child(), "⇧⌘N"),
@@ -633,6 +633,7 @@ impl WorkspaceView {
                 (locale.shortcut_select_all(), "⌘A"),
                 (locale.shortcut_clear_selection(), "Esc"),
                 (locale.shortcut_copy_selection(), "⌘C"),
+                (locale.shortcut_paste_selection(), "⌘V"),
                 (locale.shortcut_duplicate_rows(), "⌘D"),
                 (locale.shortcut_undo_redo(), "⌘Z / ⇧⌘Z"),
                 (locale.shortcut_indent_outdent(), "⌘] / ⌘["),
@@ -656,6 +657,7 @@ impl WorkspaceView {
                 (locale.shortcut_select_all(), "Ctrl+A"),
                 (locale.shortcut_clear_selection(), "Esc"),
                 (locale.shortcut_copy_selection(), "Ctrl+C"),
+                (locale.shortcut_paste_selection(), "Ctrl+V"),
                 (locale.shortcut_duplicate_rows(), "Ctrl+D"),
                 (locale.shortcut_undo_redo(), "Ctrl+Z / Ctrl+Y"),
                 (locale.shortcut_indent_outdent(), "Ctrl+] / Ctrl+["),

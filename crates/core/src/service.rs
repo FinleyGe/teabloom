@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
 use crate::formula::{FormulaEngine, RefTableIndex};
-use crate::import_export::{DataFileFormat, ImportCommitPlan, ImportCommitResult};
+use crate::import_export::{
+    DataFileFormat, ImportCommitPlan, ImportCommitResult, PasteCommitPlan, PasteCommitResult,
+    PasteUndoRedoResult,
+};
 use crate::model::{
     ActorSource, AuditContext, BatchRowOp, BatchWriteResult, CellValue, ChildDeletePolicy, ColType,
     ColumnOptions, ColumnSchema, ColumnUpdatePatch, GetTreeOptions, NewColumnDef, NewTableDef,
@@ -230,6 +233,74 @@ impl CoreService {
             .with_detail(audit_detail);
         self.store
             .delete_rows_by_ids(&schema, root_ids, policy, Some(&audit))
+            .await
+    }
+
+    /// Atomically execute a pre-validated TSV/Excel paste plan inside a single PostgreSQL
+    /// transaction, reloading the latest schema first to guard against concurrent schema drift.
+    pub async fn paste_rows(
+        &self,
+        table: &str,
+        plan: &PasteCommitPlan,
+    ) -> Result<PasteCommitResult> {
+        let schema = self.store.load_table_schema(table).await?;
+        let validate_cols = |keys: std::collections::btree_map::Keys<'_, String, CellValue>| -> Result<()> {
+            for col_name in keys {
+                match schema.column_by_name(col_name) {
+                    Some(col) if !col.is_formula && col.col_type != ColType::Formula => {}
+                    Some(_) => {
+                        return Err(CoreError::InvalidValue {
+                            column: col_name.clone(),
+                            expected: "writable physical column".to_string(),
+                            detail: format!("formula column `{col_name}` is read-only"),
+                        });
+                    }
+                    None => {
+                        return Err(CoreError::UnknownColumn {
+                            table: table.to_string(),
+                            column: col_name.clone(),
+                        });
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        for upd in &plan.updates {
+            validate_cols(upd.patch.keys())?;
+        }
+        for ins in &plan.inserts {
+            validate_cols(ins.values.keys())?;
+        }
+
+        let audit = self
+            .store
+            .audit_context()
+            .clone()
+            .with_detail("paste_tsv");
+        self.store
+            .paste_rows_atomic(&schema, plan, Some(&audit))
+            .await
+    }
+
+    /// Atomically undo or redo a composite `BatchPaste` operation inside a single PostgreSQL
+    /// transaction.
+    pub async fn apply_paste_undo_redo(
+        &self,
+        table: &str,
+        updates: &[(RowId, BTreeMap<String, CellValue>)],
+        delete_ids: &[RowId],
+        restore_rows: &[RowData],
+        audit_detail: &str,
+    ) -> Result<PasteUndoRedoResult> {
+        let schema = self.store.load_table_schema(table).await?;
+        let audit = self
+            .store
+            .audit_context()
+            .clone()
+            .with_detail(audit_detail);
+        self.store
+            .apply_paste_undo_redo_atomic(&schema, updates, delete_ids, restore_rows, Some(&audit))
             .await
     }
 

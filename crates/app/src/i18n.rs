@@ -1617,6 +1617,155 @@ impl Locale {
         self.pick("Copy cell or selected rows (TSV)", "复制单元格或选中行 (TSV)")
     }
 
+    pub fn shortcut_paste_selection(self) -> &'static str {
+        self.pick(
+            "Paste TSV / Excel data into grid",
+            "粘贴 TSV / Excel 数据进表格",
+        )
+    }
+
+    pub fn btn_paste(self) -> &'static str {
+        self.pick("Paste", "粘贴")
+    }
+
+    pub fn ctx_paste(self) -> &'static str {
+        self.pick("Paste", "粘贴")
+    }
+
+    pub fn ctx_paste_as_new_rows(self) -> &'static str {
+        self.pick("Paste as New Rows", "粘贴为新行")
+    }
+
+    pub fn banner_paste_empty(self) -> &'static str {
+        self.pick("Clipboard is empty.", "剪贴板为空。")
+    }
+
+    pub fn banner_paste_too_large(self) -> &'static str {
+        self.pick(
+            "Clipboard exceeds 10 MiB limit. Use Import CSV / JSON or MCP for large datasets.",
+            "剪贴板内容超过 10 MiB 上限，大批量数据请改用「导入 CSV / JSON」或 MCP。",
+        )
+    }
+
+    pub fn banner_paste_too_many_rows(self, max_rows: usize) -> String {
+        match self {
+            Self::En => format!(
+                "Clipboard exceeds {max_rows} rows limit. Use Import CSV / JSON or MCP for larger batches."
+            ),
+            Self::ZhCn => format!(
+                "剪贴板行数超过 {max_rows} 行上限，请改用「导入 CSV / JSON」或 MCP。"
+            ),
+        }
+    }
+
+    pub fn banner_paste_too_many_cells(self, max_cells: usize) -> String {
+        match self {
+            Self::En => format!(
+                "Clipboard exceeds {max_cells} target cells limit. Use Import CSV / JSON or MCP."
+            ),
+            Self::ZhCn => format!(
+                "剪贴板目标单元格总数超过 {max_cells} 格上限，请改用「导入 CSV / JSON」或 MCP。"
+            ),
+        }
+    }
+
+    pub fn banner_paste_all_readonly(self) -> &'static str {
+        self.pick(
+            "Paste blocked: all target columns are read-only formula columns.",
+            "粘贴已拦截：目标区域全部为只读公式列。",
+        )
+    }
+
+    pub fn banner_paste_syntax_error(self, line: usize, detail: &str) -> String {
+        match self {
+            Self::En => format!("TSV paste syntax error at line {line}: {detail}"),
+            Self::ZhCn => format!("TSV 粘贴语法错误（第 {line} 行）：{detail}"),
+        }
+    }
+
+    pub fn banner_paste_validation_failed(self, total: usize, preview: &str) -> String {
+        match self {
+            Self::En => format!("Paste blocked ({total} validation error(s)): {preview}"),
+            Self::ZhCn => format!("粘贴校验失败（共 {total} 处错误，已全量拦截）：{preview}"),
+        }
+    }
+
+    pub fn banner_paste_pending_writes(self) -> &'static str {
+        self.pick(
+            "Some target cells are still saving. Please retry paste in a moment.",
+            "目标行存在正在保存的单元格，请稍后重试粘贴。",
+        )
+    }
+
+    pub fn banner_paste_version_conflict(self) -> &'static str {
+        self.pick(
+            "Paste rolled back due to concurrent row update. Table refreshed.",
+            "检测到并发修改冲突，本次粘贴已全量回滚并刷新数据表。",
+        )
+    }
+
+    pub fn banner_paste_failed(self, detail: &str) -> String {
+        match self {
+            Self::En => format!("Paste failed: {detail}"),
+            Self::ZhCn => format!("粘贴失败：{detail}"),
+        }
+    }
+
+    pub fn banner_pasted_summary(
+        self,
+        updated: usize,
+        inserted: usize,
+        skipped_header: bool,
+        skipped_formula_cells: usize,
+        ignored_overflow_columns: usize,
+    ) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        match self {
+            Self::En => {
+                if updated > 0 && inserted > 0 {
+                    parts.push(format!("Pasted: updated {updated} row(s), appended {inserted} row(s)"));
+                } else if updated > 0 {
+                    parts.push(format!("Pasted: updated {updated} row(s)"));
+                } else {
+                    parts.push(format!("Pasted: appended {inserted} row(s)"));
+                }
+                if skipped_header {
+                    parts.push("header row skipped".to_string());
+                }
+                if skipped_formula_cells > 0 {
+                    parts.push(format!(
+                        "{skipped_formula_cells} read-only formula cell(s) skipped"
+                    ));
+                }
+                if ignored_overflow_columns > 0 {
+                    parts.push(format!(
+                        "ignored {ignored_overflow_columns} overflow column(s) on the right"
+                    ));
+                }
+                parts.join(" · ")
+            }
+            Self::ZhCn => {
+                if updated > 0 && inserted > 0 {
+                    parts.push(format!("已粘贴：更新 {updated} 行、追加 {inserted} 行"));
+                } else if updated > 0 {
+                    parts.push(format!("已粘贴：更新 {updated} 行"));
+                } else {
+                    parts.push(format!("已粘贴：追加 {inserted} 行"));
+                }
+                if skipped_header {
+                    parts.push("已自动跳过首行表头".to_string());
+                }
+                if skipped_formula_cells > 0 {
+                    parts.push(format!("已跳过 {skipped_formula_cells} 个只读公式格"));
+                }
+                if ignored_overflow_columns > 0 {
+                    parts.push(format!("已忽略右侧超出范围的 {ignored_overflow_columns} 列"));
+                }
+                parts.join(" · ")
+            }
+        }
+    }
+
     pub fn shortcut_duplicate_rows(self) -> &'static str {
         self.pick("Duplicate selected row(s)", "复制当前或选中行")
     }
@@ -2133,6 +2282,12 @@ impl Locale {
                     "文件行数超过 5,000 行导入上限。",
                 )
                 .to_string(),
+            ImportErrorKind::CellLimitExceeded => self
+                .pick(
+                    "Paste exceeds the 50,000-cell limit.",
+                    "粘贴单元格总数超过 50,000 格上限。",
+                )
+                .to_string(),
             ImportErrorKind::InvalidUtf8 => self
                 .pick(
                     "File is not valid UTF-8. Re-save it as UTF-8 and retry.",
@@ -2153,6 +2308,12 @@ impl Locale {
                 Self::En => format!("Target column is read-only or reserved ({}).", err.message),
                 Self::ZhCn => format!("目标列为公式列或系统保留列，不可写入（{}）。", err.message),
             },
+            ImportErrorKind::AllTargetColumnsReadOnly => self
+                .pick(
+                    "All target columns are read-only formula columns.",
+                    "目标区域全部为只读公式列。",
+                )
+                .to_string(),
             ImportErrorKind::NoMappedColumns => self
                 .pick(
                     "Map at least one source column to a writable table column.",
@@ -2540,11 +2701,13 @@ mod tests {
         let kinds = [
             ImportErrorKind::FileTooLarge,
             ImportErrorKind::RowLimitExceeded,
+            ImportErrorKind::CellLimitExceeded,
             ImportErrorKind::InvalidUtf8,
             ImportErrorKind::ParseSyntax,
             ImportErrorKind::EmptyFile,
             ImportErrorKind::DuplicateTargetMapping,
             ImportErrorKind::ReadOnlyOrReservedTarget,
+            ImportErrorKind::AllTargetColumnsReadOnly,
             ImportErrorKind::NoMappedColumns,
             ImportErrorKind::MissingHierarchyColumn,
             ImportErrorKind::InvalidCellValue,

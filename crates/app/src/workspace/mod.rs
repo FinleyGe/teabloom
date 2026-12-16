@@ -7,6 +7,7 @@ mod fill_handle;
 mod import_export;
 mod modals;
 mod multi_select;
+mod paste;
 mod rows;
 mod schema_ops;
 mod settings;
@@ -82,6 +83,7 @@ gpui_kit::actions!(
         ExtendSelectionDown,
         ToggleRowSelection,
         CopySelection,
+        PasteSelection,
         DuplicateSelectedRows,
         FocusFilter,
         RefreshTable,

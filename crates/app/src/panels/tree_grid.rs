@@ -21,7 +21,7 @@ use crate::widgets::{WidgetFactory, WidgetHostContext};
 use crate::workspace::{
     AddChildRow, AddSiblingRow, CancelEditCell, CollapseAllRows, CopySelection, DeleteSelectedRow,
     DuplicateSelectedRows, ExpandAllRows, ExtendSelectionDown, ExtendSelectionUp, IndentRow,
-    LoadingPhase, MoveRowDown, MoveRowUp, OutdentRow, SelectAllRows, StartEditCell,
+    LoadingPhase, MoveRowDown, MoveRowUp, OutdentRow, PasteSelection, SelectAllRows, StartEditCell,
     ToggleExpandSelected, ToggleRowSelection,
 };
 
@@ -138,6 +138,7 @@ impl Render for TreeGridPanel {
         let ws_ext_down = self.host.workspace.clone();
         let ws_toggle_sel = self.host.workspace.clone();
         let ws_copy = self.host.workspace.clone();
+        let ws_paste = self.host.workspace.clone();
         let ws_dup = self.host.workspace.clone();
         let ws_expand_all = self.host.workspace.clone();
         let ws_collapse_all = self.host.workspace.clone();
@@ -202,6 +203,9 @@ impl Render for TreeGridPanel {
             })
             .on_action(move |_: &CopySelection, _window, cx| {
                 let _ = ws_copy.update(cx, |ws, cx| ws.copy_selection_to_clipboard(cx));
+            })
+            .on_action(move |_: &PasteSelection, window, cx| {
+                let _ = ws_paste.update(cx, |ws, cx| ws.paste_from_clipboard(window, cx));
             })
             .on_action(move |_: &DuplicateSelectedRows, window, cx| {
                 let _ = ws_dup.update(cx, |ws, cx| ws.duplicate_selected_rows(window, cx));

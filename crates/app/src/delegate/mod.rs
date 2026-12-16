@@ -1445,6 +1445,7 @@ impl TreeGridDelegate {
         let locale = current_locale(cx);
         let ws = self.workspace.clone();
         let ws_copy = ws.clone();
+        let ws_paste_new = ws.clone();
         let ws_dup = ws.clone();
         let ws_batch = ws.clone();
         let ws_sib = ws.clone();
@@ -1475,6 +1476,18 @@ impl TreeGridDelegate {
                     });
                 }),
             )
+            .when(include_move_and_select, |m| {
+                m.item(
+                    PopupMenuItem::new(locale.ctx_paste_as_new_rows())
+                        .icon(IconName::ClipboardPaste)
+                        .disabled(read_only)
+                        .on_click(move |_, window, cx| {
+                            let _ = ws_paste_new.update(cx, |ws, cx| {
+                                ws.paste_as_new_rows(None, window, cx);
+                            });
+                        }),
+                )
+            })
             .item(
                 PopupMenuItem::new(if in_multi {
                     locale.ctx_duplicate_rows(target_count)
@@ -2042,6 +2055,7 @@ impl TableDelegate for TreeGridDelegate {
         let ws = self.workspace.clone();
 
         let ws_copy = ws.clone();
+        let ws_paste_new = ws.clone();
         let ws_dup = ws.clone();
         let ws_batch = ws.clone();
         let ws_sib = ws.clone();
@@ -2067,6 +2081,16 @@ impl TableDelegate for TreeGridDelegate {
                         }
                     });
                 }),
+            )
+            .item(
+                PopupMenuItem::new(locale.ctx_paste_as_new_rows())
+                    .icon(IconName::ClipboardPaste)
+                    .disabled(read_only)
+                    .on_click(move |_, window, cx| {
+                        let _ = ws_paste_new.update(cx, |ws, cx| {
+                            ws.paste_as_new_rows(None, window, cx);
+                        });
+                    }),
             )
             .item(
                 PopupMenuItem::new(if in_multi {
@@ -2395,6 +2419,8 @@ impl TableDelegate for TreeGridDelegate {
             let locale = current_locale(cx);
             let ws_edit = cell_ws.clone();
             let ws_copy = cell_ws.clone();
+            let ws_paste = cell_ws.clone();
+            let ws_paste_new = cell_ws.clone();
             let ws_clear = cell_ws.clone();
             let ws_filter = cell_ws.clone();
             let ws_style = cell_ws.clone();
@@ -2421,6 +2447,26 @@ impl TableDelegate for TreeGridDelegate {
                         .on_click(move |_, _, cx| {
                             let _ = ws_copy.update(cx, |ws, cx| {
                                 ws.copy_text_to_clipboard(text_copy.clone(), cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(locale.ctx_paste())
+                        .icon(IconName::ClipboardPaste)
+                        .disabled(cell_read_only)
+                        .on_click(move |_, window, cx| {
+                            let _ = ws_paste.update(cx, |ws, cx| {
+                                ws.paste_at_cell(row_ix, col_ix, window, cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(locale.ctx_paste_as_new_rows())
+                        .icon(IconName::ClipboardPaste)
+                        .disabled(cell_read_only)
+                        .on_click(move |_, window, cx| {
+                            let _ = ws_paste_new.update(cx, |ws, cx| {
+                                ws.paste_as_new_rows(Some(col_ix), window, cx);
                             });
                         }),
                 )

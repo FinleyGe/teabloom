@@ -275,6 +275,35 @@ impl WorkspaceView {
                     cx,
                 );
             }
+            UndoEntry::BatchPaste {
+                updated_cells,
+                inserted_rows,
+            } => {
+                let updates: Vec<(RowId, BTreeMap<String, CellValue>)> = updated_cells
+                    .into_iter()
+                    .map(|(rid, old_v, new_v)| (rid, if is_undo { old_v } else { new_v }))
+                    .collect();
+                let (delete_ids, restore_rows, audit_detail) = if is_undo {
+                    (
+                        inserted_rows.iter().map(|r| r.id).collect(),
+                        Vec::new(),
+                        "undo_paste_tsv",
+                    )
+                } else {
+                    (Vec::new(), inserted_rows, "redo_paste_tsv")
+                };
+                self.apply_undo_batch_paste(
+                    target_table,
+                    updates,
+                    delete_ids,
+                    restore_rows,
+                    audit_detail,
+                    verb,
+                    label,
+                    window,
+                    cx,
+                );
+            }
         }
     }
 
@@ -996,6 +1025,173 @@ impl WorkspaceView {
                                     });
                                     this.recompute_active_formulas_for(&recompute_ids, cx);
                                     this.mirror_active_snapshot_to_cache(false, cx);
+                                }
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Info,
+                                    text: format!("{verb} {label}."),
+                                });
+                            }
+                            Ok(Err(err)) => {
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Warning,
+                                    text: format!("{verb} {label} failed: {err}"),
+                                });
+                            }
+                            Err(_) => {}
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_undo_batch_paste(
+        &mut self,
+        target_table: String,
+        updates: Vec<(RowId, BTreeMap<String, CellValue>)>,
+        delete_ids: Vec<RowId>,
+        restore_rows: Vec<RowData>,
+        audit_detail: &'static str,
+        verb: &'static str,
+        label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if updates.is_empty() && delete_ids.is_empty() && restore_rows.is_empty() {
+            return;
+        }
+        match &mut self.db {
+            DbBackend::Connecting { .. } => {}
+            DbBackend::DemoInMemory { tables, .. } => {
+                let now = Utc::now();
+                self.table_state.update(cx, |table, cx| {
+                    let delegate = table.delegate_mut();
+                    let snap = &mut delegate.snapshot;
+                    for (rid, patch) in &updates {
+                        if let Some(row) = snap.rows.get_mut(rid) {
+                            for (k, v) in patch {
+                                row.values.insert(k.clone(), v.clone());
+                            }
+                            row.row_version += 1;
+                            row.updated_at = now;
+                        }
+                    }
+                    if !delete_ids.is_empty() {
+                        let _ = snap.remove_rows_local(&delete_ids, ChildDeletePolicy::Cascade);
+                    }
+                    if !restore_rows.is_empty() {
+                        for row in &restore_rows {
+                            snap.rows.insert(row.id, row.clone());
+                        }
+                    }
+                    snap.rebuild_index();
+                    if snap.schema.has_formula_columns()
+                        && let Err(err) = self.formula.evaluate_snapshot(snap, &delegate.ref_index)
+                    {
+                        tracing::warn!("Formula eval after demo paste undo/redo failed: {err}");
+                    }
+                    table.refresh(cx);
+                });
+                let snap = self.table_state.read(cx).delegate().snapshot.clone();
+                let next_sel = restore_rows
+                    .first()
+                    .map(|r| r.id)
+                    .or_else(|| updates.first().map(|(id, _)| *id))
+                    .filter(|id| snap.row(*id).is_some())
+                    .or_else(|| snap.visible_row(0).map(|v| v.row_id));
+                tables.insert(target_table.clone(), snap);
+                self.tables = summarize_demo_tables(tables);
+                self.selection.update(cx, |ch, cx| {
+                    ch.set_selection(target_table, next_sel, cx);
+                    ch.notify_data_updated(cx);
+                });
+                self.sync_delegate_multi_selection(cx);
+                self.banner = Some(BannerMessage {
+                    kind: BannerKind::Info,
+                    text: format!("{verb} {label}."),
+                });
+                cx.notify();
+            }
+            DbBackend::Connected { core, .. } => {
+                let core = core.clone();
+                let table_c = target_table.clone();
+                let updates_pg = updates.clone();
+                let delete_ids_pg = delete_ids.clone();
+                let restore_rows_pg = restore_rows.clone();
+                let rx = self.tokio.spawn(async move {
+                    core.apply_paste_undo_redo(
+                        &table_c,
+                        &updates_pg,
+                        &delete_ids_pg,
+                        &restore_rows_pg,
+                        audit_detail,
+                    )
+                    .await
+                });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let res = rx.await;
+                    let _ = weak.update(cx, |this, cx| {
+                        match res {
+                            Ok(Ok(outcome)) => {
+                                let row_delta = outcome.restored_rows.len() as i64
+                                    - outcome.deleted_count as i64;
+                                if row_delta != 0
+                                    && let Some(sum) =
+                                        this.tables.iter_mut().find(|t| t.name == target_table)
+                                {
+                                    sum.row_count = (sum.row_count + row_delta).max(0);
+                                }
+                                if this.active_table_name == target_table {
+                                    this.table_state.update(cx, |table, cx| {
+                                        let delegate = table.delegate_mut();
+                                        let snap = &mut delegate.snapshot;
+                                        for row in &outcome.updated_rows {
+                                            snap.rows.insert(row.id, row.clone());
+                                        }
+                                        if !delete_ids.is_empty() {
+                                            let _ = snap.remove_rows_local(
+                                                &delete_ids,
+                                                ChildDeletePolicy::Cascade,
+                                            );
+                                        }
+                                        for row in &outcome.restored_rows {
+                                            snap.rows.insert(row.id, row.clone());
+                                        }
+                                        snap.rebuild_index();
+                                        if snap.schema.has_formula_columns()
+                                            && let Err(err) = this
+                                                .formula
+                                                .evaluate_snapshot(snap, &delegate.ref_index)
+                                        {
+                                            tracing::warn!(
+                                                "Formula eval after paste undo/redo failed: {err}"
+                                            );
+                                        }
+                                        table.refresh(cx);
+                                    });
+                                    let next_sel = {
+                                        let snap =
+                                            &this.table_state.read(cx).delegate().snapshot;
+                                        outcome
+                                            .restored_rows
+                                            .first()
+                                            .map(|r| r.id)
+                                            .or_else(|| outcome.updated_rows.first().map(|r| r.id))
+                                            .filter(|id| snap.row(*id).is_some())
+                                            .or_else(|| snap.visible_row(0).map(|v| v.row_id))
+                                    };
+                                    this.selection.update(cx, |ch, cx| {
+                                        ch.set_selection(target_table.clone(), next_sel, cx);
+                                        ch.notify_data_updated(cx);
+                                    });
+                                    this.sync_delegate_multi_selection(cx);
+                                    this.mirror_active_snapshot_to_cache(row_delta != 0, cx);
+                                } else if let Some(entry) = this.table_cache.get_mut(&target_table)
+                                {
+                                    entry.dirty = true;
                                 }
                                 this.banner = Some(BannerMessage {
                                     kind: BannerKind::Info,

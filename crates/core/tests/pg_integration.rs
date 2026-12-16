@@ -1778,3 +1778,276 @@ async fn pg_import_three_level_tree_out_of_order_and_rollup_formulas() {
     })
     .await;
 }
+
+#[tokio::test]
+#[ignore = "requires TEABLOOM_TEST_ADMIN_URL"]
+async fn pg_paste_rows_over_200_atomic_audit_and_undo_redo() {
+    with_temp_db("paste_250_undo", |db_url| async move {
+        let store = PgStore::connect(&db_url)
+            .await
+            .expect("connect")
+            .with_audit_context(AuditContext::desktop());
+        store.run_migrations().await.expect("migrations");
+        let core = CoreService::new(store.clone(), FormulaEngine::new());
+
+        let def = NewTableDef {
+            name: "paste_bulk".to_string(),
+            display_name: "Paste Bulk".to_string(),
+            tree_enabled: true,
+            primary_column_name: Some("title".to_string()),
+            columns: vec![
+                NewColumnDef {
+                    name: "title".into(),
+                    display_name: "Title".into(),
+                    col_type: ColType::Text,
+                    is_formula: false,
+                    formula_expr: None,
+                    options: ColumnOptions::default(),
+                    width_px: 200.0,
+                },
+                NewColumnDef {
+                    name: "qty".into(),
+                    display_name: "Qty".into(),
+                    col_type: ColType::Integer,
+                    is_formula: false,
+                    formula_expr: None,
+                    options: ColumnOptions::default(),
+                    width_px: 100.0,
+                },
+                NewColumnDef {
+                    name: "double_qty".into(),
+                    display_name: "Double Qty".into(),
+                    col_type: ColType::Formula,
+                    is_formula: true,
+                    formula_expr: Some("row.qty * 2".into()),
+                    options: ColumnOptions::default(),
+                    width_px: 120.0,
+                },
+            ],
+        };
+        let _schema = store.create_table(&def).await.expect("create paste_bulk");
+
+        // Seed 5 existing rows to be overwritten while 245 more overflow as new root rows (250 total > 200).
+        for i in 1..=5 {
+            core.create_row_json(
+                "paste_bulk",
+                serde_json::json!({ "title": format!("Orig-{i}"), "qty": i })
+                    .as_object()
+                    .unwrap(),
+                None,
+                None,
+            )
+            .await
+            .expect("seed row");
+        }
+
+        let (snap_before, _, _) = core
+            .load_evaluated_snapshot("paste_bulk")
+            .await
+            .expect("load initial snapshot");
+        assert_eq!(snap_before.total_rows(), 5);
+
+        let tsv_lines: Vec<String> = (1..=250)
+            .map(|i| format!("Pasted-{i}\t{}", i * 10))
+            .collect();
+        let parsed = teabloom_core::parse_tsv_clipboard(&tsv_lines.join("\n")).expect("parse tsv");
+        let visible_cols = vec![
+            "title".to_string(),
+            "qty".to_string(),
+            "double_qty".to_string(),
+        ];
+        let report = teabloom_core::validate_and_plan_tsv_paste(
+            &snap_before,
+            &visible_cols,
+            &parsed,
+            teabloom_core::PasteTargetMode::OverwriteFromAnchor {
+                anchor_row_ix: 0,
+                start_col_idx: 0,
+            },
+        );
+        let plan = report.plan.expect("valid 250-row paste plan");
+        assert_eq!(plan.updates.len(), 5);
+        assert_eq!(plan.inserts.len(), 245);
+
+        let committed = core
+            .paste_rows("paste_bulk", &plan)
+            .await
+            .expect("atomic 250-row paste");
+        assert_eq!(committed.updated_rows.len(), 5);
+        assert_eq!(committed.inserted_rows.len(), 245);
+
+        let (snap_after, _, _) = core
+            .load_evaluated_snapshot("paste_bulk")
+            .await
+            .expect("reload after paste");
+        assert_eq!(snap_after.total_rows(), 250);
+        let first_id = committed.updated_rows[0].id;
+        assert_eq!(
+            snap_after.cell_value_by_name(first_id, "double_qty"),
+            &CellValue::Integer(20)
+        );
+
+        // Verify shared batch_id + actor_detail = 'paste_tsv' in audit log
+        let audits = core
+            .list_table_recent_audit("paste_bulk", None, 200, 0)
+            .await
+            .expect("list audit");
+        let paste_audits: Vec<_> = audits
+            .iter()
+            .filter(|a| a.actor_detail.as_deref() == Some("paste_tsv"))
+            .collect();
+        assert!(!paste_audits.is_empty());
+        assert!(
+            paste_audits
+                .iter()
+                .all(|a| a.batch_id.as_deref() == Some(committed.batch_id.as_str()))
+        );
+
+        // Single-transaction Undo restores original 5 rows and deletes 245 inserted rows
+        let undo_updates: Vec<_> = plan
+            .updates
+            .iter()
+            .map(|u| (u.row_id, u.old_values.clone()))
+            .collect();
+        let inserted_ids: Vec<_> = committed.inserted_rows.iter().map(|r| r.id).collect();
+        let undone = core
+            .apply_paste_undo_redo(
+                "paste_bulk",
+                &undo_updates,
+                &inserted_ids,
+                &[],
+                "undo_paste_tsv",
+            )
+            .await
+            .expect("atomic undo paste");
+        assert_eq!(undone.updated_rows.len(), 5);
+        assert_eq!(undone.deleted_count, 245);
+
+        let (snap_undone, _, _) = core
+            .load_evaluated_snapshot("paste_bulk")
+            .await
+            .expect("reload after undo");
+        assert_eq!(snap_undone.total_rows(), 5);
+        assert_eq!(
+            snap_undone.cell_value_by_name(first_id, "title"),
+            &CellValue::Text("Orig-1".to_string())
+        );
+
+        // Single-transaction Redo reapplies updates and restores 245 rows with original IDs
+        let redo_updates: Vec<_> = plan
+            .updates
+            .iter()
+            .map(|u| (u.row_id, u.patch.clone()))
+            .collect();
+        let redone = core
+            .apply_paste_undo_redo(
+                "paste_bulk",
+                &redo_updates,
+                &[],
+                &committed.inserted_rows,
+                "redo_paste_tsv",
+            )
+            .await
+            .expect("atomic redo paste");
+        assert_eq!(redone.updated_rows.len(), 5);
+        assert_eq!(redone.restored_rows.len(), 245);
+        assert_eq!(redone.restored_rows[0].id, committed.inserted_rows[0].id);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEABLOOM_TEST_ADMIN_URL"]
+async fn pg_paste_rows_rolls_back_all_on_version_conflict() {
+    with_temp_db("paste_conflict_rb", |db_url| async move {
+        let store = PgStore::connect(&db_url)
+            .await
+            .expect("connect")
+            .with_audit_context(AuditContext::desktop());
+        store.run_migrations().await.expect("migrations");
+        let core = CoreService::new(store.clone(), FormulaEngine::new());
+
+        let def = NewTableDef {
+            name: "paste_conflict".to_string(),
+            display_name: "Paste Conflict".to_string(),
+            tree_enabled: false,
+            primary_column_name: Some("title".to_string()),
+            columns: vec![NewColumnDef {
+                name: "title".into(),
+                display_name: "Title".into(),
+                col_type: ColType::Text,
+                is_formula: false,
+                formula_expr: None,
+                options: ColumnOptions::default(),
+                width_px: 200.0,
+            }],
+        };
+        let schema = store
+            .create_table(&def)
+            .await
+            .expect("create paste_conflict");
+        let r1 = core
+            .create_row_json(
+                "paste_conflict",
+                serde_json::json!({ "title": "Row1" }).as_object().unwrap(),
+                None,
+                None,
+            )
+            .await
+            .expect("insert r1");
+        let r2 = core
+            .create_row_json(
+                "paste_conflict",
+                serde_json::json!({ "title": "Row2" }).as_object().unwrap(),
+                None,
+                None,
+            )
+            .await
+            .expect("insert r2");
+
+        let (snap, _, _) = core
+            .load_evaluated_snapshot("paste_conflict")
+            .await
+            .expect("load snapshot");
+
+        // Concurrent update bumps r2's row_version behind the snapshot's back.
+        store
+            .update_row(
+                &schema,
+                r2.id,
+                &BTreeMap::from([("title".to_string(), CellValue::Text("Concurrent".to_string()))]),
+                r2.row_version,
+            )
+            .await
+            .expect("concurrent update");
+
+        let parsed = teabloom_core::parse_tsv_clipboard("New1\nNew2\nNew3").unwrap();
+        let report = teabloom_core::validate_and_plan_tsv_paste(
+            &snap,
+            &["title".to_string()],
+            &parsed,
+            teabloom_core::PasteTargetMode::OverwriteFromAnchor {
+                anchor_row_ix: 0,
+                start_col_idx: 0,
+            },
+        );
+        let plan = report.plan.expect("valid plan");
+        let err = core
+            .paste_rows("paste_conflict", &plan)
+            .await
+            .expect_err("must fail with VersionConflict");
+        assert!(matches!(err, CoreError::VersionConflict { .. }));
+
+        // Verify 0 updates on r1 and 0 inserts committed (full rollback).
+        let (reloaded, _, _) = core
+            .load_evaluated_snapshot("paste_conflict")
+            .await
+            .expect("reload after rollback");
+        assert_eq!(reloaded.total_rows(), 2);
+        assert_eq!(
+            reloaded.cell_value_by_name(r1.id, "title"),
+            &CellValue::Text("Row1".to_string())
+        );
+    })
+    .await;
+}

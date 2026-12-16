@@ -907,3 +907,278 @@ fn csv_trailing_comma_at_eof_without_newline_preserves_empty_field() {
         ImportErrorKind::EmptyFile
     );
 }
+
+// ---------------------------------------------------------------------------
+// TSV / Excel Clipboard Paste Unit Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tsv_parse_excel_quoting_bom_crlf_trailing_newline_and_unquoted_quotes() {
+    let raw = "\u{FEFF}15\" Monitor\t\"Line 1\r\nLine 2\twith tab\"\t\"He said \"\"Hi\"\"\"\r\nAlpha\tBeta\t\r\n";
+    let parsed = parse_tsv_clipboard(raw).expect("valid Excel TSV");
+    assert_eq!(parsed.rows.len(), 2, "single trailing CRLF must not add ghost row");
+    assert_eq!(parsed.rows[0].source_line, 1);
+    assert_eq!(
+        parsed.rows[0].cells,
+        vec![
+            "15\" Monitor".to_string(),
+            "Line 1\nLine 2\twith tab".to_string(),
+            "He said \"Hi\"".to_string(),
+        ]
+    );
+    // Line 1 contained 1 embedded newline, so row 2 starts on physical line 3.
+    assert_eq!(parsed.rows[1].source_line, 3);
+    assert_eq!(
+        parsed.rows[1].cells,
+        vec!["Alpha".to_string(), "Beta".to_string(), String::new()]
+    );
+}
+
+#[test]
+fn tsv_parse_guardrails_empty_unterminated_size_and_row_cap() {
+    // Empty & whitespace-only
+    assert_eq!(
+        parse_tsv_clipboard("   \r\n\t  ").unwrap_err().kind,
+        ImportErrorKind::EmptyFile
+    );
+
+    // Unterminated quoted field reports exact 1-based start line
+    let err = parse_tsv_clipboard("ok1\tok2\n\"unterminated\nline3").unwrap_err();
+    assert_eq!(err.kind, ImportErrorKind::ParseSyntax);
+    assert_eq!(err.source_line, Some(2));
+
+    // > 10 MiB rejected before parsing
+    let huge = "a".repeat(MAX_PASTE_BYTES + 1);
+    assert_eq!(
+        parse_tsv_clipboard(&huge).unwrap_err().kind,
+        ImportErrorKind::FileTooLarge
+    );
+
+    // > MAX_PASTE_ROWS + 1 rejected streaming
+    let too_many_rows = (0..(MAX_PASTE_ROWS + 2))
+        .map(|i| format!("r{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        parse_tsv_clipboard(&too_many_rows).unwrap_err().kind,
+        ImportErrorKind::RowLimitExceeded
+    );
+}
+
+fn build_paste_test_snapshot() -> TableSnapshot {
+    let schema = full_schema(true);
+    let rows = vec![
+        make_row(1, None, 1000.0, "Root A", 2, 10.0),
+        make_row(2, Some(1), 1000.0, "Child A1", 3, 5.0),
+        make_row(3, None, 2000.0, "Root B", 1, 20.0),
+    ];
+    let mut snap = TableSnapshot::new(schema, rows);
+    snap.tree.expanded.insert(1);
+    snap.rebuild_index();
+    snap
+}
+
+#[test]
+fn tsv_plan_all_eight_types_hidden_formula_1a_overflow_and_2a_truncation() {
+    let mut snap = build_paste_test_snapshot();
+    // Put `subtotal` (formula) in the middle of visible columns and hide `due_date`.
+    let visible_cols = vec![
+        "title".to_string(),
+        "qty".to_string(),
+        "subtotal".to_string(), // read-only formula column
+        "price".to_string(),
+        "active".to_string(),
+        "status".to_string(),
+        "tags".to_string(),
+        "supplier_id".to_string(),
+    ];
+
+    // Row 1 updates existing last visible row; Row 2 overflows past bottom -> appended as new root row (1A).
+    // Row 1 also has 2 extra columns on the right -> truncated & counted (2A).
+    // Row 2 is jagged (only 2 cells) -> uncovered columns receive defaults.
+    let tsv = "Updated A\t5\t9999\t12.5\ttrue\tDone\tCore, QA\t#42\textra1\textra2\r\n\
+               Appended B\t7\r\n";
+    let parsed = parse_tsv_clipboard(tsv).unwrap();
+    let report = validate_and_plan_tsv_paste(
+        &snap,
+        &visible_cols,
+        &parsed,
+        PasteTargetMode::OverwriteFromAnchor {
+            anchor_row_ix: snap.visible_count() - 1,
+            start_col_idx: 0,
+        },
+    );
+
+    assert_eq!(report.total_error_count, 0, "errors: {:?}", report.errors);
+    assert!(!report.skipped_header);
+    assert_eq!(report.skipped_formula_cells, 1);
+    assert_eq!(report.ignored_overflow_columns, 2);
+
+    let plan = report.plan.expect("valid plan");
+    assert_eq!(plan.updates.len(), 1);
+    assert_eq!(plan.inserts.len(), 1);
+
+    // Formula column `subtotal` must NOT appear in patch or insert values.
+    assert!(!plan.updates[0].patch.contains_key("subtotal"));
+    assert_eq!(
+        plan.updates[0].patch.get("supplier_id"),
+        Some(&CellValue::Integer(42))
+    );
+    assert_eq!(
+        plan.updates[0].patch.get("tags"),
+        Some(&CellValue::MultiSelect(vec![
+            "Core".to_string(),
+            "QA".to_string()
+        ]))
+    );
+    assert!(!plan.updates[0].patch.contains_key("due_date"));
+
+    // Apply locally and verify DemoInMemory roundtrip
+    let mut next_id = 100;
+    let committed = apply_paste_plan_local(&mut snap, &mut next_id, &plan);
+    assert_eq!(committed.updated_rows.len(), 1);
+    assert_eq!(committed.inserted_rows.len(), 1);
+    assert_eq!(committed.inserted_rows[0].id, 100);
+    assert_eq!(committed.inserted_rows[0].parent_id, None);
+    assert_eq!(next_id, 101);
+}
+
+#[test]
+fn tsv_plan_auto_skips_teabloom_copied_header_and_blocks_all_formula_target() {
+    let snap = build_paste_test_snapshot();
+    let visible_cols = vec![
+        "title".to_string(),
+        "qty".to_string(),
+        "subtotal".to_string(),
+    ];
+
+    // Multi-row paste starting with Teabloom's `display_name` header row -> auto-skipped.
+    let tsv = "Item Title\tQuantity\tsubtotal\nNew Item\t3\tignored_formula\n";
+    let parsed = parse_tsv_clipboard(tsv).unwrap();
+    let report = validate_and_plan_tsv_paste(
+        &snap,
+        &visible_cols,
+        &parsed,
+        PasteTargetMode::AppendRows { start_col_idx: 0 },
+    );
+    assert_eq!(report.total_error_count, 0);
+    assert!(report.skipped_header);
+    let plan = report.plan.expect("valid plan after header skip");
+    assert_eq!(plan.inserts.len(), 1);
+    assert_eq!(
+        plan.inserts[0].values.get("title"),
+        Some(&CellValue::Text("New Item".to_string()))
+    );
+
+    // Single-row paste matching column name must NOT be treated as header.
+    let single = parse_tsv_clipboard("Item Title\t1").unwrap();
+    let single_report = validate_and_plan_tsv_paste(
+        &snap,
+        &visible_cols,
+        &single,
+        PasteTargetMode::AppendRows { start_col_idx: 0 },
+    );
+    assert!(!single_report.skipped_header);
+    assert!(single_report.plan.is_some());
+
+    // Target range containing ONLY formula column is blocked with AllTargetColumnsReadOnly.
+    let formula_only = parse_tsv_clipboard("123\n456").unwrap();
+    let ro_report = validate_and_plan_tsv_paste(
+        &snap,
+        &visible_cols,
+        &formula_only,
+        PasteTargetMode::OverwriteFromAnchor {
+            anchor_row_ix: 0,
+            start_col_idx: 2, // `subtotal` formula column
+        },
+    );
+    assert!(ro_report.plan.is_none());
+    assert_eq!(ro_report.errors[0].kind, ImportErrorKind::AllTargetColumnsReadOnly);
+}
+
+#[test]
+fn tsv_plan_strict_validation_and_cell_cap_block_all_writes() {
+    let snap = build_paste_test_snapshot();
+    let visible_cols = vec![
+        "title".to_string(),
+        "qty".to_string(),
+        "price".to_string(),
+        "due_date".to_string(),
+        "status".to_string(),
+    ];
+
+    // Row 1 valid; Row 2 has NaN number, non-ISO date, and unknown 2A enum -> all blocked.
+    let tsv = "Good\t1\t9.5\t2026-12-16\tTodo\nBad\tnot_int\tNaN\t2026/12/16\tUnknownStatus\n";
+    let parsed = parse_tsv_clipboard(tsv).unwrap();
+    let report = validate_and_plan_tsv_paste(
+        &snap,
+        &visible_cols,
+        &parsed,
+        PasteTargetMode::AppendRows { start_col_idx: 0 },
+    );
+    assert!(report.plan.is_none());
+    assert_eq!(report.total_error_count, 4);
+    assert!(report.errors.iter().all(|e| e.source_line == Some(2)));
+
+    // > 50,000 target cells blocked with CellLimitExceeded (e.g. 4,600 rows x 11 writable cols = 50,600)
+    let wide_cols = vec![
+        "title".to_string(),
+        "title".to_string(),
+        "title".to_string(),
+        "title".to_string(),
+        "title".to_string(),
+        "title".to_string(),
+        "title".to_string(),
+        "title".to_string(),
+        "title".to_string(),
+        "title".to_string(),
+        "title".to_string(),
+    ];
+    let one_row = "a\ta\ta\ta\ta\ta\ta\ta\ta\ta\ta";
+    let big_tsv = vec![one_row; 4_600].join("\n"); // 4,600 * 11 = 50,600 > 50,000
+    let big_parsed = parse_tsv_clipboard(&big_tsv).unwrap();
+    let big_report = validate_and_plan_tsv_paste(
+        &snap,
+        &wide_cols,
+        &big_parsed,
+        PasteTargetMode::AppendRows { start_col_idx: 0 },
+    );
+    assert!(big_report.plan.is_none());
+    assert_eq!(big_report.errors[0].kind, ImportErrorKind::CellLimitExceeded);
+}
+
+#[test]
+fn tsv_plan_only_updates_visible_rows_under_collapsed_tree_and_filter() {
+    let mut snap = build_paste_test_snapshot();
+    // Collapse parent row 1 so its child row 2 is hidden from `visible_rows`.
+    let child_id = snap
+        .rows
+        .values()
+        .find(|r| r.parent_id.is_some())
+        .map(|r| r.id)
+        .expect("paste test snapshot has child row");
+    let parent_id = snap.row(child_id).unwrap().parent_id.unwrap();
+    snap.tree.expanded.remove(&parent_id);
+    snap.rebuild_index();
+
+    let visible_ids: Vec<RowId> = snap.tree.visible_rows.iter().map(|v| v.row_id).collect();
+    assert!(!visible_ids.contains(&child_id));
+
+    let visible_cols = vec!["title".to_string()];
+    let tsv = "Overwrite 0\nOverwrite 1\nOverwrite 2\n";
+    let parsed = parse_tsv_clipboard(tsv).unwrap();
+    let report = validate_and_plan_tsv_paste(
+        &snap,
+        &visible_cols,
+        &parsed,
+        PasteTargetMode::OverwriteFromAnchor {
+            anchor_row_ix: 0,
+            start_col_idx: 0,
+        },
+    );
+    let plan = report.plan.expect("valid plan");
+    assert!(
+        plan.updates.iter().all(|u| u.row_id != child_id),
+        "collapsed hidden child must never be overwritten"
+    );
+}
