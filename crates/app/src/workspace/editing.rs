@@ -6,6 +6,7 @@ use teabloom_core::{
     build_default_row_values, validate_column_name,
 };
 
+use crate::date_picker::{DatePickerState, parse_iso_date};
 use crate::delegate::{ActiveEdit, ActiveHeaderEdit, QuickAddRowDraft};
 use crate::i18n::current_locale;
 use crate::undo::UndoEntry;
@@ -301,6 +302,7 @@ impl WorkspaceView {
                     col_name,
                     original_value,
                     input: Some(input),
+                    date_picker: None,
                     _subscriptions: vec![sub],
                 });
                 cx.notify();
@@ -322,6 +324,7 @@ impl WorkspaceView {
                     col_name,
                     original_value,
                     input: None,
+                    date_picker: None,
                     _subscriptions: Vec::new(),
                 });
                 cx.notify();
@@ -329,7 +332,70 @@ impl WorkspaceView {
             return;
         }
 
-        // Text, Number, Integer, Date, or large Reference use InputState with IME guard.
+        // Date columns open inline YYYY-MM-DD input (with IME guard) + anchored DatePicker popover.
+        if col_type == ColType::Date {
+            let initial_text = original_value.display_string();
+            let initial_date = match &original_value {
+                CellValue::Date(d) => Some(*d),
+                _ => parse_iso_date(&initial_text),
+            };
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(initial_text)
+                    .placeholder("YYYY-MM-DD")
+            });
+            let picker = cx.new(|cx| DatePickerState::new(initial_date, cx));
+            let picker_for_sub = picker.clone();
+
+            let sub = cx.subscribe_in(&input, window, move |this, state, event, window, cx| {
+                match event {
+                    InputEvent::Change => {
+                        let is_composing = state
+                            .update(cx, |s, cx| s.marked_text_range(window, cx).is_some());
+                        if is_composing {
+                            return;
+                        }
+                        let raw = state.read(cx).value().to_string();
+                        picker_for_sub.update(cx, |p, cx| p.sync_from_text(&raw, cx));
+                        this.table_state.update(cx, |_, cx| cx.notify());
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        let is_composing = state
+                            .update(cx, |s, cx| s.marked_text_range(window, cx).is_some());
+                        if is_composing {
+                            return;
+                        }
+                        this.commit_active_text_edit(window, cx);
+                    }
+                    _ => {}
+                }
+            });
+
+            let focus_inp = input.clone();
+            self.table_state.update(cx, |table, cx| {
+                let delegate = table.delegate_mut();
+                delegate.active_header_edit = None;
+                delegate.quick_add_draft = None;
+                delegate.active_edit = Some(ActiveEdit {
+                    row_id,
+                    col_name,
+                    original_value,
+                    input: Some(input),
+                    date_picker: Some(picker),
+                    _subscriptions: vec![sub],
+                });
+                cx.notify();
+            });
+            window.defer(cx, move |window, cx| {
+                focus_inp.update(cx, |s, cx| {
+                    s.focus(window, cx);
+                    s.select_all(window, cx);
+                });
+            });
+            return;
+        }
+
+        // Text, Number, Integer, or large Reference use InputState with IME guard.
         let initial_text = original_value.display_string();
         let placeholder = match col_type {
             ColType::Date => "YYYY-MM-DD",
@@ -375,6 +441,7 @@ impl WorkspaceView {
                 col_name,
                 original_value,
                 input: Some(input),
+                date_picker: None,
                 _subscriptions: vec![sub],
             });
             cx.notify();
@@ -661,6 +728,49 @@ impl WorkspaceView {
         };
 
         if parsed != original_value {
+            self.commit_cell_value(row_id, col.name, parsed, window, cx);
+        }
+
+        let handle = self.table_state.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+    }
+
+    /// Commit an active inline Date cell edit if its text is valid and changed;
+    /// otherwise cancel and restore the original value without dirty-writing.
+    pub fn commit_or_cancel_active_date_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_writable(cx) {
+            self.cancel_active_edit(window, cx);
+            return;
+        }
+        let edit_info = self.table_state.update(cx, |table, cx| {
+            let edit = table.delegate_mut().active_edit.take()?;
+            let col = table
+                .delegate()
+                .snapshot
+                .schema
+                .column_by_name(&edit.col_name)?
+                .clone();
+            let raw = edit
+                .input
+                .as_ref()
+                .map(|inp| inp.read(cx).value().to_string())
+                .unwrap_or_default();
+            cx.notify();
+            Some((edit.row_id, col, edit.original_value, raw))
+        });
+
+        let Some((row_id, col, original_value, raw)) = edit_info else {
+            return;
+        };
+
+        if let Ok(parsed) =
+            CellValue::parse_from_input(&col.name, col.col_type, &raw, &col.options)
+            && parsed != original_value
+        {
             self.commit_cell_value(row_id, col.name, parsed, window, cx);
         }
 
@@ -1184,11 +1294,33 @@ impl WorkspaceView {
             })
         };
 
+        let date_picker_opt = if col.col_type == ColType::Date {
+            let init_date = match &current_val {
+                CellValue::Date(d) => Some(*d),
+                _ => parse_iso_date(&current_val.display_string()),
+            };
+            Some(cx.new(|cx| DatePickerState::new(init_date, cx)))
+        } else {
+            None
+        };
+
         let col_for_sub = col_name.clone();
+        let dp_for_sub = date_picker_opt.clone();
         let sub = cx.subscribe_in(&input, window, move |this, state, event, window, cx| {
             match event {
                 InputEvent::Change if is_select => {
                     this.table_state.update(cx, |_, cx| cx.notify());
+                }
+                InputEvent::Change if dp_for_sub.is_some() => {
+                    let is_composing =
+                        state.update(cx, |s, cx| s.marked_text_range(window, cx).is_some());
+                    if !is_composing
+                        && let Some(dp) = &dp_for_sub
+                    {
+                        let raw = state.read(cx).value().to_string();
+                        dp.update(cx, |p, cx| p.sync_from_text(&raw, cx));
+                        this.table_state.update(cx, |_, cx| cx.notify());
+                    }
                 }
                 InputEvent::PressEnter { .. } => {
                     let is_composing =
@@ -1222,6 +1354,7 @@ impl WorkspaceView {
             if let Some(draft) = &mut table.delegate_mut().quick_add_draft {
                 draft.active_col = Some(col_name);
                 draft.input = Some(input);
+                draft.date_picker = date_picker_opt;
                 draft._subscriptions = vec![sub];
             }
             cx.notify();
@@ -1282,6 +1415,7 @@ impl WorkspaceView {
             if close_active_col {
                 draft.active_col = None;
                 draft.input = None;
+                draft.date_picker = None;
                 draft._subscriptions.clear();
             } else {
                 input_to_clear = draft.input.clone();
@@ -1291,6 +1425,19 @@ impl WorkspaceView {
         if let Some(inp) = input_to_clear {
             inp.update(cx, |s, cx| s.set_value("", window, cx));
         }
+    }
+
+    pub fn close_quick_add_active_date_picker(&mut self, cx: &mut Context<Self>) {
+        self.flush_quick_add_active_input(cx);
+        self.table_state.update(cx, |table, cx| {
+            if let Some(draft) = &mut table.delegate_mut().quick_add_draft {
+                draft.active_col = None;
+                draft.input = None;
+                draft.date_picker = None;
+                draft._subscriptions.clear();
+                cx.notify();
+            }
+        });
     }
 
     pub fn toggle_quick_add_draft_multi_option(

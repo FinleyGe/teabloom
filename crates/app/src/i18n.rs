@@ -3214,6 +3214,88 @@ impl Locale {
             "已创建子项（受当前筛选条件隐藏）",
         )
     }
+
+    // -----------------------------------------------------------------------
+    // Date Picker
+    // -----------------------------------------------------------------------
+
+    pub fn date_picker_weekdays(self) -> [&'static str; 7] {
+        match self {
+            Locale::En => ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"],
+            Locale::ZhCn => ["一", "二", "三", "四", "五", "六", "日"],
+        }
+    }
+
+    pub fn date_picker_month_short(self, month: u32) -> &'static str {
+        match (self, month) {
+            (Locale::En, 1) => "Jan",
+            (Locale::En, 2) => "Feb",
+            (Locale::En, 3) => "Mar",
+            (Locale::En, 4) => "Apr",
+            (Locale::En, 5) => "May",
+            (Locale::En, 6) => "Jun",
+            (Locale::En, 7) => "Jul",
+            (Locale::En, 8) => "Aug",
+            (Locale::En, 9) => "Sep",
+            (Locale::En, 10) => "Oct",
+            (Locale::En, 11) => "Nov",
+            (Locale::En, _) => "Dec",
+            (Locale::ZhCn, 1) => "1月",
+            (Locale::ZhCn, 2) => "2月",
+            (Locale::ZhCn, 3) => "3月",
+            (Locale::ZhCn, 4) => "4月",
+            (Locale::ZhCn, 5) => "5月",
+            (Locale::ZhCn, 6) => "6月",
+            (Locale::ZhCn, 7) => "7月",
+            (Locale::ZhCn, 8) => "8月",
+            (Locale::ZhCn, 9) => "9月",
+            (Locale::ZhCn, 10) => "10月",
+            (Locale::ZhCn, 11) => "11月",
+            (Locale::ZhCn, _) => "12月",
+        }
+    }
+
+    pub fn date_picker_month_year(self, year: i32, month: u32) -> String {
+        match self {
+            Locale::En => format!("{} {year}", self.date_picker_month_short(month)),
+            Locale::ZhCn => format!("{year} 年 {month} 月"),
+        }
+    }
+
+    pub fn date_picker_year_label(self, year: i32) -> String {
+        match self {
+            Locale::En => format!("{year}"),
+            Locale::ZhCn => format!("{year} 年"),
+        }
+    }
+
+    pub fn date_picker_today(self) -> &'static str {
+        self.pick("Today", "今天")
+    }
+
+    pub fn date_picker_clear(self) -> &'static str {
+        self.pick("Clear", "清空")
+    }
+
+    pub fn date_picker_open_tooltip(self) -> &'static str {
+        self.pick("Pick date", "选择日期")
+    }
+
+    pub fn date_picker_prev_year(self) -> &'static str {
+        self.pick("Previous year", "上一年")
+    }
+
+    pub fn date_picker_prev_month(self) -> &'static str {
+        self.pick("Previous month", "上个月")
+    }
+
+    pub fn date_picker_next_month(self) -> &'static str {
+        self.pick("Next month", "下个月")
+    }
+
+    pub fn date_picker_next_year(self) -> &'static str {
+        self.pick("Next year", "下一年")
+    }
 }
 
 #[cfg(test)]
@@ -3354,6 +3436,26 @@ mod tests {
         assert_ne!(
             Locale::En.banner_child_created_hidden_by_filter(),
             Locale::ZhCn.banner_child_created_hidden_by_filter()
+        );
+        assert_ne!(
+            Locale::En.date_picker_weekdays(),
+            Locale::ZhCn.date_picker_weekdays()
+        );
+        assert_ne!(
+            Locale::En.date_picker_today(),
+            Locale::ZhCn.date_picker_today()
+        );
+        assert_ne!(
+            Locale::En.date_picker_clear(),
+            Locale::ZhCn.date_picker_clear()
+        );
+        assert_ne!(
+            Locale::En.date_picker_month_year(2026, 2),
+            Locale::ZhCn.date_picker_month_year(2026, 2)
+        );
+        assert_ne!(
+            Locale::En.date_picker_year_label(2026),
+            Locale::ZhCn.date_picker_year_label(2026)
         );
     }
 }

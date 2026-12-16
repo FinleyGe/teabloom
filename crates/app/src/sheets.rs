@@ -7,6 +7,7 @@ use teabloom_core::{
     TeabloomConfig, ViewType, validate_column_name, validate_table_name,
 };
 
+use crate::date_picker::DatePickerState;
 use crate::i18n::{Locale, current_locale};
 
 pub const PHYSICAL_COL_TYPES: &[ColType] = &[
@@ -1071,6 +1072,8 @@ impl ConnectionForm {
 pub struct BatchEditForm {
     pub col_name: String,
     pub value_input: Entity<InputState>,
+    pub date_picker: Entity<DatePickerState>,
+    pub date_picker_open: bool,
     pub bool_value: bool,
     pub select_value: Option<String>,
     pub multi_values: Vec<String>,
@@ -1088,6 +1091,7 @@ impl BatchEditForm {
             _ => "Value",
         };
         let value_input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let date_picker = cx.new(|cx| DatePickerState::new(None, cx));
         let select_value = initial_col
             .options
             .choices
@@ -1096,6 +1100,8 @@ impl BatchEditForm {
         Self {
             col_name: initial_col.name.clone(),
             value_input,
+            date_picker,
+            date_picker_open: false,
             bool_value: true,
             select_value,
             multi_values: Vec::new(),
@@ -1108,6 +1114,7 @@ impl BatchEditForm {
     pub fn switch_column(&mut self, col: &ColumnSchema, window: &mut Window, cx: &mut App) {
         self.col_name = col.name.clone();
         self.clear_to_null = false;
+        self.date_picker_open = false;
         self.error = None;
         self.bool_value = true;
         self.select_value = col.options.choices.first().map(|c| c.value.clone());
@@ -1123,6 +1130,7 @@ impl BatchEditForm {
             inp.set_value("", window, cx);
             inp.set_placeholder(placeholder, window, cx);
         });
+        self.date_picker.update(cx, |p, cx| p.reset_to_text("", cx));
     }
 }
 

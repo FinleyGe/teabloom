@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -11,7 +12,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, Entity, EntityInputHandler as _, Focusable as _, IntoElement,
+    Anchor, AnyElement, Context, Entity, EntityInputHandler as _, Focusable as _, IntoElement,
     ParentElement as _, Styled as _, Subscription, Window, div, px,
 };
 use teabloom_core::{
@@ -19,6 +20,10 @@ use teabloom_core::{
     GroupAggOp, GroupByConfig, allowed_filter_ops, check_filter_rule_status, default_filter_op,
 };
 
+use crate::date_picker::{
+    DatePickerCallbacks, DatePickerState, format_iso_date, parse_iso_date,
+    render_date_picker_popover,
+};
 use crate::i18n::current_locale;
 use crate::theme;
 
@@ -27,12 +32,16 @@ use super::*;
 pub(super) struct FilterRuleInputRow {
     pub value_input: Entity<InputState>,
     pub value_end_input: Entity<InputState>,
+    pub date_picker_start: Entity<DatePickerState>,
+    pub date_picker_end: Entity<DatePickerState>,
     _subs: Vec<Subscription>,
 }
 
 pub(super) struct FilterPanelState {
     pub table_name: String,
     pub rows: Vec<FilterRuleInputRow>,
+    /// Currently open date picker popover: `(rule_idx, is_end)`.
+    pub open_date_picker: Option<(usize, bool)>,
 }
 
 fn json_value_to_input_string(v: Option<&serde_json::Value>) -> String {
@@ -138,8 +147,11 @@ impl WorkspaceView {
                 }
                 st
             });
+            let date_picker_start = cx.new(|cx| DatePickerState::new(parse_iso_date(&val_str), cx));
+            let date_picker_end = cx.new(|cx| DatePickerState::new(parse_iso_date(&end_str), cx));
 
             let mut subs = Vec::new();
+            let dp_start_sub = date_picker_start.clone();
             subs.push(cx.subscribe_in(
                 &value_input,
                 window,
@@ -151,6 +163,7 @@ impl WorkspaceView {
                             return;
                         }
                         let raw = state.read(cx).value().to_string();
+                        dp_start_sub.update(cx, |p, cx| p.sync_from_text(&raw, cx));
                         this.update_filter_rule_value(
                             idx,
                             input_string_to_json_value(&raw),
@@ -160,6 +173,7 @@ impl WorkspaceView {
                     }
                 },
             ));
+            let dp_end_sub = date_picker_end.clone();
             subs.push(cx.subscribe_in(
                 &value_end_input,
                 window,
@@ -171,6 +185,7 @@ impl WorkspaceView {
                             return;
                         }
                         let raw = state.read(cx).value().to_string();
+                        dp_end_sub.update(cx, |p, cx| p.sync_from_text(&raw, cx));
                         this.update_filter_rule_value_end(
                             idx,
                             input_string_to_json_value(&raw),
@@ -184,6 +199,8 @@ impl WorkspaceView {
             rows.push(FilterRuleInputRow {
                 value_input,
                 value_end_input,
+                date_picker_start,
+                date_picker_end,
                 _subs: subs,
             });
         }
@@ -191,6 +208,7 @@ impl WorkspaceView {
         self.filter_panel = Some(FilterPanelState {
             table_name: self.active_table_name.clone(),
             rows,
+            open_date_picker: None,
         });
     }
 
@@ -562,6 +580,138 @@ impl WorkspaceView {
             // Value editor control
             let value_control: Option<AnyElement> = if !rule.op.needs_value() {
                 None
+            } else if rule.op.is_between() && col_type == ColType::Date {
+                let start_open = panel.open_date_picker == Some((idx, false));
+                let end_open = panel.open_date_picker == Some((idx, true));
+
+                let make_date_callbacks = |is_end: bool,
+                                           input_ent: Entity<InputState>,
+                                           dp_ent: Entity<DatePickerState>| {
+                    let ws_sel = ws_weak.clone();
+                    let ws_clr = ws_weak.clone();
+                    let ws_open = ws_weak.clone();
+                    let inp_sel = input_ent.clone();
+                    let inp_clr = input_ent.clone();
+                    let inp_open = input_ent;
+                    let dp_open = dp_ent;
+                    DatePickerCallbacks {
+                        on_select: Rc::new(move |date, window, cx| {
+                            let formatted = format_iso_date(date);
+                            inp_sel.update(cx, |inp, cx| {
+                                inp.set_value(&formatted, window, cx);
+                            });
+                            let _ = ws_sel.update(cx, |ws, cx| {
+                                if is_end {
+                                    ws.update_filter_rule_value_end(
+                                        idx,
+                                        Some(serde_json::Value::String(formatted.clone())),
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    ws.update_filter_rule_value(
+                                        idx,
+                                        Some(serde_json::Value::String(formatted.clone())),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                if let Some(p) = &mut ws.filter_panel {
+                                    p.open_date_picker = None;
+                                }
+                                cx.notify();
+                            });
+                        }),
+                        on_clear: Rc::new(move |window, cx| {
+                            inp_clr.update(cx, |inp, cx| {
+                                inp.set_value("", window, cx);
+                            });
+                            let _ = ws_clr.update(cx, |ws, cx| {
+                                if is_end {
+                                    ws.update_filter_rule_value_end(idx, None, window, cx);
+                                } else {
+                                    ws.update_filter_rule_value(idx, None, window, cx);
+                                }
+                                if let Some(p) = &mut ws.filter_panel {
+                                    p.open_date_picker = None;
+                                }
+                                cx.notify();
+                            });
+                        }),
+                        on_open_change: Rc::new(move |open, _, cx| {
+                            if open {
+                                let raw = inp_open.read(cx).value().to_string();
+                                dp_open.update(cx, |p, cx| p.reset_to_text(&raw, cx));
+                            }
+                            let _ = ws_open.update(cx, |ws, cx| {
+                                if let Some(p) = &mut ws.filter_panel {
+                                    if open {
+                                        p.open_date_picker = Some((idx, is_end));
+                                    } else if p.open_date_picker == Some((idx, is_end)) {
+                                        p.open_date_picker = None;
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        }),
+                    }
+                };
+
+                let start_cb = make_date_callbacks(
+                    false,
+                    input_row.value_input.clone(),
+                    input_row.date_picker_start.clone(),
+                );
+                let end_cb = make_date_callbacks(
+                    true,
+                    input_row.value_end_input.clone(),
+                    input_row.date_picker_end.clone(),
+                );
+
+                Some(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .w(px(116.0))
+                                .child(Input::new(&input_row.value_input).xsmall()),
+                        )
+                        .child(render_date_picker_popover(
+                            ("flt-date-start-pop", idx),
+                            ("flt-date-start-trig", idx),
+                            input_row.date_picker_start.clone(),
+                            start_open,
+                            false,
+                            Anchor::TopLeft,
+                            None,
+                            start_cb,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("~"),
+                        )
+                        .child(
+                            div()
+                                .w(px(116.0))
+                                .child(Input::new(&input_row.value_end_input).xsmall()),
+                        )
+                        .child(render_date_picker_popover(
+                            ("flt-date-end-pop", idx),
+                            ("flt-date-end-trig", idx),
+                            input_row.date_picker_end.clone(),
+                            end_open,
+                            false,
+                            Anchor::TopLeft,
+                            None,
+                            end_cb,
+                            cx,
+                        ))
+                        .into_any_element(),
+                )
             } else if rule.op.is_between() {
                 Some(
                     h_flex()
@@ -677,6 +827,87 @@ impl WorkspaceView {
                             }
                             menu
                         })
+                        .into_any_element(),
+                )
+            } else if col_type == ColType::Date {
+                let is_open = panel.open_date_picker == Some((idx, false));
+                let ws_sel = ws_weak.clone();
+                let ws_clr = ws_weak.clone();
+                let ws_open = ws_weak.clone();
+                let inp_sel = input_row.value_input.clone();
+                let inp_clr = input_row.value_input.clone();
+                let inp_open = input_row.value_input.clone();
+                let dp_open = input_row.date_picker_start.clone();
+
+                let callbacks = DatePickerCallbacks {
+                    on_select: Rc::new(move |date, window, cx| {
+                        let formatted = format_iso_date(date);
+                        inp_sel.update(cx, |inp, cx| {
+                            inp.set_value(&formatted, window, cx);
+                        });
+                        let _ = ws_sel.update(cx, |ws, cx| {
+                            ws.update_filter_rule_value(
+                                idx,
+                                Some(serde_json::Value::String(formatted.clone())),
+                                window,
+                                cx,
+                            );
+                            if let Some(p) = &mut ws.filter_panel {
+                                p.open_date_picker = None;
+                            }
+                            cx.notify();
+                        });
+                    }),
+                    on_clear: Rc::new(move |window, cx| {
+                        inp_clr.update(cx, |inp, cx| {
+                            inp.set_value("", window, cx);
+                        });
+                        let _ = ws_clr.update(cx, |ws, cx| {
+                            ws.update_filter_rule_value(idx, None, window, cx);
+                            if let Some(p) = &mut ws.filter_panel {
+                                p.open_date_picker = None;
+                            }
+                            cx.notify();
+                        });
+                    }),
+                    on_open_change: Rc::new(move |open, _, cx| {
+                        if open {
+                            let raw = inp_open.read(cx).value().to_string();
+                            dp_open.update(cx, |p, cx| p.reset_to_text(&raw, cx));
+                        }
+                        let _ = ws_open.update(cx, |ws, cx| {
+                            if let Some(p) = &mut ws.filter_panel {
+                                if open {
+                                    p.open_date_picker = Some((idx, false));
+                                } else if p.open_date_picker == Some((idx, false)) {
+                                    p.open_date_picker = None;
+                                }
+                            }
+                            cx.notify();
+                        });
+                    }),
+                };
+
+                Some(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .w(px(150.0))
+                                .child(Input::new(&input_row.value_input).xsmall()),
+                        )
+                        .child(render_date_picker_popover(
+                            ("flt-date-single-pop", idx),
+                            ("flt-date-single-trig", idx),
+                            input_row.date_picker_start.clone(),
+                            is_open,
+                            false,
+                            Anchor::TopLeft,
+                            None,
+                            callbacks,
+                            cx,
+                        ))
                         .into_any_element(),
                 )
             } else {

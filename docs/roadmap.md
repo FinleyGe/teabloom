@@ -16,6 +16,8 @@ P0 全部 4 项已完成并合入主线，详见实施记录 [docs/plans/mcp-and
 
 个人工作流迁移上 Teabloom 后，优先按实际高频摩擦排序拉取：
 
+- [x] **日期选择器（Date Picker）**（P0，`p0-date-picker`）
+  - 已交付：新增统一可复用日历组件 `crates/app/src/date_picker.rs`（复用 `chrono::NaiveDate` + `gpui-kit::component::popover::Popover`，零新增 Cargo 依赖），支持 ISO 8601 周一首列、固定 6×7（42 格）月历网格、邻月补齐低对比度点选跳转、紧凑 `256px` 视口自动防裁切、高亮「今天」/已选/键盘焦点日、顶栏 `«` / `‹` / 年月快速跳转（12 月 3×4 视图 + 年份步进）/ `›` / `»`、底栏「今天 / 清空」、键盘方向键/PageUp/PageDown/`Enter`/`Esc` 导航、Dark/Light 主题适配、EN/`zh-CN` 完整双语与 `AppIconAssets` 图标注册；统一复用接入 4 处日期输入场景（TreeGrid / Flat Grid 单元格双路径编辑含 IME 护栏与 `commit_cell_value` 公式重算/Undo-Redo、`DetailCardPanel` `Date` 字段即时保存、`BatchEditForm` 批量编辑 `Date` 列、以及 `FilterPanel` `Date` 单值与 `Between` 起止筛选且离线/只读态本地筛选仍可用）。
 - [x] **树状视图交互优化：行拖拽手动排序 + Hover 快速添加子项**（P0）
   - 已交付：复用行号列（`row-num-cell`）作为 Hover 拖拽抓手（`GripVertical`）与带主列标题及 `+N` 子树角标的拖拽 Ghost；树状视图三段式落点判定（顶部 25% Before / 中间 50% Into 自动展开父行 / 底部 25% After 已展开有子项时插为首子项且缩进 `depth + 1`）与平铺视图 50%/50% 同级重排；防成环（`would_create_cycle`）与原位静默 No-op、`Esc` 取消、列排序激活落位自动清排序并 Info 提示、筛选上下文祖先占位行仅允许 `Into`、分组/只读/编辑/填充柄禁用保护，复用 `CoreService::move_node_with_rebalance` 单事务持久化、公式重算、`UndoEntry::RowMoved` 一步撤销/重做与 `DemoInMemory` 兼容；树状视图 Hover 数据行在主列右侧展示 `20×20` `+` 快速添加子项按钮（双语 Tooltip、`stop_propagation` 零冲突、防连点与切表保护、自动展开父行、按默认值建子行、选中并进入主列/首个可编辑列内联编辑且全选默认文本、筛选隐藏温和 Info 提示）。
 - [x] **结构化字段筛选与分组汇总（Group By）**

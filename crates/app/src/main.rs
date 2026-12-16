@@ -1,4 +1,5 @@
 mod command_palette;
+mod date_picker;
 mod delegate;
 mod i18n;
 mod macos_icon;
@@ -29,7 +30,10 @@ assets::icon_assets!(
         ArrowUpRight,
         Calendar,
         ChevronDown,
+        ChevronLeft,
         ChevronRight,
+        ChevronsLeft,
+        ChevronsRight,
         ChevronsUpDown,
         CircleDot,
         ClipboardPaste,
@@ -340,7 +344,10 @@ mod tests {
             IconName::ArrowUpRight,
             IconName::Calendar,
             IconName::ChevronDown,
+            IconName::ChevronLeft,
             IconName::ChevronRight,
+            IconName::ChevronsLeft,
+            IconName::ChevronsRight,
             IconName::ChevronsUpDown,
             IconName::CircleDot,
             IconName::Copy,

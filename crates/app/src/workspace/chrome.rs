@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -21,6 +22,7 @@ use teabloom_core::{
     available_kanban_group_columns, resolve_kanban_card_columns,
 };
 
+use crate::date_picker::{DatePickerCallbacks, format_iso_date, render_date_picker_popover};
 use crate::i18n::{current_locale, format_i64};
 use crate::panels::{PANEL_DETAIL_CARD, PANEL_SUMMARY_BAR};
 use crate::sheets::SettingsSection;
@@ -1351,6 +1353,9 @@ impl WorkspaceView {
             let multi_vals = form.multi_values.clone();
             let ref_val = form.ref_value;
             let value_input = form.value_input.clone();
+            let date_picker = form.date_picker.clone();
+            let date_picker_open = form.date_picker_open;
+            let is_read_only = self.is_read_only();
             let err_text = form.error.clone();
             let choices = col.options.choices.clone();
 
@@ -1458,7 +1463,77 @@ impl WorkspaceView {
                             },
                         ))
                         .into_any_element(),
-                    ColType::Text | ColType::Integer | ColType::Number | ColType::Date | ColType::Formula => {
+                    ColType::Date => {
+                        let ws_sel = cx.entity().downgrade();
+                        let ws_clr = ws_sel.clone();
+                        let ws_open = ws_sel.clone();
+                        let inp_sel = value_input.clone();
+                        let inp_clr = value_input.clone();
+                        let inp_open = value_input.clone();
+                        let dp_open = date_picker.clone();
+                        let callbacks = DatePickerCallbacks {
+                            on_select: Rc::new(move |date, window, cx| {
+                                let formatted = format_iso_date(date);
+                                inp_sel.update(cx, |inp, cx| {
+                                    inp.set_value(&formatted, window, cx);
+                                });
+                                let _ = ws_sel.update(cx, |ws, cx| {
+                                    if let Some(f) = &mut ws.batch_edit_popover {
+                                        f.clear_to_null = false;
+                                        f.error = None;
+                                        f.date_picker_open = false;
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                            on_clear: Rc::new(move |window, cx| {
+                                inp_clr.update(cx, |inp, cx| {
+                                    inp.set_value("", window, cx);
+                                });
+                                let _ = ws_clr.update(cx, |ws, cx| {
+                                    if let Some(f) = &mut ws.batch_edit_popover {
+                                        f.clear_to_null = true;
+                                        f.error = None;
+                                        f.date_picker_open = false;
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                            on_open_change: Rc::new(move |open, _, cx| {
+                                if open {
+                                    let raw = inp_open.read(cx).value().to_string();
+                                    dp_open.update(cx, |p, cx| p.reset_to_text(&raw, cx));
+                                }
+                                let _ = ws_open.update(cx, |ws, cx| {
+                                    if let Some(f) = &mut ws.batch_edit_popover {
+                                        f.date_picker_open = open;
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                        };
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .w(px(180.0))
+                                    .child(Input::new(&value_input).xsmall()),
+                            )
+                            .child(render_date_picker_popover(
+                                "batch-date-pop",
+                                "batch-date-trigger",
+                                date_picker,
+                                !is_read_only && date_picker_open,
+                                is_read_only,
+                                gpui_kit::Anchor::TopLeft,
+                                None,
+                                callbacks,
+                                cx,
+                            ))
+                            .into_any_element()
+                    }
+                    ColType::Text | ColType::Integer | ColType::Number | ColType::Formula => {
                         div()
                             .w(px(220.0))
                             .child(Input::new(&value_input).xsmall())

@@ -1,6 +1,7 @@
 mod column_popovers;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -27,6 +28,9 @@ use teabloom_core::{
     build_default_row_values,
 };
 
+use crate::date_picker::{
+    DatePickerCallbacks, DatePickerState, render_date_picker_popover,
+};
 use crate::i18n::current_locale;
 use crate::sheets::EditColumnTab;
 use crate::theme;
@@ -95,6 +99,7 @@ pub struct ActiveEdit {
     pub col_name: String,
     pub original_value: CellValue,
     pub input: Option<Entity<InputState>>,
+    pub date_picker: Option<Entity<DatePickerState>>,
     pub _subscriptions: Vec<Subscription>,
 }
 
@@ -108,6 +113,7 @@ pub struct QuickAddRowDraft {
     pub values: BTreeMap<String, CellValue>,
     pub active_col: Option<String>,
     pub input: Option<Entity<InputState>>,
+    pub date_picker: Option<Entity<DatePickerState>>,
     pub _subscriptions: Vec<Subscription>,
 }
 
@@ -117,6 +123,7 @@ impl QuickAddRowDraft {
             values,
             active_col: None,
             input: None,
+            date_picker: None,
             _subscriptions: Vec::new(),
         }
     }
@@ -828,6 +835,111 @@ impl TreeGridDelegate {
             return bar.into_any_element();
         }
 
+        if col.col_type == ColType::Date
+            && let (Some(input), Some(picker)) = (&edit.input, &edit.date_picker)
+        {
+            let row_id = edit.row_id;
+            let col_name = edit.col_name.clone();
+            let ws_select = self.workspace.clone();
+            let ws_clear = self.workspace.clone();
+            let ws_close = self.workspace.clone();
+            let col_select = col_name.clone();
+            let col_clear = col_name;
+            let picker_for_key = picker.clone();
+            let input_focus = input.focus_handle(cx);
+
+            let callbacks = DatePickerCallbacks {
+                on_select: Rc::new(move |date, window, cx| {
+                    let _ = ws_select.update(cx, |ws, cx| {
+                        ws.commit_cell_value(
+                            row_id,
+                            col_select.clone(),
+                            CellValue::Date(date),
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+                on_clear: Rc::new(move |window, cx| {
+                    let _ = ws_clear.update(cx, |ws, cx| {
+                        ws.commit_cell_value(
+                            row_id,
+                            col_clear.clone(),
+                            CellValue::Null,
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+                on_open_change: Rc::new(move |open, window, cx| {
+                    if !open {
+                        let _ = ws_close.update(cx, |ws, cx| {
+                            ws.commit_or_cancel_active_date_edit(window, cx);
+                        });
+                    }
+                }),
+            };
+
+            let pop_id = ("cell-date-popover", (row_id as usize) * 31 + col.id as usize);
+            let trig_id = ("cell-date-trigger", (row_id as usize) * 31 + col.id as usize);
+
+            return h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(2.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_key_down(move |ev: &gpui_kit::KeyDownEvent, window, cx| {
+                    let key = ev.keystroke.key.as_str();
+                    if matches!(key, "down" | "up" | "pageup" | "pagedown") {
+                        cx.stop_propagation();
+                        let h = picker_for_key.focus_handle(cx);
+                        window.focus(&h, cx);
+                        picker_for_key.update(cx, |s, cx| {
+                            match key {
+                                "down" => s.model.move_focus_days(7),
+                                "up" => s.model.move_focus_days(-7),
+                                "pageup" => {
+                                    if ev.keystroke.modifiers.shift {
+                                        s.model.prev_year();
+                                    } else {
+                                        s.model.prev_month();
+                                    }
+                                }
+                                "pagedown" => {
+                                    if ev.keystroke.modifiers.shift {
+                                        s.model.next_year();
+                                    } else {
+                                        s.model.next_month();
+                                    }
+                                }
+                                _ => {}
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(input).small().appearance(false).w_full()),
+                )
+                .child(render_date_picker_popover(
+                    pop_id,
+                    trig_id,
+                    picker.clone(),
+                    true,
+                    false,
+                    Anchor::TopLeft,
+                    Some(input_focus),
+                    callbacks,
+                    cx,
+                ))
+                .into_any_element();
+        }
+
         if let Some(input) = &edit.input {
             return div()
                 .w_full()
@@ -1265,6 +1377,70 @@ impl TreeGridDelegate {
                         None,
                         cx,
                     );
+                }
+                if col.col_type == ColType::Date
+                    && let Some(picker) = &draft.date_picker
+                {
+                    let col_select = col.name.clone();
+                    let col_clear = col.name.clone();
+                    let ws_sel = ws.clone();
+                    let ws_clr = ws.clone();
+                    let ws_close = ws.clone();
+                    let inp_focus = inp.focus_handle(cx);
+                    let callbacks = DatePickerCallbacks {
+                        on_select: Rc::new(move |date, window, cx| {
+                            let _ = ws_sel.update(cx, |ws, cx| {
+                                ws.set_quick_add_draft_value(
+                                    col_select.clone(),
+                                    CellValue::Date(date),
+                                    true,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                        on_clear: Rc::new(move |window, cx| {
+                            let _ = ws_clr.update(cx, |ws, cx| {
+                                ws.set_quick_add_draft_value(
+                                    col_clear.clone(),
+                                    CellValue::Null,
+                                    true,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                        on_open_change: Rc::new(move |open, _, cx| {
+                            if !open {
+                                let _ = ws_close.update(cx, |ws, cx| {
+                                    ws.close_quick_add_active_date_picker(cx);
+                                });
+                            }
+                        }),
+                    };
+                    return h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(2.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(inp).small().appearance(false).w_full()),
+                        )
+                        .child(render_date_picker_popover(
+                            ("qa-date-popover", col.id as usize),
+                            ("qa-date-trigger", col.id as usize),
+                            picker.clone(),
+                            true,
+                            false,
+                            Anchor::TopLeft,
+                            Some(inp_focus),
+                            callbacks,
+                            cx,
+                        ))
+                        .into_any_element();
                 }
                 return div()
                     .w_full()

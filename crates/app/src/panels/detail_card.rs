@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use chrono::Local;
@@ -23,6 +24,10 @@ use gpui_kit::{
 };
 use teabloom_core::{ActorSource, CellValue, ChildDeletePolicy, ColType, RowAuditEntry, RowId};
 
+use crate::date_picker::{
+    DatePickerCallbacks, DatePickerState, format_iso_date, parse_iso_date,
+    render_date_picker_popover,
+};
 use crate::delegate::{col_type_icon, format_formula_display};
 use crate::i18n::{Locale, current_locale};
 use crate::theme;
@@ -54,7 +59,9 @@ pub struct DetailCardPanel {
     cached_key: Option<(String, RowId, i64, String, Locale)>,
     field_inputs: BTreeMap<String, CachedFieldInput>,
     select_search_inputs: BTreeMap<String, CachedFieldInput>,
+    date_pickers: BTreeMap<String, Entity<DatePickerState>>,
     open_select_col: Option<String>,
+    open_date_col: Option<String>,
     parent_picker_open: bool,
     active_tab: DetailTab,
     history_key: Option<(String, RowId, i64, bool)>,
@@ -87,7 +94,9 @@ impl DetailCardPanel {
             cached_key: None,
             field_inputs: BTreeMap::new(),
             select_search_inputs: BTreeMap::new(),
+            date_pickers: BTreeMap::new(),
             open_select_col: None,
+            open_date_col: None,
             parent_picker_open: false,
             active_tab: DetailTab::Fields,
             history_key: None,
@@ -481,10 +490,12 @@ impl DetailCardPanel {
         if row_changed {
             self.parent_picker_open = false;
             self.open_select_col = None;
+            self.open_date_col = None;
         }
         self.cached_key = next_key.clone();
         self.field_inputs.clear();
         self.select_search_inputs.clear();
+        self.date_pickers.clear();
         let Some((_, row_id, _, _, _)) = next_key else {
             return;
         };
@@ -525,14 +536,35 @@ impl DetailCardPanel {
 
             let input = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .default_value(initial_text)
+                    .default_value(initial_text.clone())
                     .placeholder(placeholder)
             });
+
+            let date_picker_opt = if col_type == ColType::Date {
+                let init_date = parse_iso_date(&initial_text);
+                let picker = cx.new(|cx| DatePickerState::new(init_date, cx));
+                self.date_pickers.insert(col_name.clone(), picker.clone());
+                Some(picker)
+            } else {
+                None
+            };
 
             let ws = self.host.workspace.clone();
             let table_state = self.host.table_state.clone();
             let col_for_cb = col_name.clone();
+            let picker_for_sub = date_picker_opt.clone();
             let sub = cx.subscribe_in(&input, window, move |_this, state, event, window, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(picker) = &picker_for_sub
+                {
+                    let is_composing =
+                        state.update(cx, |s, cx| s.marked_text_range(window, cx).is_some());
+                    if !is_composing {
+                        let raw = state.read(cx).value().to_string();
+                        picker.update(cx, |p, cx| p.sync_from_text(&raw, cx));
+                    }
+                    return;
+                }
                 let should_commit = match event {
                     InputEvent::PressEnter { .. } => {
                         let is_composing =
@@ -1398,6 +1430,115 @@ impl Render for DetailCardPanel {
                             );
                         }
                         pills.into_any_element()
+                    }
+                    ColType::Date => {
+                        if let (Some(cached), Some(picker)) = (
+                            self.field_inputs.get(&col.name),
+                            self.date_pickers.get(&col.name),
+                        ) {
+                            let is_open = !is_read_only
+                                && self.open_date_col.as_deref() == Some(col.name.as_str());
+                            let ws_select = self.host.workspace.clone();
+                            let ws_clear = self.host.workspace.clone();
+                            let input_select = cached.input.clone();
+                            let input_clear = cached.input.clone();
+                            let input_open = cached.input.clone();
+                            let picker_open = picker.clone();
+                            let col_select = col.name.clone();
+                            let col_clear = col.name.clone();
+                            let col_open = col.name.clone();
+                            let panel_weak_sel = cx.entity().downgrade();
+                            let panel_weak_clr = panel_weak_sel.clone();
+                            let panel_weak_open = panel_weak_sel.clone();
+
+                            let callbacks = DatePickerCallbacks {
+                                on_select: Rc::new(move |date, window, cx| {
+                                    let formatted = format_iso_date(date);
+                                    input_select.update(cx, |inp, cx| {
+                                        inp.set_value(&formatted, window, cx);
+                                    });
+                                    let _ = ws_select.update(cx, |ws, cx| {
+                                        ws.commit_cell_value(
+                                            row_id,
+                                            col_select.clone(),
+                                            CellValue::Date(date),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                    let _ = panel_weak_sel.update(cx, |panel, cx| {
+                                        panel.open_date_col = None;
+                                        cx.notify();
+                                    });
+                                }),
+                                on_clear: Rc::new(move |window, cx| {
+                                    input_clear.update(cx, |inp, cx| {
+                                        inp.set_value("", window, cx);
+                                    });
+                                    let _ = ws_clear.update(cx, |ws, cx| {
+                                        ws.commit_cell_value(
+                                            row_id,
+                                            col_clear.clone(),
+                                            CellValue::Null,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                    let _ = panel_weak_clr.update(cx, |panel, cx| {
+                                        panel.open_date_col = None;
+                                        cx.notify();
+                                    });
+                                }),
+                                on_open_change: Rc::new(move |open, _, cx| {
+                                    if open {
+                                        let raw = input_open.read(cx).value().to_string();
+                                        picker_open.update(cx, |p, cx| p.reset_to_text(&raw, cx));
+                                    }
+                                    let _ = panel_weak_open.update(cx, |panel, cx| {
+                                        if open {
+                                            panel.open_date_col = Some(col_open.clone());
+                                            panel.open_select_col = None;
+                                        } else if panel.open_date_col.as_deref()
+                                            == Some(col_open.as_str())
+                                        {
+                                            panel.open_date_col = None;
+                                        }
+                                        cx.notify();
+                                    });
+                                }),
+                            };
+
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Input::new(&cached.input)
+                                            .small()
+                                            .w_full()
+                                            .disabled(is_read_only),
+                                    ),
+                                )
+                                .child(render_date_picker_popover(
+                                    ("detail-date-pop", col.id as usize),
+                                    ("detail-date-trigger", col.id as usize),
+                                    picker.clone(),
+                                    is_open,
+                                    is_read_only,
+                                    Anchor::TopRight,
+                                    None,
+                                    callbacks,
+                                    cx,
+                                ))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .text_sm()
+                                .text_color(theme.foreground)
+                                .child(val.display_string())
+                                .into_any_element()
+                        }
                     }
                     _ => {
                         if let Some(cached) = self.field_inputs.get(&col.name) {
