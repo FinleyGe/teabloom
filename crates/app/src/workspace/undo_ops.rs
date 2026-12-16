@@ -8,7 +8,7 @@ use teabloom_core::{
 };
 use crate::undo::UndoEntry;
 
-use super::cache::{recompute_table_formulas, summarize_demo_tables};
+use super::cache::recompute_table_formulas;
 use super::{BannerKind, BannerMessage, DbBackend, WorkspaceView};
 
 impl WorkspaceView {
@@ -341,39 +341,7 @@ impl WorkspaceView {
         }
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { tables, .. } => {
-                let updated = self.table_state.update(cx, |table, cx| {
-                    let snap = &mut table.delegate_mut().snapshot;
-                    let Some(mut row) = snap.row(row_id).cloned() else {
-                        return false;
-                    };
-                    for (k, v) in &patch {
-                        row.values.insert(k.clone(), v.clone());
-                    }
-                    row.row_version += 1;
-                    row.updated_at = Utc::now();
-                    snap.upsert_row(row);
-                    table.refresh(cx);
-                    true
-                });
-                if updated {
-                    recompute_table_formulas(
-                        &self.formula,
-                        &self.table_state,
-                        &self.selection,
-                        &[row_id],
-                        cx,
-                    );
-                    let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                    tables.insert(target_table, snap);
-                    self.banner = Some(BannerMessage {
-                        kind: BannerKind::Info,
-                        text: format!("{verb} {label}."),
-                    });
-                }
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 let prev_row = self
                     .table_state
                     .read(cx)
@@ -467,37 +435,7 @@ impl WorkspaceView {
     ) {
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { tables, .. } => {
-                let updated = self.table_state.update(cx, |table, cx| {
-                    let snap = &mut table.delegate_mut().snapshot;
-                    let Some(mut row) = snap.row(row_id).cloned() else {
-                        return false;
-                    };
-                    row.values.insert(col_name.clone(), target_val.clone());
-                    row.row_version += 1;
-                    row.updated_at = Utc::now();
-                    snap.upsert_row(row);
-                    table.refresh(cx);
-                    true
-                });
-                if updated {
-                    recompute_table_formulas(
-                        &self.formula,
-                        &self.table_state,
-                        &self.selection,
-                        &[row_id],
-                        cx,
-                    );
-                    let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                    tables.insert(target_table, snap);
-                    self.banner = Some(BannerMessage {
-                        kind: BannerKind::Info,
-                        text: format!("{verb} {label}."),
-                    });
-                }
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 let expected_version = self
                     .table_state
                     .read(cx)
@@ -506,12 +444,11 @@ impl WorkspaceView {
                     .row(row_id)
                     .map(|r| r.row_version)
                     .unwrap_or(1);
-                let store = core.store().clone();
+                let core = core.clone();
                 let mut patch = BTreeMap::new();
                 patch.insert(col_name, target_val);
                 let rx = self.tokio.spawn(async move {
-                    store
-                        .update_row(&schema, row_id, &patch, expected_version)
+                    core.update_row(&schema, row_id, &patch, expected_version)
                         .await
                 });
                 cx.spawn_in(window, async move |weak, cx| {
@@ -564,42 +501,11 @@ impl WorkspaceView {
     ) {
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { tables, .. } => {
-                let _ = self.table_state.update(cx, |table, cx| {
-                    let r = table
-                        .delegate_mut()
-                        .snapshot
-                        .remove_row_local(row_id, policy);
-                    table.refresh(cx);
-                    r
+            DbBackend::Ready { core, .. } => {
+                let core = core.clone();
+                let rx = self.tokio.spawn(async move {
+                    core.delete_row_with_schema(&schema, row_id, policy).await
                 });
-                if let Some(pid) = parent_id {
-                    recompute_table_formulas(
-                        &self.formula,
-                        &self.table_state,
-                        &self.selection,
-                        &[pid],
-                        cx,
-                    );
-                }
-                let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                let next_sel = snap.visible_row(0).map(|v| v.row_id);
-                tables.insert(target_table.clone(), snap);
-                self.tables = summarize_demo_tables(tables);
-                self.selection.update(cx, |ch, cx| {
-                    ch.set_selection(target_table, next_sel, cx);
-                });
-                self.banner = Some(BannerMessage {
-                    kind: BannerKind::Info,
-                    text: format!("{verb} {label}."),
-                });
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
-                let store = core.store().clone();
-                let rx = self
-                    .tokio
-                    .spawn(async move { store.delete_row(&schema, row_id, policy).await });
                 cx.spawn_in(window, async move |weak, cx| {
                     let res = rx.await;
                     let _ = weak.update(cx, |this, cx| {
@@ -660,42 +566,10 @@ impl WorkspaceView {
     ) {
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { tables, .. } => {
-                self.table_state.update(cx, |table, cx| {
-                    let snap = &mut table.delegate_mut().snapshot;
-                    if let Some(row) = snap.rows.get_mut(&row_id) {
-                        row.parent_id = dest_parent;
-                        row.sort_order = dest_sort;
-                        row.row_version += 1;
-                        row.updated_at = Utc::now();
-                    }
-                    if let Some(pid) = dest_parent {
-                        snap.tree.expanded.insert(pid);
-                    }
-                    snap.rebuild_index();
-                    table.refresh(cx);
-                });
-                recompute_table_formulas(
-                    &self.formula,
-                    &self.table_state,
-                    &self.selection,
-                    &recompute_ids,
-                    cx,
-                );
-                let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                tables.insert(target_table, snap);
-                self.select_row_by_id(row_id, cx);
-                self.banner = Some(BannerMessage {
-                    kind: BannerKind::Info,
-                    text: format!("{verb} {label}."),
-                });
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
-                let store = core.store().clone();
+            DbBackend::Ready { core, .. } => {
+                let core = core.clone();
                 let rx = self.tokio.spawn(async move {
-                    store
-                        .move_node(&schema, row_id, dest_parent, dest_sort)
+                    core.move_node_with_schema(&schema, row_id, dest_parent, dest_sort)
                         .await
                 });
                 cx.spawn_in(window, async move |weak, cx| {
@@ -758,32 +632,7 @@ impl WorkspaceView {
         }
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { tables, .. } => {
-                self.table_state.update(cx, |table, cx| {
-                    table
-                        .delegate_mut()
-                        .snapshot
-                        .restore_rows_local(&rows, &reparented_children);
-                    table.refresh(cx);
-                });
-                recompute_table_formulas(
-                    &self.formula,
-                    &self.table_state,
-                    &self.selection,
-                    &recompute_ids,
-                    cx,
-                );
-                let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                tables.insert(target_table, snap);
-                self.tables = summarize_demo_tables(tables);
-                self.select_row_by_id(first_id, cx);
-                self.banner = Some(BannerMessage {
-                    kind: BannerKind::Info,
-                    text: format!("{verb} {label}."),
-                });
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 let core = core.clone();
                 let target_c = target_table.clone();
                 let rows_c = rows.clone();
@@ -852,36 +701,7 @@ impl WorkspaceView {
         let changed_ids: Vec<RowId> = updates.iter().map(|(id, _)| *id).collect();
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { tables, .. } => {
-                self.table_state.update(cx, |table, cx| {
-                    let snap = &mut table.delegate_mut().snapshot;
-                    let now = Utc::now();
-                    for (rid, val) in &updates {
-                        if let Some(mut row) = snap.row(*rid).cloned() {
-                            row.values.insert(col_name.clone(), val.clone());
-                            row.row_version += 1;
-                            row.updated_at = now;
-                            snap.upsert_row(row);
-                        }
-                    }
-                    table.refresh(cx);
-                });
-                recompute_table_formulas(
-                    &self.formula,
-                    &self.table_state,
-                    &self.selection,
-                    &changed_ids,
-                    cx,
-                );
-                let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                tables.insert(target_table, snap);
-                self.banner = Some(BannerMessage {
-                    kind: BannerKind::Info,
-                    text: format!("{verb} {label}."),
-                });
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 let core = core.clone();
                 let table_c = target_table.clone();
                 let ops: Vec<BatchRowOp> = updates
@@ -975,36 +795,7 @@ impl WorkspaceView {
         }
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { tables, .. } => {
-                self.table_state.update(cx, |table, cx| {
-                    let snap = &mut table.delegate_mut().snapshot;
-                    let _ = snap.remove_rows_local(&root_ids, policy);
-                    table.refresh(cx);
-                });
-                if !parent_ids.is_empty() {
-                    recompute_table_formulas(
-                        &self.formula,
-                        &self.table_state,
-                        &self.selection,
-                        &parent_ids,
-                        cx,
-                    );
-                }
-                let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                let next_sel = snap.visible_row(0).map(|v| v.row_id);
-                tables.insert(target_table.clone(), snap);
-                self.tables = summarize_demo_tables(tables);
-                self.selection.update(cx, |ch, cx| {
-                    ch.set_selection(target_table, next_sel, cx);
-                });
-                self.sync_delegate_multi_selection(cx);
-                self.banner = Some(BannerMessage {
-                    kind: BannerKind::Info,
-                    text: format!("{verb} {label}."),
-                });
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 let core = core.clone();
                 let table_c = target_table.clone();
                 let root_ids_for_pg = root_ids.clone();
@@ -1081,40 +872,7 @@ impl WorkspaceView {
         }
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { tables, .. } => {
-                self.table_state.update(cx, |table, cx| {
-                    let snap = &mut table.delegate_mut().snapshot;
-                    let now = Utc::now();
-                    for &(rid, dest_p, dest_sort) in &ordered_moves {
-                        if let Some(row) = snap.rows.get_mut(&rid) {
-                            row.parent_id = dest_p;
-                            row.sort_order = dest_sort;
-                            row.row_version += 1;
-                            row.updated_at = now;
-                        }
-                        if let Some(pid) = dest_p {
-                            snap.tree.expanded.insert(pid);
-                        }
-                    }
-                    snap.rebuild_index();
-                    table.refresh(cx);
-                });
-                recompute_table_formulas(
-                    &self.formula,
-                    &self.table_state,
-                    &self.selection,
-                    &recompute_ids,
-                    cx,
-                );
-                let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                tables.insert(target_table, snap);
-                self.banner = Some(BannerMessage {
-                    kind: BannerKind::Info,
-                    text: format!("{verb} {label}."),
-                });
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 let core = core.clone();
                 let table_c = target_table.clone();
                 let ops: Vec<BatchRowOp> = ordered_moves
@@ -1210,57 +968,7 @@ impl WorkspaceView {
         }
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { tables, .. } => {
-                let now = Utc::now();
-                self.table_state.update(cx, |table, cx| {
-                    let delegate = table.delegate_mut();
-                    let snap = &mut delegate.snapshot;
-                    for (rid, patch) in &updates {
-                        if let Some(row) = snap.rows.get_mut(rid) {
-                            for (k, v) in patch {
-                                row.values.insert(k.clone(), v.clone());
-                            }
-                            row.row_version += 1;
-                            row.updated_at = now;
-                        }
-                    }
-                    if !delete_ids.is_empty() {
-                        let _ = snap.remove_rows_local(&delete_ids, ChildDeletePolicy::Cascade);
-                    }
-                    if !restore_rows.is_empty() {
-                        for row in &restore_rows {
-                            snap.rows.insert(row.id, row.clone());
-                        }
-                    }
-                    snap.rebuild_index();
-                    if snap.schema.has_formula_columns()
-                        && let Err(err) = self.formula.evaluate_snapshot(snap, &delegate.ref_index)
-                    {
-                        tracing::warn!("Formula eval after demo paste undo/redo failed: {err}");
-                    }
-                    table.refresh(cx);
-                });
-                let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                let next_sel = restore_rows
-                    .first()
-                    .map(|r| r.id)
-                    .or_else(|| updates.first().map(|(id, _)| *id))
-                    .filter(|id| snap.row(*id).is_some())
-                    .or_else(|| snap.visible_row(0).map(|v| v.row_id));
-                tables.insert(target_table.clone(), snap);
-                self.tables = summarize_demo_tables(tables);
-                self.selection.update(cx, |ch, cx| {
-                    ch.set_selection(target_table, next_sel, cx);
-                    ch.notify_data_updated(cx);
-                });
-                self.sync_delegate_multi_selection(cx);
-                self.banner = Some(BannerMessage {
-                    kind: BannerKind::Info,
-                    text: format!("{verb} {label}."),
-                });
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 let core = core.clone();
                 let table_c = target_table.clone();
                 let updates_pg = updates.clone();

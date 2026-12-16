@@ -88,53 +88,7 @@ impl WorkspaceView {
             DbBackend::Connecting { .. } => Err(CoreError::ConstraintViolation(
                 "Read-only mode while connecting to PostgreSQL".to_string(),
             )),
-            DbBackend::DemoInMemory { tables, .. } => {
-                let formula = self.formula.clone();
-                self.table_state.update(cx, |table, cx| {
-                    let delegate = table.delegate_mut();
-                    let snap = &mut delegate.snapshot;
-                    if let Some(existing) = snap.schema.columns.iter_mut().find(|c| c.name == name)
-                    {
-                        existing.display_name = display_name.clone();
-                        existing.formula_expr = Some(formula_expr.clone());
-                        existing.formula_version += 1;
-                        existing.options.unit = unit.clone();
-                    } else {
-                        let next_id =
-                            snap.schema.columns.iter().map(|c| c.id).max().unwrap_or(0) + 1;
-                        let next_pos = snap.schema.columns.len() as i32;
-                        snap.schema.columns.push(ColumnSchema {
-                            id: next_id,
-                            table_id: snap.schema.id,
-                            name: name.clone(),
-                            display_name: display_name.clone(),
-                            col_type: ColType::Formula,
-                            is_formula: true,
-                            formula_expr: Some(formula_expr.clone()),
-                            formula_version: 1,
-                            options: ColumnOptions {
-                                unit: unit.clone(),
-                                ..Default::default()
-                            },
-                            width_px: 120.0,
-                            position: next_pos,
-                        });
-                    }
-                    let _ = formula.evaluate_snapshot(snap, &delegate.ref_index);
-                    table.refresh(cx);
-                });
-                let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                tables.insert(active_table, snap);
-                self.selection
-                    .update(cx, |ch, cx| ch.notify_data_updated(cx));
-                self.banner = Some(BannerMessage {
-                    kind: BannerKind::Info,
-                    text: format!("Saved formula column `{name}` (Demo mode)."),
-                });
-                cx.notify();
-                Ok(())
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 let core = core.clone();
                 let name_c = name.clone();
                 let target = active_table.clone();
@@ -593,11 +547,7 @@ impl WorkspaceView {
 
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { tables, .. } => {
-                tables.insert(active_table, updated_snap);
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 self.table_cache.insert(
                     active_table.clone(),
                     CachedTable {
@@ -900,38 +850,13 @@ impl WorkspaceView {
             Some((schema, prev_row, next_row, old_values, changed_patch))
         });
 
-        let Some((schema, prev_row, mut next_row, old_values, changed_patch)) = optimistic else {
+        let Some((schema, prev_row, _next_row, old_values, changed_patch)) = optimistic else {
             return;
         };
 
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { tables, .. } => {
-                next_row.row_version += 1;
-                self.table_state.update(cx, |table, _| {
-                    table.delegate_mut().snapshot.upsert_row(next_row);
-                });
-                recompute_table_formulas(
-                    &self.formula,
-                    &self.table_state,
-                    &self.selection,
-                    &[row_id],
-                    cx,
-                );
-                let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                tables.insert(self.active_table_name.clone(), snap);
-                self.undo.record(
-                    &schema.name,
-                    UndoEntry::RowFieldsEdit {
-                        row_id,
-                        old_values,
-                        new_values: changed_patch,
-                    },
-                );
-                self.banner = None;
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 recompute_table_formulas(
                     &self.formula,
                     &self.table_state,
@@ -1064,43 +989,14 @@ impl WorkspaceView {
             inp.update(cx, |s, cx| s.set_value("", window, cx));
         }
 
-        let Some((schema, prev_row, mut next_row)) = optimistic else {
+        let Some((schema, prev_row, _next_row)) = optimistic else {
             return;
         };
         let old_value = prev_row.get(&col_name).clone();
-        let value_changed = old_value != new_value;
 
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { tables, .. } => {
-                next_row.row_version += 1;
-                self.table_state.update(cx, |table, _| {
-                    table.delegate_mut().snapshot.upsert_row(next_row);
-                });
-                recompute_table_formulas(
-                    &self.formula,
-                    &self.table_state,
-                    &self.selection,
-                    &[row_id],
-                    cx,
-                );
-                let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                tables.insert(self.active_table_name.clone(), snap);
-                if value_changed {
-                    self.undo.record(
-                        &schema.name,
-                        UndoEntry::CellEdit {
-                            row_id,
-                            col_name,
-                            old_value,
-                            new_value,
-                        },
-                    );
-                }
-                self.banner = None;
-                cx.notify();
-            }
-            DbBackend::Connected { .. } => {
+            DbBackend::Ready { .. } => {
                 recompute_table_formulas(
                     &self.formula,
                     &self.table_state,
@@ -1129,11 +1025,10 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let DbBackend::Connected { core, .. } = &self.db else {
+        let Some(core) = self.active_core() else {
             self.row_writes.on_commit_err(&write.table_name, write.row_id);
             return;
         };
-        let store = core.store().clone();
         let target_table = write.table_name.clone();
         let row_id = write.row_id;
         let schema = write.schema.clone();
@@ -1143,8 +1038,7 @@ impl WorkspaceView {
         let undo_changes = write.undo_changes;
 
         let rx = self.tokio.spawn(async move {
-            store
-                .update_row(&schema, row_id, &patch, expected_version)
+            core.update_row(&schema, row_id, &patch, expected_version)
                 .await
         });
 
@@ -1254,76 +1148,12 @@ impl WorkspaceView {
 
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { tables, .. } => {
-                let mut next = prev_row.clone();
-                let updated = match next.get(&col_name) {
-                    CellValue::Integer(i) => {
-                        let candidate = *i + (delta as i64);
-                        if min_value.is_some_and(|m| (candidate as f64) < m) {
-                            self.banner = Some(BannerMessage {
-                                kind: BannerKind::Warning,
-                                text: format!(
-                                    "`{col_name}` cannot drop below {}",
-                                    min_value.unwrap()
-                                ),
-                            });
-                            cx.notify();
-                            return;
-                        }
-                        CellValue::Integer(candidate)
-                    }
-                    CellValue::Number(n) => {
-                        let candidate = *n + delta;
-                        if min_value.is_some_and(|m| candidate < m) {
-                            self.banner = Some(BannerMessage {
-                                kind: BannerKind::Warning,
-                                text: format!(
-                                    "`{col_name}` cannot drop below {}",
-                                    min_value.unwrap()
-                                ),
-                            });
-                            cx.notify();
-                            return;
-                        }
-                        CellValue::Number(candidate)
-                    }
-                    _ => CellValue::Integer(delta.max(0.0) as i64),
-                };
-                next.values.insert(col_name.clone(), updated.clone());
-                next.row_version += 1;
-                self.table_state.update(cx, |table, _| {
-                    table.delegate_mut().snapshot.upsert_row(next);
-                });
-                recompute_table_formulas(
-                    &self.formula,
-                    &self.table_state,
-                    &self.selection,
-                    &[row_id],
-                    cx,
-                );
-                let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                tables.insert(self.active_table_name.clone(), snap);
-                if old_value != updated {
-                    self.undo.record(
-                        &schema.name,
-                        UndoEntry::CellEdit {
-                            row_id,
-                            col_name,
-                            old_value,
-                            new_value: updated,
-                        },
-                    );
-                }
-                self.banner = None;
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
-                let store = core.store().clone();
+            DbBackend::Ready { core, .. } => {
+                let core = core.clone();
                 let target_table = schema.name.clone();
                 let col_c = col_name.clone();
                 let rx = self.tokio.spawn(async move {
-                    store
-                        .adjust_numeric(&schema, row_id, &col_c, delta, min_value, None)
+                    core.adjust_numeric_with_schema(&schema, row_id, &col_c, delta, min_value, None)
                         .await
                 });
                 cx.spawn_in(window, async move |weak, cx| {

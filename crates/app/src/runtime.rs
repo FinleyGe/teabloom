@@ -1,14 +1,14 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use teabloom_core::{RealtimeEvent, spawn_change_listener};
+use teabloom_core::{CoreService, RealtimeEvent};
 use tokio::sync::{mpsc, oneshot};
 
 /// Dedicated multi-threaded Tokio runtime bridge.
 ///
 /// GPUI's `cx.background_executor()` does not run a Tokio reactor, so calling `sqlx`
-/// directly on GPUI's executor will panic at runtime. All PostgreSQL I/O and `PgListener`
-/// tasks are dispatched onto this dedicated runtime and awaited from GPUI async tasks.
+/// directly on GPUI's executor will panic at runtime. All async store I/O and realtime
+/// subscription tasks are dispatched onto this dedicated runtime and awaited from GPUI async tasks.
 #[derive(Clone)]
 pub struct TokioBridge {
     rt: Arc<tokio::runtime::Runtime>,
@@ -46,9 +46,20 @@ impl TokioBridge {
         self.rt.spawn(fut);
     }
 
-    /// Spawn a background `PgListener` task on the Tokio runtime and return its coalesced event stream.
-    pub fn spawn_realtime(&self, database_url: String) -> mpsc::Receiver<RealtimeEvent> {
+    /// Execute a short future synchronously on the dedicated Tokio runtime (used for zero-I/O
+    /// in-memory Demo cold start / fallback).
+    pub fn block_on<F: Future>(&self, fut: F) -> F::Output {
+        self.rt.block_on(fut)
+    }
+
+    /// Subscribe to realtime backend change events via [`CoreService::subscribe_changes`] on the
+    /// dedicated Tokio runtime. Returns `Ok(None)` when the active backend does not push external
+    /// change notifications (e.g. `InMemoryStore`).
+    pub fn subscribe_changes(
+        &self,
+        core: &CoreService,
+    ) -> teabloom_core::Result<Option<mpsc::Receiver<RealtimeEvent>>> {
         let _guard = self.rt.enter();
-        spawn_change_listener(database_url)
+        core.subscribe_changes()
     }
 }

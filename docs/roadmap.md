@@ -39,12 +39,27 @@ P0 全部 4 项已完成并合入主线，详见实施记录 [docs/plans/mcp-and
 
 ---
 
+## Next
+
+P2 第一波基座（P2-1 `WorkspaceStore` 抽象）已落地，解锁 P2 第二波待自动拉取条目：
+
+- [ ] **[P2-1b] 单机 SQLite 本地存储后端**
+  - 基于 `WorkspaceStore` trait 新增单机本地 SQLite 存储后端（零外部数据库依赖、开箱即用本地文件持久化、保持公式/视图/审计语义一致）。
+- [ ] **[P2-2] 用户管理（多用户、多 Workspace）**
+  - 多用户账户与权限隔离、多逻辑 Workspace（多库 / Schema / 逻辑名与物理名解耦）创建与切换，以及远期服务端 API 与多租户存储扩展（复用 `AuditContext` 归因与结构化 Mutation）。
+- [ ] **[P2-4] 图片/附件列与对象存储（可选 S3 依赖）**
+  - 按需接入 S3 兼容对象存储（作为 optional dependency，避免核心单机/PG 链路强绑定），支持图片/附件上传、缩略图预览与安全下载。
+- [ ] **[P2-5b] gpui-shell（QuickJS）插件扩展宿主**
+  - 评估并接入 `gpui-shell`（QuickJS）插件宿主，支持外部自定义小组件与集成插件。
+
+---
+
 ## P2 — 多用户、工作区与公开发布准备
 
 待个人主力打磨稳定、准备对外公开（Public Release）前推进：
 
-- [ ] **存储边界收口与后端抽象（多工作区 / 规模化前置）**
-  - 收口 `crates/app` 中现有 15 处 `core.store()` 直调至 `CoreService`，抽象 `WorkspaceStore` 与变更订阅流 trait，为单机 SQLite、多 Workspace 切换与远期远程同步服务端铺路（保留当前强类型物理表优势，详见 [docs/design.md](design.md) §10）。
+- [x] **存储边界收口与后端抽象（多工作区 / 规模化前置）**（P2-1，`p2-1-workspace-store`）
+  - 已交付：在 `crates/core` 新增 `StoreKind`、`ChangeSubscriber` 与异步 `WorkspaceStore` trait（`crates/core/src/store.rs`）及完整内存实现 `InMemoryStore`（`crates/core/src/memory_store.rs`，短临界区 `RwLock` + 批量/导入/粘贴 all-or-nothing 原子回滚 + 审计回滚）；`CoreService` 切换为 `Arc<dyn WorkspaceStore>` 并彻底移除 `pub fn store(&self) -> &PgStore` 穿透入口，补齐高频热路径薄封装与 `subscribe_changes()`；`crates/app` 清零全部 14 处 `core.store()` 直调与 `spawn_change_listener` 直接耦合，并将 `DemoInMemory` 统一收口至 `CoreService(Arc::new(InMemoryStore))`（保留 Demo 状态标识且不写 `DiskCache`）；新增零外部依赖 `CoreService` + `InMemoryStore` 契约测试套件，零新增 Cargo 依赖、零 DB Migration，22 个 MCP 工具契约 100% 兼容（详见 [docs/design.md](design.md) §10）。
 - [ ] **用户管理（多用户、多 Workspace）**
   - 多用户账户与权限隔离、多逻辑 Workspace（多库 / Schema / 逻辑名与物理名解耦）创建与切换，以及远期服务端 API 与多租户存储扩展（复用 `AuditContext` 归因与结构化 Mutation）。
 - [x] **欢迎页与使用指引**（P2-3，`p2-3-welcome-templates-onboarding`）

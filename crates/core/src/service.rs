@@ -15,16 +15,17 @@ use crate::model::{
     ActorSource, AuditContext, BatchRowOp, BatchWriteResult, CellValue, ChildDeletePolicy, ColType,
     ColumnOptions, ColumnSchema, ColumnUpdatePatch, GetTreeOptions, NewColumnDef, NewTableDef,
     PageLayout, QueryRowsOptions, RollbackResult, RowAuditEntry, RowData, RowId, SortSpec,
-    TableSchema, TableSummary, ViewConfig, ViewDef, ViewType,
+    TableSchema, TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink,
 };
-use crate::pg::PgStore;
+use crate::realtime::RealtimeEvent;
+use crate::store::{StoreKind, WorkspaceStore};
 use crate::tree::{SortOrderPlan, TableSnapshot};
 
-/// Shared core service combining `PgStore` and `FormulaEngine` so desktop UI and MCP Server
-/// produce identical schema validation, tree semantics, and QuickJS formula results.
+/// Shared core service combining a [`WorkspaceStore`] backend and [`FormulaEngine`] so desktop UI
+/// and MCP Server produce identical schema validation, tree semantics, and QuickJS formula results.
 #[derive(Clone)]
 pub struct CoreService {
-    store: PgStore,
+    store: Arc<dyn WorkspaceStore>,
     formula: FormulaEngine,
 }
 
@@ -84,16 +85,68 @@ pub trait CommandHandler: Send + Sync {
 }
 
 impl CoreService {
-    pub fn new(store: PgStore, formula: FormulaEngine) -> Self {
+    pub fn new(store: Arc<dyn WorkspaceStore>, formula: FormulaEngine) -> Self {
         Self { store, formula }
     }
 
-    pub fn store(&self) -> &PgStore {
-        &self.store
+    pub fn from_store<S: WorkspaceStore + 'static>(store: S, formula: FormulaEngine) -> Self {
+        Self::new(Arc::new(store), formula)
     }
 
     pub fn formula(&self) -> &FormulaEngine {
         &self.formula
+    }
+
+    pub fn backend_kind(&self) -> StoreKind {
+        self.store.kind()
+    }
+
+    pub fn connection_uri(&self) -> Option<&str> {
+        self.store.connection_uri()
+    }
+
+    pub fn subscribe_changes(&self) -> Result<Option<tokio::sync::mpsc::Receiver<RealtimeEvent>>> {
+        self.store.subscribe_changes()
+    }
+
+    pub async fn seed_sample_tables(&self) -> Result<Vec<String>> {
+        self.store.seed_sample_tables().await
+    }
+
+    pub async fn seed_stress_table(&self, table_name: &str, total_rows: usize) -> Result<usize> {
+        self.store.seed_stress_table(table_name, total_rows).await
+    }
+
+    pub async fn load_table_snapshot(&self, table: &str) -> Result<TableSnapshot> {
+        self.store.load_table_snapshot(table).await
+    }
+
+    pub async fn fetch_row_by_id(
+        &self,
+        schema: &TableSchema,
+        row_id: RowId,
+    ) -> Result<Option<RowData>> {
+        self.store.fetch_row_by_id(schema, row_id).await
+    }
+
+    pub async fn fetch_rows_by_ids(
+        &self,
+        schema: &TableSchema,
+        row_ids: &[RowId],
+    ) -> Result<Vec<RowData>> {
+        self.store.fetch_rows_by_ids(schema, row_ids).await
+    }
+
+    pub async fn list_widget_links(&self, page_id: i64) -> Result<Vec<WidgetLink>> {
+        self.store.list_widget_links(page_id).await
+    }
+
+    pub async fn replace_widget_links(
+        &self,
+        page_id: i64,
+        links: &[WidgetLink],
+    ) -> Result<Vec<WidgetLink>> {
+        self.store.replace_widget_links(page_id, links).await
     }
 
     pub async fn list_tables(&self) -> Result<Vec<TableSummary>> {
@@ -799,6 +852,18 @@ impl CoreService {
         self.store.update_row(&schema, row_id, &typed, version).await
     }
 
+    pub async fn create_row_with_schema(
+        &self,
+        schema: &TableSchema,
+        values: &BTreeMap<String, CellValue>,
+        parent_id: Option<RowId>,
+        sort_order: f64,
+    ) -> Result<RowData> {
+        self.store
+            .create_row(schema, values, parent_id, sort_order)
+            .await
+    }
+
     pub async fn delete_row(
         &self,
         table: &str,
@@ -807,6 +872,15 @@ impl CoreService {
     ) -> Result<u64> {
         let schema = self.store.load_table_schema(table).await?;
         self.store.delete_row(&schema, row_id, policy).await
+    }
+
+    pub async fn delete_row_with_schema(
+        &self,
+        schema: &TableSchema,
+        row_id: RowId,
+        policy: ChildDeletePolicy,
+    ) -> Result<u64> {
+        self.store.delete_row(schema, row_id, policy).await
     }
 
     pub async fn move_node(
@@ -826,6 +900,18 @@ impl CoreService {
         };
         self.store
             .move_node(&schema, row_id, new_parent_id, order)
+            .await
+    }
+
+    pub async fn move_node_with_schema(
+        &self,
+        schema: &TableSchema,
+        row_id: RowId,
+        new_parent_id: Option<RowId>,
+        new_sort_order: f64,
+    ) -> Result<RowData> {
+        self.store
+            .move_node(schema, row_id, new_parent_id, new_sort_order)
             .await
     }
 
@@ -858,6 +944,20 @@ impl CoreService {
         let schema = self.store.load_table_schema(table).await?;
         self.store
             .adjust_numeric(&schema, row_id, column, delta, min_value, max_value)
+            .await
+    }
+
+    pub async fn adjust_numeric_with_schema(
+        &self,
+        schema: &TableSchema,
+        row_id: RowId,
+        column: &str,
+        delta: f64,
+        min_value: Option<f64>,
+        max_value: Option<f64>,
+    ) -> Result<RowData> {
+        self.store
+            .adjust_numeric(schema, row_id, column, delta, min_value, max_value)
             .await
     }
 

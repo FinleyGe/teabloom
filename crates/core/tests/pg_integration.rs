@@ -134,7 +134,7 @@ where
 async fn connect_and_init(db_url: &str) -> Arc<CoreService> {
     let store = PgStore::connect(db_url).await.expect("connect PgStore");
     store.run_migrations().await.expect("run migrations");
-    Arc::new(CoreService::new(store, FormulaEngine::new()))
+    Arc::new(CoreService::from_store(store, FormulaEngine::new()))
 }
 
 #[tokio::test]
@@ -147,7 +147,6 @@ async fn bootstrap_persistent_test_db() {
 
     let core = connect_and_init(&db_url).await;
     let seeded = core
-        .store()
         .seed_sample_tables()
         .await
         .expect("seed sample tables");
@@ -221,7 +220,7 @@ async fn pg_migrations_and_seed_idempotency() {
 async fn pg_evaluated_snapshots_formulas_and_references() {
     with_temp_db("formulas", |db_url| async move {
         let core = connect_and_init(&db_url).await;
-        core.store().seed_sample_tables().await.expect("seed");
+        core.seed_sample_tables().await.expect("seed");
 
         // 1. Todos: check bottom-up tree rollup `progress`
         let (todos, _, _) = core
@@ -317,7 +316,7 @@ async fn pg_evaluated_snapshots_formulas_and_references() {
 async fn pg_crud_optimistic_lock_and_concurrent_adjust_numeric() {
     with_temp_db("crud", |db_url| async move {
         let core = connect_and_init(&db_url).await;
-        core.store().seed_sample_tables().await.expect("seed");
+        core.seed_sample_tables().await.expect("seed");
 
         // Create a todo row with all core types
         let mut vals = Map::new();
@@ -402,7 +401,6 @@ async fn pg_crud_optimistic_lock_and_concurrent_adjust_numeric() {
 
         let schema = core.describe_table("inventory").await.expect("schema");
         let after = core
-            .store()
             .fetch_row_by_id(&schema, sku.id)
             .await
             .expect("fetch sku")
@@ -418,7 +416,6 @@ async fn pg_crud_optimistic_lock_and_concurrent_adjust_numeric() {
         assert!(matches!(bound_err, CoreError::ConstraintViolation(_)));
 
         let still = core
-            .store()
             .fetch_row_by_id(&schema, sku.id)
             .await
             .expect("fetch sku again")
@@ -434,7 +431,7 @@ async fn pg_crud_optimistic_lock_and_concurrent_adjust_numeric() {
 async fn pg_tree_move_cycle_and_delete_policies() {
     with_temp_db("tree", |db_url| async move {
         let core = connect_and_init(&db_url).await;
-        core.store().seed_sample_tables().await.expect("seed");
+        core.seed_sample_tables().await.expect("seed");
 
         let make_todo = |title: &str| {
             let mut m = Map::new();
@@ -509,7 +506,6 @@ async fn pg_tree_move_cycle_and_delete_policies() {
 
         let schema = core.describe_table("todos").await.expect("todos schema");
         let c_after = core
-            .store()
             .fetch_row_by_id(&schema, c.id)
             .await
             .expect("fetch C")
@@ -523,15 +519,13 @@ async fn pg_tree_move_cycle_and_delete_policies() {
             .expect("cascade delete A");
         assert_eq!(cascade_deleted, 3);
         assert!(
-            core.store()
-                .fetch_row_by_id(&schema, c.id)
+            core.fetch_row_by_id(&schema, c.id)
                 .await
                 .expect("check C gone")
                 .is_none()
         );
         assert!(
-            core.store()
-                .fetch_row_by_id(&schema, d.id)
+            core.fetch_row_by_id(&schema, d.id)
                 .await
                 .expect("check D gone")
                 .is_none()
@@ -545,7 +539,7 @@ async fn pg_tree_move_cycle_and_delete_policies() {
 async fn pg_formula_upsert_and_page_layouts() {
     with_temp_db("studio", |db_url| async move {
         let core = connect_and_init(&db_url).await;
-        core.store().seed_sample_tables().await.expect("seed");
+        core.seed_sample_tables().await.expect("seed");
 
         // Upsert cross-table reference formula column on `inventory`
         let res = core
@@ -612,7 +606,6 @@ async fn pg_formula_upsert_and_page_layouts() {
         // Page layout save/load/upsert round-trip (`ON CONFLICT (name)`)
         let layout_v1 = json!({ "version": 1, "panels": ["tree_grid", "detail_card"] });
         let saved1 = core
-            .store()
             .save_page_layout("default_workspace", &layout_v1)
             .await
             .expect("save page layout v1");
@@ -620,14 +613,12 @@ async fn pg_formula_upsert_and_page_layouts() {
 
         let layout_v2 = json!({ "version": 2, "panels": ["tree_grid", "detail_card", "summary_bar"] });
         let saved2 = core
-            .store()
             .save_page_layout("default_workspace", &layout_v2)
             .await
             .expect("upsert page layout v2");
         assert_eq!(saved2.id, saved1.id, "ON CONFLICT (name) should update in place");
 
         let loaded = core
-            .store()
             .load_page_layout("default_workspace")
             .await
             .expect("load page layout")
@@ -644,13 +635,11 @@ async fn pg_formula_upsert_and_page_layouts() {
             target_column_name: None,
         }];
         let saved_links = core
-            .store()
             .replace_widget_links(loaded.id, &links)
             .await
             .expect("replace_widget_links");
         assert_eq!(saved_links.len(), 1);
         let listed = core
-            .store()
             .list_widget_links(loaded.id)
             .await
             .expect("list_widget_links");
@@ -668,7 +657,6 @@ async fn pg_stress_10k_seed_and_load_perf() {
 
         let t_seed = Instant::now();
         let inserted = core
-            .store()
             .seed_stress_table("inventory_bench_10k", 10_000)
             .await
             .expect("seed 10k rows");
@@ -677,7 +665,6 @@ async fn pg_stress_10k_seed_and_load_perf() {
 
         // Second call is a no-op
         let again = core
-            .store()
             .seed_stress_table("inventory_bench_10k", 10_000)
             .await
             .expect("seed 10k idempotent");
@@ -729,7 +716,7 @@ async fn pg_stress_10k_seed_and_load_perf() {
 async fn pg_realtime_listen_notify_end_to_end() {
     with_temp_db("realtime", |db_url| async move {
         let core = connect_and_init(&db_url).await;
-        core.store().seed_sample_tables().await.expect("seed");
+        core.seed_sample_tables().await.expect("seed");
 
         let mut rx = spawn_change_listener(db_url.clone());
         // Give PgListener time to connect and execute LISTEN teabloom_changes.
@@ -813,8 +800,7 @@ async fn pg_realtime_listen_notify_end_to_end() {
                 width_px: 200.0,
             }],
         };
-        core.store()
-            .create_table(&new_def)
+        core.create_table(&new_def)
             .await
             .expect("create realtime_notes table");
         let mut saw_tables = false;
@@ -836,7 +822,7 @@ async fn pg_realtime_listen_notify_end_to_end() {
 async fn pg_single_rtt_list_tables_and_cached_ref_loading() {
     with_temp_db("cache_rtt", |db_url| async move {
         let core = connect_and_init(&db_url).await;
-        core.store().seed_sample_tables().await.expect("seed");
+        core.seed_sample_tables().await.expect("seed");
 
         // Create an additional empty table to verify 0-row counts in the single-RTT UNION ALL query.
         let empty_def = NewTableDef {
@@ -854,8 +840,7 @@ async fn pg_single_rtt_list_tables_and_cached_ref_loading() {
                 width_px: 200.0,
             }],
         };
-        core.store()
-            .create_table(&empty_def)
+        core.create_table(&empty_def)
             .await
             .expect("create empty table");
 
@@ -1126,13 +1111,13 @@ async fn pg_row_audit_provenance_and_schema_drift_rollback() {
             .with_audit_context(AuditContext::desktop());
         desktop_store.run_migrations().await.expect("migrations");
         desktop_store.seed_sample_tables().await.expect("seed");
-        let desktop_core = CoreService::new(desktop_store.clone(), FormulaEngine::new());
+        let desktop_core = CoreService::from_store(desktop_store.clone(), FormulaEngine::new());
 
         let mcp_store = PgStore::connect(&db_url)
             .await
             .expect("connect mcp")
             .with_audit_context(AuditContext::mcp());
-        let mcp_core = CoreService::new(mcp_store, FormulaEngine::new());
+        let mcp_core = CoreService::from_store(mcp_store, FormulaEngine::new());
 
         // 1. Desktop creates parent & child row in `todos`.
         let mut parent_vals = Map::new();
@@ -1258,7 +1243,7 @@ async fn pg_batch_write_rows_and_enhanced_queries() {
             .with_audit_context(AuditContext::mcp());
         store.run_migrations().await.expect("migrations");
         store.seed_sample_tables().await.expect("seed");
-        let core = CoreService::new(store, FormulaEngine::new());
+        let core = CoreService::from_store(store.clone(), FormulaEngine::new());
 
         // 1. Atomic 3-level tree insert + update + adjust_numeric via client_ref / parent_ref.
         let ops = vec![
@@ -1444,7 +1429,7 @@ async fn pg_import_rows_over_200_atomic_audit_and_undo_redo() {
             .expect("connect")
             .with_audit_context(AuditContext::desktop());
         store.run_migrations().await.expect("migrations");
-        let core = CoreService::new(store, FormulaEngine::new());
+        let core = CoreService::from_store(store.clone(), FormulaEngine::new());
 
         let schema = core
             .create_table(&NewTableDef {
@@ -1504,7 +1489,7 @@ async fn pg_import_rows_over_200_atomic_audit_and_undo_redo() {
             WHERE table_name = 'import_bulk' AND op = 'insert'
             "#,
         )
-        .fetch_one(core.store().pool())
+        .fetch_one(store.pool())
         .await
         .expect("query audit log");
         assert_eq!(batch_count, 300);
@@ -1550,7 +1535,7 @@ async fn pg_import_rows_over_200_rolls_back_on_final_row_failure() {
             .expect("connect")
             .with_audit_context(AuditContext::desktop());
         store.run_migrations().await.expect("migrations");
-        let core = CoreService::new(store, FormulaEngine::new());
+        let core = CoreService::from_store(store.clone(), FormulaEngine::new());
 
         let schema = core
             .create_table(&NewTableDef {
@@ -1585,7 +1570,7 @@ async fn pg_import_rows_over_200_rolls_back_on_final_row_failure() {
         // Enforce a DB-level CHECK constraint so row #300 fails inside PostgreSQL after earlier
         // 100-row multi-value INSERT chunks have already executed in the same transaction.
         sqlx::query("ALTER TABLE teabloom_data.\"import_rollback\" ADD CONSTRAINT chk_qty_nonneg CHECK (qty >= 0)")
-            .execute(core.store().pool())
+            .execute(store.pool())
             .await
             .expect("add check constraint");
 
@@ -1616,7 +1601,7 @@ async fn pg_import_rows_over_200_rolls_back_on_final_row_failure() {
         let audit_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*)::BIGINT FROM teabloom_meta.row_audit_log WHERE table_name = 'import_rollback'",
         )
-        .fetch_one(core.store().pool())
+        .fetch_one(store.pool())
         .await
         .expect("query audit count");
         assert_eq!(audit_count, 0);
@@ -1633,7 +1618,7 @@ async fn pg_import_three_level_tree_out_of_order_and_rollup_formulas() {
             .expect("connect")
             .with_audit_context(AuditContext::desktop());
         store.run_migrations().await.expect("migrations");
-        let core = CoreService::new(store, FormulaEngine::new());
+        let core = CoreService::from_store(store.clone(), FormulaEngine::new());
 
         let schema = core
             .create_table(&NewTableDef {
@@ -1788,7 +1773,7 @@ async fn pg_paste_rows_over_200_atomic_audit_and_undo_redo() {
             .expect("connect")
             .with_audit_context(AuditContext::desktop());
         store.run_migrations().await.expect("migrations");
-        let core = CoreService::new(store.clone(), FormulaEngine::new());
+        let core = CoreService::from_store(store.clone(), FormulaEngine::new());
 
         let def = NewTableDef {
             name: "paste_bulk".to_string(),
@@ -1965,7 +1950,7 @@ async fn pg_paste_rows_rolls_back_all_on_version_conflict() {
             .expect("connect")
             .with_audit_context(AuditContext::desktop());
         store.run_migrations().await.expect("migrations");
-        let core = CoreService::new(store.clone(), FormulaEngine::new());
+        let core = CoreService::from_store(store.clone(), FormulaEngine::new());
 
         let def = NewTableDef {
             name: "paste_conflict".to_string(),
@@ -2063,7 +2048,7 @@ async fn pg_drop_column_prunes_view_configs_and_handles_formula_refs() {
     with_temp_db("drop_col_views", |db_url| async move {
         let store = PgStore::connect(&db_url).await.expect("connect");
         store.run_migrations().await.expect("migrations");
-        let core = CoreService::new(store, FormulaEngine::new());
+        let core = CoreService::from_store(store, FormulaEngine::new());
 
         let def = NewTableDef {
             name: "tasks_drop".to_string(),

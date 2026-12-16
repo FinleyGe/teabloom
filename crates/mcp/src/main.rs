@@ -149,7 +149,7 @@ async fn main() {
     }
 
     let formula = FormulaEngine::new();
-    let core = Arc::new(CoreService::new(store, formula));
+    let core = Arc::new(CoreService::from_store(store, formula));
 
     match args.transport {
         TransportMode::Stdio => {

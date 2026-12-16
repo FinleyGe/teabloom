@@ -540,7 +540,7 @@ impl WorkspaceView {
                     return;
                 };
                 match &this.db {
-                    DbBackend::Connected { core, .. } => {
+                    DbBackend::Ready { core, .. } => {
                         let core = core.clone();
                         let rx = this.tokio.spawn(async move {
                             core.save_page_layout(WORKSPACE_WIDGETS_LAYOUT_NAME, &json)
@@ -572,10 +572,6 @@ impl WorkspaceView {
                     DbBackend::Connecting { .. } => {
                         this.widgets_save_status = WidgetsSaveStatus::ReadOnly;
                     }
-                    DbBackend::DemoInMemory { .. } => {
-                        this.widgets_save_status = WidgetsSaveStatus::Saved;
-                        cx.notify();
-                    }
                 }
             });
         });
@@ -603,22 +599,23 @@ impl WorkspaceView {
                     return;
                 };
                 match &this.db {
-                    DbBackend::Connected { core, .. } => {
-                        let store = core.store().clone();
-                        this.cached_layout = Some(json.clone());
-                        this.schedule_disk_flush(None, true, cx);
+                    DbBackend::Ready {
+                        core, cache_key, ..
+                    } => {
+                        let core = core.clone();
+                        if cache_key.is_some() {
+                            this.cached_layout = Some(json.clone());
+                            this.schedule_disk_flush(None, true, cx);
+                        }
                         this.tokio.spawn_detached(async move {
                             if let Err(err) =
-                                store.save_page_layout(DEFAULT_LAYOUT_NAME, &json).await
+                                core.save_page_layout(DEFAULT_LAYOUT_NAME, &json).await
                             {
                                 tracing::warn!("Failed to persist dock layout: {err}");
                             }
                         });
                     }
                     DbBackend::Connecting { .. } => {}
-                    DbBackend::DemoInMemory { .. } => {
-                        this.demo_saved_layout = Some(json);
-                    }
                 }
             });
         });

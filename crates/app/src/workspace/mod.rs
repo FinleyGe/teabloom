@@ -60,8 +60,8 @@ use self::welcome::{OnboardingState, WelcomeState};
 use self::write_queue::RowWriteCoordinator;
 
 use self::cache::{
-    build_demo_refs_for, build_demo_tables, config_source_label, empty_placeholder_snapshot,
-    hydrate_refs_from_disk_cache, summarize_demo_tables,
+    build_demo_core_state, config_source_label, empty_placeholder_snapshot,
+    hydrate_refs_from_disk_cache,
 };
 use self::dock::right_dock_contains_focus;
 
@@ -179,6 +179,12 @@ struct CachedTable {
     dirty: bool,
 }
 
+#[derive(Clone)]
+pub(super) enum BackendKind {
+    Postgres,
+    Demo { reason: String },
+}
+
 enum DbBackend {
     /// PostgreSQL is configured; either actively connecting/revalidating or offline with cached data.
     Connecting {
@@ -186,14 +192,11 @@ enum DbBackend {
         hydrated_from_cache: bool,
         offline_error: Option<String>,
     },
-    Connected {
+    /// Active storage backend (`Postgres` or `Demo` backed by `InMemoryStore`) unified behind `CoreService`.
+    Ready {
         core: Arc<CoreService>,
-        cache_key: String,
-    },
-    DemoInMemory {
-        reason: String,
-        tables: BTreeMap<String, TableSnapshot>,
-        next_demo_id: RowId,
+        kind: BackendKind,
+        cache_key: Option<String>,
     },
 }
 
@@ -280,7 +283,6 @@ pub struct WorkspaceView {
     layout_save_seq: u64,
     table_load_seq: u64,
     connect_seq: u64,
-    demo_saved_layout: Option<serde_json::Value>,
     disk_cache: Option<DiskCache>,
     table_cache: HashMap<String, CachedTable>,
     cached_layout: Option<serde_json::Value>,
@@ -309,7 +311,6 @@ pub struct WorkspaceView {
     undo: UndoManager,
     views_by_table: HashMap<String, Vec<ViewDef>>,
     active_view_id_by_table: HashMap<String, i64>,
-    next_demo_view_id: i64,
     suppress_filter_sync: bool,
     view_save_seq: u64,
     _view_save_task: Option<Task<()>>,
@@ -337,6 +338,7 @@ struct ColdStartState {
 }
 
 fn hydrate_cold_start(
+    tokio: &TokioBridge,
     formula: &FormulaEngine,
     disk_cache: Option<&DiskCache>,
     table_cache: &mut HashMap<String, CachedTable>,
@@ -419,30 +421,20 @@ fn hydrate_cold_start(
             }
         }
         Err(err) => {
-            let demo_tables = build_demo_tables(formula);
-            let snap = demo_tables
-                .get("todos")
-                .cloned()
-                .expect("demo todos table exists");
-            let (refs, ref_schemas) = build_demo_refs_for(&snap.schema, &demo_tables);
-            let summaries = summarize_demo_tables(&demo_tables);
-            let next_demo_id = demo_tables
-                .values()
-                .flat_map(|s| s.rows.keys().copied())
-                .max()
-                .unwrap_or(100)
-                + 1;
+            let demo = build_demo_core_state(tokio, formula);
             ColdStartState {
-                db: DbBackend::DemoInMemory {
-                    reason: err.to_string(),
-                    tables: demo_tables,
-                    next_demo_id,
+                db: DbBackend::Ready {
+                    core: demo.core,
+                    kind: BackendKind::Demo {
+                        reason: err.to_string(),
+                    },
+                    cache_key: None,
                 },
-                summaries,
+                summaries: demo.summaries,
                 active_name: "todos".to_string(),
-                snapshot: snap,
-                refs,
-                ref_schemas,
+                snapshot: demo.snapshot,
+                refs: demo.refs,
+                ref_schemas: demo.ref_schemas,
                 saved_layout: None,
                 loading_phase: LoadingPhase::Idle,
                 banner: Some(BannerMessage {
@@ -457,13 +449,11 @@ fn hydrate_cold_start(
 
 fn build_initial_views(
     summaries: &[TableSummary],
-) -> (HashMap<String, Vec<ViewDef>>, HashMap<String, i64>, i64) {
+) -> (HashMap<String, Vec<ViewDef>>, HashMap<String, i64>) {
     let mut views_by_table = HashMap::new();
     let mut active_view_id_by_table = HashMap::new();
-    let mut next_demo_view_id: i64 = 1;
-    for summary in summaries {
-        let vid = next_demo_view_id;
-        next_demo_view_id += 1;
+    for (idx, summary) in summaries.iter().enumerate() {
+        let vid = (idx as i64) + 1;
         let vtype = if summary.tree_enabled {
             ViewType::TreeGrid
         } else {
@@ -482,7 +472,7 @@ fn build_initial_views(
         );
         active_view_id_by_table.insert(summary.name.clone(), vid);
     }
-    (views_by_table, active_view_id_by_table, next_demo_view_id)
+    (views_by_table, active_view_id_by_table)
 }
 
 impl WorkspaceView {
@@ -504,6 +494,7 @@ impl WorkspaceView {
             banner: initial_banner,
             should_connect_pg,
         } = hydrate_cold_start(
+            &tokio,
             &formula,
             disk_cache.as_ref(),
             &mut table_cache,
@@ -744,8 +735,22 @@ impl WorkspaceView {
             },
         ));
 
-        let (views_by_table, active_view_id_by_table, next_demo_view_id) =
-            build_initial_views(&initial_summaries);
+        let (views_by_table, active_view_id_by_table) = match &db {
+            DbBackend::Ready { core, .. } => {
+                let mut vmap = HashMap::new();
+                let mut amap = HashMap::new();
+                for summary in &initial_summaries {
+                    if let Ok(views) = tokio.block_on(core.list_views(&summary.name))
+                        && let Some(first) = views.first()
+                    {
+                        amap.insert(summary.name.clone(), first.id);
+                        vmap.insert(summary.name.clone(), views);
+                    }
+                }
+                (vmap, amap)
+            }
+            DbBackend::Connecting { .. } => build_initial_views(&initial_summaries),
+        };
 
         table_state.update(cx, |table, _| {
             table.delegate_mut().set_read_only(should_connect_pg);
@@ -772,7 +777,6 @@ impl WorkspaceView {
             layout_save_seq: 0,
             table_load_seq: 0,
             connect_seq: 0,
-            demo_saved_layout: None,
             disk_cache,
             table_cache,
             cached_layout: initial_layout.clone(),
@@ -801,7 +805,6 @@ impl WorkspaceView {
             undo: UndoManager::new(),
             views_by_table,
             active_view_id_by_table,
-            next_demo_view_id,
             suppress_filter_sync: false,
             view_save_seq: 0,
             _view_save_task: None,
@@ -870,12 +873,37 @@ impl WorkspaceView {
             || self.group_by_panel_open
     }
 
+    pub(super) fn active_core(&self) -> Option<Arc<CoreService>> {
+        match &self.db {
+            DbBackend::Ready { core, .. } => Some(core.clone()),
+            DbBackend::Connecting { .. } => None,
+        }
+    }
+
+    pub(super) fn is_postgres_connected(&self) -> bool {
+        matches!(
+            self.db,
+            DbBackend::Ready {
+                kind: BackendKind::Postgres,
+                ..
+            }
+        )
+    }
+
+    pub(super) fn is_demo_mode(&self) -> bool {
+        matches!(
+            self.db,
+            DbBackend::Ready {
+                kind: BackendKind::Demo { .. },
+                ..
+            }
+        )
+    }
+
     fn cache_key(&self) -> Option<&str> {
         match &self.db {
-            DbBackend::Connecting { cache_key, .. } | DbBackend::Connected { cache_key, .. } => {
-                Some(cache_key.as_str())
-            }
-            DbBackend::DemoInMemory { .. } => None,
+            DbBackend::Connecting { cache_key, .. } => Some(cache_key.as_str()),
+            DbBackend::Ready { cache_key, .. } => cache_key.as_deref(),
         }
     }
 

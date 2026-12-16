@@ -1,13 +1,12 @@
 use gpui_kit::{Context, Window};
 use teabloom_core::{
     CoreError, ImportErrorKind, ImportRowError, MAX_PASTE_CELLS, MAX_PASTE_ROWS, PasteTargetMode,
-    TableSnapshot, apply_paste_plan_local, parse_tsv_clipboard, validate_and_plan_tsv_paste,
+    TableSnapshot, parse_tsv_clipboard, validate_and_plan_tsv_paste,
 };
 
 use crate::i18n::{Locale, current_locale};
 use crate::undo::UndoEntry;
 
-use super::cache::summarize_demo_tables;
 use super::{BannerKind, BannerMessage, DbBackend, WorkspaceView};
 
 impl WorkspaceView {
@@ -172,62 +171,7 @@ impl WorkspaceView {
 
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory {
-                tables,
-                next_demo_id,
-                ..
-            } => {
-                let committed = self.table_state.update(cx, |table, cx| {
-                    let delegate = table.delegate_mut();
-                    let res = apply_paste_plan_local(&mut delegate.snapshot, next_demo_id, &plan);
-                    if delegate.snapshot.schema.has_formula_columns()
-                        && let Err(err) = self
-                            .formula
-                            .evaluate_snapshot(&mut delegate.snapshot, &delegate.ref_index)
-                    {
-                        tracing::warn!("Formula eval after demo TSV paste failed: {err}");
-                    }
-                    table.refresh(cx);
-                    res
-                });
-
-                let updated_count = committed.updated_rows.len();
-                let inserted_count = committed.inserted_rows.len();
-                let focus_row_id = committed
-                    .updated_rows
-                    .first()
-                    .or_else(|| committed.inserted_rows.first())
-                    .map(|r| r.id);
-
-                let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                tables.insert(target_table.clone(), snap);
-                self.tables = summarize_demo_tables(tables);
-                self.undo.record(
-                    &target_table,
-                    UndoEntry::BatchPaste {
-                        updated_cells: updated_cells_for_undo,
-                        inserted_rows: committed.inserted_rows,
-                    },
-                );
-                self.selection.update(cx, |ch, cx| {
-                    if let Some(rid) = focus_row_id {
-                        ch.set_selection(target_table.clone(), Some(rid), cx);
-                    }
-                    ch.notify_data_updated(cx);
-                });
-                self.banner = Some(BannerMessage {
-                    kind: BannerKind::Info,
-                    text: locale.banner_pasted_summary(
-                        updated_count,
-                        inserted_count,
-                        skipped_header,
-                        skipped_formula_cells,
-                        ignored_overflow_columns,
-                    ),
-                });
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 let core = core.clone();
                 let table_c = target_table.clone();
                 let rx = self

@@ -7,14 +7,13 @@ use crate::i18n::current_locale;
 
 use super::*;
 
-use super::cache::{build_demo_refs_for, hydrate_refs_from_disk_cache};
+use super::cache::hydrate_refs_from_disk_cache;
 
 impl WorkspaceView {
     pub(super) fn refresh_table_summaries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let DbBackend::Connected { core, .. } = &self.db else {
+        let Some(core) = self.active_core() else {
             return;
         };
-        let core = core.clone();
         let rx = self.tokio.spawn(async move { core.list_tables().await });
         cx.spawn_in(window, async move |weak, cx| {
             if let Ok(Ok(tables)) = rx.await {
@@ -58,19 +57,6 @@ impl WorkspaceView {
         let load_seq = self.table_load_seq;
 
         match &mut self.db {
-            DbBackend::DemoInMemory { tables, .. } => {
-                if let Some(mut snap) = tables.get(&table_name).cloned() {
-                    let (ref_index, ref_schemas) = build_demo_refs_for(&snap.schema, tables);
-                    if snap.schema.has_formula_columns() {
-                        let _ = self.formula.evaluate_snapshot(&mut snap, &ref_index);
-                        tables.insert(table_name.clone(), snap.clone());
-                    }
-                    self.apply_loaded_snapshot(snap, ref_index, ref_schemas, None, cx);
-                    self.sync_filter_input_from_active_view(window, cx);
-                    self.banner = None;
-                    cx.notify();
-                }
-            }
             DbBackend::Connecting { cache_key, .. } => {
                 let cache_key = cache_key.clone();
                 let cached_snap = self
@@ -113,7 +99,7 @@ impl WorkspaceView {
                 }
                 cx.notify();
             }
-            DbBackend::Connected {
+            DbBackend::Ready {
                 core, cache_key, ..
             } => {
                 let core = core.clone();
@@ -167,25 +153,31 @@ impl WorkspaceView {
                     return;
                 }
 
-                // Tier 2: Dirty in-memory hit OR lazy disk-cache hit -> 0ms preview + background PG revalidation.
+                // Tier 2: Dirty in-memory hit OR lazy disk-cache hit -> 0ms preview + background revalidation.
                 let stale_preview = self
                     .table_cache
                     .get(&table_name)
                     .map(|c| c.snapshot.clone())
                     .or_else(|| {
-                        self.disk_cache
-                            .as_ref()
-                            .and_then(|c| c.load_table(&cache_key, &table_name))
-                            .map(|raw| raw.into_snapshot())
+                        cache_key.as_deref().and_then(|ck| {
+                            self.disk_cache
+                                .as_ref()
+                                .and_then(|c| c.load_table(ck, &table_name))
+                                .map(|raw| raw.into_snapshot())
+                        })
                     });
 
                 let is_preview = if let Some(mut snap) = stale_preview {
-                    let (ref_index, ref_schemas) = hydrate_refs_from_disk_cache(
-                        &snap.schema,
-                        self.disk_cache.as_ref(),
-                        &cache_key,
-                        &mut self.table_cache,
-                    );
+                    let (ref_index, ref_schemas) = if let Some(ck) = cache_key.as_deref() {
+                        hydrate_refs_from_disk_cache(
+                            &snap.schema,
+                            self.disk_cache.as_ref(),
+                            ck,
+                            &mut self.table_cache,
+                        )
+                    } else {
+                        (RefTableIndex::default(), HashMap::new())
+                    };
                     if snap.schema.has_formula_columns() {
                         let _ = self.formula.evaluate_snapshot(&mut snap, &ref_index);
                     }
@@ -272,7 +264,11 @@ impl WorkspaceView {
         let load_seq = self.table_load_seq;
         let preserved = self.capture_view_state(cx);
         match &self.db {
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready {
+                core,
+                kind: BackendKind::Postgres,
+                ..
+            } => {
                 let core = core.clone();
                 // Manual refresh forces a full re-read of the active table and its referenced tables.
                 for entry in self.table_cache.values_mut() {
@@ -353,7 +349,11 @@ impl WorkspaceView {
                 })
                 .detach();
             }
-            DbBackend::Connecting { .. } | DbBackend::DemoInMemory { .. } => {
+            DbBackend::Connecting { .. }
+            | DbBackend::Ready {
+                kind: BackendKind::Demo { .. },
+                ..
+            } => {
                 self.connect_postgres(window, cx);
             }
         }
@@ -363,10 +363,9 @@ impl WorkspaceView {
         if !self.guard_writable(cx) {
             return;
         }
-        let DbBackend::Connected { core, .. } = &self.db else {
+        let Some(core) = self.active_core() else {
             return;
         };
-        let core = core.clone();
         let active = self.active_table_name.clone();
         let target = active.clone();
         let load_seq = self.table_load_seq;
@@ -376,7 +375,7 @@ impl WorkspaceView {
         cx.notify();
 
         let rx = self.tokio.spawn(async move {
-            let created = core.store().seed_sample_tables().await?;
+            let created = core.seed_sample_tables().await?;
             let empty_refs = HashMap::new();
             let tables_fut = core.list_tables();
             let loaded_fut = async {
@@ -459,11 +458,10 @@ impl WorkspaceView {
         if !self.guard_writable(cx) {
             return;
         }
-        let DbBackend::Connected { core, .. } = &self.db else {
+        let Some(core) = self.active_core() else {
             self.select_table("inventory_bench_10k".to_string(), window, cx);
             return;
         };
-        let core = core.clone();
         self.table_load_seq = self.table_load_seq.wrapping_add(1);
         let load_seq = self.table_load_seq;
         self.loading_phase = LoadingPhase::Seeding {
@@ -476,10 +474,7 @@ impl WorkspaceView {
         cx.notify();
 
         let rx = self.tokio.spawn(async move {
-            let inserted = core
-                .store()
-                .seed_stress_table("inventory_bench_10k", 10_000)
-                .await?;
+            let inserted = core.seed_stress_table("inventory_bench_10k", 10_000).await?;
             let empty_refs = HashMap::new();
             let (tables_res, loaded_res) = tokio::join!(
                 core.list_tables(),

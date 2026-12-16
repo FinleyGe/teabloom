@@ -504,9 +504,10 @@ V0.3 引入 `gpui-shell` 时，只需新增一个 `ShellWidgetFactory` 实现上
 
 ### 必须长期遵守的 4 条架构护栏
 
-1. **存储边界收口（`CoreService` 屏蔽具体存储实现）**：
-   - 上层 `crates/app` 与 `crates/mcp` 统一通过 `CoreService` 访问后端，不再新增 `core.store()` 直调（`crates/mcp` 已保持 0 处穿透；`crates/app` 存量 15 处计划收口）。
-   - 后续将底层抽象为 `WorkspaceStore` 与变更订阅流 trait，以便无痛扩展单机 `SqliteStore`、多连接 PG 或远期 `RemoteApiStore`（服务端按规模选用每 Workspace 独立 DB / Schema 物理表，或在万级多租户 SaaS 场景替换为共享表 + `workspace_id` + RLS），TreeGrid、QuickJS 公式引擎、MCP 与 Skills 均无需重写。
+1. **存储边界收口（`CoreService` 屏蔽具体存储实现 — P2-1 已落地）**：
+   - 上层 `crates/app` 与 `crates/mcp` 已 100% 统一通过 `CoreService` 访问后端，`CoreService` 已移除 `pub fn store(&self) -> &PgStore` 穿透入口，`crates/app` 与 `crates/mcp` 中 `core.store()` 直调为 `0` 处；桌面端实时事件监听统一经 `CoreService::subscribe_changes()` 订阅，不再直接耦合 `spawn_change_listener(database_url)`。
+   - `crates/core` 已抽象并导出 `StoreKind`、`ChangeSubscriber` 与异步 `WorkspaceStore` trait（`crates/core/src/store.rs`），`CoreService` 内部基于 `Arc<dyn WorkspaceStore>` 动态分发运行。`PgStore`（强类型物理表 + 事务 + 行级审计 + `PgListener` 16ms 合批）与 `InMemoryStore`（`crates/core/src/memory_store.rs`，短临界区 `RwLock` + 原子批量/导入/粘贴回滚）均完整实现该 trait，桌面端 Demo 模式统一收口于 `CoreService(Arc::new(InMemoryStore))` 背后且不写 `DiskCache`。
+   - 后续无痛扩展单机 `SqliteStore`（P2-1b）、多连接 PG 或远期 `RemoteApiStore`（服务端按规模选用每 Workspace 独立 DB / Schema 物理表，或在万级多租户 SaaS 场景替换为共享表 + `workspace_id` + RLS）时，TreeGrid、QuickJS 公式引擎、MCP 与 Skills 均无需重写。
 2. **逻辑契约与物理存储解耦**：
    - UI、MCP 工具、Skills 与视图配置只引用逻辑表名 / 列名与 `TableSchema`，禁止把 `teabloom_data.*`、`teabloom_meta.*` 等物理 Schema 细节泄露到上层契约。
    - 后续在单库内支持多 Workspace 时，只需在 `teabloom_meta.tables` 中解耦逻辑 `name` 与 `physical_name`（如 `t_<id>`）即可对上层透明切换。

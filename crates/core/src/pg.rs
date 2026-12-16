@@ -3649,3 +3649,347 @@ fn cell_as_opt_date(v: &CellValue) -> Option<NaiveDate> {
         _ => None,
     }
 }
+
+impl crate::store::ChangeSubscriber for PgStore {
+    fn subscribe_changes(
+        &self,
+    ) -> Result<Option<tokio::sync::mpsc::Receiver<crate::realtime::RealtimeEvent>>> {
+        Ok(Some(crate::realtime::spawn_change_listener(
+            self.database_url.clone(),
+        )))
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::store::WorkspaceStore for PgStore {
+    fn kind(&self) -> crate::store::StoreKind {
+        crate::store::StoreKind::Postgres
+    }
+
+    fn connection_uri(&self) -> Option<&str> {
+        Some(self.database_url())
+    }
+
+    fn audit_context(&self) -> &AuditContext {
+        PgStore::audit_context(self)
+    }
+
+    async fn create_table(&self, def: &NewTableDef) -> Result<TableSchema> {
+        PgStore::create_table(self, def).await
+    }
+
+    async fn list_tables(&self) -> Result<Vec<TableSummary>> {
+        PgStore::list_tables(self).await
+    }
+
+    async fn load_table_schema(&self, table_name: &str) -> Result<TableSchema> {
+        PgStore::load_table_schema(self, table_name).await
+    }
+
+    async fn load_table_snapshot(&self, table_name: &str) -> Result<TableSnapshot> {
+        PgStore::load_table_snapshot(self, table_name).await
+    }
+
+    async fn add_column(&self, table_name: &str, def: &NewColumnDef) -> Result<ColumnSchema> {
+        PgStore::add_column(self, table_name, def).await
+    }
+
+    async fn update_column(
+        &self,
+        table_name: &str,
+        col_name: &str,
+        patch: &ColumnUpdatePatch,
+    ) -> Result<ColumnSchema> {
+        PgStore::update_column(self, table_name, col_name, patch).await
+    }
+
+    async fn drop_column(&self, table_name: &str, col_name: &str) -> Result<()> {
+        PgStore::drop_column(self, table_name, col_name).await
+    }
+
+    async fn drop_table(&self, table_name: &str) -> Result<()> {
+        PgStore::drop_table(self, table_name).await
+    }
+
+    async fn update_table_meta(
+        &self,
+        table_name: &str,
+        display_name: &str,
+        tree_enabled: bool,
+    ) -> Result<()> {
+        PgStore::update_table_meta(self, table_name, display_name, tree_enabled).await
+    }
+
+    async fn upsert_formula_column(
+        &self,
+        table_name: &str,
+        col_name: &str,
+        display_name: &str,
+        formula_expr: &str,
+        unit: Option<String>,
+    ) -> Result<ColumnSchema> {
+        PgStore::upsert_formula_column(self, table_name, col_name, display_name, formula_expr, unit)
+            .await
+    }
+
+    async fn delete_formula_column(&self, table_name: &str, col_name: &str) -> Result<bool> {
+        PgStore::delete_formula_column(self, table_name, col_name).await
+    }
+
+    async fn create_row(
+        &self,
+        schema: &TableSchema,
+        values: &BTreeMap<String, CellValue>,
+        parent_id: Option<RowId>,
+        sort_order: f64,
+    ) -> Result<RowData> {
+        PgStore::create_row(self, schema, values, parent_id, sort_order).await
+    }
+
+    async fn update_row(
+        &self,
+        schema: &TableSchema,
+        row_id: RowId,
+        patch: &BTreeMap<String, CellValue>,
+        expected_row_version: i64,
+    ) -> Result<RowData> {
+        PgStore::update_row(self, schema, row_id, patch, expected_row_version).await
+    }
+
+    async fn adjust_numeric(
+        &self,
+        schema: &TableSchema,
+        row_id: RowId,
+        column_name: &str,
+        delta: f64,
+        min_value: Option<f64>,
+        max_value: Option<f64>,
+    ) -> Result<RowData> {
+        PgStore::adjust_numeric(self, schema, row_id, column_name, delta, min_value, max_value)
+            .await
+    }
+
+    async fn move_node(
+        &self,
+        schema: &TableSchema,
+        row_id: RowId,
+        new_parent_id: Option<RowId>,
+        new_sort_order: f64,
+    ) -> Result<RowData> {
+        PgStore::move_node(self, schema, row_id, new_parent_id, new_sort_order).await
+    }
+
+    async fn move_node_with_rebalance(
+        &self,
+        schema: &TableSchema,
+        row_id: RowId,
+        new_parent_id: Option<RowId>,
+        new_sort_order: f64,
+        sibling_rebalance: &[(RowId, f64)],
+    ) -> Result<RowData> {
+        PgStore::move_node_with_rebalance(
+            self,
+            schema,
+            row_id,
+            new_parent_id,
+            new_sort_order,
+            sibling_rebalance,
+        )
+        .await
+    }
+
+    async fn delete_row(
+        &self,
+        schema: &TableSchema,
+        row_id: RowId,
+        policy: ChildDeletePolicy,
+    ) -> Result<u64> {
+        PgStore::delete_row(self, schema, row_id, policy).await
+    }
+
+    async fn fetch_row_by_id(
+        &self,
+        schema: &TableSchema,
+        row_id: RowId,
+    ) -> Result<Option<RowData>> {
+        PgStore::fetch_row_by_id(self, schema, row_id).await
+    }
+
+    async fn fetch_rows_by_ids(
+        &self,
+        schema: &TableSchema,
+        row_ids: &[RowId],
+    ) -> Result<Vec<RowData>> {
+        PgStore::fetch_rows_by_ids(self, schema, row_ids).await
+    }
+
+    async fn query_subtree_ids(
+        &self,
+        table_name: &str,
+        root_id: Option<RowId>,
+        max_depth: Option<u32>,
+    ) -> Result<Vec<(RowId, u32)>> {
+        PgStore::query_subtree_ids(self, table_name, root_id, max_depth).await
+    }
+
+    async fn restore_rows(
+        &self,
+        schema: &TableSchema,
+        rows: &[RowData],
+        reparented_children: &[(RowId, Option<RowId>, Option<RowId>)],
+    ) -> Result<Vec<RowData>> {
+        PgStore::restore_rows(self, schema, rows, reparented_children).await
+    }
+
+    async fn batch_write_rows(
+        &self,
+        table_name: &str,
+        ops: &[BatchRowOp],
+        audit_override: Option<&AuditContext>,
+    ) -> Result<BatchWriteResult> {
+        PgStore::batch_write_rows(self, table_name, ops, audit_override).await
+    }
+
+    async fn import_rows_atomic(
+        &self,
+        schema: &TableSchema,
+        plan: &ImportCommitPlan,
+        audit_override: Option<&AuditContext>,
+    ) -> Result<ImportCommitResult> {
+        PgStore::import_rows_atomic(self, schema, plan, audit_override).await
+    }
+
+    async fn delete_rows_by_ids(
+        &self,
+        schema: &TableSchema,
+        root_ids: &[RowId],
+        policy: ChildDeletePolicy,
+        audit_override: Option<&AuditContext>,
+    ) -> Result<u64> {
+        PgStore::delete_rows_by_ids(self, schema, root_ids, policy, audit_override).await
+    }
+
+    async fn paste_rows_atomic(
+        &self,
+        schema: &TableSchema,
+        plan: &PasteCommitPlan,
+        audit_override: Option<&AuditContext>,
+    ) -> Result<PasteCommitResult> {
+        PgStore::paste_rows_atomic(self, schema, plan, audit_override).await
+    }
+
+    async fn apply_paste_undo_redo_atomic(
+        &self,
+        schema: &TableSchema,
+        updates: &[(RowId, BTreeMap<String, CellValue>)],
+        delete_ids: &[RowId],
+        restore_rows: &[RowData],
+        audit_override: Option<&AuditContext>,
+    ) -> Result<PasteUndoRedoResult> {
+        PgStore::apply_paste_undo_redo_atomic(
+            self,
+            schema,
+            updates,
+            delete_ids,
+            restore_rows,
+            audit_override,
+        )
+        .await
+    }
+
+    async fn list_views(&self, table_name: &str) -> Result<Vec<ViewDef>> {
+        PgStore::list_views(self, table_name).await
+    }
+
+    async fn get_view(&self, view_id: i64) -> Result<ViewDef> {
+        PgStore::get_view(self, view_id).await
+    }
+
+    async fn create_view(
+        &self,
+        table_name: &str,
+        name: &str,
+        view_type: ViewType,
+        config: &ViewConfig,
+    ) -> Result<ViewDef> {
+        PgStore::create_view(self, table_name, name, view_type, config).await
+    }
+
+    async fn update_view(
+        &self,
+        view_id: i64,
+        name: Option<&str>,
+        view_type: Option<ViewType>,
+        config: Option<&ViewConfig>,
+    ) -> Result<ViewDef> {
+        PgStore::update_view(self, view_id, name, view_type, config).await
+    }
+
+    async fn delete_view(&self, view_id: i64) -> Result<()> {
+        PgStore::delete_view(self, view_id).await
+    }
+
+    async fn save_page_layout(
+        &self,
+        name: &str,
+        dock_state_json: &serde_json::Value,
+    ) -> Result<PageLayout> {
+        PgStore::save_page_layout(self, name, dock_state_json).await
+    }
+
+    async fn load_page_layout(&self, name: &str) -> Result<Option<PageLayout>> {
+        PgStore::load_page_layout(self, name).await
+    }
+
+    async fn list_widget_links(&self, page_id: i64) -> Result<Vec<WidgetLink>> {
+        PgStore::list_widget_links(self, page_id).await
+    }
+
+    async fn replace_widget_links(
+        &self,
+        page_id: i64,
+        links: &[WidgetLink],
+    ) -> Result<Vec<WidgetLink>> {
+        PgStore::replace_widget_links(self, page_id, links).await
+    }
+
+    async fn list_row_history(
+        &self,
+        table_name: &str,
+        row_id: RowId,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<RowAuditEntry>> {
+        PgStore::list_row_history(self, table_name, row_id, limit, offset).await
+    }
+
+    async fn list_table_recent_audit(
+        &self,
+        table_name: &str,
+        actor_filter: Option<ActorSource>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<RowAuditEntry>> {
+        PgStore::list_table_recent_audit(self, table_name, actor_filter, limit, offset).await
+    }
+
+    async fn get_audit_entry(&self, audit_id: i64) -> Result<Option<RowAuditEntry>> {
+        PgStore::get_audit_entry(self, audit_id).await
+    }
+
+    async fn rollback_row_to_audit(
+        &self,
+        audit_id: i64,
+        detail: Option<&str>,
+    ) -> Result<RollbackResult> {
+        PgStore::rollback_row_to_audit(self, audit_id, detail).await
+    }
+
+    async fn seed_sample_tables(&self) -> Result<Vec<String>> {
+        PgStore::seed_sample_tables(self).await
+    }
+
+    async fn seed_stress_table(&self, table_name: &str, total_rows: usize) -> Result<usize> {
+        PgStore::seed_stress_table(self, table_name, total_rows).await
+    }
+}

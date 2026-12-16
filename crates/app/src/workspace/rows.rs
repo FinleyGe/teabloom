@@ -10,8 +10,6 @@ use teabloom_core::{
 use crate::undo::UndoEntry;
 
 use super::*;
-
-use super::cache::{recompute_table_formulas, summarize_demo_tables};
 use super::undo_ops::capture_delete_undo;
 
 impl WorkspaceView {
@@ -96,46 +94,7 @@ impl WorkspaceView {
         }
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory {
-                tables,
-                next_demo_id,
-                ..
-            } => {
-                let id = *next_demo_id;
-                *next_demo_id += 1;
-                let now = Utc::now();
-                let row = RowData {
-                    id,
-                    parent_id,
-                    sort_order,
-                    row_version: 1,
-                    values,
-                    created_at: now,
-                    updated_at: now,
-                };
-                let row_for_undo = row.clone();
-                self.table_state.update(cx, |table, _| {
-                    table.delegate_mut().snapshot.upsert_row(row);
-                });
-                recompute_table_formulas(
-                    &self.formula,
-                    &self.table_state,
-                    &self.selection,
-                    &[id],
-                    cx,
-                );
-                let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                tables.insert(self.active_table_name.clone(), snap);
-                self.tables = summarize_demo_tables(tables);
-                self.undo
-                    .record(&schema.name, UndoEntry::RowCreated { row: row_for_undo });
-                self.selection.update(cx, |ch, cx| {
-                    ch.set_selection(self.active_table_name.clone(), Some(id), cx);
-                });
-                self.banner = None;
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 let core = core.clone();
                 let target_table = schema.name.clone();
                 let values_c = values.clone();
@@ -244,66 +203,12 @@ impl WorkspaceView {
 
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { tables, .. } => {
-                let res = self.table_state.update(cx, |table, cx| {
-                    let r = table
-                        .delegate_mut()
-                        .snapshot
-                        .remove_row_local(row_id, policy);
-                    if r.is_ok() {
-                        table.refresh(cx);
-                    }
-                    r
-                });
-                match res {
-                    Ok(_) => {
-                        if let Some(entry) = undo_entry {
-                            self.undo.record(&schema.name, entry);
-                        }
-                        if let Some(pid) = parent_before_delete {
-                            recompute_table_formulas(
-                                &self.formula,
-                                &self.table_state,
-                                &self.selection,
-                                &[pid],
-                                cx,
-                            );
-                        }
-                        let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                        let next_sel = snap.visible_row(0).map(|v| v.row_id);
-                        tables.insert(self.active_table_name.clone(), snap);
-                        self.tables = summarize_demo_tables(tables);
-                        self.selection.update(cx, |ch, cx| {
-                            ch.set_selection(self.active_table_name.clone(), next_sel, cx);
-                        });
-                        self.banner = None;
-                    }
-                    Err(CoreError::HasChildren {
-                        row_id,
-                        child_count,
-                    }) => {
-                        self.banner = Some(BannerMessage {
-                            kind: BannerKind::ConfirmDeleteChildren { row_id },
-                            text: format!(
-                                "Row #{row_id} has {child_count} child row(s). Choose how to delete:"
-                            ),
-                        });
-                    }
-                    Err(err) => {
-                        self.banner = Some(BannerMessage {
-                            kind: BannerKind::Error,
-                            text: err.to_string(),
-                        });
-                    }
-                }
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
-                let store = core.store().clone();
+            DbBackend::Ready { core, .. } => {
+                let core = core.clone();
                 let target_table = schema.name.clone();
-                let rx = self
-                    .tokio
-                    .spawn(async move { store.delete_row(&schema, row_id, policy).await });
+                let rx = self.tokio.spawn(async move {
+                    core.delete_row_with_schema(&schema, row_id, policy).await
+                });
                 cx.spawn_in(window, async move |weak, cx| {
                     let res = rx.await;
                     let _ = weak.update_in(cx, |this, _window, cx| {
@@ -699,40 +604,7 @@ impl WorkspaceView {
 
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { tables, .. } => {
-                let apply_res = self.table_state.update(cx, |table, cx| {
-                    let res = table.delegate_mut().snapshot.apply_move_local(
-                        row_id,
-                        new_parent_id,
-                        &plan,
-                    );
-                    if res.is_ok() {
-                        table.refresh(cx);
-                    }
-                    res
-                });
-                if let Err(err) = apply_res {
-                    self.banner = Some(BannerMessage {
-                        kind: BannerKind::Error,
-                        text: format!("Cannot move row #{row_id}: {err}"),
-                    });
-                    cx.notify();
-                    return;
-                }
-                self.undo.record(&active_table, move_undo);
-                recompute_table_formulas(
-                    &self.formula,
-                    &self.table_state,
-                    &self.selection,
-                    &recompute_ids,
-                    cx,
-                );
-                let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                tables.insert(active_table, snap);
-                self.select_row_by_id(row_id, cx);
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 let core = core.clone();
                 let plan_clone = plan.clone();
                 let table_name = active_table.clone();
@@ -799,7 +671,7 @@ impl WorkspaceView {
 
     /// Returns `true` when connected to a live PostgreSQL database (not Demo or Connecting).
     pub fn is_pg_connected(&self) -> bool {
-        matches!(self.db, DbBackend::Connected { .. })
+        self.is_postgres_connected()
     }
 
     /// Returns the audit entry ID currently being rolled back, if any.
@@ -808,17 +680,14 @@ impl WorkspaceView {
     }
 
     /// Asynchronously load row-level audit history via `TokioBridge` (never blocks GPUI UI thread).
-    /// Returns `None` when not connected to PostgreSQL (e.g. Demo mode).
+    /// Returns `None` while connecting/offline.
     pub fn fetch_row_history(
         &self,
         table_name: String,
         row_id: RowId,
         limit: usize,
     ) -> Option<tokio::sync::oneshot::Receiver<Result<Vec<RowAuditEntry>, String>>> {
-        let DbBackend::Connected { core, .. } = &self.db else {
-            return None;
-        };
-        let core = core.clone();
+        let core = self.active_core()?;
         Some(self.tokio.spawn(async move {
             core.list_row_history(&table_name, row_id, limit, 0)
                 .await
@@ -838,12 +707,11 @@ impl WorkspaceView {
         if !self.guard_writable(cx) || self.rolling_back_audit_id.is_some() {
             return;
         }
-        let DbBackend::Connected { core, .. } = &self.db else {
+        let Some(core) = self.active_core() else {
             return;
         };
         self.rolling_back_audit_id = Some(audit_id);
         cx.notify();
-        let core = core.clone();
         let preserved = self.capture_view_state(cx);
         let load_seq = self.table_load_seq;
         let target_table = table_name.clone();

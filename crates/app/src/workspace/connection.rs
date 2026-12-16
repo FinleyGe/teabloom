@@ -56,7 +56,11 @@ impl WorkspaceView {
                             "PostgreSQL config unavailable ({err}). Showing cached data in read-only mode."
                         ),
                     });
-                } else if let DbBackend::DemoInMemory { reason, .. } = &mut self.db {
+                } else if let DbBackend::Ready {
+                    kind: BackendKind::Demo { reason },
+                    ..
+                } = &mut self.db
+                {
                     *reason = err.to_string();
                     self.suppress_layout_save = false;
                     self.banner = Some(BannerMessage {
@@ -85,8 +89,8 @@ impl WorkspaceView {
                 hydrated_from_cache,
                 ..
             } if prev_key == &cache_key => *hydrated_from_cache,
-            DbBackend::Connected {
-                cache_key: prev_key,
+            DbBackend::Ready {
+                cache_key: Some(prev_key),
                 ..
             } if prev_key == &cache_key => !self.active_table_name.is_empty(),
             _ => false,
@@ -125,10 +129,10 @@ impl WorkspaceView {
                 .await?
                 .with_audit_context(teabloom_core::AuditContext::desktop());
             store.run_migrations().await?;
-            let core = Arc::new(CoreService::new(store, formula));
+            let core = Arc::new(CoreService::from_store(store, formula));
             let mut tables = core.list_tables().await?;
             if tables.is_empty() {
-                core.store().seed_sample_tables().await?;
+                core.seed_sample_tables().await?;
                 tables = core.list_tables().await?;
             }
             let target_table = preferred_table
@@ -195,11 +199,11 @@ impl WorkspaceView {
                         saved_widgets,
                         first_views,
                     ))) => {
-                        let db_url = core.store().database_url().to_string();
                         let current_active = this.active_table_name.clone();
-                        this.db = DbBackend::Connected {
-                            core,
-                            cache_key: cache_key.clone(),
+                        this.db = DbBackend::Ready {
+                            core: core.clone(),
+                            kind: BackendKind::Postgres,
+                            cache_key: Some(cache_key.clone()),
                         };
                         this.table_state.update(cx, |table, _| {
                             table.delegate_mut().set_read_only(false);
@@ -274,7 +278,7 @@ impl WorkspaceView {
                             this.layout_needs_save = false;
                             this.schedule_layout_save(window, cx);
                         }
-                        this.start_realtime_listener(db_url, window, cx);
+                        this.start_realtime_listener(core, window, cx);
                         this.banner = None;
                     }
                     Ok(Err(err)) => {
@@ -339,13 +343,12 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let DbBackend::Connected { core, .. } = &self.db else {
+        let Some(core) = self.active_core() else {
             return;
         };
         if self.active_table_name.is_empty() {
             return;
         }
-        let core = core.clone();
         let active = self.active_table_name.clone();
         let target = active.clone();
         let load_seq = self.table_load_seq;
@@ -389,11 +392,24 @@ impl WorkspaceView {
 
     pub(super) fn start_realtime_listener(
         &mut self,
-        database_url: String,
+        core: Arc<CoreService>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut rx = self.tokio.spawn_realtime(database_url);
+        let mut rx = match self.tokio.subscribe_changes(&core) {
+            Ok(Some(rx)) => rx,
+            Ok(None) => {
+                self.live_sync_active = false;
+                self._realtime_task = None;
+                return;
+            }
+            Err(err) => {
+                tracing::warn!("Failed to subscribe to realtime changes: {err}");
+                self.live_sync_active = false;
+                self._realtime_task = None;
+                return;
+            }
+        };
         self.live_sync_active = true;
 
         let task = cx.spawn_in(window, async move |weak, cx| {
@@ -420,14 +436,13 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let DbBackend::Connected { core, .. } = &self.db else {
+        let Some(core) = self.active_core() else {
             return;
         };
-        let store = core.store().clone();
         let ref_name = ref_table.clone();
         let rx = self.tokio.spawn(async move {
             let (tables_res, ref_snap_res) =
-                tokio::join!(store.list_tables(), store.load_table_snapshot(&ref_name));
+                tokio::join!(core.list_tables(), core.load_table_snapshot(&ref_name));
             Ok::<_, CoreError>((tables_res?, ref_snap_res?))
         });
 
@@ -494,10 +509,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let DbBackend::Connected { core, .. } = &self.db else {
+        let Some(core) = self.active_core() else {
             return;
         };
-        let core = core.clone();
 
         match event {
             RealtimeEvent::RowChanges {
@@ -572,12 +586,11 @@ impl WorkspaceView {
                         return;
                     }
 
-                    // 2. Batch-fetch only the changed rows from PostgreSQL and incrementally recompute.
-                    let store = core.store().clone();
+                    // 2. Batch-fetch only the changed rows from backend and incrementally recompute.
                     let rx = self.tokio.spawn(async move {
                         let (rows_res, tables_res) = tokio::join!(
-                            store.fetch_rows_by_ids(&schema, &ids_to_fetch),
-                            store.list_tables()
+                            core.fetch_rows_by_ids(&schema, &ids_to_fetch),
+                            core.list_tables()
                         );
                         Ok::<_, CoreError>((rows_res?, tables_res?))
                     });

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use gpui_kit::{Context, PathPromptOptions, Window};
 use teabloom_core::{
     DataFileFormat, ExportOptions, ImportColumnTarget, ImportErrorKind, ImportRowError,
-    MAX_IMPORT_BYTES, apply_import_plan_local, auto_map_columns, export_snapshot_to_bytes,
+    MAX_IMPORT_BYTES, auto_map_columns, export_snapshot_to_bytes,
     parse_import_bytes, validate_and_plan_import,
 };
 
@@ -11,7 +11,6 @@ use crate::i18n::current_locale;
 use crate::sheets::{ActiveSheet, ExportTableForm, ImportTableForm};
 use crate::undo::UndoEntry;
 
-use super::cache::summarize_demo_tables;
 use super::{BannerKind, BannerMessage, DbBackend, WorkspaceView};
 
 fn default_dialog_dir() -> PathBuf {
@@ -484,52 +483,7 @@ impl WorkspaceView {
                 }
                 cx.notify();
             }
-            DbBackend::DemoInMemory {
-                tables,
-                next_demo_id,
-                ..
-            } => {
-                let inserted_rows = self.table_state.update(cx, |table, cx| {
-                    let delegate = table.delegate_mut();
-                    let inserted =
-                        apply_import_plan_local(&mut delegate.snapshot, next_demo_id, &plan);
-                    if delegate.snapshot.schema.has_formula_columns()
-                        && let Err(err) = self
-                            .formula
-                            .evaluate_snapshot(&mut delegate.snapshot, &delegate.ref_index)
-                    {
-                        tracing::warn!("Formula eval after demo import failed: {err}");
-                    }
-                    table.refresh(cx);
-                    inserted
-                });
-
-                let count = inserted_rows.len();
-                let first_id = inserted_rows.first().map(|r| r.id);
-                let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                tables.insert(target_table.clone(), snap);
-                self.tables = summarize_demo_tables(tables);
-                self.undo.record(
-                    &target_table,
-                    UndoEntry::BatchRowsCreated {
-                        rows: inserted_rows,
-                        is_import: true,
-                    },
-                );
-                self.selection.update(cx, |ch, cx| {
-                    if let Some(rid) = first_id {
-                        ch.set_selection(target_table.clone(), Some(rid), cx);
-                    }
-                    ch.notify_data_updated(cx);
-                });
-                self.active_sheet = None;
-                self.banner = Some(BannerMessage {
-                    kind: BannerKind::Info,
-                    text: current_locale(cx).banner_imported_rows(count),
-                });
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 let core = core.clone();
                 let table_c = target_table.clone();
                 let rx = self

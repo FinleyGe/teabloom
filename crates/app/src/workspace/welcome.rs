@@ -12,16 +12,14 @@ use gpui_kit::{
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use teabloom_core::{
-    AuditContext, CoreError, TeabloomConfig, TemplateId, TemplateLocale, ViewDef, ViewType,
-    all_template_specs, build_demo_template_snapshot, build_template_batch_ops,
-    resolve_unique_table_name, template_spec,
+    AuditContext, CoreError, TeabloomConfig, TemplateId, TemplateLocale, ViewType,
+    all_template_specs, build_template_batch_ops, resolve_unique_table_name, template_spec,
 };
 
 use crate::i18n::{Locale, current_locale};
 use crate::sheets::SettingsSection;
 use crate::theme;
 
-use super::cache::summarize_demo_tables;
 use super::*;
 
 pub const ONBOARDING_TOTAL_STEPS: usize = 4;
@@ -128,7 +126,7 @@ impl WorkspaceView {
         if maybe_start_onboarding
             && !self.onboarding_completed
             && self.onboarding_state.is_none()
-            && matches!(self.db, DbBackend::DemoInMemory { .. })
+            && self.is_demo_mode()
         {
             self.start_onboarding(window, cx);
             return;
@@ -203,72 +201,7 @@ impl WorkspaceView {
         let spec = template_spec(template_id, to_template_locale(locale));
 
         match &mut self.db {
-            DbBackend::DemoInMemory {
-                tables,
-                next_demo_id,
-                ..
-            } => {
-                let existing_names: Vec<String> = tables.keys().cloned().collect();
-                let unique_name = resolve_unique_table_name(&spec.table_def.name, &existing_names);
-                let new_table_id = tables
-                    .values()
-                    .map(|s| s.schema.id)
-                    .max()
-                    .unwrap_or(0)
-                    + 1;
-                let start_row_id = *next_demo_id;
-
-                match build_demo_template_snapshot(
-                    &spec,
-                    &unique_name,
-                    new_table_id,
-                    start_row_id,
-                    &self.formula,
-                ) {
-                    Ok((snap, next_id)) => {
-                        *next_demo_id = next_id;
-                        let display_name = snap.schema.display_name.clone();
-                        tables.insert(unique_name.clone(), snap);
-                        self.tables = summarize_demo_tables(tables);
-
-                        // Register template views in memory.
-                        let mut views = Vec::with_capacity(spec.views.len());
-                        for (pos, v) in spec.views.iter().enumerate() {
-                            let vid = self.next_demo_view_id;
-                            self.next_demo_view_id += 1;
-                            views.push(ViewDef {
-                                id: vid,
-                                table_id: new_table_id,
-                                name: v.name.clone(),
-                                view_type: v.view_type,
-                                config: v.config.clone(),
-                                position: pos as i32,
-                            });
-                        }
-                        if let Some(first_vid) = views.first().map(|v| v.id) {
-                            self.active_view_id_by_table
-                                .insert(unique_name.clone(), first_vid);
-                        }
-                        self.views_by_table.insert(unique_name.clone(), views);
-
-                        self.dismiss_welcome_screen(true, window, cx);
-                        self.select_table(unique_name.clone(), window, cx);
-                        self.banner = Some(BannerMessage {
-                            kind: BannerKind::Info,
-                            text: locale.template_created_banner(&display_name, &unique_name),
-                        });
-                        cx.notify();
-                    }
-                    Err(err) => {
-                        self.banner = Some(BannerMessage {
-                            kind: BannerKind::Error,
-                            text: locale.template_create_failed_banner(&err.to_string()),
-                        });
-                        cx.notify();
-                    }
-                }
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 if let Some(w) = &mut self.welcome_state {
                     w.creating_template = Some(template_id);
                 }
@@ -375,7 +308,7 @@ impl WorkspaceView {
         let theme = cx.theme().clone();
         let locale = current_locale(cx);
         let is_dark = theme.is_dark();
-        let is_pg_connected = matches!(self.db, DbBackend::Connected { .. });
+        let is_pg_connected = self.is_postgres_connected();
         let is_read_only = self.is_read_only();
         let creating_template = state.creating_template;
         let specs = all_template_specs(to_template_locale(locale));
@@ -987,7 +920,7 @@ impl WorkspaceView {
         let is_dark = theme.is_dark();
         let accent = theme::live_accent(is_dark);
         let is_macos = cfg!(target_os = "macos");
-        let is_pg = matches!(self.db, DbBackend::Connected { .. });
+        let is_pg = self.is_postgres_connected();
         let step = state.step.min(ONBOARDING_TOTAL_STEPS - 1);
         let is_last = step + 1 >= ONBOARDING_TOTAL_STEPS;
 

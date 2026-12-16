@@ -10,7 +10,6 @@ use teabloom_core::{
 use crate::i18n::current_locale;
 use crate::undo::UndoEntry;
 
-use super::cache::{recompute_table_formulas, summarize_demo_tables};
 use super::*;
 
 /// Vertical drop zone relative to a target row during TreeGrid row drag-and-drop.
@@ -395,46 +394,7 @@ impl WorkspaceView {
 
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory {
-                tables,
-                next_demo_id,
-                ..
-            } => {
-                let id = *next_demo_id;
-                *next_demo_id += 1;
-                let now = Utc::now();
-                let row = RowData {
-                    id,
-                    parent_id: Some(parent_id),
-                    sort_order,
-                    row_version: 1,
-                    values,
-                    created_at: now,
-                    updated_at: now,
-                };
-                let row_for_undo = row.clone();
-                self.table_state.update(cx, |table, cx| {
-                    let snap = &mut table.delegate_mut().snapshot;
-                    snap.set_expanded(parent_id, true);
-                    snap.upsert_row(row);
-                    table.refresh(cx);
-                });
-                recompute_table_formulas(
-                    &self.formula,
-                    &self.table_state,
-                    &self.selection,
-                    &[id, parent_id],
-                    cx,
-                );
-                let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                tables.insert(self.active_table_name.clone(), snap);
-                self.tables = summarize_demo_tables(tables);
-                self.undo
-                    .record(&schema.name, UndoEntry::RowCreated { row: row_for_undo });
-                self.focus_and_edit_new_child_row(id, window, cx);
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 self.quick_add_child_in_flight = true;
                 let core = core.clone();
                 let target_table = schema.name.clone();

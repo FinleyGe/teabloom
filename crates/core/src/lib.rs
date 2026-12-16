@@ -7,11 +7,13 @@ pub mod gantt;
 pub mod ident;
 pub mod import_export;
 pub mod kanban;
+pub mod memory_store;
 pub mod model;
 pub mod pg;
 pub mod realtime;
 pub mod seed;
 pub mod service;
+pub mod store;
 pub mod templates;
 pub mod tree;
 pub mod updater;
@@ -61,6 +63,7 @@ pub use kanban::{
     available_kanban_group_columns, build_kanban_board, default_kanban_card_columns,
     resolve_kanban_card_columns,
 };
+pub use memory_store::InMemoryStore;
 pub use model::{
     ALLOWED_URL_SCHEMES, ActorSource, AuditContext, BatchOpResult, BatchRowOp, BatchWriteResult,
     CellValue, ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch,
@@ -87,6 +90,7 @@ pub use service::{
     CommandHandler, CoreService, EvaluatedRow, LoadedSnapshotWithRefs, QueryRowsResult,
     TreeNodeResult, UpsertFormulaResult,
 };
+pub use store::{ChangeSubscriber, StoreKind, WorkspaceStore};
 pub use templates::{
     TemplateId, TemplateLocale, TemplateRowSpec, TemplateSpec, TemplateViewSpec,
     all_template_specs, build_demo_template_snapshot, build_template_batch_ops,

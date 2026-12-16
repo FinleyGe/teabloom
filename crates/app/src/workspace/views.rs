@@ -31,8 +31,7 @@ impl WorkspaceView {
             .entry(table_name.to_string())
             .or_default();
         if views.is_empty() {
-            let id = self.next_demo_view_id;
-            self.next_demo_view_id += 1;
+            let id = -table_id.max(1);
             views.push(ViewDef {
                 id,
                 table_id,
@@ -248,13 +247,12 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let DbBackend::Connected { core, .. } = &self.db else {
+        let Some(core) = self.active_core() else {
             return;
         };
         let Some(view) = self.active_view().cloned() else {
             return;
         };
-        let core = core.clone();
         self.view_save_seq = self.view_save_seq.wrapping_add(1);
         let seq = self.view_save_seq;
         let task = cx.spawn_in(window, async move |weak, cx| {
@@ -289,13 +287,12 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let DbBackend::Connected { core, .. } = &self.db else {
+        let Some(core) = self.active_core() else {
             return;
         };
         if table_name.is_empty() {
             return;
         }
-        let core = core.clone();
         let target = table_name.clone();
         let rx = self
             .tokio
@@ -639,8 +636,7 @@ impl WorkspaceView {
         if self.active_view().is_some_and(|v| v.id == view_id) {
             self.apply_active_view_to_grid(cx);
         }
-        if let DbBackend::Connected { core, .. } = &self.db {
-            let core = core.clone();
+        if let Some(core) = self.active_core() {
             drop(self.tokio.spawn(async move {
                 let _ = core
                     .update_view(
@@ -703,7 +699,6 @@ impl WorkspaceView {
         };
 
         let active_table = self.active_table_name.clone();
-        let table_id = self.table_state.read(cx).delegate().snapshot.schema.id;
 
         match mode {
             ViewFormMode::Create => {
@@ -729,43 +724,7 @@ impl WorkspaceView {
                 }
                 match &self.db {
                     DbBackend::Connecting { .. } => {}
-                    DbBackend::DemoInMemory { .. } => {
-                        let exists = self
-                            .views_by_table
-                            .get(&active_table)
-                            .is_some_and(|vs| vs.iter().any(|v| v.name.eq_ignore_ascii_case(&name)));
-                        if exists {
-                            if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
-                                form.error = Some(locale.err_view_name_exists(&name));
-                            }
-                            cx.notify();
-                            return;
-                        }
-                        let id = self.next_demo_view_id;
-                        self.next_demo_view_id += 1;
-                        let position = self
-                            .views_by_table
-                            .get(&active_table)
-                            .map_or(0, |v| v.len() as i32);
-                        let new_view = ViewDef {
-                            id,
-                            table_id,
-                            name,
-                            view_type,
-                            config,
-                            position,
-                        };
-                        self.views_by_table
-                            .entry(active_table.clone())
-                            .or_default()
-                            .push(new_view);
-                        self.active_sheet = None;
-                        self.select_view(id, window, cx);
-                        if self.settings_page.is_none() {
-                            self.focus_grid(window, cx);
-                        }
-                    }
-                    DbBackend::Connected { core, .. } => {
+                    DbBackend::Ready { core, .. } => {
                         if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
                             form.submitting = true;
                             form.error = None;
@@ -850,26 +809,7 @@ impl WorkspaceView {
                 }
                 match &self.db {
                     DbBackend::Connecting { .. } => {}
-                    DbBackend::DemoInMemory { .. } => {
-                        if let Some(views) = self.views_by_table.get_mut(&active_table)
-                            && let Some(v) = views.iter_mut().find(|v| v.id == view_id)
-                        {
-                            v.name = name;
-                            v.view_type = view_type;
-                            if let Some(cfg) = updated_config {
-                                v.config = cfg;
-                            }
-                        }
-                        self.active_sheet = None;
-                        if self.active_view().is_some_and(|v| v.id == view_id) {
-                            self.apply_active_view_to_grid(cx);
-                        }
-                        if self.settings_page.is_none() {
-                            self.focus_grid(window, cx);
-                        }
-                        cx.notify();
-                    }
-                    DbBackend::Connected { core, .. } => {
+                    DbBackend::Ready { core, .. } => {
                         if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
                             form.submitting = true;
                             form.error = None;
@@ -938,23 +878,7 @@ impl WorkspaceView {
         }
         match &self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { .. } => {
-                if let Some(views) = self.views_by_table.get_mut(&active_table) {
-                    views.retain(|v| v.id != view_id);
-                    if let Some(first) = views.first() {
-                        let next_id = first.id;
-                        if self.active_view_id_by_table.get(&active_table).copied() == Some(view_id)
-                        {
-                            self.active_view_id_by_table
-                                .insert(active_table.clone(), next_id);
-                        }
-                    }
-                }
-                self.sync_filter_input_from_active_view(window, cx);
-                self.apply_active_view_to_grid(cx);
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 let core = core.clone();
                 let target = active_table.clone();
                 let rx = self.tokio.spawn(async move {

@@ -1,13 +1,13 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::table::TableState;
 use gpui_kit::{App, Context, Entity, Window};
 use teabloom_core::{
-    CachedManifest, ConfigSource, DiskCache, FormulaEngine, LoadedSnapshotWithRefs, RefTableIndex,
-    RowData, RowId, TableSchema, TableSnapshot, TableSummary, ViewType,
-    build_sample_inventory_snapshot, build_sample_suppliers_snapshot, build_sample_todos_snapshot,
-    build_stress_test_snapshot,
+    AuditContext, CachedManifest, ConfigSource, CoreService, DiskCache, FormulaEngine,
+    InMemoryStore, LoadedSnapshotWithRefs, RefTableIndex, RowData, RowId, TableSchema,
+    TableSnapshot, TableSummary, ViewType,
 };
 
 use crate::delegate::TreeGridDelegate;
@@ -22,7 +22,7 @@ impl WorkspaceView {
 
     /// Snapshot the currently displayed table back into `table_cache` (with transient filter cleared).
     pub(super) fn stash_active_snapshot_into_cache(&mut self, cx: &App) {
-        if self.active_table_name.is_empty() || matches!(self.db, DbBackend::DemoInMemory { .. }) {
+        if self.active_table_name.is_empty() || self.cache_key().is_none() {
             return;
         }
         let mut snap = self.table_state.read(cx).delegate().snapshot.clone();
@@ -54,7 +54,7 @@ impl WorkspaceView {
         also_manifest: bool,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(self.db, DbBackend::Connected { .. }) || self.active_table_name.is_empty() {
+        if !self.is_postgres_connected() || self.active_table_name.is_empty() {
             return;
         }
         let mut snap = self.table_state.read(cx).delegate().snapshot.clone();
@@ -84,7 +84,7 @@ impl WorkspaceView {
         include_manifest: bool,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(self.db, DbBackend::Connected { .. }) {
+        if !self.is_postgres_connected() {
             return;
         }
         let primary_name = loaded.snapshot.schema.name.clone();
@@ -129,7 +129,7 @@ impl WorkspaceView {
         include_manifest: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.disk_cache.is_none() || !matches!(self.db, DbBackend::Connected { .. }) {
+        if self.disk_cache.is_none() || !self.is_postgres_connected() {
             return;
         }
         if let Some(name) = table_name
@@ -246,43 +246,43 @@ impl WorkspaceView {
         }
     }
 
-    /// Fall back cleanly to Demo in-memory tables when PostgreSQL is unavailable and no disk cache exists.
+    /// Fall back cleanly to Demo in-memory tables (unified behind `CoreService` + `InMemoryStore`)
+    /// when PostgreSQL is unavailable and no disk cache exists.
     pub(super) fn fallback_to_demo(
         &mut self,
         reason: String,
         banner: BannerMessage,
         cx: &mut Context<Self>,
     ) {
-        let demo_tables = build_demo_tables(&self.formula);
-        let snap = demo_tables
-            .get("todos")
-            .cloned()
-            .expect("demo todos table exists");
-        let (refs, ref_schemas) = build_demo_refs_for(&snap.schema, &demo_tables);
-        let summaries = summarize_demo_tables(&demo_tables);
-        let next_demo_id = demo_tables
-            .values()
-            .flat_map(|s| s.rows.keys().copied())
-            .max()
-            .unwrap_or(100)
-            + 1;
+        let demo = build_demo_core_state(&self.tokio, &self.formula);
+        let mut views_by_table = HashMap::new();
+        let mut active_view_id_by_table = HashMap::new();
+        for summary in &demo.summaries {
+            if let Ok(views) = self.tokio.block_on(demo.core.list_views(&summary.name))
+                && let Some(first) = views.first()
+            {
+                active_view_id_by_table.insert(summary.name.clone(), first.id);
+                views_by_table.insert(summary.name.clone(), views);
+            }
+        }
 
-        self.db = DbBackend::DemoInMemory {
-            reason,
-            tables: demo_tables,
-            next_demo_id,
+        self.db = DbBackend::Ready {
+            core: demo.core,
+            kind: BackendKind::Demo { reason },
+            cache_key: None,
         };
-        self.tables = summaries;
+        self.tables = demo.summaries;
         self.table_cache.clear();
-        self.views_by_table.clear();
-        self.active_view_id_by_table.clear();
+        self.views_by_table = views_by_table;
+        self.active_view_id_by_table = active_view_id_by_table;
         self.live_sync_active = false;
+        self._realtime_task = None;
         self.loading_phase = LoadingPhase::Idle;
         self.suppress_layout_save = false;
         self.table_state.update(cx, |table, _| {
             table.delegate_mut().set_read_only(false);
         });
-        self.apply_loaded_snapshot(snap, refs, ref_schemas, None, cx);
+        self.apply_loaded_snapshot(demo.snapshot, demo.refs, demo.ref_schemas, None, cx);
         self.banner = Some(banner);
     }
 
@@ -504,57 +504,36 @@ pub(super) fn recompute_table_formulas(
     });
 }
 
-pub(super) fn build_demo_tables(formula: &FormulaEngine) -> BTreeMap<String, TableSnapshot> {
-    let mut map = BTreeMap::new();
-    let suppliers = build_sample_suppliers_snapshot();
-    let mut todos = build_sample_todos_snapshot();
-    let mut inv = build_sample_inventory_snapshot();
-    // Keep 10k benchmark table formula-free to preserve V0.1 10k-row speed.
-    let bench = build_stress_test_snapshot(10_000);
-
-    let mut ref_snaps = HashMap::new();
-    ref_snaps.insert(suppliers.schema.name.clone(), suppliers.clone());
-    let ref_index = RefTableIndex::from_snapshots(&ref_snaps);
-
-    let _ = formula.evaluate_snapshot(&mut todos, &RefTableIndex::default());
-    let _ = formula.evaluate_snapshot(&mut inv, &ref_index);
-
-    map.insert(suppliers.schema.name.clone(), suppliers);
-    map.insert(todos.schema.name.clone(), todos);
-    map.insert(inv.schema.name.clone(), inv);
-    map.insert(bench.schema.name.clone(), bench);
-    map
+pub(super) struct DemoCoreState {
+    pub core: Arc<CoreService>,
+    pub summaries: Vec<TableSummary>,
+    pub snapshot: TableSnapshot,
+    pub refs: RefTableIndex,
+    pub ref_schemas: HashMap<String, TableSchema>,
 }
 
-pub(super) fn build_demo_refs_for(
-    schema: &TableSchema,
-    tables: &BTreeMap<String, TableSnapshot>,
-) -> (RefTableIndex, HashMap<String, TableSchema>) {
-    let mut ref_snaps = HashMap::new();
-    let mut ref_schemas = HashMap::new();
-    for ref_name in schema.referenced_tables() {
-        if let Some(snap) = tables.get(&ref_name) {
-            ref_schemas.insert(ref_name.clone(), snap.schema.clone());
-            ref_snaps.insert(ref_name, snap.clone());
-        }
+pub(super) fn build_demo_core_state(
+    tokio: &TokioBridge,
+    formula: &FormulaEngine,
+) -> DemoCoreState {
+    let store = InMemoryStore::with_sample_tables().with_audit_context(AuditContext::desktop());
+    let core = Arc::new(CoreService::from_store(store, formula.clone()));
+    let (summaries, snapshot, refs, ref_schemas) = tokio.block_on(async {
+        let _ = core.seed_stress_table("inventory_bench_10k", 10_000).await;
+        let summaries = core.list_tables().await.unwrap_or_default();
+        let (snapshot, refs, ref_schemas) = core
+            .load_evaluated_snapshot("todos")
+            .await
+            .expect("demo todos table exists");
+        (summaries, snapshot, refs, ref_schemas)
+    });
+    DemoCoreState {
+        core,
+        summaries,
+        snapshot,
+        refs,
+        ref_schemas,
     }
-    (RefTableIndex::from_snapshots(&ref_snaps), ref_schemas)
-}
-
-pub(super) fn summarize_demo_tables(tables: &BTreeMap<String, TableSnapshot>) -> Vec<TableSummary> {
-    let mut list: Vec<TableSummary> = tables
-        .values()
-        .map(|snap| TableSummary {
-            id: snap.schema.id,
-            name: snap.schema.name.clone(),
-            display_name: snap.schema.display_name.clone(),
-            tree_enabled: snap.schema.tree_enabled,
-            primary_col_id: snap.schema.primary_col_id,
-            row_count: snap.total_rows() as i64,
-        })
-        .collect();
-    list.sort_by_key(|t| t.id);
-    list
 }
 
 pub(super) fn config_source_label(source: &ConfigSource) -> String {

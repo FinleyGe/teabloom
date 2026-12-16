@@ -42,7 +42,7 @@ impl WorkspaceView {
         let theme = cx.theme().clone();
         let locale = current_locale(cx);
         let is_dark = theme.is_dark();
-        let is_pg = matches!(self.db, DbBackend::Connected { .. });
+        let is_pg = self.is_postgres_connected();
         let is_connecting = matches!(
             self.loading_phase,
             LoadingPhase::ConnectingInitial { .. } | LoadingPhase::RevalidatingCache { .. }
@@ -83,15 +83,33 @@ impl WorkspaceView {
                 _,
             ) => locale.status_offline_ro(),
             (DbBackend::Connecting { .. }, _) => locale.status_connecting(),
-            (DbBackend::Connected { .. }, LoadingPhase::Seeding { .. }) => locale.status_seeding(),
-            (DbBackend::Connected { .. }, _) => {
+            (
+                DbBackend::Ready {
+                    kind: BackendKind::Postgres,
+                    ..
+                },
+                LoadingPhase::Seeding { .. },
+            ) => locale.status_seeding(),
+            (
+                DbBackend::Ready {
+                    kind: BackendKind::Postgres,
+                    ..
+                },
+                _,
+            ) => {
                 if self.live_sync_active {
                     locale.status_live()
                 } else {
                     locale.status_connected()
                 }
             }
-            (DbBackend::DemoInMemory { .. }, _) => locale.status_demo(),
+            (
+                DbBackend::Ready {
+                    kind: BackendKind::Demo { .. },
+                    ..
+                },
+                _,
+            ) => locale.status_demo(),
         };
 
         v_flex()
@@ -2152,7 +2170,7 @@ impl WorkspaceView {
                         })
                         .when(
                             matches!(kind, BannerKind::Info | BannerKind::Warning)
-                                && matches!(self.db, DbBackend::DemoInMemory { .. }),
+                                && self.is_demo_mode(),
                             |el| {
                                 el.child(
                                     Button::new("btn-config-pg-demo")
@@ -2236,10 +2254,16 @@ impl WorkspaceView {
                     locale.phase_connecting().into()
                 }
             }
-            DbBackend::Connected { .. } => locale
+            DbBackend::Ready {
+                kind: BackendKind::Postgres,
+                ..
+            } => locale
                 .status_pg_connected(self.live_sync_active, cached_count)
                 .into(),
-            DbBackend::DemoInMemory { .. } => locale.status_demo_hint().into(),
+            DbBackend::Ready {
+                kind: BackendKind::Demo { .. },
+                ..
+            } => locale.status_demo_hint().into(),
         };
 
         let phase_status = self.loading_phase.status_text(locale);

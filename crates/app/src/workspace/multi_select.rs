@@ -12,7 +12,6 @@ use crate::i18n::current_locale;
 use crate::sheets::BatchEditForm;
 use crate::undo::{BatchRowMove, UndoEntry};
 
-use super::cache::{recompute_table_formulas, summarize_demo_tables};
 use super::*;
 
 impl WorkspaceView {
@@ -564,47 +563,10 @@ impl WorkspaceView {
         }
 
         let changed_ids: Vec<RowId> = changes.iter().map(|(id, _, _)| *id).collect();
-        let locale = current_locale(cx);
 
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { tables, .. } => {
-                self.table_state.update(cx, |table, cx| {
-                    let snap = &mut table.delegate_mut().snapshot;
-                    let now = Utc::now();
-                    for (id, _, val) in &changes {
-                        if let Some(mut row) = snap.row(*id).cloned() {
-                            row.values.insert(col_name.clone(), val.clone());
-                            row.row_version += 1;
-                            row.updated_at = now;
-                            snap.upsert_row(row);
-                        }
-                    }
-                    table.refresh(cx);
-                });
-                recompute_table_formulas(
-                    &self.formula,
-                    &self.table_state,
-                    &self.selection,
-                    &changed_ids,
-                    cx,
-                );
-                let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                tables.insert(target_table.clone(), snap);
-                self.undo.record(
-                    &target_table,
-                    UndoEntry::BatchCellEdit {
-                        col_name,
-                        changes,
-                    },
-                );
-                self.banner = Some(BannerMessage {
-                    kind: BannerKind::Info,
-                    text: locale.banner_batch_updated(changed_ids.len()),
-                });
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 let core = core.clone();
                 let table_c = target_table.clone();
                 let json_val = new_value.to_plain_json();
@@ -765,45 +727,10 @@ impl WorkspaceView {
         if delete_plan_ids.is_empty() {
             return;
         }
-        let deleted_total = match &undo_entry {
-            UndoEntry::BatchRowsDeleted { deleted_rows, .. } => deleted_rows.len(),
-            _ => delete_plan_ids.len(),
-        };
 
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { tables, .. } => {
-                self.table_state.update(cx, |table, cx| {
-                    let snap = &mut table.delegate_mut().snapshot;
-                    let _ = snap.remove_rows_local(&delete_plan_ids, effective_policy);
-                    table.refresh(cx);
-                });
-                if !parent_ids_to_recompute.is_empty() {
-                    recompute_table_formulas(
-                        &self.formula,
-                        &self.table_state,
-                        &self.selection,
-                        &parent_ids_to_recompute,
-                        cx,
-                    );
-                }
-                let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                let next_sel = snap.visible_row(0).map(|v| v.row_id);
-                tables.insert(target_table.clone(), snap);
-                self.tables = summarize_demo_tables(tables);
-                self.undo.record(&target_table, undo_entry);
-                self.batch_edit_popover = None;
-                self.selection.update(cx, |ch, cx| {
-                    ch.set_selection(target_table, next_sel, cx);
-                });
-                self.sync_delegate_multi_selection(cx);
-                self.banner = Some(BannerMessage {
-                    kind: BannerKind::Info,
-                    text: current_locale(cx).banner_batch_deleted(deleted_total),
-                });
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 let core = core.clone();
                 let table_c = target_table.clone();
                 let ops: Vec<BatchRowOp> = delete_plan_ids
@@ -960,70 +887,7 @@ impl WorkspaceView {
 
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory {
-                tables,
-                next_demo_id,
-                ..
-            } => {
-                let now = Utc::now();
-                let mut created_rows = Vec::with_capacity(planned.len());
-                for (parent_id, sort_order, values) in planned {
-                    let id = *next_demo_id;
-                    *next_demo_id += 1;
-                    created_rows.push(RowData {
-                        id,
-                        parent_id,
-                        sort_order,
-                        row_version: 1,
-                        values,
-                        created_at: now,
-                        updated_at: now,
-                    });
-                }
-                let created_ids: Vec<RowId> = created_rows.iter().map(|r| r.id).collect();
-                self.table_state.update(cx, |table, cx| {
-                    let snap = &mut table.delegate_mut().snapshot;
-                    for row in &created_rows {
-                        snap.upsert_row(row.clone());
-                    }
-                    table.refresh(cx);
-                });
-                recompute_table_formulas(
-                    &self.formula,
-                    &self.table_state,
-                    &self.selection,
-                    &created_ids,
-                    cx,
-                );
-                let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                tables.insert(target_table.clone(), snap);
-                self.tables = summarize_demo_tables(tables);
-                self.undo.record(
-                    &target_table,
-                    UndoEntry::BatchRowsCreated {
-                        rows: created_rows,
-                        is_import: false,
-                    },
-                );
-                if created_ids.len() == 1 {
-                    self.selection.update(cx, |ch, cx| {
-                        ch.set_selection(target_table, Some(created_ids[0]), cx);
-                    });
-                } else {
-                    let first = created_ids.first().copied();
-                    let set: HashSet<RowId> = created_ids.iter().copied().collect();
-                    self.selection.update(cx, |ch, cx| {
-                        ch.set_multi_selection(target_table, set, first, cx);
-                    });
-                }
-                self.sync_delegate_multi_selection(cx);
-                self.banner = Some(BannerMessage {
-                    kind: BannerKind::Info,
-                    text: current_locale(cx).banner_duplicated_rows(created_ids.len()),
-                });
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 let core = core.clone();
                 let table_c = target_table.clone();
                 let planned_c = planned.clone();
@@ -1337,39 +1201,7 @@ impl WorkspaceView {
 
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { tables, .. } => {
-                self.table_state.update(cx, |table, cx| {
-                    let snap = &mut table.delegate_mut().snapshot;
-                    let now = Utc::now();
-                    for m in &moves {
-                        if let Some(row) = snap.rows.get_mut(&m.row_id) {
-                            row.parent_id = m.new_parent_id;
-                            row.sort_order = m.new_sort_order;
-                            row.row_version += 1;
-                            row.updated_at = now;
-                        }
-                        if let Some(pid) = m.new_parent_id {
-                            snap.tree.expanded.insert(pid);
-                        }
-                    }
-                    snap.rebuild_index();
-                    table.refresh(cx);
-                });
-                recompute_table_formulas(
-                    &self.formula,
-                    &self.table_state,
-                    &self.selection,
-                    &recompute_ids,
-                    cx,
-                );
-                let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                tables.insert(target_table.clone(), snap);
-                self.undo
-                    .record(&target_table, UndoEntry::BatchRowsMoved { moves });
-                self.banner = None;
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 let core = core.clone();
                 let table_c = target_table.clone();
                 let ops: Vec<BatchRowOp> = moves

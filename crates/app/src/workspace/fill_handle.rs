@@ -9,7 +9,6 @@ use teabloom_core::{
 use crate::i18n::current_locale;
 use crate::undo::UndoEntry;
 
-use super::cache::recompute_table_formulas;
 use super::*;
 
 /// Active drag state for the Excel-style bottom-right cell fill handle.
@@ -328,40 +327,7 @@ impl WorkspaceView {
 
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { tables, .. } => {
-                self.table_state.update(cx, |table, cx| {
-                    let snap = &mut table.delegate_mut().snapshot;
-                    let now = Utc::now();
-                    for (id, _, val) in &changes {
-                        if let Some(mut row) = snap.row(*id).cloned() {
-                            row.values.insert(col_name.clone(), val.clone());
-                            row.row_version += 1;
-                            row.updated_at = now;
-                            snap.upsert_row(row);
-                        }
-                    }
-                    table.refresh(cx);
-                });
-                recompute_table_formulas(
-                    &self.formula,
-                    &self.table_state,
-                    &self.selection,
-                    &changed_ids,
-                    cx,
-                );
-                let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                tables.insert(target_table.clone(), snap);
-                self.undo.record(
-                    &target_table,
-                    UndoEntry::BatchCellEdit { col_name, changes },
-                );
-                self.banner = Some(BannerMessage {
-                    kind: BannerKind::Info,
-                    text: current_locale(cx).banner_filled_rows(filled_count),
-                });
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 let core = core.clone();
                 let table_c = target_table.clone();
                 let ops: Vec<BatchRowOp> = changes

@@ -1,8 +1,8 @@
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::{Context, EntityInputHandler as _, Focusable, Window};
 use teabloom_core::{
-    CellValue, ColType, ColumnSchema, ColumnUpdatePatch, CoreError, NewColumnDef, NewTableDef,
-    RowId, SelectOption, StyleConditionOp, StyleTarget, TableSchema, TableSnapshot,
+    CellValue, ColType, ColumnUpdatePatch, CoreError, NewColumnDef, NewTableDef,
+    RowId, SelectOption, StyleConditionOp, StyleTarget,
 };
 
 use crate::sheets::{
@@ -10,8 +10,6 @@ use crate::sheets::{
     RenameTableForm, deduplicate_column_name,
 };
 use super::*;
-
-use super::cache::{build_demo_refs_for, summarize_demo_tables};
 
 impl WorkspaceView {
     // -----------------------------------------------------------------------
@@ -370,11 +368,7 @@ impl WorkspaceView {
         });
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { tables, .. } => {
-                let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                tables.insert(target_table, snap);
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 let core = core.clone();
                 let table_c = target_table.clone();
                 let col_c = col_name_owned;
@@ -611,51 +605,7 @@ impl WorkspaceView {
 
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { tables, .. } => {
-                let next_table_id = tables.values().map(|s| s.schema.id).max().unwrap_or(0) + 1;
-                let mut columns = Vec::with_capacity(def.columns.len());
-                let mut primary_col_id = None;
-                for (idx, col) in def.columns.iter().enumerate() {
-                    let cid = (next_table_id * 100) + (idx as i64) + 1;
-                    if def.primary_column_name.as_deref() == Some(col.name.as_str())
-                        || primary_col_id.is_none()
-                    {
-                        primary_col_id = Some(cid);
-                    }
-                    columns.push(ColumnSchema {
-                        id: cid,
-                        table_id: next_table_id,
-                        name: col.name.clone(),
-                        display_name: col.display_name.clone(),
-                        col_type: col.col_type,
-                        is_formula: col.is_formula,
-                        formula_expr: col.formula_expr.clone(),
-                        formula_version: 1,
-                        options: col.options.clone(),
-                        width_px: col.width_px,
-                        position: idx as i32,
-                    });
-                }
-                let schema = TableSchema {
-                    id: next_table_id,
-                    name: def.name.clone(),
-                    display_name: def.display_name.clone(),
-                    tree_enabled: def.tree_enabled,
-                    primary_col_id,
-                    columns,
-                };
-                let snap = TableSnapshot::new(schema, Vec::new());
-                let new_name = def.name.clone();
-                tables.insert(new_name.clone(), snap);
-                self.tables = summarize_demo_tables(tables);
-                self.active_sheet = None;
-                self.banner = Some(BannerMessage {
-                    kind: BannerKind::Info,
-                    text: format!("Created table `{new_name}` (Demo mode)."),
-                });
-                self.select_table(new_name, window, cx);
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 if let Some(ActiveSheet::CreateTable(form)) = &mut self.active_sheet {
                     form.error = None;
                     form.submitting = true;
@@ -727,30 +677,7 @@ impl WorkspaceView {
 
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { tables, .. } => {
-                if let Some(snap) = tables.get_mut(&table_name) {
-                    snap.schema.display_name = display_name.clone();
-                    snap.schema.tree_enabled = tree_enabled;
-                    snap.rebuild_index();
-                }
-                if self.active_table_name == table_name {
-                    self.table_state.update(cx, |table, cx| {
-                        let snap = &mut table.delegate_mut().snapshot;
-                        snap.schema.display_name = display_name.clone();
-                        snap.schema.tree_enabled = tree_enabled;
-                        snap.rebuild_index();
-                        table.refresh(cx);
-                    });
-                }
-                self.tables = summarize_demo_tables(tables);
-                self.active_sheet = None;
-                self.banner = Some(BannerMessage {
-                    kind: BannerKind::Info,
-                    text: format!("Updated table `{display_name}` (Demo mode)."),
-                });
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 if let Some(ActiveSheet::RenameTable(form)) = &mut self.active_sheet {
                     form.submitting = true;
                     form.error = None;
@@ -869,53 +796,7 @@ impl WorkspaceView {
 
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { tables, .. } => {
-                let new_schema_for_refs = self.table_state.update(cx, |table, _cx| {
-                    let delegate = table.delegate_mut();
-                    let next_id = delegate
-                        .snapshot
-                        .schema
-                        .columns
-                        .iter()
-                        .map(|c| c.id)
-                        .max()
-                        .unwrap_or(0)
-                        + 1;
-                    let next_pos = delegate.snapshot.schema.columns.len() as i32;
-                    let col = ColumnSchema {
-                        id: next_id,
-                        table_id: delegate.snapshot.schema.id,
-                        name: def.name.clone(),
-                        display_name: def.display_name.clone(),
-                        col_type: def.col_type,
-                        is_formula: false,
-                        formula_expr: None,
-                        formula_version: 1,
-                        options: def.options.clone(),
-                        width_px: def.width_px,
-                        position: next_pos,
-                    };
-                    delegate.snapshot.add_column_local(col);
-                    delegate.rebuild_visible_columns();
-                    delegate.snapshot.schema.clone()
-                });
-                let (ref_index, ref_schemas) = build_demo_refs_for(&new_schema_for_refs, tables);
-                self.quick_add_col_popover = None;
-                self.table_state.update(cx, |table, cx| {
-                    let delegate = table.delegate_mut();
-                    delegate.ref_index = ref_index;
-                    delegate.ref_schemas = ref_schemas;
-                    table.refresh(cx);
-                });
-                let handle = self.table_state.read(cx).focus_handle(cx);
-                window.focus(&handle, cx);
-                let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                tables.insert(active_table, snap);
-                self.selection
-                    .update(cx, |ch, cx| ch.notify_data_updated(cx));
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 if let Some(form) = &mut self.quick_add_col_popover {
                     form.error = None;
                     form.submitting = true;
@@ -1014,54 +895,7 @@ impl WorkspaceView {
 
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { tables, .. } => {
-                let formula = self.formula.clone();
-                let res = self.table_state.update(cx, |table, cx| {
-                    let delegate = table.delegate_mut();
-                    delegate.active_edit = None;
-                    let r = delegate.snapshot.update_column_local(&col_name, &patch);
-                    if r.is_ok() {
-                        delegate.rebuild_visible_columns();
-                        if delegate.snapshot.schema.has_formula_columns() {
-                            let _ = formula
-                                .evaluate_snapshot(&mut delegate.snapshot, &delegate.ref_index);
-                        }
-                        table.refresh(cx);
-                    }
-                    r
-                });
-                match res {
-                    Ok(_updated_col) => {
-                        let new_schema =
-                            self.table_state.read(cx).delegate().snapshot.schema.clone();
-                        let (ref_index, ref_schemas) = build_demo_refs_for(&new_schema, tables);
-                        self.edit_col_popover = None;
-                        self.table_state.update(cx, |table, cx| {
-                            let delegate = table.delegate_mut();
-                            delegate.ref_index = ref_index;
-                            delegate.ref_schemas = ref_schemas;
-                            table.refresh(cx);
-                        });
-                        let handle = self.table_state.read(cx).focus_handle(cx);
-                        window.focus(&handle, cx);
-                        let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                        tables.insert(active_table.clone(), snap);
-                        if type_changed {
-                            self.undo.clear_table(&active_table);
-                        }
-                        self.selection
-                            .update(cx, |ch, cx| ch.notify_data_updated(cx));
-                    }
-                    Err(err) => {
-                        if let Some(form) = &mut self.edit_col_popover {
-                            form.error = Some(err.to_string());
-                        }
-                        self.table_state.update(cx, |_, cx| cx.notify());
-                    }
-                }
-                cx.notify();
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 if let Some(form) = &mut self.edit_col_popover {
                     form.submitting = true;
                     form.error = None;
@@ -1185,63 +1019,13 @@ impl WorkspaceView {
                     "Read-only mode while connecting to PostgreSQL".to_string(),
                 ))
             }
-            DbBackend::DemoInMemory { tables, .. } => {
-                let formula = self.formula.clone();
-                let res = self.table_state.update(cx, |table, cx| {
-                    let delegate = table.delegate_mut();
-                    delegate.active_edit = None;
-                    delegate.active_header_edit = None;
-                    let r = delegate.snapshot.drop_column_local(&col_name);
-                    if r.is_ok() {
-                        delegate.prune_dropped_column(&col_name);
-                        delegate.rebuild_visible_columns();
-                        if delegate.snapshot.schema.has_formula_columns() {
-                            let _ = formula
-                                .evaluate_snapshot(&mut delegate.snapshot, &delegate.ref_index);
-                        }
-                        table.refresh(cx);
-                    }
-                    r
-                });
-                if let Err(err) = res {
-                    let msg = Self::format_drop_column_error(&col_name, &err, cx);
-                    self.surface_drop_column_error(msg, cx);
-                    return Err(err);
-                }
-                let snap = self.table_state.read(cx).delegate().snapshot.clone();
-                tables.insert(active_table.clone(), snap);
-                self.undo.clear_table(&active_table);
-                if let Some(views) = self.views_by_table.get_mut(&active_table) {
-                    for v in views.iter_mut() {
-                        v.config.prune_dropped_column(&col_name);
-                    }
-                }
-                if self
-                    .filter_panel
-                    .as_ref()
-                    .is_some_and(|p| p.table_name == active_table)
-                {
-                    self.filter_panel = None;
-                }
-                self.selection
-                    .update(cx, |ch, cx| ch.notify_data_updated(cx));
-                let was_open = self.edit_col_popover.take().is_some();
-                self.table_state.update(cx, |_, cx| cx.notify());
-                if was_open {
-                    let handle = self.table_state.read(cx).focus_handle(cx);
-                    window.focus(&handle, cx);
-                }
-                cx.notify();
-                Ok(())
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 if let Some(form) = &mut self.edit_col_popover {
                     form.submitting = true;
                     form.error = None;
                 }
                 self.table_state.update(cx, |_, cx| cx.notify());
                 cx.notify();
-
                 let core = core.clone();
                 let col_c = col_name.clone();
                 let target = active_table.clone();
@@ -1274,6 +1058,9 @@ impl WorkspaceView {
                                 if this.table_load_seq == load_seq
                                     && this.active_table_name == target
                                 {
+                                    this.table_state.update(cx, |table, _| {
+                                        table.delegate_mut().prune_dropped_column(&col_name);
+                                    });
                                     this.apply_loaded_snapshot(
                                         loaded.snapshot,
                                         loaded.ref_index,
@@ -1343,26 +1130,7 @@ impl WorkspaceView {
         }
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
-            DbBackend::DemoInMemory { tables, .. } => {
-                if tables.len() <= 1 {
-                    return;
-                }
-                tables.remove(&table_name);
-                self.undo.clear_table(&table_name);
-                self.views_by_table.remove(&table_name);
-                self.active_view_id_by_table.remove(&table_name);
-                self.tables = summarize_demo_tables(tables);
-                self.banner = Some(BannerMessage {
-                    kind: BannerKind::Info,
-                    text: format!("Deleted table `{table_name}` (Demo mode)."),
-                });
-                if let Some(next) = self.tables.first().map(|t| t.name.clone()) {
-                    self.select_table(next, window, cx);
-                } else {
-                    cx.notify();
-                }
-            }
-            DbBackend::Connected { core, .. } => {
+            DbBackend::Ready { core, .. } => {
                 let core = core.clone();
                 let name_c = table_name.clone();
                 let rx = self.tokio.spawn(async move {

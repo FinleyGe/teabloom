@@ -44,7 +44,10 @@ impl WorkspaceView {
             return;
         }
         let current_url = match &self.db {
-            DbBackend::Connected { core, .. } => Some(core.store().database_url().to_string()),
+            DbBackend::Ready { core, .. } => core
+                .connection_uri()
+                .map(ToOwned::to_owned)
+                .or_else(|| self.url_override.clone()),
             _ => self.url_override.clone(),
         };
         self.active_sheet = None;
@@ -320,7 +323,7 @@ impl WorkspaceView {
         let live_color = theme::live_accent(is_dark);
         let section = settings.section;
 
-        let is_pg = matches!(self.db, DbBackend::Connected { .. });
+        let is_pg = self.is_postgres_connected();
         let is_connecting = matches!(
             self.loading_phase,
             LoadingPhase::ConnectingInitial { .. } | LoadingPhase::RevalidatingCache { .. }
@@ -1628,7 +1631,7 @@ impl WorkspaceView {
         let status_text = conn.status.clone();
         let env_override = conn.env_override_active;
 
-        let is_pg = matches!(self.db, DbBackend::Connected { .. });
+        let is_pg = self.is_postgres_connected();
         let is_connecting = matches!(
             self.loading_phase,
             LoadingPhase::ConnectingInitial { .. } | LoadingPhase::RevalidatingCache { .. }
@@ -1979,7 +1982,7 @@ impl WorkspaceView {
         let muted = theme.muted_foreground;
 
         let notice = settings.notice.clone();
-        let is_pg = matches!(self.db, DbBackend::Connected { .. });
+        let is_pg = self.is_postgres_connected();
         let is_seeding = matches!(self.loading_phase, LoadingPhase::Seeding { .. });
 
         v_flex()
