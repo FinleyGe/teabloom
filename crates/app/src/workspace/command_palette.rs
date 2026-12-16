@@ -44,20 +44,24 @@ pub(super) struct CommandPaletteState {
 
 impl CommandPaletteState {
     fn child_index_for_item(&self, item_ix: usize) -> usize {
-        let mut child_ix = 0usize;
-        let mut last_cat: Option<PaletteCategory> = None;
-        for (idx, item) in self.items.iter().enumerate() {
-            if last_cat != Some(item.category) {
-                child_ix += 1; // category header row
-                last_cat = Some(item.category);
-            }
-            if idx == item_ix {
-                return child_ix;
-            }
-            child_ix += 1;
-        }
-        0
+        child_index_for_item(&self.items, item_ix)
     }
+}
+
+fn child_index_for_item(items: &[PaletteItem], item_ix: usize) -> usize {
+    let mut child_ix = 0usize;
+    let mut last_cat: Option<PaletteCategory> = None;
+    for (idx, item) in items.iter().enumerate() {
+        if last_cat != Some(item.category) {
+            child_ix += 1; // category header row
+            last_cat = Some(item.category);
+        }
+        if idx == item_ix {
+            return child_ix;
+        }
+        child_ix += 1;
+    }
+    0
 }
 
 impl WorkspaceView {
@@ -618,6 +622,7 @@ impl WorkspaceView {
                 list_children.push(
                     div()
                         .w_full()
+                        .flex_shrink_0()
                         .px_3()
                         .pt_2()
                         .pb_1()
@@ -637,6 +642,7 @@ impl WorkspaceView {
             let row_el = h_flex()
                 .id(("palette-item", idx))
                 .w_full()
+                .flex_shrink_0()
                 .px_3()
                 .py(px(7.0))
                 .gap_2()
@@ -838,8 +844,9 @@ impl WorkspaceView {
                         )
                         // Scrollable results body
                         .child(
-                            div()
+                            v_flex()
                                 .id("command-palette-results")
+                                .w_full()
                                 .flex_1()
                                 .min_h(px(120.0))
                                 .max_h(px(360.0))
@@ -847,6 +854,7 @@ impl WorkspaceView {
                                 .track_scroll(&scroll_handle)
                                 .px_2()
                                 .py_1()
+                                .gap(px(1.0))
                                 .when(is_empty_results && !searching_rows, |el| {
                                     el.child(
                                         v_flex()
@@ -870,9 +878,7 @@ impl WorkspaceView {
                                             ),
                                     )
                                 })
-                                .when(!is_empty_results, |el| {
-                                    el.child(v_flex().w_full().gap(px(1.0)).children(list_children))
-                                }),
+                                .when(!is_empty_results, |el| el.children(list_children)),
                         )
                         // Footer hint bar
                         .child(
@@ -942,5 +948,80 @@ fn palette_item_icon(cmd: &PaletteCommand, ws: &WorkspaceView, _cx: &App) -> Ico
             }
         }
         PaletteCommand::JumpToRow { .. } => IconName::CornerDownRight,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_item(category: PaletteCategory, idx: usize) -> PaletteItem {
+        let command = match category {
+            PaletteCategory::Actions => PaletteCommand::Action(PaletteActionId::RefreshTable),
+            PaletteCategory::Tables => PaletteCommand::SwitchTable {
+                table_name: format!("t_{idx}"),
+            },
+            PaletteCategory::Views => PaletteCommand::SwitchView {
+                view_id: idx as i64,
+            },
+            PaletteCategory::Rows => PaletteCommand::JumpToRow {
+                row_id: idx as i64,
+                is_hidden_by_filter: false,
+            },
+        };
+        PaletteItem {
+            category,
+            title: format!("Item {idx}"),
+            subtitle: None,
+            badge: None,
+            shortcut: None,
+            command,
+            disabled_reason: None,
+            score: 100,
+        }
+    }
+
+    #[test]
+    fn child_index_for_item_accounts_for_category_headers_and_bounds() {
+        // Empty list returns 0.
+        assert_eq!(child_index_for_item(&[], 0), 0);
+
+        // Single category: [Header(Actions)=0, item0=1, item1=2, item2=3]
+        let single = vec![
+            dummy_item(PaletteCategory::Actions, 0),
+            dummy_item(PaletteCategory::Actions, 1),
+            dummy_item(PaletteCategory::Actions, 2),
+        ];
+        assert_eq!(child_index_for_item(&single, 0), 1);
+        assert_eq!(child_index_for_item(&single, 1), 2);
+        assert_eq!(child_index_for_item(&single, 2), 3);
+        assert_eq!(child_index_for_item(&single, 3), 0);
+
+        // Multi-category:
+        // 0: Header(Actions)
+        // 1: item 0 (Actions)
+        // 2: item 1 (Actions)
+        // 3: Header(Tables)
+        // 4: item 2 (Tables)
+        // 5: Header(Views)
+        // 6: item 3 (Views)
+        // 7: Header(Rows)
+        // 8: item 4 (Rows)
+        // 9: item 5 (Rows)
+        let grouped = vec![
+            dummy_item(PaletteCategory::Actions, 0),
+            dummy_item(PaletteCategory::Actions, 1),
+            dummy_item(PaletteCategory::Tables, 2),
+            dummy_item(PaletteCategory::Views, 3),
+            dummy_item(PaletteCategory::Rows, 4),
+            dummy_item(PaletteCategory::Rows, 5),
+        ];
+        assert_eq!(child_index_for_item(&grouped, 0), 1);
+        assert_eq!(child_index_for_item(&grouped, 1), 2);
+        assert_eq!(child_index_for_item(&grouped, 2), 4);
+        assert_eq!(child_index_for_item(&grouped, 3), 6);
+        assert_eq!(child_index_for_item(&grouped, 4), 8);
+        assert_eq!(child_index_for_item(&grouped, 5), 9);
+        assert_eq!(child_index_for_item(&grouped, 6), 0);
     }
 }
