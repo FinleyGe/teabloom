@@ -1014,6 +1014,48 @@ impl Locale {
         }
     }
 
+    pub fn settings_sqlite_status_connected(self, filename: &str) -> String {
+        match self {
+            Self::En => format!("Connected · Local SQLite ({filename})"),
+            Self::ZhCn => format!("已连接 · 本地 SQLite（{filename}）"),
+        }
+    }
+
+    pub fn status_sqlite_local(self) -> &'static str {
+        self.pick("Local SQLite", "本地 SQLite")
+    }
+
+    pub fn settings_db_mode_label(self) -> &'static str {
+        self.pick("Storage Backend", "存储后端")
+    }
+
+    pub fn settings_db_mode_sqlite(self) -> &'static str {
+        self.pick("Local SQLite", "本地 SQLite")
+    }
+
+    pub fn settings_db_mode_postgres(self) -> &'static str {
+        self.pick("PostgreSQL", "PostgreSQL")
+    }
+
+    pub fn settings_sqlite_path_label(self) -> &'static str {
+        self.pick("Local Database File Path", "本地数据库文件路径")
+    }
+
+    pub fn settings_sqlite_reset_default(self) -> &'static str {
+        self.pick("Use Default Path", "恢复默认路径")
+    }
+
+    pub fn settings_sqlite_hint(self, cfg_path: &str) -> String {
+        match self {
+            Self::En => format!(
+                "Zero-config single-file SQLite (WAL mode). Supports ~/... paths; saved as sqlite://... to {cfg_path} (shared with teabloom-mcp)."
+            ),
+            Self::ZhCn => format!(
+                "零配置单文件本地 SQLite（WAL 模式），支持 ~/... 路径；将以 sqlite://... 写入 {cfg_path}（与 teabloom-mcp 共用）。"
+            ),
+        }
+    }
+
     pub fn settings_pg_status_offline(self) -> &'static str {
         self.pick("Offline · Showing cached data (Read-only)", "离线状态 · 展示本地缓存（只读）")
     }
@@ -3945,6 +3987,21 @@ impl Locale {
         self.pick("Coming Soon", "即将推出")
     }
 
+    pub fn welcome_slot_sqlite_cta(self) -> &'static str {
+        self.pick("Use Local SQLite", "一键启用本地库")
+    }
+
+    pub fn welcome_slot_sqlite_active_cta(self) -> &'static str {
+        self.pick("Continue with SQLite", "继续使用本地库")
+    }
+
+    pub fn welcome_slot_sqlite_failed(self, err: &str) -> String {
+        match self {
+            Self::En => format!("Failed to initialize local SQLite database: {err}"),
+            Self::ZhCn => format!("初始化本地 SQLite 数据库失败：{err}"),
+        }
+    }
+
     pub fn welcome_slot_demo_title(self) -> &'static str {
         self.pick("Explore Demo Mode", "体验演示模式")
     }
@@ -4614,5 +4671,47 @@ mod tests {
             assert!(!zh.is_empty());
             assert_ne!(en, zh);
         }
+    }
+
+    #[test]
+    fn sqlite_backend_labels_are_localized_in_en_and_zh() {
+        let pairs: Vec<(&str, &str)> = vec![
+            (Locale::En.status_sqlite_local(), Locale::ZhCn.status_sqlite_local()),
+            (Locale::En.settings_db_mode_label(), Locale::ZhCn.settings_db_mode_label()),
+            (Locale::En.settings_db_mode_sqlite(), Locale::ZhCn.settings_db_mode_sqlite()),
+            (
+                Locale::En.settings_sqlite_path_label(),
+                Locale::ZhCn.settings_sqlite_path_label(),
+            ),
+            (
+                Locale::En.settings_sqlite_reset_default(),
+                Locale::ZhCn.settings_sqlite_reset_default(),
+            ),
+            (
+                Locale::En.welcome_slot_sqlite_cta(),
+                Locale::ZhCn.welcome_slot_sqlite_cta(),
+            ),
+            (
+                Locale::En.welcome_slot_sqlite_active_cta(),
+                Locale::ZhCn.welcome_slot_sqlite_active_cta(),
+            ),
+        ];
+        for (en, zh) in pairs {
+            assert!(!en.is_empty());
+            assert!(!zh.is_empty());
+            assert_ne!(en, zh);
+        }
+        assert_ne!(
+            Locale::En.settings_sqlite_status_connected("workspace.db"),
+            Locale::ZhCn.settings_sqlite_status_connected("workspace.db")
+        );
+        assert_ne!(
+            Locale::En.settings_sqlite_hint("/tmp/config.toml"),
+            Locale::ZhCn.settings_sqlite_hint("/tmp/config.toml")
+        );
+        assert_ne!(
+            Locale::En.welcome_slot_sqlite_failed("err"),
+            Locale::ZhCn.welcome_slot_sqlite_failed("err")
+        );
     }
 }

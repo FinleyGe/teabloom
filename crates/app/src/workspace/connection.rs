@@ -4,7 +4,7 @@ use std::sync::Arc;
 use gpui_kit::{Context, Window};
 use teabloom_core::{
     ChildDeletePolicy, ConfigSource, CoreError, CoreService, PgStore, RealtimeEvent, RefTableIndex,
-    TeabloomConfig, cache_key_for_database_url,
+    SqliteStore, TeabloomConfig, cache_key_for_database_url,
 };
 
 use crate::i18n::current_locale;
@@ -80,20 +80,29 @@ impl WorkspaceView {
         };
 
         let source_label = config_source_label(&source);
-        let cache_key = cache_key_for_database_url(&cfg.database_url);
+        let is_sqlite = TeabloomConfig::is_sqlite_url(&cfg.database_url);
+        let cache_key = if is_sqlite {
+            String::new()
+        } else {
+            cache_key_for_database_url(&cfg.database_url)
+        };
 
-        // Preserve hydrated_from_cache if we already displayed real cached data for this DB.
-        let hydrated_from_cache = match &self.db {
-            DbBackend::Connecting {
-                cache_key: prev_key,
-                hydrated_from_cache,
-                ..
-            } if prev_key == &cache_key => *hydrated_from_cache,
-            DbBackend::Ready {
-                cache_key: Some(prev_key),
-                ..
-            } if prev_key == &cache_key => !self.active_table_name.is_empty(),
-            _ => false,
+        // Preserve hydrated_from_cache if we already displayed real cached data for this DB (PG only).
+        let hydrated_from_cache = if is_sqlite {
+            false
+        } else {
+            match &self.db {
+                DbBackend::Connecting {
+                    cache_key: prev_key,
+                    hydrated_from_cache,
+                    ..
+                } if prev_key == &cache_key => *hydrated_from_cache,
+                DbBackend::Ready {
+                    cache_key: Some(prev_key),
+                    ..
+                } if prev_key == &cache_key => !self.active_table_name.is_empty(),
+                _ => false,
+            }
         };
 
         let preferred_table = if hydrated_from_cache && !self.active_table_name.is_empty() {
@@ -125,11 +134,26 @@ impl WorkspaceView {
 
         let formula = self.formula.clone();
         let rx = self.tokio.spawn(async move {
-            let store = PgStore::connect(&cfg.database_url)
-                .await?
-                .with_audit_context(teabloom_core::AuditContext::desktop());
-            store.run_migrations().await?;
-            let core = Arc::new(CoreService::from_store(store, formula));
+            let validated_url = cfg.validate()?;
+            let (core, backend_kind) = if TeabloomConfig::is_sqlite_url(&validated_url) {
+                let store = SqliteStore::connect(&validated_url)
+                    .await?
+                    .with_audit_context(teabloom_core::AuditContext::desktop());
+                let display_name = TeabloomConfig::sqlite_display_name(&validated_url);
+                (
+                    Arc::new(CoreService::from_store(store, formula)),
+                    BackendKind::Sqlite { display_name },
+                )
+            } else {
+                let store = PgStore::connect(&validated_url)
+                    .await?
+                    .with_audit_context(teabloom_core::AuditContext::desktop());
+                store.run_migrations().await?;
+                (
+                    Arc::new(CoreService::from_store(store, formula)),
+                    BackendKind::Postgres,
+                )
+            };
             let mut tables = core.list_tables().await?;
             if tables.is_empty() {
                 core.seed_sample_tables().await?;
@@ -176,6 +200,7 @@ impl WorkspaceView {
             let first_loaded = first_loaded_res?;
             Ok::<_, CoreError>((
                 core,
+                backend_kind,
                 tables,
                 first_loaded,
                 saved_layout,
@@ -193,6 +218,7 @@ impl WorkspaceView {
                 match res {
                     Ok(Ok((
                         core,
+                        backend_kind,
                         tables,
                         first_loaded,
                         saved_layout,
@@ -200,10 +226,15 @@ impl WorkspaceView {
                         first_views,
                     ))) => {
                         let current_active = this.active_table_name.clone();
+                        let is_pg_ready = matches!(backend_kind, BackendKind::Postgres);
                         this.db = DbBackend::Ready {
                             core: core.clone(),
-                            kind: BackendKind::Postgres,
-                            cache_key: Some(cache_key.clone()),
+                            kind: backend_kind,
+                            cache_key: if is_pg_ready {
+                                Some(cache_key.clone())
+                            } else {
+                                None
+                            },
                         };
                         this.table_state.update(cx, |table, _| {
                             table.delegate_mut().set_read_only(false);

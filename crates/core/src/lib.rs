@@ -13,6 +13,7 @@ pub mod pg;
 pub mod realtime;
 pub mod seed;
 pub mod service;
+pub mod sqlite_store;
 pub mod storage;
 pub mod store;
 pub mod templates;
@@ -92,6 +93,7 @@ pub use service::{
     CommandHandler, CoreService, EvaluatedRow, LoadedSnapshotWithRefs, QueryRowsResult,
     TreeNodeResult, UpsertFormulaResult,
 };
+pub use sqlite_store::SqliteStore;
 #[cfg(feature = "s3")]
 pub use storage::S3ObjectStore;
 pub use storage::{

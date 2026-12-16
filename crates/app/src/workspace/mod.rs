@@ -184,6 +184,7 @@ struct CachedTable {
 #[derive(Clone)]
 pub(super) enum BackendKind {
     Postgres,
+    Sqlite { display_name: String },
     Demo { reason: String },
 }
 
@@ -355,8 +356,17 @@ fn hydrate_cold_start(
     match TeabloomConfig::load() {
         Ok((cfg, source)) => {
             let source_label = config_source_label(&source);
-            let cache_key = cache_key_for_database_url(&cfg.database_url);
-            let manifest = disk_cache.and_then(|c| c.load_manifest(&cache_key));
+            let is_sqlite = TeabloomConfig::is_sqlite_url(&cfg.database_url);
+            let cache_key = if is_sqlite {
+                String::new()
+            } else {
+                cache_key_for_database_url(&cfg.database_url)
+            };
+            let manifest = if is_sqlite {
+                None
+            } else {
+                disk_cache.and_then(|c| c.load_manifest(&cache_key))
+            };
             let saved_layout = manifest.as_ref().and_then(|m| m.saved_layout.clone());
             let cached_tables_list = manifest
                 .as_ref()
@@ -905,6 +915,36 @@ impl WorkspaceView {
                 ..
             }
         )
+    }
+
+    pub(super) fn is_sqlite_connected(&self) -> bool {
+        matches!(
+            self.db,
+            DbBackend::Ready {
+                kind: BackendKind::Sqlite { .. },
+                ..
+            }
+        )
+    }
+
+    pub(super) fn is_persistent_backend(&self) -> bool {
+        matches!(
+            self.db,
+            DbBackend::Ready {
+                kind: BackendKind::Postgres | BackendKind::Sqlite { .. },
+                ..
+            }
+        )
+    }
+
+    pub(super) fn sqlite_display_name(&self) -> Option<&str> {
+        match &self.db {
+            DbBackend::Ready {
+                kind: BackendKind::Sqlite { display_name },
+                ..
+            } => Some(display_name.as_str()),
+            _ => None,
+        }
     }
 
     pub(super) fn is_demo_mode(&self) -> bool {

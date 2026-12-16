@@ -22,6 +22,7 @@ use crate::tree::TableSnapshot;
 #[serde(rename_all = "snake_case")]
 pub enum StoreKind {
     Postgres,
+    Sqlite,
     InMemory,
 }
 

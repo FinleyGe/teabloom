@@ -2418,7 +2418,7 @@ fn insert_seed_rows_inner(
     Ok(())
 }
 
-fn coerce_cell_for_column(col: &ColumnSchema, val: &CellValue) -> Result<CellValue> {
+pub(crate) fn coerce_cell_for_column(col: &ColumnSchema, val: &CellValue) -> Result<CellValue> {
     match (col.col_type, val) {
         (_, CellValue::Null) => Ok(CellValue::Null),
         (ColType::Text | ColType::SingleSelect, CellValue::Text(s)) => Ok(CellValue::Text(s.clone())),
@@ -2448,7 +2448,7 @@ fn coerce_cell_for_column(col: &ColumnSchema, val: &CellValue) -> Result<CellVal
     }
 }
 
-fn row_to_audit_map(
+pub(crate) fn row_to_audit_map(
     schema: &TableSchema,
     row: &RowData,
 ) -> serde_json::Map<String, serde_json::Value> {
@@ -2470,7 +2470,7 @@ fn row_to_audit_map(
     map
 }
 
-fn extract_audit_row_values(
+pub(crate) fn extract_audit_row_values(
     schema: &TableSchema,
     snapshot_map: &serde_json::Map<String, serde_json::Value>,
 ) -> (Option<RowId>, f64, BTreeMap<String, CellValue>, Vec<String>) {
@@ -2515,7 +2515,7 @@ fn extract_audit_row_values(
     (parent_id, sort_order, typed, skipped)
 }
 
-fn parse_json_values_strict(
+pub(crate) fn parse_json_values_strict(
     schema: &TableSchema,
     raw: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<BTreeMap<String, CellValue>> {
@@ -2533,7 +2533,7 @@ fn parse_json_values_strict(
     Ok(typed)
 }
 
-fn resolve_batch_target_id(
+pub(crate) fn resolve_batch_target_id(
     op_index: usize,
     id: Option<RowId>,
     client_ref: Option<&str>,
@@ -2550,7 +2550,7 @@ fn resolve_batch_target_id(
     }
 }
 
-fn prefix_batch_err(op_index: usize, err: CoreError) -> CoreError {
+pub(crate) fn prefix_batch_err(op_index: usize, err: CoreError) -> CoreError {
     match err {
         CoreError::VersionConflict { .. }
         | CoreError::CycleDetected { .. }

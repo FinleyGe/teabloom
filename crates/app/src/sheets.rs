@@ -1357,8 +1357,16 @@ impl StorageForm {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatabaseBackendMode {
+    Sqlite,
+    Postgres,
+}
+
 pub struct ConnectionForm {
+    pub backend_mode: DatabaseBackendMode,
     pub url_input: Entity<InputState>,
+    pub sqlite_path_input: Entity<InputState>,
     pub testing: bool,
     pub error: Option<String>,
     pub status: Option<String>,
@@ -1378,17 +1386,51 @@ impl ConnectionForm {
             .or_else(TeabloomConfig::env_database_url)
             .unwrap_or_default();
 
+        let is_sqlite = TeabloomConfig::is_sqlite_url(&prefill);
+        let backend_mode = if is_sqlite {
+            DatabaseBackendMode::Sqlite
+        } else {
+            DatabaseBackendMode::Postgres
+        };
+
+        let pg_prefill = if is_sqlite {
+            String::new()
+        } else {
+            prefill.clone()
+        };
+        let default_sqlite_str = TeabloomConfig::default_sqlite_path()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "~/.local/share/teabloom/workspace.db".to_string());
+        let sqlite_prefill = if is_sqlite {
+            prefill
+                .trim()
+                .strip_prefix("sqlite://")
+                .unwrap_or(prefill.trim())
+                .to_string()
+        } else {
+            default_sqlite_str.clone()
+        };
+
         let url_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
-                .placeholder("postgres://user:password@host:5432/teabloom");
-            if !prefill.is_empty() {
-                s.set_value(&prefill, window, cx);
+                .placeholder("postgres://user:***@host:5432/teabloom");
+            if !pg_prefill.is_empty() {
+                s.set_value(&pg_prefill, window, cx);
                 s.set_masked(true, window, cx);
             }
             s
         });
+        let sqlite_path_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(&default_sqlite_str);
+            if !sqlite_prefill.is_empty() {
+                s.set_value(&sqlite_prefill, window, cx);
+            }
+            s
+        });
         Self {
+            backend_mode,
             url_input,
+            sqlite_path_input,
             testing: false,
             error: None,
             status: None,

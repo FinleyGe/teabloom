@@ -91,22 +91,149 @@ impl TeabloomConfig {
             .filter(|s| !s.is_empty())
     }
 
-    /// Validate that `database_url` is a non-empty PostgreSQL connection string.
+    /// Default local SQLite database file path
+    /// (`dirs::data_local_dir()/teabloom/workspace.db`, falling back to
+    /// `~/.config/teabloom/workspace.db`).
+    pub fn default_sqlite_path() -> Option<PathBuf> {
+        dirs::data_local_dir()
+            .map(|dir| dir.join("teabloom").join("workspace.db"))
+            .or_else(|| {
+                dirs::home_dir()
+                    .map(|home| home.join(".config").join("teabloom").join("workspace.db"))
+            })
+    }
+
+    /// Build a `sqlite://<path>` connection URI from a filesystem path.
+    pub fn sqlite_url_for_path(path: &Path) -> String {
+        format!("sqlite://{}", path.to_string_lossy())
+    }
+
+    /// Returns `true` if `url` targets a SQLite backend (`sqlite://...` or `sqlite::memory:`).
+    pub fn is_sqlite_url(url: &str) -> bool {
+        let trimmed = url.trim();
+        trimmed == "sqlite::memory:" || trimmed.starts_with("sqlite://")
+    }
+
+    /// Returns `true` if `url` targets a PostgreSQL backend (`postgres://...` or `postgresql://...`).
+    pub fn is_postgres_url(url: &str) -> bool {
+        let trimmed = url.trim();
+        trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://")
+    }
+
+    /// Resolve and validate a `sqlite://` or `sqlite::memory:` URL into an optional expanded path.
+    ///
+    /// - Returns `Ok(None)` for `sqlite::memory:`.
+    /// - Expands leading `~/` against the user's home directory.
+    /// - Rejects empty paths, bare `~`, trailing path separators, or existing directory paths.
+    pub fn resolve_sqlite_path(url: &str) -> Result<Option<PathBuf>> {
+        let trimmed = url.trim();
+        if trimmed == "sqlite::memory:" {
+            return Ok(None);
+        }
+        let Some(raw_rest) = trimmed.strip_prefix("sqlite://") else {
+            return Err(CoreError::InvalidValue {
+                column: "database_url".to_string(),
+                expected: "sqlite://<path> or sqlite::memory:".to_string(),
+                detail: "SQLite URL must start with sqlite:// or equal sqlite::memory:".to_string(),
+            });
+        };
+        let raw_path = raw_rest.split('?').next().unwrap_or("").trim();
+        if raw_path.is_empty() {
+            return Err(CoreError::InvalidValue {
+                column: "database_url".to_string(),
+                expected: "sqlite://<path>".to_string(),
+                detail: "SQLite database path cannot be empty".to_string(),
+            });
+        }
+        if raw_path == ":memory:" {
+            return Ok(None);
+        }
+        if raw_path.ends_with('/') || raw_path.ends_with('\\') {
+            return Err(CoreError::InvalidValue {
+                column: "database_url".to_string(),
+                expected: "sqlite://<file-path>".to_string(),
+                detail: "SQLite database path must point to a file, not a directory".to_string(),
+            });
+        }
+
+        let expanded = if raw_path == "~" {
+            return Err(CoreError::InvalidValue {
+                column: "database_url".to_string(),
+                expected: "sqlite://~/path/to/workspace.db".to_string(),
+                detail: "SQLite database path must point to a file, not a directory".to_string(),
+            });
+        } else if let Some(rel) = raw_path.strip_prefix("~/") {
+            let rel = rel.trim_start_matches('/');
+            if rel.is_empty() {
+                return Err(CoreError::InvalidValue {
+                    column: "database_url".to_string(),
+                    expected: "sqlite://~/path/to/workspace.db".to_string(),
+                    detail: "SQLite database path must point to a file, not a directory"
+                        .to_string(),
+                });
+            }
+            let home = dirs::home_dir().ok_or_else(|| {
+                CoreError::ConfigMissing(
+                    "Could not determine user home directory to expand `~/`".to_string(),
+                )
+            })?;
+            home.join(rel)
+        } else {
+            PathBuf::from(raw_path)
+        };
+
+        if expanded.as_os_str().is_empty()
+            || expanded.file_name().is_none()
+            || (expanded.exists() && expanded.is_dir())
+        {
+            return Err(CoreError::InvalidValue {
+                column: "database_url".to_string(),
+                expected: "sqlite://<file-path>".to_string(),
+                detail: format!(
+                    "SQLite database path `{}` must be a file path, not a directory",
+                    expanded.display()
+                ),
+            });
+        }
+
+        Ok(Some(expanded))
+    }
+
+    /// Short human-friendly filename label for status bar display (e.g. `workspace.db` or `:memory:`).
+    pub fn sqlite_display_name(url: &str) -> String {
+        match Self::resolve_sqlite_path(url) {
+            Ok(Some(path)) => path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.display().to_string()),
+            Ok(None) => ":memory:".to_string(),
+            Err(_) => url.trim().to_string(),
+        }
+    }
+
+    /// Validate that `database_url` is a supported PostgreSQL or SQLite connection string.
     pub fn validate(&self) -> Result<String> {
         let trimmed = self.database_url.trim();
         if trimmed.is_empty() {
             return Err(CoreError::ConfigMissing(
-                "PostgreSQL connection URL cannot be empty".to_string(),
+                "Database connection URL cannot be empty".to_string(),
             ));
         }
-        if !trimmed.starts_with("postgres://") && !trimmed.starts_with("postgresql://") {
-            return Err(CoreError::InvalidValue {
-                column: "database_url".to_string(),
-                expected: "postgres://... or postgresql://...".to_string(),
-                detail: "URL must start with postgres:// or postgresql://".to_string(),
-            });
+        if Self::is_postgres_url(trimmed) {
+            return Ok(trimmed.to_string());
         }
-        Ok(trimmed.to_string())
+        if Self::is_sqlite_url(trimmed) {
+            return match Self::resolve_sqlite_path(trimmed)? {
+                Some(path) => Ok(Self::sqlite_url_for_path(&path)),
+                None => Ok("sqlite::memory:".to_string()),
+            };
+        }
+        Err(CoreError::InvalidValue {
+            column: "database_url".to_string(),
+            expected: "postgres://..., postgresql://..., sqlite://..., or sqlite::memory:"
+                .to_string(),
+            detail: "URL must start with postgres://, postgresql://, or sqlite://".to_string(),
+        })
     }
 
     /// Atomically persist this config (requiring a valid `database_url`) to
@@ -794,7 +921,7 @@ mod tests {
     }
 
     #[test]
-    fn config_validation_rejects_empty_and_non_postgres_urls() {
+    fn config_validation_accepts_postgres_and_sqlite_and_rejects_invalid() {
         assert!(
             TeabloomConfig {
                 database_url: "   ".to_string(),
@@ -819,6 +946,72 @@ mod tests {
             .validate()
             .is_ok()
         );
+        assert_eq!(
+            TeabloomConfig {
+                database_url: "  sqlite::memory:  ".to_string(),
+                ..Default::default()
+            }
+            .validate()
+            .unwrap(),
+            "sqlite::memory:"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "teabloom-sqlite-val-{}-{}",
+            std::process::id(),
+            CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let db_file = dir.join("workspace.db");
+        let url = TeabloomConfig::sqlite_url_for_path(&db_file);
+        assert!(TeabloomConfig::is_sqlite_url(&url));
+        assert!(!TeabloomConfig::is_postgres_url(&url));
+        assert_eq!(
+            TeabloomConfig {
+                database_url: url.clone(),
+                ..Default::default()
+            }
+            .validate()
+            .unwrap(),
+            url
+        );
+        assert_eq!(TeabloomConfig::sqlite_display_name(&url), "workspace.db");
+
+        // Reject empty path, trailing slash, bare ~, and existing directory path.
+        for bad in [
+            "sqlite://",
+            "sqlite://   ",
+            "sqlite:///tmp/",
+            "sqlite://~",
+            "sqlite://~/",
+            &format!("sqlite://{}", dir.display()),
+        ] {
+            assert!(
+                TeabloomConfig {
+                    database_url: bad.to_string(),
+                    ..Default::default()
+                }
+                .validate()
+                .is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+
+        // `~/` expands against home_dir.
+        if let Some(home) = dirs::home_dir() {
+            let expanded = TeabloomConfig {
+                database_url: "sqlite://~/teabloom-test/local.db".to_string(),
+                ..Default::default()
+            }
+            .validate()
+            .expect("tilde path should expand");
+            let expected =
+                TeabloomConfig::sqlite_url_for_path(&home.join("teabloom-test/local.db"));
+            assert_eq!(expanded, expected);
+        }
+
+        assert!(TeabloomConfig::default_sqlite_path().is_some());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

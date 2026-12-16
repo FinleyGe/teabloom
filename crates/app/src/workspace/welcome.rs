@@ -12,7 +12,7 @@ use gpui_kit::{
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use teabloom_core::{
-    AuditContext, CoreError, TeabloomConfig, TemplateId, TemplateLocale, ViewType,
+    AuditContext, CoreError, SqliteStore, TeabloomConfig, TemplateId, TemplateLocale, ViewType,
     all_template_specs, build_template_batch_ops, resolve_unique_table_name, template_spec,
 };
 
@@ -25,18 +25,17 @@ use super::*;
 pub const ONBOARDING_TOTAL_STEPS: usize = 4;
 
 /// Launch mode cards rendered on the Welcome screen.
-/// `LocalSqliteComingSoon` reserves the extension slot for P2-1b.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchModeSlot {
     ConnectPostgreSql,
-    LocalSqliteComingSoon,
+    LocalSqlite,
     DemoMode,
 }
 
 impl LaunchModeSlot {
     pub const ALL: [Self; 3] = [
         Self::ConnectPostgreSql,
-        Self::LocalSqliteComingSoon,
+        Self::LocalSqlite,
         Self::DemoMode,
     ];
 }
@@ -44,6 +43,7 @@ impl LaunchModeSlot {
 pub(super) struct WelcomeState {
     pub(super) focus_handle: FocusHandle,
     pub(super) creating_template: Option<TemplateId>,
+    pub(super) activating_sqlite: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -105,6 +105,7 @@ impl WorkspaceView {
         self.welcome_state = Some(WelcomeState {
             focus_handle,
             creating_template: None,
+            activating_sqlite: false,
         });
         window.defer(cx, move |window, cx| {
             focus_clone.focus(window, cx);
@@ -309,6 +310,8 @@ impl WorkspaceView {
         let locale = current_locale(cx);
         let is_dark = theme.is_dark();
         let is_pg_connected = self.is_postgres_connected();
+        let is_sqlite_connected = self.is_sqlite_connected();
+        let activating_sqlite = state.activating_sqlite;
         let is_read_only = self.is_read_only();
         let creating_template = state.creating_template;
         let specs = all_template_specs(to_template_locale(locale));
@@ -443,6 +446,8 @@ impl WorkspaceView {
                                                         self.render_launch_slot_card(
                                                             slot,
                                                             is_pg_connected,
+                                                            is_sqlite_connected,
+                                                            activating_sqlite,
                                                             card_bg,
                                                             accent,
                                                             locale,
@@ -708,10 +713,91 @@ impl WorkspaceView {
         )
     }
 
+    pub fn activate_default_sqlite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_sqlite_connected() {
+            self.dismiss_welcome_screen(true, window, cx);
+            return;
+        }
+        let Some(default_path) = TeabloomConfig::default_sqlite_path() else {
+            let locale = current_locale(cx);
+            self.banner = Some(BannerMessage {
+                kind: BannerKind::Error,
+                text: locale.welcome_slot_sqlite_failed("Could not resolve local data directory"),
+            });
+            cx.notify();
+            return;
+        };
+        let url = TeabloomConfig::sqlite_url_for_path(&default_path);
+        if let Some(w) = &mut self.welcome_state {
+            if w.activating_sqlite {
+                return;
+            }
+            w.activating_sqlite = true;
+        }
+        cx.notify();
+
+        let test_url = url.clone();
+        let rx = self.tokio.spawn(async move {
+            let _store = SqliteStore::connect(&test_url).await?;
+            Ok::<_, CoreError>(())
+        });
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = rx.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if let Some(w) = &mut this.welcome_state {
+                    w.activating_sqlite = false;
+                }
+                let locale = current_locale(cx);
+                match res {
+                    Ok(Ok(())) => {
+                        let save_cfg = TeabloomConfig {
+                            database_url: url.clone(),
+                            ..Default::default()
+                        };
+                        match save_cfg.save_to_default_path() {
+                            Ok(_) => {
+                                this.url_override = Some(url);
+                                this.table_cache.clear();
+                                this.banner = None;
+                                this.dismiss_welcome_screen(true, window, cx);
+                                this.connect_postgres(window, cx);
+                            }
+                            Err(err) => {
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Error,
+                                    text: locale.welcome_slot_sqlite_failed(&err.to_string()),
+                                });
+                            }
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        this.banner = Some(BannerMessage {
+                            kind: BannerKind::Error,
+                            text: locale.welcome_slot_sqlite_failed(&err.to_string()),
+                        });
+                    }
+                    Err(_) => {
+                        this.banner = Some(BannerMessage {
+                            kind: BannerKind::Error,
+                            text: locale
+                                .welcome_slot_sqlite_failed("background worker stopped"),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_launch_slot_card(
         &self,
         slot: LaunchModeSlot,
         is_pg_connected: bool,
+        is_sqlite_connected: bool,
+        activating_sqlite: bool,
         card_bg: gpui_kit::Hsla,
         accent: gpui_kit::Hsla,
         locale: Locale,
@@ -787,72 +873,88 @@ impl WorkspaceView {
                 )
                 .into_any_element(),
 
-            LaunchModeSlot::LocalSqliteComingSoon => v_flex()
-                .flex_1()
-                .min_w_0()
-                .p_4()
-                .gap_3()
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(theme.border.opacity(0.65))
-                .bg(card_bg.opacity(0.55))
-                .opacity(0.75)
-                .justify_between()
-                .child(
-                    v_flex()
-                        .gap_2()
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            Icon::new(IconName::HardDrive)
-                                                .size(px(16.0))
-                                                .text_color(theme.muted_foreground),
-                                        )
-                                        .child(
+            LaunchModeSlot::LocalSqlite => {
+                let cta = if is_sqlite_connected {
+                    locale.welcome_slot_sqlite_active_cta()
+                } else {
+                    locale.welcome_slot_sqlite_cta()
+                };
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .p_4()
+                    .gap_3()
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(if is_sqlite_connected {
+                        accent.opacity(0.65)
+                    } else {
+                        theme.border
+                    })
+                    .bg(card_bg)
+                    .justify_between()
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Icon::new(IconName::HardDrive)
+                                                    .size(px(16.0))
+                                                    .text_color(accent),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(theme.foreground)
+                                                    .child(locale.welcome_slot_sqlite_title()),
+                                            ),
+                                    )
+                                    .when(is_sqlite_connected, |el| {
+                                        el.child(
                                             div()
-                                                .text_sm()
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .text_color(theme.foreground)
-                                                .child(locale.welcome_slot_sqlite_title()),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(999.0))
-                                        .bg(theme.secondary)
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(locale.welcome_slot_coming_soon()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(locale.welcome_slot_sqlite_desc()),
-                        ),
-                )
-                .child(
-                    Button::new("welcome-slot-sqlite-btn")
-                        .small()
-                        .w_full()
-                        .outline()
-                        .disabled(true)
-                        .label(locale.welcome_slot_coming_soon()),
-                )
-                .into_any_element(),
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(999.0))
+                                                .bg(accent.opacity(0.14))
+                                                .text_xs()
+                                                .text_color(accent)
+                                                .child(locale.welcome_slot_pg_connected_badge()),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(locale.welcome_slot_sqlite_desc()),
+                            ),
+                    )
+                    .child(
+                        Button::new("welcome-slot-sqlite-btn")
+                            .small()
+                            .w_full()
+                            .primary()
+                            .loading(activating_sqlite)
+                            .disabled(activating_sqlite)
+                            .label(cta)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.activate_default_sqlite(window, cx);
+                            })),
+                    )
+                    .into_any_element()
+            }
 
             LaunchModeSlot::DemoMode => {
-                let cta = if is_pg_connected {
+                let cta = if is_pg_connected || is_sqlite_connected {
                     locale.welcome_slot_demo_continue_cta()
                 } else {
                     locale.welcome_slot_demo_cta()
@@ -920,7 +1022,7 @@ impl WorkspaceView {
         let is_dark = theme.is_dark();
         let accent = theme::live_accent(is_dark);
         let is_macos = cfg!(target_os = "macos");
-        let is_pg = self.is_postgres_connected();
+        let is_pg = self.is_persistent_backend();
         let step = state.step.min(ONBOARDING_TOTAL_STEPS - 1);
         let is_last = step + 1 >= ONBOARDING_TOTAL_STEPS;
 

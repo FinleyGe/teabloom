@@ -43,8 +43,8 @@ P0 全部 4 项已完成并合入主线，详见实施记录 [docs/plans/mcp-and
 
 P2 第一波基座（P2-1 `WorkspaceStore` 抽象）已落地，解锁 P2 第二波待自动拉取条目：
 
-- [ ] **[P2-1b] 单机 SQLite 本地存储后端**
-  - 基于 `WorkspaceStore` trait 新增单机本地 SQLite 存储后端（零外部数据库依赖、开箱即用本地文件持久化、保持公式/视图/审计语义一致）。
+- [x] **[P2-1b] 单机 SQLite 本地存储后端**
+  - 已交付：启用 workspace 既有 `sqlx` 的 `sqlite` feature（bundled `libsqlite3`，零外部数据库依赖、零 PG Migration），新增 `StoreKind::Sqlite` 与 `SqliteStore`（`crates/core/src/sqlite_store.rs`），打开时强制启用 `WAL`、`synchronous = NORMAL`、`foreign_keys = ON`、`busy_timeout = 5000` 及 Unix `0700`/`0600` 权限，基于内部元数据表 + 结构化行表（`_tb_rows` + `values_json`）与 `BEGIN IMMEDIATE` 事务完整实现 `WorkspaceStore` + `ChangeSubscriber`（`subscribe_changes()` 返回 `Ok(None)`），保持 DDL、防环、乐观锁、原子 `adjust_numeric`、批量/导入/粘贴原子回滚、多视图、布局、行级审计与 `rollback_row_to_audit` 语义一致；扩展 `TeabloomConfig` 支持 `sqlite://<path>`（含 `~/` 展开与空/目录路径校验）及 `default_sqlite_path()`/`sqlite_url_for_path()`；桌面端激活欢迎页「本地单机文件（SQLite）」一键开箱启用、`Settings → Database` 支持 `Local SQLite / PostgreSQL` 切换与路径预检保存、区分 `is_persistent_backend()`（PG + SQLite 开启审计回滚与 Seed 工具）与 `is_postgres_connected()`（仅 PG 使用 SWR `DiskCache` 与 Live sync）、底栏展示 `SQLite · <filename>` 并完善 EN/`zh-CN` 双语；`teabloom-mcp` 同步支持 `sqlite://` 共用同一本地文件（`actor_source = mcp`），22 个 MCP 工具与 QuickJS 公式零契约改动兼容。
 - [ ] **[P2-2] 用户管理（多用户、多 Workspace）**
   - 多用户账户与权限隔离、多逻辑 Workspace（多库 / Schema / 逻辑名与物理名解耦）创建与切换，以及远期服务端 API 与多租户存储扩展（复用 `AuditContext` 归因与结构化 Mutation）。
 - [x] **[P2-4] 图片/附件列与对象存储（可选 S3 依赖）**

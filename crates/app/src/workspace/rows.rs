@@ -669,9 +669,9 @@ impl WorkspaceView {
         }
     }
 
-    /// Returns `true` when connected to a live PostgreSQL database (not Demo or Connecting).
+    /// Returns `true` when connected to a persistent backend (PostgreSQL or local SQLite).
     pub fn is_pg_connected(&self) -> bool {
-        self.is_postgres_connected()
+        self.is_persistent_backend()
     }
 
     /// Returns the audit entry ID currently being rolled back, if any.

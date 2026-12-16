@@ -42,7 +42,7 @@ impl WorkspaceView {
         let theme = cx.theme().clone();
         let locale = current_locale(cx);
         let is_dark = theme.is_dark();
-        let is_pg = self.is_postgres_connected();
+        let is_persistent = self.is_persistent_backend();
         let is_connecting = matches!(
             self.loading_phase,
             LoadingPhase::ConnectingInitial { .. } | LoadingPhase::RevalidatingCache { .. }
@@ -65,7 +65,7 @@ impl WorkspaceView {
             matches!(self.loading_phase, LoadingPhase::ConnectingInitial { .. })
                 && self.tables.is_empty();
 
-        let status_dot = if is_pg {
+        let status_dot = if is_persistent {
             theme::live_accent(is_dark)
         } else if is_offline_cached {
             theme::error_color(is_dark)
@@ -85,7 +85,7 @@ impl WorkspaceView {
             (DbBackend::Connecting { .. }, _) => locale.status_connecting(),
             (
                 DbBackend::Ready {
-                    kind: BackendKind::Postgres,
+                    kind: BackendKind::Postgres | BackendKind::Sqlite { .. },
                     ..
                 },
                 LoadingPhase::Seeding { .. },
@@ -103,6 +103,13 @@ impl WorkspaceView {
                     locale.status_connected()
                 }
             }
+            (
+                DbBackend::Ready {
+                    kind: BackendKind::Sqlite { .. },
+                    ..
+                },
+                _,
+            ) => locale.status_sqlite_local(),
             (
                 DbBackend::Ready {
                     kind: BackendKind::Demo { .. },
@@ -2261,6 +2268,10 @@ impl WorkspaceView {
             } => locale
                 .status_pg_connected(self.live_sync_active, cached_count)
                 .into(),
+            DbBackend::Ready {
+                kind: BackendKind::Sqlite { display_name },
+                ..
+            } => format!("SQLite · {display_name}").into(),
             DbBackend::Ready {
                 kind: BackendKind::Demo { .. },
                 ..

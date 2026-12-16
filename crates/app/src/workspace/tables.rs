@@ -266,7 +266,7 @@ impl WorkspaceView {
         match &self.db {
             DbBackend::Ready {
                 core,
-                kind: BackendKind::Postgres,
+                kind: BackendKind::Postgres | BackendKind::Sqlite { .. },
                 ..
             } => {
                 let core = core.clone();

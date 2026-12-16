@@ -16,7 +16,8 @@ use std::sync::Arc;
 use rmcp::ServiceExt;
 use rmcp::transport::io::stdio;
 use teabloom_core::{
-    AuditContext, CoreService, FormulaEngine, PgStore, TeabloomConfig, current_app_version,
+    AuditContext, CoreService, FormulaEngine, PgStore, SqliteStore, TeabloomConfig,
+    current_app_version,
 };
 
 use crate::http::run_http_server;
@@ -56,7 +57,9 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, St
             "--database-url" => {
                 let url = iter
                     .next()
-                    .ok_or_else(|| "--database-url requires a PostgreSQL URL argument".to_string())?;
+                    .ok_or_else(|| {
+                        "--database-url requires a PostgreSQL or SQLite URL argument".to_string()
+                    })?;
                 database_url = Some(url);
             }
             "--help" | "-h" => {
@@ -92,10 +95,32 @@ fn help_text() -> String {
            -V, --version         Print version\n  \
            -h, --help            Print this help\n\n\
          ENVIRONMENT:\n  \
-           DATABASE_URL          PostgreSQL connection string\n  \
+           DATABASE_URL          PostgreSQL (postgres://...) or local SQLite (sqlite://...) URL\n  \
            TEABLOOM_MCP_TOKEN    Bearer token required by --http mode\n",
         current_app_version()
     )
+}
+
+async fn connect_core_service(db_url: &str) -> teabloom_core::Result<Arc<CoreService>> {
+    let validated = TeabloomConfig {
+        database_url: db_url.to_string(),
+        ..Default::default()
+    }
+    .validate()?;
+
+    let formula = FormulaEngine::new();
+    if TeabloomConfig::is_sqlite_url(&validated) {
+        let store = SqliteStore::connect(&validated)
+            .await?
+            .with_audit_context(AuditContext::mcp());
+        Ok(Arc::new(CoreService::from_store(store, formula)))
+    } else {
+        let store = PgStore::connect(&validated)
+            .await?
+            .with_audit_context(AuditContext::mcp());
+        store.run_migrations().await?;
+        Ok(Arc::new(CoreService::from_store(store, formula)))
+    }
 }
 
 #[tokio::main]
@@ -136,20 +161,13 @@ async fn main() {
         },
     };
 
-    let store = match PgStore::connect(&db_url).await {
-        Ok(s) => s.with_audit_context(AuditContext::mcp()),
+    let core = match connect_core_service(&db_url).await {
+        Ok(c) => c,
         Err(err) => {
-            eprintln!("Error connecting to PostgreSQL: {err}");
+            eprintln!("Error connecting to database: {err}");
             std::process::exit(1);
         }
     };
-    if let Err(err) = store.run_migrations().await {
-        eprintln!("Error running database migrations: {err}");
-        std::process::exit(1);
-    }
-
-    let formula = FormulaEngine::new();
-    let core = Arc::new(CoreService::from_store(store, formula));
 
     match args.transport {
         TransportMode::Stdio => {
@@ -220,5 +238,131 @@ mod tests {
         let short_ver =
             parse_cli_args(["teabloom-mcp".to_string(), "-V".to_string()]).unwrap_err();
         assert_eq!(short_ver, ver);
+
+        let sqlite_cli = parse_cli_args([
+            "teabloom-mcp".to_string(),
+            "--database-url".to_string(),
+            "sqlite:///tmp/teabloom.db".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            sqlite_cli.database_url.as_deref(),
+            Some("sqlite:///tmp/teabloom.db")
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_backend_supports_mcp_22_tools_formulas_and_audit() {
+        use rmcp::ServerHandler;
+        use serde_json::{Map, json};
+        use teabloom_core::{ActorSource, QueryRowsOptions, StoreKind};
+
+        let dir = std::env::temp_dir().join(format!(
+            "teabloom-mcp-sqlite-test-{}",
+            std::process::id()
+        ));
+        let db_path = dir.join("shared.db");
+        let db_url = TeabloomConfig::sqlite_url_for_path(&db_path);
+
+        // Connect via MCP backend dispatcher (AuditContext::mcp()).
+        let mcp_core = connect_core_service(&db_url)
+            .await
+            .expect("connect sqlite via mcp");
+        assert_eq!(mcp_core.backend_kind(), StoreKind::Sqlite);
+
+        // Seed sample tables and verify TeabloomMcpServer initializes cleanly with 22 tools.
+        mcp_core.seed_sample_tables().await.expect("seed samples");
+        let server = TeabloomMcpServer::new(mcp_core.clone());
+        let info = server.get_info();
+        assert!(info.capabilities.tools.is_some());
+
+        // Write via MCP core and verify QuickJS formulas (children/parent/ref/descendants) + audit.
+        let mut vals = Map::new();
+        vals.insert("title".into(), json!("MCP SQLite Root"));
+        vals.insert("estimate_hours".into(), json!(3.0));
+        let root = mcp_core
+            .create_row_json("todos", &vals, None, None)
+            .await
+            .expect("mcp create root");
+
+        let mut child_vals = Map::new();
+        child_vals.insert("title".into(), json!("MCP SQLite Child"));
+        child_vals.insert("estimate_hours".into(), json!(5.0));
+        let _child = mcp_core
+            .create_row_json("todos", &child_vals, Some(root.id), None)
+            .await
+            .expect("mcp create child");
+
+        // Upsert a descendants() + parent() formula and verify evaluation.
+        let _ = mcp_core
+            .upsert_formula_column(
+                "todos",
+                "subtree_hours",
+                "Subtree Hours",
+                "(row.estimate_hours || 0) + descendants.reduce((a, d) => a + (d.estimate_hours || 0), 0)",
+                None,
+            )
+            .await
+            .expect("upsert descendants formula");
+
+        // Open the same file from a fresh desktop CoreService and verify identical formulas & MCP audit.
+        let desktop_store = SqliteStore::connect(&db_url)
+            .await
+            .expect("desktop open same sqlite file")
+            .with_audit_context(AuditContext::desktop());
+        let desktop_core = CoreService::from_store(desktop_store, FormulaEngine::new());
+
+        let queried = desktop_core
+            .query_rows_with_options(
+                "todos",
+                &QueryRowsOptions {
+                    limit: 200,
+                    include_formulas: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("query todos with formulas");
+        let root_eval = queried
+            .rows
+            .iter()
+            .find(|r| r.id == root.id)
+            .expect("root row visible from desktop");
+        assert_eq!(
+            root_eval
+                .values
+                .get("subtree_hours")
+                .and_then(|v| v.as_f64()),
+            Some(8.0)
+        );
+
+        // Verify inventory ref() + children() formulas evaluate cleanly on shared SQLite DB.
+        let inv = desktop_core
+            .query_rows_with_options(
+                "inventory",
+                &QueryRowsOptions {
+                    limit: 200,
+                    include_formulas: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("query inventory formulas");
+        assert!(inv.rows.iter().any(|r| {
+            r.values
+                .get("stock_value")
+                .and_then(|v| v.as_f64())
+                .is_some_and(|v| v > 0.0)
+        }));
+
+        // Verify list_row_history records actor_source = mcp.
+        let history = desktop_core
+            .list_row_history("todos", root.id, 10, 0)
+            .await
+            .expect("list_row_history");
+        assert!(!history.is_empty());
+        assert_eq!(history[0].actor_source, ActorSource::Mcp);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -14,16 +14,16 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use teabloom_core::{
-    CoreError, ObjectStore as _, PgStore, S3ObjectStore, TeabloomConfig, UpdateChannel,
-    current_app_version, format_bytes,
+    CoreError, ObjectStore as _, PgStore, S3ObjectStore, SqliteStore, TeabloomConfig,
+    UpdateChannel, current_app_version, format_bytes,
 };
 
 use crate::build_app_menus;
 use crate::i18n::{I18n, Locale, LocalePreference, current_locale, current_preference};
 use crate::sheets::{
-    McpBinaryStatus, McpClientTarget, McpTransportPreset, SettingsForm, SettingsSection,
-    build_claude_code_cli_command, build_mcp_config_snippet, build_mcp_http_launch_command,
-    resolve_teabloom_mcp_binary,
+    DatabaseBackendMode, McpBinaryStatus, McpClientTarget, McpTransportPreset, SettingsForm,
+    SettingsSection, build_claude_code_cli_command, build_mcp_config_snippet,
+    build_mcp_http_launch_command, resolve_teabloom_mcp_binary,
 };
 use crate::theme;
 
@@ -220,13 +220,31 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let raw_url = match &self.settings_page {
-            Some(settings) => settings
-                .connection
-                .url_input
-                .read(cx)
-                .value()
-                .trim()
-                .to_string(),
+            Some(settings) => match settings.connection.backend_mode {
+                DatabaseBackendMode::Sqlite => {
+                    let raw = settings
+                        .connection
+                        .sqlite_path_input
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .to_string();
+                    if raw.is_empty() {
+                        String::new()
+                    } else if raw == "sqlite::memory:" || raw.starts_with("sqlite://") {
+                        raw
+                    } else {
+                        format!("sqlite://{raw}")
+                    }
+                }
+                DatabaseBackendMode::Postgres => settings
+                    .connection
+                    .url_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string(),
+            },
             None => return,
         };
         let cfg = TeabloomConfig {
@@ -255,9 +273,13 @@ impl WorkspaceView {
 
         let test_url = validated_url.clone();
         let rx = self.tokio.spawn(async move {
-            let store = PgStore::connect(&test_url).await?;
-            // Lightweight round-trip check before persisting credentials.
-            store.run_migrations().await?;
+            if TeabloomConfig::is_sqlite_url(&test_url) {
+                let _store = SqliteStore::connect(&test_url).await?;
+            } else {
+                let store = PgStore::connect(&test_url).await?;
+                // Lightweight round-trip check before persisting credentials.
+                store.run_migrations().await?;
+            }
             Ok::<_, CoreError>(())
         });
 
@@ -325,7 +347,7 @@ impl WorkspaceView {
         let live_color = theme::live_accent(is_dark);
         let section = settings.section;
 
-        let is_pg = self.is_postgres_connected();
+        let is_persistent = self.is_persistent_backend();
         let is_connecting = matches!(
             self.loading_phase,
             LoadingPhase::ConnectingInitial { .. } | LoadingPhase::RevalidatingCache { .. }
@@ -338,7 +360,7 @@ impl WorkspaceView {
             }
         );
 
-        let db_dot_color = if is_pg {
+        let db_dot_color = if is_persistent {
             live_color
         } else if is_offline_cached || is_connecting {
             warn_color
@@ -1638,12 +1660,14 @@ impl WorkspaceView {
         let mono_font = theme.mono_font_family.clone();
 
         let conn = &settings.connection;
+        let backend_mode = conn.backend_mode;
         let testing = conn.testing;
         let error_text = conn.error.clone();
         let status_text = conn.status.clone();
         let env_override = conn.env_override_active;
 
         let is_pg = self.is_postgres_connected();
+        let sqlite_name = self.sqlite_display_name().map(ToOwned::to_owned);
         let is_connecting = matches!(
             self.loading_phase,
             LoadingPhase::ConnectingInitial { .. } | LoadingPhase::RevalidatingCache { .. }
@@ -1655,14 +1679,18 @@ impl WorkspaceView {
                 ..
             }
         );
-        let db_status_label = if is_pg {
-            locale.settings_pg_status_connected(self.live_sync_active)
+        let db_status_label: String = if let Some(ref filename) = sqlite_name {
+            locale.settings_sqlite_status_connected(filename)
+        } else if is_pg {
+            locale
+                .settings_pg_status_connected(self.live_sync_active)
+                .to_string()
         } else if is_offline_cached {
-            locale.settings_pg_status_offline()
+            locale.settings_pg_status_offline().to_string()
         } else if is_connecting {
-            locale.settings_pg_status_connecting()
+            locale.settings_pg_status_connecting().to_string()
         } else {
-            locale.settings_pg_status_demo()
+            locale.settings_pg_status_demo().to_string()
         };
         let cfg_path = TeabloomConfig::default_config_path()
             .map(|p| p.display().to_string())
@@ -1728,26 +1756,149 @@ impl WorkspaceView {
                             .child(
                                 v_flex()
                                     .w_full()
-                                    .gap_1()
+                                    .gap_2()
                                     .child(
                                         div()
                                             .text_xs()
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(fg)
-                                            .child(locale.settings_pg_uri_label()),
+                                            .child(locale.settings_db_mode_label()),
                                     )
                                     .child(
-                                        div().w_full().child(
-                                            Input::new(&conn.url_input).small().mask_toggle(),
-                                        ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(locale.settings_pg_hint(&cfg_path)),
+                                        h_flex()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("btn-db-mode-sqlite")
+                                                    .small()
+                                                    .icon(IconName::HardDrive)
+                                                    .label(locale.settings_db_mode_sqlite())
+                                                    .when(
+                                                        backend_mode == DatabaseBackendMode::Sqlite,
+                                                        |b| b.primary(),
+                                                    )
+                                                    .when(
+                                                        backend_mode != DatabaseBackendMode::Sqlite,
+                                                        |b| b.outline(),
+                                                    )
+                                                    .disabled(testing)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if let Some(s) = &mut this.settings_page {
+                                                            s.connection.backend_mode =
+                                                                DatabaseBackendMode::Sqlite;
+                                                            s.connection.error = None;
+                                                            cx.notify();
+                                                        }
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("btn-db-mode-postgres")
+                                                    .small()
+                                                    .icon(IconName::Database)
+                                                    .label(locale.settings_db_mode_postgres())
+                                                    .when(
+                                                        backend_mode
+                                                            == DatabaseBackendMode::Postgres,
+                                                        |b| b.primary(),
+                                                    )
+                                                    .when(
+                                                        backend_mode
+                                                            != DatabaseBackendMode::Postgres,
+                                                        |b| b.outline(),
+                                                    )
+                                                    .disabled(testing)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if let Some(s) = &mut this.settings_page {
+                                                            s.connection.backend_mode =
+                                                                DatabaseBackendMode::Postgres;
+                                                            s.connection.error = None;
+                                                            cx.notify();
+                                                        }
+                                                    })),
+                                            ),
                                     ),
                             )
+                            .when(backend_mode == DatabaseBackendMode::Sqlite, |el| {
+                                el.child(
+                                    v_flex()
+                                        .w_full()
+                                        .gap_1()
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .text_color(fg)
+                                                        .child(locale.settings_sqlite_path_label()),
+                                                )
+                                                .child(
+                                                    Button::new("btn-sqlite-reset-default")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .disabled(testing)
+                                                        .label(locale.settings_sqlite_reset_default())
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                if let (Some(s), Some(def)) = (
+                                                                    &this.settings_page,
+                                                                    TeabloomConfig::default_sqlite_path(),
+                                                                ) {
+                                                                    let val = def
+                                                                        .to_string_lossy()
+                                                                        .to_string();
+                                                                    s.connection
+                                                                        .sqlite_path_input
+                                                                        .update(cx, |inp, cx| {
+                                                                            inp.set_value(
+                                                                                &val, window, cx,
+                                                                            );
+                                                                        });
+                                                                }
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div().w_full().child(
+                                                Input::new(&conn.sqlite_path_input).small(),
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(locale.settings_sqlite_hint(&cfg_path)),
+                                        ),
+                                )
+                            })
+                            .when(backend_mode == DatabaseBackendMode::Postgres, |el| {
+                                el.child(
+                                    v_flex()
+                                        .w_full()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(fg)
+                                                .child(locale.settings_pg_uri_label()),
+                                        )
+                                        .child(
+                                            div().w_full().child(
+                                                Input::new(&conn.url_input).small().mask_toggle(),
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(locale.settings_pg_hint(&cfg_path)),
+                                        ),
+                                )
+                            })
                             .when(env_override, |el| {
                                 el.child(
                                     div()
@@ -1994,7 +2145,7 @@ impl WorkspaceView {
         let muted = theme.muted_foreground;
 
         let notice = settings.notice.clone();
-        let is_pg = self.is_postgres_connected();
+        let is_pg = self.is_persistent_backend();
         let is_seeding = matches!(self.loading_phase, LoadingPhase::Seeding { .. });
 
         v_flex()
