@@ -14,8 +14,8 @@ use crate::import_export::{
 use crate::model::{
     ActorSource, AuditContext, BatchRowOp, BatchWriteResult, CellValue, ChildDeletePolicy, ColType,
     ColumnOptions, ColumnSchema, ColumnUpdatePatch, GetTreeOptions, NewColumnDef, NewTableDef,
-    QueryRowsOptions, RollbackResult, RowAuditEntry, RowData, RowId, SortSpec, TableSchema,
-    TableSummary, ViewConfig, ViewDef, ViewType,
+    PageLayout, QueryRowsOptions, RollbackResult, RowAuditEntry, RowData, RowId, SortSpec,
+    TableSchema, TableSummary, ViewConfig, ViewDef, ViewType,
 };
 use crate::pg::PgStore;
 use crate::tree::{SortOrderPlan, TableSnapshot};
@@ -98,6 +98,18 @@ impl CoreService {
 
     pub async fn list_tables(&self) -> Result<Vec<TableSummary>> {
         self.store.list_tables().await
+    }
+
+    pub async fn load_page_layout(&self, name: &str) -> Result<Option<PageLayout>> {
+        self.store.load_page_layout(name).await
+    }
+
+    pub async fn save_page_layout(
+        &self,
+        name: &str,
+        dock_state_json: &serde_json::Value,
+    ) -> Result<PageLayout> {
+        self.store.save_page_layout(name, dock_state_json).await
     }
 
     pub async fn describe_table(&self, table: &str) -> Result<TableSchema> {

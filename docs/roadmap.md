@@ -34,8 +34,8 @@ P0 全部 4 项已完成并合入主线，详见实施记录 [docs/plans/mcp-and
 - [ ] **树形 Rollup 公式原语与实用列类型**（`P1-5a` `descendants` 递归汇总公式原语与 `P1-5b` 冻结首列/持久化列宽已交付；剩余实用列类型）
   - 已交付：`descendants` 只读递归后代公式原语（`(row, children, parent, ref, descendants)`、确定性先序 DFS + `_depth`/`_is_leaf` 只读元字段、DAG 防环与括号访问依赖分析、脏环防护与 64 层 / 10,000 后代显式 `#ERR` 护栏、同列冻结基对象复用与视图无关规范逻辑树求值，确保 TreeGrid / Flat Grid / MCP 一致性），以及 **冻结首列与持久化列宽（`P1-5b`）**（`ViewConfig` 向后兼容扩展 `freeze_first_column` 默认 `true` 与 `column_widths` `[64, 960]` clamp/过滤，零 DB Migration 并保持 `extra` 未知键透传；桌面端 `TreeGrid`/`Grid` 视图级冻结左侧勾选/行号/主列开关，覆盖工具栏 `Fields` 下拉菜单、主列右键菜单、原生 `View` 菜单与命令面板且在 Kanban 视图隐藏；订阅 `TableEvent::ColumnWidthsChanged` 1px 取整 + 0.5px 变更阈值 + 350ms 防抖持久化并同步切表/切视图/重启还原；升级 `fit_column` 双击分隔线按表头与前 500 行可见内容含树缩进自动适配并支持单列/全部重置列宽；MCP `list_views`/`create_view`/`update_view` 增量支持 `freeze_first_column`/`column_widths`/`clear_column_widths` 局部合并与校验）。
   - 待补齐：URL 链接、图片/附件缩略图与系统时间戳列（`created_at` / `updated_at`）。
-- [ ] **可插拔内置 Dock 小组件**
-  - 基于 `DockArea` + `WidgetFactory` 扩展内置图表卡、Markdown 备注卡与库存预警卡。
+- [x] **可插拔内置 Dock 小组件**
+  - 已交付：基于 `DockArea` + `WidgetFactory` 扩展 3 个按需开启的内置小组件（`ChartWidgetPanel`、`MarkdownNotesPanel`、`InventoryAlertPanel`），保持 `DOCK_LAYOUT_VERSION = 2` 向后兼容与精简默认布局，底栏右侧与全局命令面板（`Cmd/Ctrl+K`）统一开关、默认以 Tab 停靠右侧 Dock 并支持拖拽分屏与关闭恢复；`CoreService` 新增 `load_page_layout` / `save_page_layout` 薄封装，零迁移复用 `teabloom_meta.pages` 保留键 `"__widgets_v1"` 400ms 防抖异步持久化（兼容 `DemoInMemory` 与离线只读态，重置布局不清空小组件配置与备注）；`crates/core/src/widgets.rs` 纯领域实现图表聚合（联动当前视图可见行、跳过虚拟分组头、忽略 `Null`/`#ERR`、`Count`/`Sum`/`Avg`、条形/柱状切换、Top 10 +「其他」与单选配色复用）、轻量 Markdown 解析（`#`~`###`、段落、无序/有序/任务清单、引用、分隔线、行内加粗/斜体/代码与代码块，32 KiB 护栏、表/工作区双作用域与 CJK IME 防护）及库存预警检测（智能识别 `qty`/`min_qty` 等列、列对比/固定阈值 `≤`/`<`、树形叶子行过滤、全表扫描含筛选隐藏提示、红/琥珀分级按缺口排序及点击自动清筛选/展开祖先跳转选中并联动 `DetailCardPanel`）；完整适配 Dark/Light 主题、`AppIconAssets` 图标注册与 EN / `zh-CN` 双语。
 
 ---
 

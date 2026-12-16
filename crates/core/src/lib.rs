@@ -14,6 +14,7 @@ pub mod seed;
 pub mod service;
 pub mod tree;
 pub mod updater;
+pub mod widgets;
 
 pub use cache::{
     CACHE_SCHEMA_VERSION, CachedManifest, CachedTableSnapshot, DiskCache,
@@ -95,6 +96,17 @@ pub use updater::{
     is_valid_sha256_hex, launch_detached_swap_helper, parse_version, resolve_app_bundle_from_exe,
     shell_single_quote, should_auto_check, validate_manifest, validate_staged_app_bundle,
     validate_update_url, verify_file_sha256,
+};
+pub use widgets::{
+    AlertSeverity, CHART_MAX_BARS, ChartAggregation, ChartBar, ChartMetric, ChartOrientation,
+    ChartWidgetConfig, DEFAULT_INVENTORY_FIXED_THRESHOLD, InventoryAlertConfig,
+    InventoryAlertItem, InventoryAlertSummary, MAX_MARKDOWN_NOTE_BYTES, MarkdownBlock,
+    MarkdownInline, NotesScope, NotesWidgetConfig, ThresholdMode, ThresholdOp,
+    WORKSPACE_WIDGETS_LAYOUT_NAME, WorkspaceWidgetsConfig, available_chart_group_columns,
+    available_chart_value_columns, compute_chart_aggregation, compute_inventory_alerts,
+    default_chart_group_column, default_chart_value_column, detect_default_qty_column,
+    detect_default_threshold_column, format_compact_number, parse_markdown,
+    parse_markdown_inlines, truncate_markdown_bytes,
 };
 
 #[cfg(test)]

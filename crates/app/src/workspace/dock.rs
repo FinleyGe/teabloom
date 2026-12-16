@@ -11,8 +11,11 @@ use gpui_kit::{App, Context, Focusable, Window, px};
 
 use crate::i18n::current_locale;
 use crate::panels::{
-    DetailCardPanel, DetailCardWidgetFactory, PANEL_DETAIL_CARD, PANEL_SUMMARY_BAR,
-    PANEL_TREE_GRID, SummaryBarPanel, SummaryBarWidgetFactory, TreeGridWidgetFactory,
+    ChartWidgetFactory, ChartWidgetPanel, DetailCardPanel, DetailCardWidgetFactory,
+    InventoryAlertPanel, InventoryAlertWidgetFactory, MarkdownNotesPanel,
+    MarkdownNotesWidgetFactory, PANEL_CHART_WIDGET, PANEL_DETAIL_CARD, PANEL_INVENTORY_ALERT,
+    PANEL_MARKDOWN_NOTES, PANEL_SUMMARY_BAR, PANEL_TREE_GRID, SummaryBarPanel,
+    SummaryBarWidgetFactory, TreeGridWidgetFactory,
 };
 use crate::widgets::WidgetFactory;
 
@@ -333,6 +336,21 @@ impl WorkspaceView {
                                     area.remove_panel(entity, window, cx);
                                 }
                             }
+                            PANEL_CHART_WIDGET => {
+                                if let Ok(entity) = view.downcast::<ChartWidgetPanel>() {
+                                    area.remove_panel(entity, window, cx);
+                                }
+                            }
+                            PANEL_MARKDOWN_NOTES => {
+                                if let Ok(entity) = view.downcast::<MarkdownNotesPanel>() {
+                                    area.remove_panel(entity, window, cx);
+                                }
+                            }
+                            PANEL_INVENTORY_ALERT => {
+                                if let Ok(entity) = view.downcast::<InventoryAlertPanel>() {
+                                    area.remove_panel(entity, window, cx);
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -359,24 +377,47 @@ impl WorkspaceView {
 
         // Panel was previously closed — recreate and dock it on the right.
         let host = self.widget_host_context(cx);
-        let new_panel = if panel_name == PANEL_DETAIL_CARD {
-            DetailCardWidgetFactory.create_panel(
+        let is_opt_in_widget = matches!(
+            panel_name,
+            PANEL_CHART_WIDGET | PANEL_MARKDOWN_NOTES | PANEL_INVENTORY_ALERT
+        );
+        let new_panel = match panel_name {
+            PANEL_DETAIL_CARD => DetailCardWidgetFactory.create_panel(
                 PANEL_DETAIL_CARD.to_string(),
                 serde_json::Value::Null,
                 host,
                 window,
                 cx,
-            )
-        } else if panel_name == PANEL_SUMMARY_BAR {
-            SummaryBarWidgetFactory.create_panel(
+            ),
+            PANEL_SUMMARY_BAR => SummaryBarWidgetFactory.create_panel(
                 PANEL_SUMMARY_BAR.to_string(),
                 serde_json::Value::Null,
                 host,
                 window,
                 cx,
-            )
-        } else {
-            return;
+            ),
+            PANEL_CHART_WIDGET => ChartWidgetFactory.create_panel(
+                PANEL_CHART_WIDGET.to_string(),
+                serde_json::Value::Null,
+                host,
+                window,
+                cx,
+            ),
+            PANEL_MARKDOWN_NOTES => MarkdownNotesWidgetFactory.create_panel(
+                PANEL_MARKDOWN_NOTES.to_string(),
+                serde_json::Value::Null,
+                host,
+                window,
+                cx,
+            ),
+            PANEL_INVENTORY_ALERT => InventoryAlertWidgetFactory.create_panel(
+                PANEL_INVENTORY_ALERT.to_string(),
+                serde_json::Value::Null,
+                host,
+                window,
+                cx,
+            ),
+            _ => return,
         };
         let new_panel_id = new_panel.panel_id(cx);
         let width = self.last_right_dock_width;
@@ -396,7 +437,9 @@ impl WorkspaceView {
             } else {
                 let anchor_node = first_tabs_node_in(area, DockPlacement::Right);
                 area.add_panel_view(new_panel, DockPlacement::Right, None, window, cx);
-                if let Some(target_node) = anchor_node {
+                if !is_opt_in_widget
+                    && let Some(target_node) = anchor_node
+                {
                     let (placement, size) = if panel_name == PANEL_DETAIL_CARD {
                         (Placement::Top, None)
                     } else {
@@ -412,6 +455,8 @@ impl WorkspaceView {
                         window,
                         cx,
                     );
+                } else {
+                    area.select_panel(new_panel_id, window, cx);
                 }
                 if !area.is_dock_open(DockPlacement::Right) {
                     area.toggle_dock(DockPlacement::Right, window, cx);
@@ -419,6 +464,123 @@ impl WorkspaceView {
             }
         });
         cx.notify();
+    }
+
+    pub fn widgets_config(&self) -> &WorkspaceWidgetsConfig {
+        &self.widgets_config
+    }
+
+    pub fn widgets_save_status(&self) -> WidgetsSaveStatus {
+        self.widgets_save_status
+    }
+
+    pub fn update_chart_config(
+        &mut self,
+        table: String,
+        cfg: ChartWidgetConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if table.is_empty() {
+            return;
+        }
+        self.widgets_config.charts.insert(table, cfg);
+        self.schedule_widgets_config_save(window, cx);
+        cx.notify();
+    }
+
+    pub fn update_notes_config(
+        &mut self,
+        f: impl FnOnce(&mut NotesWidgetConfig),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        f(&mut self.widgets_config.notes);
+        self.schedule_widgets_config_save(window, cx);
+        cx.notify();
+    }
+
+    pub fn update_inventory_alert_config(
+        &mut self,
+        table: String,
+        cfg: InventoryAlertConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if table.is_empty() {
+            return;
+        }
+        self.widgets_config.inventory_alerts.insert(table, cfg);
+        self.schedule_widgets_config_save(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn schedule_widgets_config_save(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_read_only() {
+            self.widgets_save_status = WidgetsSaveStatus::ReadOnly;
+            return;
+        }
+        self.widgets_save_seq = self.widgets_save_seq.wrapping_add(1);
+        let seq = self.widgets_save_seq;
+        self.widgets_save_status = WidgetsSaveStatus::Saving;
+
+        let task = cx.spawn_in(window, async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(LAYOUT_SAVE_DEBOUNCE_MS))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.widgets_save_seq != seq || this.is_read_only() {
+                    return;
+                }
+                let Ok(json) = serde_json::to_value(&this.widgets_config) else {
+                    return;
+                };
+                match &this.db {
+                    DbBackend::Connected { core, .. } => {
+                        let core = core.clone();
+                        let rx = this.tokio.spawn(async move {
+                            core.save_page_layout(WORKSPACE_WIDGETS_LAYOUT_NAME, &json)
+                                .await
+                        });
+                        cx.spawn(async move |weak2, cx| {
+                            let res = rx.await;
+                            let _ = weak2.update(cx, |this2, cx| {
+                                if this2.widgets_save_seq != seq {
+                                    return;
+                                }
+                                match res {
+                                    Ok(Ok(_)) => {
+                                        this2.widgets_save_status = WidgetsSaveStatus::Saved;
+                                    }
+                                    Ok(Err(err)) => {
+                                        tracing::warn!("Failed to persist widget config: {err}");
+                                        this2.widgets_save_status = WidgetsSaveStatus::Idle;
+                                    }
+                                    Err(_) => {
+                                        this2.widgets_save_status = WidgetsSaveStatus::Idle;
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
+                    DbBackend::Connecting { .. } => {
+                        this.widgets_save_status = WidgetsSaveStatus::ReadOnly;
+                    }
+                    DbBackend::DemoInMemory { .. } => {
+                        this.widgets_save_status = WidgetsSaveStatus::Saved;
+                        cx.notify();
+                    }
+                }
+            });
+        });
+
+        self._widgets_save_task = Some(task);
     }
 
     pub(super) fn schedule_layout_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {

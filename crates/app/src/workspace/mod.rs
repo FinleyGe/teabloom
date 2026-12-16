@@ -39,9 +39,10 @@ use gpui_kit::{
     px,
 };
 use teabloom_core::{
-    CoreService, DiskCache, DisplayRow, FilterGroup, FormulaEngine, GroupByConfig, RefTableIndex,
-    RowId, SortSpec, TableSchema, TableSnapshot, TableSummary, TeabloomConfig, ViewConfig, ViewDef,
-    ViewType, cache_key_for_database_url,
+    ChartWidgetConfig, CoreService, DiskCache, DisplayRow, FilterGroup, FormulaEngine,
+    GroupByConfig, InventoryAlertConfig, NotesWidgetConfig, RefTableIndex, RowId, SortSpec,
+    TableSchema, TableSnapshot, TableSummary, TeabloomConfig, ViewConfig, ViewDef, ViewType,
+    WORKSPACE_WIDGETS_LAYOUT_NAME, WorkspaceWidgetsConfig, cache_key_for_database_url,
 };
 
 use crate::delegate::TreeGridDelegate;
@@ -210,6 +211,14 @@ struct BannerMessage {
     text: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WidgetsSaveStatus {
+    Idle,
+    Saving,
+    Saved,
+    ReadOnly,
+}
+
 #[derive(Clone)]
 struct PreservedViewState {
     filter_query: String,
@@ -250,6 +259,10 @@ pub struct WorkspaceView {
     pending_disk_manifest: bool,
     _disk_flush_task: Option<Task<()>>,
     _layout_save_task: Option<Task<()>>,
+    widgets_config: WorkspaceWidgetsConfig,
+    widgets_save_seq: u64,
+    widgets_save_status: WidgetsSaveStatus,
+    _widgets_save_task: Option<Task<()>>,
     _realtime_task: Option<Task<()>>,
     active_sheet: Option<ActiveSheet>,
     quick_add_col_popover: Option<QuickAddColumnForm>,
@@ -734,6 +747,10 @@ impl WorkspaceView {
             pending_disk_manifest: false,
             _disk_flush_task: None,
             _layout_save_task: None,
+            widgets_config: WorkspaceWidgetsConfig::default(),
+            widgets_save_seq: 0,
+            widgets_save_status: WidgetsSaveStatus::Idle,
+            _widgets_save_task: None,
             _realtime_task: None,
             active_sheet: None,
             quick_add_col_popover: None,

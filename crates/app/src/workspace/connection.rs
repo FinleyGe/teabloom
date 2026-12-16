@@ -148,8 +148,14 @@ impl WorkspaceView {
                 }
             };
             let layout_fut = async {
-                core.store()
-                    .load_page_layout(DEFAULT_LAYOUT_NAME)
+                core.load_page_layout(DEFAULT_LAYOUT_NAME)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|p| p.dock_state_json)
+            };
+            let widgets_fut = async {
+                core.load_page_layout(WORKSPACE_WIDGETS_LAYOUT_NAME)
                     .await
                     .ok()
                     .flatten()
@@ -161,10 +167,17 @@ impl WorkspaceView {
                     None => Vec::new(),
                 }
             };
-            let (first_loaded_res, saved_layout, first_views) =
-                tokio::join!(snapshot_fut, layout_fut, views_fut);
+            let (first_loaded_res, saved_layout, saved_widgets, first_views) =
+                tokio::join!(snapshot_fut, layout_fut, widgets_fut, views_fut);
             let first_loaded = first_loaded_res?;
-            Ok::<_, CoreError>((core, tables, first_loaded, saved_layout, first_views))
+            Ok::<_, CoreError>((
+                core,
+                tables,
+                first_loaded,
+                saved_layout,
+                saved_widgets,
+                first_views,
+            ))
         });
 
         cx.spawn_in(window, async move |weak, cx| {
@@ -174,7 +187,14 @@ impl WorkspaceView {
                     return;
                 }
                 match res {
-                    Ok(Ok((core, tables, first_loaded, saved_layout, first_views))) => {
+                    Ok(Ok((
+                        core,
+                        tables,
+                        first_loaded,
+                        saved_layout,
+                        saved_widgets,
+                        first_views,
+                    ))) => {
                         let db_url = core.store().database_url().to_string();
                         let current_active = this.active_table_name.clone();
                         this.db = DbBackend::Connected {
@@ -235,6 +255,10 @@ impl WorkspaceView {
                             this.schedule_disk_flush(None, true, cx);
                         }
 
+                        if let Some(widgets_json) = saved_widgets {
+                            this.widgets_config =
+                                WorkspaceWidgetsConfig::from_json_value(widgets_json);
+                        }
                         if let Some(layout_json) = saved_layout {
                             if this.cached_layout.as_ref() != Some(&layout_json) {
                                 this.restore_saved_layout(layout_json.clone(), window, cx);

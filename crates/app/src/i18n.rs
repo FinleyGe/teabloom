@@ -3566,6 +3566,234 @@ impl Locale {
     pub fn date_picker_next_year(self) -> &'static str {
         self.pick("Next year", "下一年")
     }
+
+    // -----------------------------------------------------------------------
+    // Built-in Dock Widgets (Chart / Markdown Notes / Inventory Alert)
+    // -----------------------------------------------------------------------
+
+    pub fn panel_chart_title(self) -> &'static str {
+        self.pick("Chart", "图表")
+    }
+
+    pub fn panel_notes_title(self) -> &'static str {
+        self.pick("Notes", "备注")
+    }
+
+    pub fn panel_inventory_alert_title(self) -> &'static str {
+        self.pick("Inventory Alerts", "库存预警")
+    }
+
+    pub fn status_toggle_chart_panel(self) -> &'static str {
+        self.pick("Toggle Chart Widget", "切换图表小组件")
+    }
+
+    pub fn status_toggle_notes_panel(self) -> &'static str {
+        self.pick("Toggle Markdown Notes Widget", "切换 Markdown 备注小组件")
+    }
+
+    pub fn status_toggle_inventory_alert_panel(self) -> &'static str {
+        self.pick("Toggle Inventory Alert Widget", "切换库存预警小组件")
+    }
+
+    pub fn palette_act_toggle_chart_panel(self) -> &'static str {
+        self.pick("Toggle Chart Widget", "切换图表小组件")
+    }
+
+    pub fn palette_act_toggle_notes_panel(self) -> &'static str {
+        self.pick("Toggle Markdown Notes Widget", "切换 Markdown 备注小组件")
+    }
+
+    pub fn palette_act_toggle_inventory_alert_panel(self) -> &'static str {
+        self.pick("Toggle Inventory Alert Widget", "切换库存预警小组件")
+    }
+
+    pub fn chart_group_by(self) -> &'static str {
+        self.pick("Group", "分组")
+    }
+
+    pub fn chart_metric_count(self) -> &'static str {
+        self.pick("Count", "计数")
+    }
+
+    pub fn chart_metric_sum(self) -> &'static str {
+        self.pick("Sum", "求和")
+    }
+
+    pub fn chart_metric_avg(self) -> &'static str {
+        self.pick("Avg", "均值")
+    }
+
+    pub fn chart_value_col(self) -> &'static str {
+        self.pick("Value", "数值列")
+    }
+
+    pub fn chart_orientation_horizontal(self) -> &'static str {
+        self.pick("Horizontal bar chart", "水平条形图")
+    }
+
+    pub fn chart_orientation_vertical(self) -> &'static str {
+        self.pick("Vertical column chart", "垂直柱状图")
+    }
+
+    pub fn chart_uncategorized(self) -> &'static str {
+        self.pick("Uncategorized", "未分类")
+    }
+
+    pub fn chart_other(self) -> &'static str {
+        self.pick("Other", "其他")
+    }
+
+    pub fn chart_empty_hint(self) -> &'static str {
+        self.pick(
+            "No visible data rows to chart. Adjust filters or add rows.",
+            "当前视图暂无可统计的可见数据行，请调整筛选条件或新增行。",
+        )
+    }
+
+    pub fn chart_no_group_col(self) -> &'static str {
+        self.pick(
+            "This table has no groupable column.",
+            "当前表没有可用于分组的列。",
+        )
+    }
+
+    pub fn chart_rows_summary(self, rows: usize, skipped: usize) -> String {
+        if skipped > 0 {
+            match self {
+                Locale::En => format!("{rows} visible rows · {skipped} null/#ERR skipped"),
+                Locale::ZhCn => format!("共 {rows} 条可见行 · 已忽略 {skipped} 条空值/#ERR"),
+            }
+        } else {
+            match self {
+                Locale::En => format!("{rows} visible rows"),
+                Locale::ZhCn => format!("共 {rows} 条可见行"),
+            }
+        }
+    }
+
+    pub fn notes_scope_table(self) -> &'static str {
+        self.pick("Current Table", "当前表")
+    }
+
+    pub fn notes_scope_workspace(self) -> &'static str {
+        self.pick("Workspace", "工作区")
+    }
+
+    pub fn notes_mode_preview(self) -> &'static str {
+        self.pick("Preview", "预览")
+    }
+
+    pub fn notes_mode_edit(self) -> &'static str {
+        self.pick("Edit", "编辑")
+    }
+
+    pub fn notes_placeholder_table(self, table: &str) -> String {
+        match self {
+            Locale::En => format!("Write Markdown notes or SOP for `{table}`…"),
+            Locale::ZhCn => format!("编写「{table}」的 Markdown 备注或 SOP…"),
+        }
+    }
+
+    pub fn notes_placeholder_workspace(self) -> &'static str {
+        self.pick(
+            "Write workspace-wide Markdown notes or SOP…",
+            "编写工作区级 Markdown 备注或 SOP…",
+        )
+    }
+
+    pub fn notes_empty_preview(self) -> &'static str {
+        self.pick(
+            "No notes yet. Switch to Edit to write Markdown.",
+            "暂无备注内容，点击「编辑」开始编写 Markdown。",
+        )
+    }
+
+    pub fn notes_status_saving(self) -> &'static str {
+        self.pick("Saving…", "保存中…")
+    }
+
+    pub fn notes_status_saved(self) -> &'static str {
+        self.pick("Saved", "已保存")
+    }
+
+    pub fn notes_status_read_only(self) -> &'static str {
+        self.pick("Read-only", "只读")
+    }
+
+    pub fn notes_read_only_hint(self) -> &'static str {
+        self.pick(
+            "Offline read-only mode: notes cannot be saved until reconnected.",
+            "离线只读状态：暂不可保存备注，恢复连接后可继续编辑。",
+        )
+    }
+
+    pub fn notes_size_limit_banner(self) -> &'static str {
+        self.pick(
+            "Note reached the 32 KiB size limit.",
+            "备注内容已达到 32 KiB 上限。",
+        )
+    }
+
+    pub fn alert_qty_col(self) -> &'static str {
+        self.pick("Qty", "数量列")
+    }
+
+    pub fn alert_threshold_mode_column(self) -> &'static str {
+        self.pick("Threshold Col", "对比阈值列")
+    }
+
+    pub fn alert_threshold_mode_fixed(self) -> &'static str {
+        self.pick("Fixed", "固定阈值")
+    }
+
+    pub fn alert_threshold_col(self) -> &'static str {
+        self.pick("Min", "阈值列")
+    }
+
+    pub fn alert_leaf_only(self) -> &'static str {
+        self.pick("Leaf rows only", "仅统计叶子行")
+    }
+
+    pub fn alert_out_of_stock(self) -> &'static str {
+        self.pick("Out of Stock", "缺货")
+    }
+
+    pub fn alert_low_stock(self) -> &'static str {
+        self.pick("Low Stock", "低库存")
+    }
+
+    pub fn alert_healthy_title(self) -> &'static str {
+        self.pick("All stock levels healthy", "库存水位正常")
+    }
+
+    pub fn alert_healthy_hint(self, scanned: usize) -> String {
+        match self {
+            Locale::En => format!("Scanned {scanned} rows — no out-of-stock or low-stock items."),
+            Locale::ZhCn => format!("已扫描 {scanned} 行 — 暂无缺货或低库存项。"),
+        }
+    }
+
+    pub fn alert_no_numeric_col(self) -> &'static str {
+        self.pick(
+            "This table has no numeric quantity column to monitor.",
+            "当前表没有可监控的数值数量列。",
+        )
+    }
+
+    pub fn alert_hidden_by_filter_badge(self) -> &'static str {
+        self.pick("Hidden by filter", "被筛选隐藏")
+    }
+
+    pub fn alert_hidden_summary(self, hidden: usize) -> String {
+        match self {
+            Locale::En => format!("{hidden} alert item(s) hidden by active filter — click to jump."),
+            Locale::ZhCn => format!("有 {hidden} 条预警项被当前筛选隐藏，点击可自动清除筛选并跳转。"),
+        }
+    }
+
+    pub fn alert_jump_tooltip(self) -> &'static str {
+        self.pick("Click to select and scroll to row", "点击跳转并选中该行")
+    }
 }
 
 #[cfg(test)]
@@ -3727,5 +3955,52 @@ mod tests {
             Locale::En.date_picker_year_label(2026),
             Locale::ZhCn.date_picker_year_label(2026)
         );
+    }
+
+    #[test]
+    fn built_in_widget_labels_are_localized_in_en_and_zh() {
+        let pairs: Vec<(&str, &str)> = vec![
+            (Locale::En.panel_chart_title(), Locale::ZhCn.panel_chart_title()),
+            (Locale::En.panel_notes_title(), Locale::ZhCn.panel_notes_title()),
+            (
+                Locale::En.panel_inventory_alert_title(),
+                Locale::ZhCn.panel_inventory_alert_title(),
+            ),
+            (
+                Locale::En.status_toggle_chart_panel(),
+                Locale::ZhCn.status_toggle_chart_panel(),
+            ),
+            (
+                Locale::En.status_toggle_notes_panel(),
+                Locale::ZhCn.status_toggle_notes_panel(),
+            ),
+            (
+                Locale::En.status_toggle_inventory_alert_panel(),
+                Locale::ZhCn.status_toggle_inventory_alert_panel(),
+            ),
+            (Locale::En.chart_metric_count(), Locale::ZhCn.chart_metric_count()),
+            (Locale::En.chart_metric_sum(), Locale::ZhCn.chart_metric_sum()),
+            (Locale::En.chart_metric_avg(), Locale::ZhCn.chart_metric_avg()),
+            (Locale::En.chart_uncategorized(), Locale::ZhCn.chart_uncategorized()),
+            (Locale::En.chart_other(), Locale::ZhCn.chart_other()),
+            (Locale::En.notes_scope_table(), Locale::ZhCn.notes_scope_table()),
+            (
+                Locale::En.notes_scope_workspace(),
+                Locale::ZhCn.notes_scope_workspace(),
+            ),
+            (Locale::En.notes_mode_preview(), Locale::ZhCn.notes_mode_preview()),
+            (Locale::En.notes_mode_edit(), Locale::ZhCn.notes_mode_edit()),
+            (
+                Locale::En.alert_out_of_stock(),
+                Locale::ZhCn.alert_out_of_stock(),
+            ),
+            (Locale::En.alert_low_stock(), Locale::ZhCn.alert_low_stock()),
+            (Locale::En.alert_leaf_only(), Locale::ZhCn.alert_leaf_only()),
+        ];
+        for (en, zh) in pairs {
+            assert!(!en.is_empty());
+            assert!(!zh.is_empty());
+            assert_ne!(en, zh);
+        }
     }
 }
