@@ -14,8 +14,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EntityInputHandler as _, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    Styled as _, Subscription, Window, div, px,
+    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle,
+    SharedString, Styled as _, Subscription, Window, div, px,
 };
 use teabloom_core::{KanbanLaneKey, KanbanViewConfig, ViewType, build_default_row_values};
 
@@ -44,6 +44,7 @@ struct KanbanQuickAddState {
 pub struct TreeGridPanel {
     host: WidgetHostContext,
     focus_handle: FocusHandle,
+    kanban_scroll_handle: ScrollHandle,
     kanban_quick_add: Option<KanbanQuickAddState>,
     collapsed_kanban_lanes: HashSet<KanbanLaneKey>,
     kanban_collapse_scope: Option<(String, i64)>,
@@ -67,6 +68,7 @@ impl TreeGridPanel {
         Self {
             host,
             focus_handle: cx.focus_handle(),
+            kanban_scroll_handle: ScrollHandle::new(),
             kanban_quick_add: None,
             collapsed_kanban_lanes: HashSet::new(),
             kanban_collapse_scope: None,
@@ -413,7 +415,7 @@ impl Render for TreeGridPanel {
                         }),
                 )
             })
-            .child(div().flex_1().min_h(px(0.0)).w_full().child(if is_kanban {
+            .child(div().flex_1().min_w_0().min_h(px(0.0)).w_full().child(if is_kanban {
                 let view = active_view_opt.as_ref().expect("checked is_kanban");
                 let kanban_cfg = view
                     .config
@@ -432,6 +434,7 @@ impl Render for TreeGridPanel {
                 let kb_ctx = KanbanRenderContext {
                     ws_weak: self.host.workspace.clone(),
                     panel_weak,
+                    board_scroll_handle: &self.kanban_scroll_handle,
                     delegate,
                     config: &kanban_cfg,
                     hidden_columns: &view.config.hidden_columns,

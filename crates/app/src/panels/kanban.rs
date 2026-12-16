@@ -13,13 +13,14 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputState},
     menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
+    scroll::Scrollbar,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, WeakEntity, Window, div, px,
+    MouseButton, ParentElement as _, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, px,
 };
 use teabloom_core::{
     CellValue, ChildDeletePolicy, ColType, ColumnSchema, KanbanBoardState, KanbanLane,
@@ -71,6 +72,7 @@ impl Render for KanbanDragGhost {
 pub(crate) struct KanbanRenderContext<'a> {
     pub ws_weak: WeakEntity<WorkspaceView>,
     pub panel_weak: WeakEntity<TreeGridPanel>,
+    pub board_scroll_handle: &'a ScrollHandle,
     pub delegate: &'a TreeGridDelegate,
     pub config: &'a KanbanViewConfig,
     pub hidden_columns: &'a [String],
@@ -101,6 +103,22 @@ pub(crate) fn move_to_lane_targets(
         }
     }
     targets
+}
+
+/// Computes the next horizontal scroll offset `x` (clamped to `[-max_x, 0.0]`)
+/// when a platform dispatches Shift+vertical wheel without pre-swapping `delta.y`
+/// into `delta.x` (e.g. Wayland). Returns `None` if no horizontal scroll applies.
+fn compute_shift_wheel_scroll_x(current_x: f32, max_x: f32, delta_y: f32) -> Option<f32> {
+    if max_x <= 0.0 || delta_y == 0.0 || !delta_y.is_finite() {
+        return None;
+    }
+    let clamped_current = current_x.clamp(-max_x, 0.0);
+    let next_x = (clamped_current + delta_y).clamp(-max_x, 0.0);
+    if (next_x - clamped_current).abs() <= f32::EPSILON {
+        None
+    } else {
+        Some(next_x)
+    }
 }
 
 pub(crate) fn render_kanban_board(
@@ -141,20 +159,54 @@ pub(crate) fn render_kanban_board(
             let hide_empty = ctx.config.hide_empty_lanes;
             let has_collapsed = !ctx.collapsed_lanes.is_empty();
             let read_only = ctx.is_read_only;
+            let scroll_handle_wheel = ctx.board_scroll_handle.clone();
+            let panel_weak_wheel = ctx.panel_weak.clone();
 
+            // Flatten the horizontal scroll container so lanes are direct flex-row
+            // children of the `overflow_x_scroll` element: GPUI computes `content_size`
+            // from the bounding box of direct children, so wrapping lanes in an
+            // intermediate block child previously clamped `scroll_max.x` to 0.
             let board_el = div()
-                .id("kanban-board-scroll")
+                .relative()
                 .size_full()
-                .overflow_x_scroll()
+                .min_w_0()
+                .min_h(px(0.0))
+                .overflow_hidden()
                 .bg(theme.background)
                 .child(
                     h_flex()
-                        .min_w_full()
-                        .h_full()
+                        .id("kanban-board-scroll")
+                        .size_full()
+                        .min_w_0()
                         .min_h(px(0.0))
                         .p_3()
+                        .pb_4()
                         .gap_3()
                         .items_start()
+                        .overflow_x_scroll()
+                        .restrict_scroll_to_axis()
+                        .track_scroll(ctx.board_scroll_handle)
+                        .on_scroll(move |event, window, cx| {
+                            if !event.modifiers.shift {
+                                return;
+                            }
+                            let delta = event.delta.pixel_delta(window.line_height());
+                            if delta.x != px(0.0) || delta.y == px(0.0) {
+                                return;
+                            }
+                            let max_x: f32 = scroll_handle_wheel.max_offset().x.into();
+                            let mut offset = scroll_handle_wheel.offset();
+                            let current_x: f32 = offset.x.into();
+                            let delta_y: f32 = delta.y.into();
+                            if let Some(next_x) =
+                                compute_shift_wheel_scroll_x(current_x, max_x, delta_y)
+                            {
+                                offset.x = px(next_x);
+                                scroll_handle_wheel.set_offset(offset);
+                                let _ = panel_weak_wheel.update(cx, |_, cx| cx.notify());
+                                cx.stop_propagation();
+                            }
+                        })
                         .children(lanes.iter().enumerate().map(|(lane_ix, lane)| {
                             render_lane(
                                 lane_ix,
@@ -168,6 +220,18 @@ pub(crate) fn render_kanban_board(
                                 is_dark,
                             )
                         })),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(Scrollbar::width())
+                        .child(
+                            Scrollbar::horizontal(ctx.board_scroll_handle)
+                                .viewport_from_layout(),
+                        ),
                 );
             if ctx.suppress_context_menu {
                 board_el.into_any_element()
@@ -401,6 +465,7 @@ fn render_lane(
         .min_h(px(36.0))
         .w_full()
         .overflow_y_scroll()
+        .restrict_scroll_to_axis()
         .px_2()
         .pb_2()
         .child(
@@ -1439,5 +1504,27 @@ mod tests {
             assert!(!zh.is_empty());
             assert_ne!(en, zh);
         }
+    }
+
+    #[test]
+    fn shift_wheel_scroll_clamps_within_horizontal_bounds() {
+        // Scroll right (negative offset) from start.
+        assert_eq!(super::compute_shift_wheel_scroll_x(0.0, 500.0, -120.0), Some(-120.0));
+        // Clamp at far right edge.
+        assert_eq!(super::compute_shift_wheel_scroll_x(-450.0, 500.0, -120.0), Some(-500.0));
+        // Already at far right edge -> None (no-op).
+        assert_eq!(super::compute_shift_wheel_scroll_x(-500.0, 500.0, -120.0), None);
+        // Scroll back left toward 0 and clamp at 0.
+        assert_eq!(super::compute_shift_wheel_scroll_x(-80.0, 500.0, 120.0), Some(0.0));
+        // Already at left edge -> None.
+        assert_eq!(super::compute_shift_wheel_scroll_x(0.0, 500.0, 120.0), None);
+    }
+
+    #[test]
+    fn shift_wheel_scroll_ignores_non_overflowing_or_zero_delta() {
+        assert_eq!(super::compute_shift_wheel_scroll_x(0.0, 0.0, -60.0), None);
+        assert_eq!(super::compute_shift_wheel_scroll_x(0.0, -10.0, -60.0), None);
+        assert_eq!(super::compute_shift_wheel_scroll_x(-50.0, 500.0, 0.0), None);
+        assert_eq!(super::compute_shift_wheel_scroll_x(-50.0, 500.0, f32::NAN), None);
     }
 }
