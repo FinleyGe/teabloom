@@ -254,7 +254,8 @@ impl WorkspaceView {
         banner: BannerMessage,
         cx: &mut Context<Self>,
     ) {
-        let demo = build_demo_core_state(&self.tokio, &self.formula);
+        let actor = self.effective_actor_name();
+        let demo = build_demo_core_state(&self.tokio, &self.formula, actor.as_deref());
         let mut views_by_table = HashMap::new();
         let mut active_view_id_by_table = HashMap::new();
         for summary in &demo.summaries {
@@ -515,8 +516,10 @@ pub(super) struct DemoCoreState {
 pub(super) fn build_demo_core_state(
     tokio: &TokioBridge,
     formula: &FormulaEngine,
+    actor_name: Option<&str>,
 ) -> DemoCoreState {
-    let store = InMemoryStore::with_sample_tables().with_audit_context(AuditContext::desktop());
+    let store = InMemoryStore::with_sample_tables()
+        .with_audit_context(AuditContext::desktop_with_actor(actor_name));
     let core = Arc::new(CoreService::from_store(store, formula.clone()));
     let (summaries, snapshot, refs, ref_schemas) = tokio.block_on(async {
         let _ = core.seed_stress_table("inventory_bench_10k", 10_000).await;

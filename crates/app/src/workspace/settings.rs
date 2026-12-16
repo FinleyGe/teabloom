@@ -15,21 +15,23 @@ use gpui_kit::{
 };
 use teabloom_core::{
     CoreError, ObjectStore as _, PgStore, S3ObjectStore, SqliteStore, TeabloomConfig,
-    UpdateChannel, current_app_version, format_bytes,
+    UpdateChannel, current_app_version, display_database_target, format_bytes,
+    sanitize_database_error, validate_postgres_url,
 };
 
 use crate::build_app_menus;
 use crate::i18n::{I18n, Locale, LocalePreference, current_locale, current_preference};
 use crate::sheets::{
     DatabaseBackendMode, McpBinaryStatus, McpClientTarget, McpTransportPreset, SettingsForm,
-    SettingsSection, build_claude_code_cli_command, build_mcp_config_snippet,
+    SettingsSection, WorkspaceEditorForm, build_claude_code_cli_command, build_mcp_config_snippet,
     build_mcp_http_launch_command, resolve_teabloom_mcp_binary,
 };
 use crate::theme;
 
 use super::{
-    CheckForUpdates, CloseSettings, DbBackend, LoadingPhase, OpenSettings, ToggleCommandPalette,
-    UpdaterPhase, WorkspaceView, download_percentage,
+    BackendKind, BannerKind, BannerMessage, CheckForUpdates, CloseSettings, DbBackend,
+    LoadingPhase, OpenSettings, ToggleCommandPalette, UndoManager, UpdaterPhase, WorkspaceView,
+    download_percentage,
 };
 
 impl WorkspaceView {
@@ -39,6 +41,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reload_workspace_registry();
         if let Some(existing) = &mut self.settings_page {
             existing.section = section;
             existing.notice = None;
@@ -57,11 +60,302 @@ impl WorkspaceView {
         self.settings_page = Some(SettingsForm::new(
             section,
             current_url.as_deref(),
+            self.global_actor_name.as_deref(),
             window,
             cx,
         ));
         self.check_mcp_binary_status(window, cx);
         self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn open_new_workspace_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_page(SettingsSection::Workspaces, window, cx);
+        if let Some(settings) = &mut self.settings_page {
+            settings.workspaces.confirm_delete_id = None;
+            settings.workspaces.editor = Some(WorkspaceEditorForm::new(None, window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn save_global_actor_name(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = match &self.settings_page {
+            Some(s) => s
+                .workspaces
+                .global_actor_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string(),
+            None => return,
+        };
+        let opt = (!raw.is_empty()).then_some(raw.as_str());
+        let locale = current_locale(cx);
+        match TeabloomConfig::save_actor_name(opt) {
+            Ok(_) => {
+                self.global_actor_name = opt.map(str::to_string);
+                if let Some(s) = &mut self.settings_page {
+                    s.notice = Some(locale.ws_actor_saved_notice(opt));
+                }
+                // Apply updated actor attribution immediately to active backend.
+                if self.is_postgres_connected() {
+                    self.connect_postgres(window, cx);
+                } else if let DbBackend::Ready {
+                    kind: BackendKind::Demo { reason },
+                    ..
+                } = &self.db
+                {
+                    let reason = reason.clone();
+                    let banner = self.banner.clone().unwrap_or(BannerMessage {
+                        kind: BannerKind::Info,
+                        text: locale.ws_actor_saved_notice(opt),
+                    });
+                    self.fallback_to_demo(reason, banner, cx);
+                }
+            }
+            Err(err) => {
+                if let Some(s) = &mut self.settings_page {
+                    s.notice = Some(locale.settings_conn_save_failed(&err.to_string()));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn test_workspace_editor_connection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw_url = match self
+            .settings_page
+            .as_ref()
+            .and_then(|s| s.workspaces.editor.as_ref())
+        {
+            Some(ed) => ed.url_input.read(cx).value().trim().to_string(),
+            None => return,
+        };
+        let validated_url = match validate_postgres_url(&raw_url) {
+            Ok(u) => u,
+            Err(err) => {
+                if let Some(ed) = self
+                    .settings_page
+                    .as_mut()
+                    .and_then(|s| s.workspaces.editor.as_mut())
+                {
+                    ed.error = Some(err.to_string());
+                    ed.test_status = None;
+                }
+                cx.notify();
+                return;
+            }
+        };
+
+        let locale = current_locale(cx);
+        if let Some(ed) = self
+            .settings_page
+            .as_mut()
+            .and_then(|s| s.workspaces.editor.as_mut())
+        {
+            ed.testing = true;
+            ed.error = None;
+            ed.test_status = Some(locale.status_connecting().to_string());
+        }
+        cx.notify();
+
+        let test_url = validated_url.clone();
+        let rx = self.tokio.spawn(async move {
+            let store = PgStore::connect(&test_url).await?;
+            store.run_migrations().await?;
+            Ok::<_, CoreError>(())
+        });
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = rx.await;
+            let _ = weak.update(cx, |this, cx| {
+                let locale = current_locale(cx);
+                if let Some(ed) = this
+                    .settings_page
+                    .as_mut()
+                    .and_then(|s| s.workspaces.editor.as_mut())
+                {
+                    ed.testing = false;
+                    match res {
+                        Ok(Ok(())) => {
+                            ed.error = None;
+                            ed.test_status = Some(locale.ws_test_ok().to_string());
+                        }
+                        Ok(Err(err)) => {
+                            let safe = sanitize_database_error(&err.to_string(), &validated_url);
+                            ed.test_status = None;
+                            ed.error = Some(locale.settings_conn_failed(&safe));
+                        }
+                        Err(_) => {
+                            ed.test_status = None;
+                            ed.error = Some(locale.settings_conn_worker_stopped().to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn save_workspace_editor(
+        &mut self,
+        switch_after: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (editing_id, name, url, actor) = match self
+            .settings_page
+            .as_ref()
+            .and_then(|s| s.workspaces.editor.as_ref())
+        {
+            Some(ed) => (
+                ed.editing_id.clone(),
+                ed.name_input.read(cx).value().trim().to_string(),
+                ed.url_input.read(cx).value().trim().to_string(),
+                ed.actor_input.read(cx).value().trim().to_string(),
+            ),
+            None => return,
+        };
+
+        let mut reg = TeabloomConfig::load_workspace_registry();
+        let saved = match reg.upsert_workspace(
+            editing_id.as_deref(),
+            &name,
+            &url,
+            (!actor.is_empty()).then_some(actor.as_str()),
+            switch_after,
+        ) {
+            Ok(profile) => profile,
+            Err(err) => {
+                if let Some(ed) = self
+                    .settings_page
+                    .as_mut()
+                    .and_then(|s| s.workspaces.editor.as_mut())
+                {
+                    ed.error = Some(err.to_string());
+                }
+                cx.notify();
+                return;
+            }
+        };
+
+        let locale = current_locale(cx);
+        if let Err(err) = reg.save_workspace_state() {
+            if let Some(ed) = self
+                .settings_page
+                .as_mut()
+                .and_then(|s| s.workspaces.editor.as_mut())
+            {
+                ed.error = Some(locale.settings_conn_save_failed(&err.to_string()));
+            }
+            cx.notify();
+            return;
+        }
+
+        let was_active = self.active_workspace_id.as_deref() == Some(saved.id.as_str());
+        self.workspaces = reg.effective_workspaces();
+        self.active_workspace_id = reg.active_workspace().map(|w| w.id);
+        self.global_actor_name = reg.actor_name;
+
+        if let Some(s) = &mut self.settings_page {
+            s.workspaces.editor = None;
+            s.notice = Some(locale.ws_saved_notice(&saved.name));
+        }
+
+        if switch_after || was_active {
+            self.switch_workspace(saved.id, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn delete_workspace_profile(
+        &mut self,
+        workspace_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let deleted_name = self
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .map(|w| w.name.clone())
+            .unwrap_or_else(|| workspace_id.clone());
+        let was_active = self.active_workspace_id.as_deref() == Some(workspace_id.as_str());
+
+        let mut reg = TeabloomConfig::load_workspace_registry();
+        reg.ensure_migrated_workspaces();
+        let next_active = match reg.delete_workspace(&workspace_id) {
+            Ok(next) => next,
+            Err(err) => {
+                if let Some(s) = &mut self.settings_page {
+                    s.notice = Some(err.to_string());
+                    s.workspaces.confirm_delete_id = None;
+                }
+                cx.notify();
+                return;
+            }
+        };
+
+        let locale = current_locale(cx);
+        if let Err(err) = reg.save_workspace_state() {
+            if let Some(s) = &mut self.settings_page {
+                s.notice = Some(locale.settings_conn_save_failed(&err.to_string()));
+                s.workspaces.confirm_delete_id = None;
+            }
+            cx.notify();
+            return;
+        }
+
+        self.workspaces = reg.effective_workspaces();
+        self.active_workspace_id = reg.active_workspace().map(|w| w.id);
+        if let Some(s) = &mut self.settings_page {
+            s.workspaces.confirm_delete_id = None;
+            if s.workspaces
+                .editor
+                .as_ref()
+                .and_then(|e| e.editing_id.as_deref())
+                == Some(workspace_id.as_str())
+            {
+                s.workspaces.editor = None;
+            }
+            s.notice = Some(locale.ws_deleted_notice(&deleted_name));
+        }
+
+        if was_active {
+            if let Some(next) = next_active {
+                self.switch_workspace(next.id, window, cx);
+            } else {
+                // No remaining workspaces: cleanly disconnect, clear caches, fall back to Demo
+                // and surface Welcome screen.
+                self._realtime_task = None;
+                self.live_sync_active = false;
+                self.connect_seq = self.connect_seq.wrapping_add(1);
+                self.table_load_seq = self.table_load_seq.wrapping_add(1);
+                self.url_override = None;
+                self.table_cache.clear();
+                self.undo = UndoManager::new();
+                let notice = locale.ws_deleted_notice(&deleted_name);
+                self.fallback_to_demo(
+                    notice.clone(),
+                    BannerMessage {
+                        kind: BannerKind::Info,
+                        text: notice,
+                    },
+                    cx,
+                );
+                self.settings_page = None;
+                self.open_welcome_screen(window, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -295,6 +589,7 @@ impl WorkspaceView {
                         };
                         match save_cfg.save_to_default_path() {
                             Ok(_saved_path) => {
+                                this.reload_workspace_registry();
                                 this.url_override = Some(validated_url);
                                 this.table_cache.clear();
                                 this.settings_page = None;
@@ -316,8 +611,8 @@ impl WorkspaceView {
                         if let Some(settings) = &mut this.settings_page {
                             settings.connection.testing = false;
                             settings.connection.status = None;
-                            settings.connection.error =
-                                Some(locale.settings_conn_failed(&err.to_string()));
+                            let safe = sanitize_database_error(&err.to_string(), &validated_url);
+                            settings.connection.error = Some(locale.settings_conn_failed(&safe));
                         }
                     }
                     Err(_) => {
@@ -368,11 +663,16 @@ impl WorkspaceView {
             theme.muted_foreground.opacity(0.45)
         };
 
-        let nav_items: [(SettingsSection, IconName, &str); 6] = [
+        let nav_items: [(SettingsSection, IconName, &str); 7] = [
             (
                 SettingsSection::General,
                 IconName::SlidersHorizontal,
                 locale.settings_nav_general(),
+            ),
+            (
+                SettingsSection::Workspaces,
+                IconName::Database,
+                locale.settings_nav_workspaces(),
             ),
             (
                 SettingsSection::Database,
@@ -411,6 +711,10 @@ impl WorkspaceView {
                 locale.settings_nav_general(),
                 locale.settings_general_subtitle(),
             ),
+            SettingsSection::Workspaces => (
+                locale.settings_nav_workspaces(),
+                locale.settings_workspaces_subtitle(),
+            ),
             SettingsSection::Database => (
                 locale.settings_nav_database(),
                 locale.settings_database_subtitle(),
@@ -432,6 +736,9 @@ impl WorkspaceView {
 
         let section_body: AnyElement = match section {
             SettingsSection::General => self.render_settings_general(locale, cx),
+            SettingsSection::Workspaces => {
+                self.render_settings_workspaces(settings, locale, cx)
+            }
             SettingsSection::Database => {
                 self.render_settings_database(settings, db_dot_color, locale, cx)
             }
@@ -3129,5 +3436,493 @@ impl WorkspaceView {
                     ),
             )
             .into_any_element()
+    }
+
+    fn render_settings_workspaces(
+        &self,
+        settings: &SettingsForm,
+        locale: Locale,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let is_dark = theme.is_dark();
+        let border_color = theme.border;
+        let card_bg = theme.sidebar.opacity(0.45);
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let mono_font = theme.mono_font_family.clone();
+        let live_color = theme::live_accent(is_dark);
+        let warn_color = theme::warning_color(is_dark);
+        let err_color = theme::error_color(is_dark);
+
+        let notice = settings.notice.clone();
+        let confirm_delete_id = settings.workspaces.confirm_delete_id.clone();
+        let active_id = self.active_workspace_id.clone();
+        let env_override = self.env_url_override_active;
+        let global_actor_input = settings.workspaces.global_actor_input.clone();
+
+        let mut root = v_flex().w_full().gap_4();
+
+        // 1. ENV override notice banner (when DATABASE_URL env var is active)
+        if env_override {
+            root = root.child(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(warn_color.opacity(0.5))
+                    .bg(warn_color.opacity(0.1))
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .size(px(14.0))
+                            .text_color(warn_color),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(fg)
+                            .child(locale.ws_switcher_env_notice()),
+                    ),
+            );
+        }
+
+        // 2. Global Operator Identity (Audit Attribution) card
+        root = root.child(
+            v_flex()
+                .w_full()
+                .p_4()
+                .gap_3()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(border_color)
+                .bg(card_bg)
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(fg)
+                                .child(locale.ws_actor_heading()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(locale.ws_actor_desc()),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().child(Input::new(&global_actor_input).small()))
+                        .child(
+                            Button::new("ws-save-global-actor")
+                                .small()
+                                .outline()
+                                .label(locale.ws_actor_save_btn())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.save_global_actor_name(window, cx);
+                                })),
+                        ),
+                ),
+        );
+
+        // 3. Workspace Profiles list card
+        let mut profiles_card = v_flex()
+            .w_full()
+            .p_4()
+            .gap_3()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(border_color)
+            .bg(card_bg)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(fg)
+                            .child(locale.ws_profiles_heading()),
+                    )
+                    .child(
+                        Button::new("ws-add-new-btn")
+                            .xsmall()
+                            .primary()
+                            .icon(IconName::Plus)
+                            .label(locale.ws_btn_add_new())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(s) = &mut this.settings_page {
+                                    s.workspaces.confirm_delete_id = None;
+                                    s.workspaces.editor =
+                                        Some(WorkspaceEditorForm::new(None, window, cx));
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        if self.workspaces.is_empty() {
+            profiles_card = profiles_card.child(
+                div()
+                    .py_3()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(locale.ws_profiles_empty()),
+            );
+        } else {
+            let mut list = v_flex().w_full().gap_2();
+            for (idx, ws) in self.workspaces.iter().enumerate() {
+                let is_active = !env_override && active_id.as_deref() == Some(ws.id.as_str());
+                let is_confirming_delete = confirm_delete_id.as_deref() == Some(ws.id.as_str());
+                let target = display_database_target(&ws.database_url);
+                let ws_id_switch = ws.id.clone();
+                let ws_clone_edit = ws.clone();
+                let ws_id_del = ws.id.clone();
+                let ws_id_confirm = ws.id.clone();
+                let ws_name_for_confirm = ws.name.clone();
+
+                let mut row_card = v_flex()
+                    .w_full()
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(if is_active {
+                        live_color.opacity(0.6)
+                    } else {
+                        border_color
+                    })
+                    .bg(theme.background)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(fg)
+                                                    .child(ws.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(theme.secondary)
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(locale.ws_kind_postgres()),
+                                            )
+                                            .when(is_active, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px(px(6.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(live_color.opacity(0.16))
+                                                        .text_xs()
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .text_color(live_color)
+                                                        .child(locale.ws_active_badge()),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_family(mono_font.clone())
+                                                    .text_color(muted)
+                                                    .child(target),
+                                            )
+                                            .when_some(ws.actor_name.clone(), |el, actor| {
+                                                el.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(muted)
+                                                        .child(format!("· {actor}")),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .when(!is_active, |el| {
+                                        el.child(
+                                            Button::new(("ws-switch", idx))
+                                                .xsmall()
+                                                .primary()
+                                                .label(locale.ws_btn_switch())
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.switch_workspace(
+                                                        ws_id_switch.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new(("ws-edit", idx))
+                                            .xsmall()
+                                            .outline()
+                                            .icon(IconName::Pencil)
+                                            .label(locale.ws_btn_edit())
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if let Some(s) = &mut this.settings_page {
+                                                    s.workspaces.confirm_delete_id = None;
+                                                    s.workspaces.editor = Some(
+                                                        WorkspaceEditorForm::new(
+                                                            Some(&ws_clone_edit),
+                                                            window,
+                                                            cx,
+                                                        ),
+                                                    );
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("ws-del", idx))
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Trash)
+                                            .label(locale.ws_btn_delete())
+                                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                                if let Some(s) = &mut this.settings_page {
+                                                    s.workspaces.confirm_delete_id =
+                                                        Some(ws_id_del.clone());
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    );
+
+                if is_confirming_delete {
+                    row_card = row_card.child(
+                        v_flex()
+                            .w_full()
+                            .mt_1()
+                            .p_2()
+                            .gap_2()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(err_color.opacity(0.5))
+                            .bg(err_color.opacity(0.08))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(fg)
+                                    .child(locale.ws_delete_confirm_title(&ws_name_for_confirm)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(locale.ws_delete_confirm_note()),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Button::new(("ws-del-confirm", idx))
+                                            .xsmall()
+                                            .danger()
+                                            .label(locale.ws_delete_confirm_btn())
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.delete_workspace_profile(
+                                                    ws_id_confirm.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("ws-del-cancel", idx))
+                                            .xsmall()
+                                            .outline()
+                                            .label(locale.btn_cancel())
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                if let Some(s) = &mut this.settings_page {
+                                                    s.workspaces.confirm_delete_id = None;
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    );
+                }
+
+                list = list.child(row_card);
+            }
+            profiles_card = profiles_card.child(list);
+        }
+
+        root = root.child(profiles_card);
+
+        // 4. Create / Edit Workspace form (shown when creating or editing a profile)
+        if let Some(ed) = &settings.workspaces.editor {
+            let form_title = match &ed.editing_id {
+                Some(id) => {
+                    let existing_name = self
+                        .workspaces
+                        .iter()
+                        .find(|w| &w.id == id)
+                        .map(|w| w.name.as_str())
+                        .unwrap_or(id.as_str());
+                    locale.ws_form_edit_title(existing_name)
+                }
+                None => locale.ws_form_create_title().to_string(),
+            };
+            let testing = ed.testing;
+            let test_status = ed.test_status.clone();
+            let err_msg = ed.error.clone();
+            let name_input = ed.name_input.clone();
+            let url_input = ed.url_input.clone();
+            let actor_input = ed.actor_input.clone();
+
+            root = root.child(
+                v_flex()
+                    .w_full()
+                    .p_4()
+                    .gap_3()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(theme.primary.opacity(0.6))
+                    .bg(card_bg)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(fg)
+                            .child(form_title),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(div().text_xs().text_color(muted).child(locale.ws_field_name()))
+                            .child(Input::new(&name_input).small()),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(div().text_xs().text_color(muted).child(locale.ws_field_url()))
+                            .child(Input::new(&url_input).small().mask_toggle()),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(locale.ws_field_actor()),
+                            )
+                            .child(Input::new(&actor_input).small()),
+                    )
+                    .when_some(test_status, |el, msg| {
+                        el.child(div().text_xs().text_color(live_color).child(msg))
+                    })
+                    .when_some(err_msg, |el, msg| {
+                        el.child(div().text_xs().text_color(err_color).child(msg))
+                    })
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("ws-form-test")
+                                    .small()
+                                    .outline()
+                                    .disabled(testing)
+                                    .label(locale.ws_btn_test_connection())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.test_workspace_editor_connection(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("ws-form-save")
+                                    .small()
+                                    .outline()
+                                    .disabled(testing)
+                                    .label(locale.ws_btn_save())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_workspace_editor(false, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("ws-form-save-switch")
+                                    .small()
+                                    .primary()
+                                    .disabled(testing)
+                                    .label(locale.ws_btn_save_and_switch())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_workspace_editor(true, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("ws-form-cancel")
+                                    .small()
+                                    .ghost()
+                                    .label(locale.btn_cancel())
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        if let Some(s) = &mut this.settings_page {
+                                            s.workspaces.editor = None;
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        }
+
+        root.when_some(notice, |el, msg| {
+            el.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(border_color)
+                    .bg(theme.secondary.opacity(0.6))
+                    .text_xs()
+                    .text_color(fg)
+                    .child(msg),
+            )
+        })
+        .into_any_element()
     }
 }

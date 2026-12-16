@@ -25,7 +25,10 @@ pub use cache::{
     CACHE_SCHEMA_VERSION, CachedManifest, CachedTableSnapshot, DiskCache,
     cache_key_for_database_url,
 };
-pub use config::{ConfigSource, TeabloomConfig, UpdatePreferences};
+pub use config::{
+    ConfigSource, TeabloomConfig, UpdatePreferences, WorkspaceKind, WorkspaceProfile,
+    display_database_target, redact_database_url, sanitize_database_error, validate_postgres_url,
+};
 pub use error::{CoreError, Result};
 pub use filter::{
     FilterRuleStatus, allowed_filter_ops, check_filter_rule_status, count_active_filter_rules,
@@ -548,5 +551,27 @@ mod tests {
             snap.cell_value_by_name(1, "summary"),
             &CellValue::Text("https://alpha.example.com@2026-12-10T08:00:00Z".into())
         );
+    }
+
+    #[tokio::test]
+    async fn actor_name_audit_attribution_persists_in_row_history() {
+        let store = InMemoryStore::with_sample_tables()
+            .with_audit_context(AuditContext::desktop_with_actor(Some("Finley")));
+        let core = CoreService::from_store(store, FormulaEngine::new());
+
+        let mut values = serde_json::Map::new();
+        values.insert("title".to_string(), serde_json::json!("Audit Check"));
+        let row = core
+            .create_row_json("todos", &values, None, None)
+            .await
+            .expect("create row with actor attribution");
+
+        let history = core
+            .list_row_history("todos", row.id, 10, 0)
+            .await
+            .expect("list row history");
+        assert!(!history.is_empty());
+        assert_eq!(history[0].actor_source, ActorSource::Desktop);
+        assert_eq!(history[0].actor_detail.as_deref(), Some("Finley (desktop)"));
     }
 }

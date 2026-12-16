@@ -17,8 +17,8 @@ use teabloom_core::{RowId, ViewType};
 
 use crate::command_palette::{
     BACKGROUND_ROW_SEARCH_THRESHOLD, MAX_ROW_RESULTS, PaletteActionContext, PaletteActionId,
-    PaletteCategory, PaletteCommand, PaletteItem, filter_static_items, merge_palette_items,
-    row_hits_to_items, search_snapshot_rows,
+    PaletteCategory, PaletteCommand, PaletteItem, filter_static_items, filter_workspace_items,
+    merge_palette_items, row_hits_to_items, search_snapshot_rows,
 };
 use crate::i18n::{LocalePreference, current_locale};
 use crate::sheets::SettingsSection;
@@ -158,7 +158,13 @@ impl WorkspaceView {
         let ctx = self.palette_action_context(cx);
         let views = self.views_for_active_table();
         let active_view_id = self.active_view().map(|v| v.id);
-        filter_static_items(
+        let mut items = filter_workspace_items(
+            query,
+            locale,
+            &self.workspaces,
+            self.active_workspace_id.as_deref(),
+        );
+        items.extend(filter_static_items(
             query,
             locale,
             ctx,
@@ -166,7 +172,8 @@ impl WorkspaceView {
             &self.active_table_name,
             views,
             active_view_id,
-        )
+        ));
+        items
     }
 
     fn on_palette_query_changed(
@@ -383,6 +390,9 @@ impl WorkspaceView {
 
         match item.command {
             PaletteCommand::Action(action) => self.run_palette_action(action, window, cx),
+            PaletteCommand::SwitchWorkspace { workspace_id } => {
+                self.switch_workspace(workspace_id, window, cx);
+            }
             PaletteCommand::SwitchTable { table_name } => {
                 if table_name != self.active_table_name {
                     self.select_table(table_name, window, cx);
@@ -496,6 +506,12 @@ impl WorkspaceView {
             PaletteActionId::FocusFilter => self.focus_filter_input(window, cx),
             PaletteActionId::OpenSettings => {
                 self.open_settings_page(SettingsSection::General, window, cx);
+            }
+            PaletteActionId::ManageWorkspaces => {
+                self.open_settings_page(SettingsSection::Workspaces, window, cx);
+            }
+            PaletteActionId::NewWorkspace => {
+                self.open_new_workspace_editor(window, cx);
             }
             PaletteActionId::OpenWelcome => self.open_welcome_screen(window, cx),
             PaletteActionId::StartOnboarding => self.start_onboarding(window, cx),
@@ -659,6 +675,7 @@ impl WorkspaceView {
             if last_cat != Some(item.category) {
                 last_cat = Some(item.category);
                 let header_label = match item.category {
+                    PaletteCategory::Workspaces => locale.palette_cat_workspaces(),
                     PaletteCategory::Actions => locale.palette_group_actions(),
                     PaletteCategory::Tables => locale.palette_group_tables(),
                     PaletteCategory::Views => locale.palette_group_views(),
@@ -979,12 +996,15 @@ fn palette_item_icon(cmd: &PaletteCommand, ws: &WorkspaceView, _cx: &App) -> Ico
             PaletteActionId::ToggleFreezeFirstColumn => IconName::PanelLeft,
             PaletteActionId::FocusFilter => IconName::Search,
             PaletteActionId::OpenSettings => IconName::Settings,
+            PaletteActionId::ManageWorkspaces => IconName::Database,
+            PaletteActionId::NewWorkspace => IconName::Plus,
             PaletteActionId::OpenWelcome => IconName::Leaf,
             PaletteActionId::StartOnboarding => IconName::ListChecks,
             PaletteActionId::CheckForUpdates => IconName::Download,
             PaletteActionId::Undo => IconName::Undo2,
             PaletteActionId::Redo => IconName::Redo2,
         },
+        PaletteCommand::SwitchWorkspace { .. } => IconName::Database,
         PaletteCommand::SwitchTable { .. } => IconName::Table2,
         PaletteCommand::SwitchView { view_id } => {
             let is_tree = ws
@@ -1008,6 +1028,9 @@ mod tests {
 
     fn dummy_item(category: PaletteCategory, idx: usize) -> PaletteItem {
         let command = match category {
+            PaletteCategory::Workspaces => PaletteCommand::SwitchWorkspace {
+                workspace_id: "default".to_string(),
+            },
             PaletteCategory::Actions => PaletteCommand::Action(PaletteActionId::RefreshTable),
             PaletteCategory::Tables => PaletteCommand::SwitchTable {
                 table_name: format!("t_{idx}"),

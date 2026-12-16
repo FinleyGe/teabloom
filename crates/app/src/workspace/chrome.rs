@@ -19,7 +19,8 @@ use gpui_kit::{
 };
 use teabloom_core::{
     ChildDeletePolicy, ColType, KanbanViewConfig, SortDirection, SortSpec, ViewType,
-    available_gantt_date_columns, available_kanban_group_columns, resolve_kanban_card_columns,
+    available_gantt_date_columns, available_kanban_group_columns, display_database_target,
+    resolve_kanban_card_columns,
 };
 
 use crate::date_picker::{DatePickerCallbacks, format_iso_date, render_date_picker_popover};
@@ -37,6 +38,126 @@ impl WorkspaceView {
     // -----------------------------------------------------------------------
     // Rendering
     // -----------------------------------------------------------------------
+
+    fn render_sidebar_workspace_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let locale = current_locale(cx);
+        let is_dark = theme.is_dark();
+        let workspaces = self.workspaces.clone();
+        let active_id = self.active_workspace_id.clone();
+        let env_override = self.env_url_override_active;
+        let ws_weak = cx.entity().downgrade();
+
+        let current_label: String = if env_override {
+            locale.ws_switcher_env_badge().to_string()
+        } else if let Some(active) = self.active_workspace_profile() {
+            active.name.clone()
+        } else {
+            locale.ws_switcher_demo_label().to_string()
+        };
+
+        let btn = Button::new("sidebar-workspace-switcher")
+            .xsmall()
+            .outline()
+            .w_full()
+            .mt_1()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(IconName::Database)
+                                    .size(px(12.0))
+                                    .text_color(if env_override {
+                                        theme::warning_color(is_dark)
+                                    } else {
+                                        theme.muted_foreground
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child(current_label),
+                            ),
+                    )
+                    .child(
+                        Icon::new(IconName::ChevronsUpDown)
+                            .size(px(12.0))
+                            .text_color(theme.muted_foreground),
+                    ),
+            );
+
+        btn.dropdown_menu(move |mut menu, _window, _cx| {
+            if env_override {
+                menu = menu
+                    .item(
+                        PopupMenuItem::new(format!("{} (DATABASE_URL)", locale.ws_switcher_env_badge()))
+                            .disabled(true),
+                    )
+                    .separator();
+            }
+
+            for ws in &workspaces {
+                let ws_id = ws.id.clone();
+                let is_active = !env_override && active_id.as_deref() == Some(ws.id.as_str());
+                let target = display_database_target(&ws.database_url);
+                let label = if target.is_empty() {
+                    ws.name.clone()
+                } else {
+                    format!("{}  ·  {}", ws.name, target)
+                };
+                let weak_sw = ws_weak.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .checked(is_active)
+                        .on_click(move |_, window, cx| {
+                            let _ = weak_sw.update(cx, |this, cx| {
+                                this.switch_workspace(ws_id.clone(), window, cx);
+                            });
+                        }),
+                );
+            }
+
+            if !workspaces.is_empty() {
+                menu = menu.separator();
+            }
+
+            let weak_new = ws_weak.clone();
+            let weak_mgr = ws_weak.clone();
+            menu.item(
+                PopupMenuItem::new(locale.ws_switcher_new())
+                    .icon(IconName::Plus)
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_new.update(cx, |this, cx| {
+                            this.open_new_workspace_editor(window, cx);
+                        });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(locale.ws_switcher_manage())
+                    .icon(IconName::Settings)
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_mgr.update(cx, |this, cx| {
+                            this.open_settings_page(SettingsSection::Workspaces, window, cx);
+                        });
+                    }),
+            )
+        })
+    }
 
     pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
@@ -184,7 +305,8 @@ impl WorkspaceView {
                                     .text_color(theme.muted_foreground)
                                     .child(status_label),
                             ),
-                    ),
+                    )
+                    .child(self.render_sidebar_workspace_switcher(cx)),
             )
             .child(
                 v_flex()

@@ -1919,10 +1919,42 @@ impl AuditContext {
         }
     }
 
+    /// Build a desktop `AuditContext` attributing writes to an optional configured operator name.
+    /// Falls back to `"teabloom-app"` when `actor_name` is `None` or blank.
+    pub fn desktop_with_actor(actor_name: Option<&str>) -> Self {
+        let detail = actor_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|name| format!("{name} (desktop)"))
+            .unwrap_or_else(|| "teabloom-app".to_string());
+        Self {
+            source: ActorSource::Desktop,
+            detail: Some(detail),
+            batch_id: None,
+            op_override: None,
+        }
+    }
+
     pub fn mcp() -> Self {
         Self {
             source: ActorSource::Mcp,
             detail: Some("teabloom-mcp".to_string()),
+            batch_id: None,
+            op_override: None,
+        }
+    }
+
+    /// Build an MCP `AuditContext` attributing writes to an optional configured operator name.
+    /// Falls back to `"teabloom-mcp"` when `actor_name` is `None` or blank.
+    pub fn mcp_with_actor(actor_name: Option<&str>) -> Self {
+        let detail = actor_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|name| format!("{name} (mcp)"))
+            .unwrap_or_else(|| "teabloom-mcp".to_string());
+        Self {
+            source: ActorSource::Mcp,
+            detail: Some(detail),
             batch_id: None,
             op_override: None,
         }

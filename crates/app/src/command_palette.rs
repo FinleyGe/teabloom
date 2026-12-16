@@ -1,6 +1,9 @@
 use std::collections::HashSet;
 
-use teabloom_core::{RowId, TableSnapshot, TableSummary, ViewDef, ViewType};
+use teabloom_core::{
+    RowId, TableSnapshot, TableSummary, ViewDef, ViewType, WorkspaceProfile,
+    display_database_target,
+};
 
 use crate::i18n::Locale;
 
@@ -10,6 +13,7 @@ pub const BACKGROUND_ROW_SEARCH_THRESHOLD: usize = 2_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PaletteCategory {
+    Workspaces,
     Actions,
     Tables,
     Views,
@@ -41,6 +45,8 @@ pub enum PaletteActionId {
     ToggleFreezeFirstColumn,
     FocusFilter,
     OpenSettings,
+    ManageWorkspaces,
+    NewWorkspace,
     OpenWelcome,
     StartOnboarding,
     CheckForUpdates,
@@ -60,6 +66,9 @@ pub enum PaletteDisabledReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteCommand {
     Action(PaletteActionId),
+    SwitchWorkspace {
+        workspace_id: String,
+    },
     SwitchTable {
         table_name: String,
     },
@@ -377,6 +386,18 @@ const ACTION_SPECS: &[ActionSpec] = &[
         shortcut_other: Some("Ctrl+,"),
     },
     ActionSpec {
+        id: PaletteActionId::ManageWorkspaces,
+        aliases: "manage switch workspaces profiles database connection 工作区 切换 管理 连接",
+        shortcut_macos: None,
+        shortcut_other: None,
+    },
+    ActionSpec {
+        id: PaletteActionId::NewWorkspace,
+        aliases: "new add create workspace profile 新建 添加 工作区",
+        shortcut_macos: None,
+        shortcut_other: None,
+    },
+    ActionSpec {
         id: PaletteActionId::OpenWelcome,
         aliases: "welcome templates starter gallery 欢迎 模板 开箱模板",
         shortcut_macos: None,
@@ -437,6 +458,8 @@ pub fn action_title(id: PaletteActionId, locale: Locale) -> &'static str {
         }
         PaletteActionId::FocusFilter => locale.palette_act_focus_filter(),
         PaletteActionId::OpenSettings => locale.palette_act_open_settings(),
+        PaletteActionId::ManageWorkspaces => locale.palette_act_manage_workspaces(),
+        PaletteActionId::NewWorkspace => locale.palette_act_new_workspace(),
         PaletteActionId::OpenWelcome => locale.palette_act_open_welcome(),
         PaletteActionId::StartOnboarding => locale.palette_act_start_onboarding(),
         PaletteActionId::CheckForUpdates => locale.palette_act_check_updates(),
@@ -543,6 +566,8 @@ pub fn action_disabled_reason(
         | PaletteActionId::ToggleNotesPanel
         | PaletteActionId::ToggleInventoryAlertPanel
         | PaletteActionId::OpenSettings
+        | PaletteActionId::ManageWorkspaces
+        | PaletteActionId::NewWorkspace
         | PaletteActionId::OpenWelcome
         | PaletteActionId::StartOnboarding
         | PaletteActionId::CheckForUpdates => None,
@@ -700,6 +725,58 @@ pub fn filter_static_items(
     out.extend(view_items);
     out.truncate(MAX_TOTAL_RESULTS);
     out
+}
+
+/// Filter saved workspace profiles for the Command Palette (credential-free subtitles).
+pub fn filter_workspace_items(
+    query: &str,
+    locale: Locale,
+    workspaces: &[WorkspaceProfile],
+    active_workspace_id: Option<&str>,
+) -> Vec<PaletteItem> {
+    let q = query.trim();
+    let is_empty = q.is_empty();
+    let mut items = Vec::new();
+    for ws in workspaces {
+        let target = display_database_target(&ws.database_url);
+        let score = if is_empty {
+            0
+        } else {
+            match best_score(
+                q,
+                &[
+                    ws.name.as_str(),
+                    ws.id.as_str(),
+                    target.as_str(),
+                    "workspace 工作区",
+                ],
+            ) {
+                Some(s) => s,
+                None => continue,
+            }
+        };
+        let is_active = active_workspace_id == Some(ws.id.as_str());
+        items.push(PaletteItem {
+            category: PaletteCategory::Workspaces,
+            title: ws.name.clone(),
+            subtitle: (!target.is_empty()).then_some(target),
+            badge: if is_active {
+                Some(locale.palette_current_badge().to_string())
+            } else {
+                None
+            },
+            shortcut: None,
+            command: PaletteCommand::SwitchWorkspace {
+                workspace_id: ws.id.clone(),
+            },
+            disabled_reason: None,
+            score,
+        });
+    }
+    if !is_empty {
+        items.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
+    }
+    items
 }
 
 /// Search all in-memory rows of the active `TableSnapshot` (including evaluated formula columns
@@ -865,11 +942,13 @@ pub fn merge_palette_items(
         return out;
     }
 
+    let mut workspaces_group = Vec::new();
     let mut actions = Vec::new();
     let mut tables = Vec::new();
     let mut views = Vec::new();
     for item in static_items {
         match item.category {
+            PaletteCategory::Workspaces => workspaces_group.push(item),
             PaletteCategory::Actions => actions.push(item),
             PaletteCategory::Tables => tables.push(item),
             PaletteCategory::Views => views.push(item),
@@ -879,17 +958,23 @@ pub fn merge_palette_items(
 
     let mut groups: Vec<(PaletteCategory, u32, usize, Vec<PaletteItem>)> = vec![
         (
+            PaletteCategory::Workspaces,
+            top_group_score(&workspaces_group),
+            0,
+            workspaces_group,
+        ),
+        (
             PaletteCategory::Actions,
             top_group_score(&actions),
-            0,
+            1,
             actions,
         ),
-        (PaletteCategory::Tables, top_group_score(&tables), 1, tables),
-        (PaletteCategory::Views, top_group_score(&views), 2, views),
+        (PaletteCategory::Tables, top_group_score(&tables), 2, tables),
+        (PaletteCategory::Views, top_group_score(&views), 3, views),
         (
             PaletteCategory::Rows,
             top_group_score(&row_items),
-            3,
+            4,
             row_items,
         ),
     ];
@@ -1391,5 +1476,37 @@ mod tests {
             i.command,
             PaletteCommand::Action(PaletteActionId::StartOnboarding)
         )));
+    }
+
+    #[test]
+    fn workspace_palette_items_filter_and_never_expose_passwords() {
+        let workspaces = vec![
+            WorkspaceProfile {
+                id: "default".to_string(),
+                name: "Default".to_string(),
+                kind: teabloom_core::WorkspaceKind::Postgres,
+                database_url: "postgres://user:topsecret@db1.internal:5432/personal".to_string(),
+                actor_name: None,
+            },
+            WorkspaceProfile {
+                id: "warehouse".to_string(),
+                name: "Warehouse Ops".to_string(),
+                kind: teabloom_core::WorkspaceKind::Postgres,
+                database_url: "postgres://ops:anothersecret@db2.internal:5432/wms".to_string(),
+                actor_name: Some("Alice".to_string()),
+            },
+        ];
+
+        let hits = filter_workspace_items("warehouse", Locale::En, &workspaces, Some("default"));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].category, PaletteCategory::Workspaces);
+        assert_eq!(hits[0].title, "Warehouse Ops");
+        assert_eq!(hits[0].subtitle.as_deref(), Some("db2.internal:5432/wms"));
+        assert!(!hits[0].subtitle.as_deref().unwrap().contains("anothersecret"));
+        assert!(hits[0].badge.is_none());
+
+        let all = filter_workspace_items("", Locale::En, &workspaces, Some("default"));
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].badge.as_deref(), Some("Current"));
     }
 }

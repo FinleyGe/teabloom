@@ -514,8 +514,8 @@ V0.3 引入 `gpui-shell` 时，只需新增一个 `ShellWidgetFactory` 实现上
 3. **结构化 Mutation + 审计归因作为唯一写入路径**：
    - 所有写操作统一走结构化命令（`create` / `update` / `delete` / `move_node` / `adjust_numeric` / `batch_write_rows`），携带 `row_version` 乐观锁与 `AuditContext`（`actor_source` / `actor_detail` / `batch_id`）。
    - 为未来服务端鉴权记人名（`actor_detail = user_id`）以及离线可写后的 Outbox 队列回放预留一致语义。
-4. **显式 Workspace 上下文思维**：
-   - 配置、本地磁盘缓存（已按连接串 SHA-256 隔离）、设置页与侧边栏布局避免焊死「全局唯一数据库连接」假设，为后续 `WorkspaceProfile` 多工作区切换预留空间。
+4. **显式 Workspace 上下文思维（P2-2a 多连接 Profile 已落地）**：
+   - `config.toml` 已向后兼容支持 `active_workspace_id`、`actor_name` 与 `[[workspaces]]`（`WorkspaceProfile` 含 `WorkspaceKind::Postgres` 预留 SQLite 扩展位），旧单 `database_url` 自动映射为 `Default` Workspace；桌面端支持侧边栏切换器、`Settings → Workspaces` 与 `Cmd/Ctrl+K` 隔离切换（停止旧 `ChangeSubscriber`、递增 `connect_seq` 防串台、隔离 SHA-256 `DiskCache` 与每表 Undo 栈），`teabloom-mcp` 支持 `--workspace` / `TEABLOOM_WORKSPACE` 路由，操作人身份 `actor_name` 统一写入 `AuditContext.detail`。
 5. **附件列与可选对象存储边界（`ColType::Attachment` + `ObjectStore` — P2-4 已落地）**：
    - `ColType::Attachment` 在 PostgreSQL 中直接映射为 `JSONB`（零历史表 Migration），单元格仅持久化脱敏后的 `Vec<AttachmentItem>` 元数据（`id`/`key`/`filename`/`content_type`/`size_bytes`/`sha256`/`width`/`height`/`uploaded_at`），绝不落库凭证或签名 URL。
    - 对象存储经 `ObjectStore` trait 解耦，S3 兼容客户端（`S3ObjectStore`，复用既有 `hyper` + `hyper-rustls` + `sha2` 实现纯 Rust AWS SigV4）挂在可选 Cargo feature `s3`（`default = ["s3"]`）下，`--no-default-features` 可零 S3 绑定独立编译。

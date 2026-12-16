@@ -45,7 +45,8 @@ use teabloom_core::{
     ChartWidgetConfig, CoreService, DiskCache, DisplayRow, FilterGroup, FormulaEngine,
     GroupByConfig, InventoryAlertConfig, NotesWidgetConfig, RefTableIndex, RowId, SortSpec,
     TableSchema, TableSnapshot, TableSummary, TeabloomConfig, ViewConfig, ViewDef, ViewType,
-    WORKSPACE_WIDGETS_LAYOUT_NAME, WorkspaceWidgetsConfig, cache_key_for_database_url,
+    WORKSPACE_WIDGETS_LAYOUT_NAME, WorkspaceProfile, WorkspaceWidgetsConfig,
+    cache_key_for_database_url,
 };
 
 use crate::delegate::TreeGridDelegate;
@@ -318,6 +319,11 @@ pub struct WorkspaceView {
     view_save_seq: u64,
     _view_save_task: Option<Task<()>>,
     url_override: Option<String>,
+    workspaces: Vec<WorkspaceProfile>,
+    active_workspace_id: Option<String>,
+    global_actor_name: Option<String>,
+    env_url_override_active: bool,
+    bypass_env_url: bool,
     rolling_back_audit_id: Option<i64>,
     quick_add_child_in_flight: bool,
     row_writes: RowWriteCoordinator,
@@ -439,7 +445,9 @@ fn hydrate_cold_start(
             }
         }
         Err(err) => {
-            let demo = build_demo_core_state(tokio, formula);
+            let registry = TeabloomConfig::load_workspace_registry();
+            let demo_actor = registry.effective_actor_name(None);
+            let demo = build_demo_core_state(tokio, formula, demo_actor.as_deref());
             ColdStartState {
                 db: DbBackend::Ready {
                     core: demo.core,
@@ -774,6 +782,12 @@ impl WorkspaceView {
             table.delegate_mut().set_read_only(should_connect_pg);
         });
 
+        let registry = TeabloomConfig::load_workspace_registry();
+        let initial_workspaces = registry.effective_workspaces();
+        let initial_active_ws_id = registry.active_workspace().map(|w| w.id);
+        let initial_global_actor = registry.actor_name.clone();
+        let initial_env_override = TeabloomConfig::env_database_url().is_some();
+
         let mut view = Self {
             tokio,
             formula,
@@ -827,6 +841,11 @@ impl WorkspaceView {
             view_save_seq: 0,
             _view_save_task: None,
             url_override: None,
+            workspaces: initial_workspaces,
+            active_workspace_id: initial_active_ws_id,
+            global_actor_name: initial_global_actor,
+            env_url_override_active: initial_env_override,
+            bypass_env_url: false,
             rolling_back_audit_id: None,
             quick_add_child_in_flight: false,
             row_writes: RowWriteCoordinator::new(),

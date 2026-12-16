@@ -166,6 +166,7 @@ pub struct ImportTableForm {
 pub enum SettingsSection {
     #[default]
     General,
+    Workspaces,
     Database,
     Storage,
     Mcp,
@@ -1225,8 +1226,98 @@ impl ViewForm {
     }
 }
 
+pub struct WorkspaceEditorForm {
+    /// `None` when creating a new workspace; `Some(id)` when editing an existing one.
+    pub editing_id: Option<String>,
+    pub name_input: Entity<InputState>,
+    pub url_input: Entity<InputState>,
+    pub actor_input: Entity<InputState>,
+    pub testing: bool,
+    pub test_status: Option<String>,
+    pub error: Option<String>,
+}
+
+impl WorkspaceEditorForm {
+    pub fn new(
+        editing: Option<&teabloom_core::WorkspaceProfile>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let locale = crate::i18n::current_locale(cx);
+        let name_placeholder = locale.ws_field_name_placeholder();
+        let actor_placeholder = locale.ws_field_actor_placeholder();
+
+        let init_name = editing.map(|w| w.name.clone()).unwrap_or_default();
+        let init_url = editing.map(|w| w.database_url.clone()).unwrap_or_default();
+        let init_actor = editing
+            .and_then(|w| w.actor_name.clone())
+            .unwrap_or_default();
+
+        let name_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(name_placeholder);
+            if !init_name.is_empty() {
+                s.set_value(&init_name, window, cx);
+            }
+            s
+        });
+        let url_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder("postgres://user:***@host:5432/teabloom");
+            if !init_url.is_empty() {
+                s.set_value(&init_url, window, cx);
+                s.set_masked(true, window, cx);
+            }
+            s
+        });
+        let actor_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(actor_placeholder);
+            if !init_actor.is_empty() {
+                s.set_value(&init_actor, window, cx);
+            }
+            s
+        });
+
+        Self {
+            editing_id: editing.map(|w| w.id.clone()),
+            name_input,
+            url_input,
+            actor_input,
+            testing: false,
+            test_status: None,
+            error: None,
+        }
+    }
+}
+
+pub struct WorkspacesSettingsState {
+    pub global_actor_input: Entity<InputState>,
+    pub editor: Option<WorkspaceEditorForm>,
+    pub confirm_delete_id: Option<String>,
+}
+
+impl WorkspacesSettingsState {
+    pub fn new(global_actor: Option<&str>, window: &mut Window, cx: &mut App) -> Self {
+        let locale = crate::i18n::current_locale(cx);
+        let placeholder = locale.ws_actor_placeholder();
+        let init = global_actor.unwrap_or_default().to_string();
+        let global_actor_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(placeholder);
+            if !init.is_empty() {
+                s.set_value(&init, window, cx);
+            }
+            s
+        });
+        Self {
+            global_actor_input,
+            editor: None,
+            confirm_delete_id: None,
+        }
+    }
+}
+
 pub struct SettingsForm {
     pub section: SettingsSection,
+    pub workspaces: WorkspacesSettingsState,
     pub connection: ConnectionForm,
     pub storage: StorageForm,
     pub mcp: McpSettingsState,
@@ -1237,11 +1328,13 @@ impl SettingsForm {
     pub fn new(
         section: SettingsSection,
         initial_url: Option<&str>,
+        global_actor: Option<&str>,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
         Self {
             section,
+            workspaces: WorkspacesSettingsState::new(global_actor, window, cx),
             connection: ConnectionForm::new(initial_url, window, cx),
             storage: StorageForm::new(window, cx),
             mcp: McpSettingsState::default(),

@@ -10,10 +10,131 @@ use crate::storage::StorageConfig;
 
 static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Storage backend kind for a configured workspace profile.
+///
+/// Additional variants (e.g. local single-file SQLite in P2-1b) can be added here
+/// without breaking existing `config.toml` files.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceKind {
+    #[default]
+    Postgres,
+}
+
+/// A named connection profile in `config.toml` (`[[workspaces]]`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceProfile {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub kind: WorkspaceKind,
+    #[serde(default)]
+    pub database_url: String,
+    /// Optional per-workspace operator display name written into `AuditContext.detail`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_name: Option<String>,
+}
+
+/// Validate that a PostgreSQL connection URL is non-empty and uses `postgres://` or `postgresql://`.
+pub fn validate_postgres_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::ConfigMissing(
+            "PostgreSQL connection URL cannot be empty".to_string(),
+        ));
+    }
+    if !trimmed.starts_with("postgres://") && !trimmed.starts_with("postgresql://") {
+        return Err(CoreError::InvalidValue {
+            column: "database_url".to_string(),
+            expected: "postgres://... or postgresql://...".to_string(),
+            detail: "URL must start with postgres:// or postgresql://".to_string(),
+        });
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Redact any embedded password in a database URL so it is safe for UI, logs, and errors.
+pub fn redact_database_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        if parsed.password().is_some() {
+            let _ = parsed.set_password(Some("***"));
+        }
+        return parsed.to_string();
+    }
+    // Fallback heuristic if the URL is partially typed or contains unescaped characters:
+    // mask anything between `scheme://user:` and the last `@`.
+    if let Some(scheme_idx) = trimmed.find("://") {
+        let after_scheme = &trimmed[scheme_idx + 3..];
+        if let Some(at_idx) = after_scheme.rfind('@') {
+            let userinfo = &after_scheme[..at_idx];
+            if let Some(colon_idx) = userinfo.find(':') {
+                let user = &userinfo[..colon_idx];
+                let rest = &after_scheme[at_idx..];
+                return format!("{}://{user}:***{rest}", &trimmed[..scheme_idx]);
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Format a credential-free display target (`host[:port]/database`) for workspace lists and badges.
+pub fn display_database_target(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        let host = parsed.host_str().unwrap_or("localhost");
+        let db = parsed.path().trim_start_matches('/');
+        let host_port = match parsed.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
+        if db.is_empty() {
+            return host_port;
+        }
+        return format!("{host_port}/{db}");
+    }
+    redact_database_url(trimmed)
+}
+
+/// Scrub any embedded password from a database error message before displaying in UI or stderr.
+pub fn sanitize_database_error(err_msg: &str, raw_url: &str) -> String {
+    let mut out = err_msg.to_string();
+    let trimmed = raw_url.trim();
+    if !trimmed.is_empty() {
+        let redacted = redact_database_url(trimmed);
+        if out.contains(trimmed) {
+            out = out.replace(trimmed, &redacted);
+        }
+        if let Ok(parsed) = url::Url::parse(trimmed)
+            && let Some(pw) = parsed.password()
+            && !pw.is_empty()
+            && out.contains(pw)
+        {
+            out = out.replace(pw, "***");
+        }
+    }
+    out
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TeabloomConfig {
     #[serde(default)]
     pub database_url: String,
+    /// Active workspace profile id when `workspaces` is populated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_workspace_id: Option<String>,
+    /// Global default operator display name written into `AuditContext.detail`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_name: Option<String>,
+    /// Named multi-workspace connection profiles (`[[workspaces]]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspaces: Vec<WorkspaceProfile>,
     /// Optional UI locale override: `"system"` (or omitted), `"en"`, `"zh-CN"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locale: Option<String>,
@@ -211,9 +332,21 @@ impl TeabloomConfig {
         }
     }
 
-    /// Validate that `database_url` is a supported PostgreSQL or SQLite connection string.
+    /// Returns the trimmed `TEABLOOM_WORKSPACE` environment variable if set and non-empty.
+    pub fn env_workspace_selector() -> Option<String> {
+        std::env::var("TEABLOOM_WORKSPACE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Validate that `database_url` (or the active workspace's URL) is a supported PostgreSQL or
+    /// SQLite connection string.
     pub fn validate(&self) -> Result<String> {
-        let trimmed = self.database_url.trim();
+        let candidate = self
+            .resolved_database_url()
+            .unwrap_or_else(|| self.database_url.clone());
+        let trimmed = candidate.trim();
         if trimmed.is_empty() {
             return Err(CoreError::ConfigMissing(
                 "Database connection URL cannot be empty".to_string(),
@@ -236,24 +369,237 @@ impl TeabloomConfig {
         })
     }
 
+    /// Return the effective list of workspace profiles, transparently upgrading a legacy
+    /// single-`database_url` config into a `"default"` (`Default`) workspace profile.
+    pub fn effective_workspaces(&self) -> Vec<WorkspaceProfile> {
+        if !self.workspaces.is_empty() {
+            return self.workspaces.clone();
+        }
+        let trimmed = self.database_url.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        vec![WorkspaceProfile {
+            id: "default".to_string(),
+            name: "Default".to_string(),
+            kind: WorkspaceKind::Postgres,
+            database_url: trimmed.to_string(),
+            actor_name: None,
+        }]
+    }
+
+    /// Return the currently active workspace profile, falling back to the first profile if
+    /// `active_workspace_id` is unset or points to a removed profile.
+    pub fn active_workspace(&self) -> Option<WorkspaceProfile> {
+        let list = self.effective_workspaces();
+        if list.is_empty() {
+            return None;
+        }
+        if let Some(active_id) = self
+            .active_workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(found) = list.iter().find(|w| w.id == active_id)
+        {
+            return Some(found.clone());
+        }
+        list.into_iter().next()
+    }
+
+    /// Resolve the active PostgreSQL `database_url` from the active workspace profile or
+    /// legacy top-level `database_url`.
+    pub fn resolved_database_url(&self) -> Option<String> {
+        if let Some(ws) = self.active_workspace() {
+            let trimmed = ws.database_url.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        let trimmed = self.database_url.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+        None
+    }
+
+    /// Find a workspace profile by exact `id` first, then case-insensitive `name`.
+    pub fn find_workspace(&self, id_or_name: &str) -> Option<WorkspaceProfile> {
+        let needle = id_or_name.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        let list = self.effective_workspaces();
+        if let Some(exact) = list.iter().find(|w| w.id == needle) {
+            return Some(exact.clone());
+        }
+        let lower = needle.to_lowercase();
+        list.into_iter().find(|w| w.name.to_lowercase() == lower)
+    }
+
+    /// Resolve the effective operator name (`actor_name`) for a workspace (or active workspace),
+    /// falling back to the global `actor_name` preference.
+    pub fn effective_actor_name(&self, workspace_id: Option<&str>) -> Option<String> {
+        let ws = workspace_id
+            .and_then(|id| self.find_workspace(id))
+            .or_else(|| self.active_workspace());
+        if let Some(name) = ws
+            .and_then(|w| w.actor_name)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(name);
+        }
+        self.actor_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    /// Materialize a legacy top-level `database_url` into `self.workspaces` so subsequent
+    /// multi-workspace mutations never lose the original connection.
+    pub fn ensure_migrated_workspaces(&mut self) {
+        if self.workspaces.is_empty() {
+            let trimmed = self.database_url.trim();
+            if !trimmed.is_empty() {
+                self.workspaces.push(WorkspaceProfile {
+                    id: "default".to_string(),
+                    name: "Default".to_string(),
+                    kind: WorkspaceKind::Postgres,
+                    database_url: trimmed.to_string(),
+                    actor_name: None,
+                });
+                if self
+                    .active_workspace_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+                {
+                    self.active_workspace_id = Some("default".to_string());
+                }
+            }
+        }
+    }
+
+    /// Create or update a named workspace profile with name uniqueness and PostgreSQL URL checks.
+    pub fn upsert_workspace(
+        &mut self,
+        edit_id: Option<&str>,
+        name: &str,
+        database_url: &str,
+        actor_name: Option<&str>,
+        set_active: bool,
+    ) -> Result<WorkspaceProfile> {
+        self.ensure_migrated_workspaces();
+
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            return Err(CoreError::InvalidValue {
+                column: "workspace_name".to_string(),
+                expected: "non-empty workspace name".to_string(),
+                detail: "Workspace name cannot be empty".to_string(),
+            });
+        }
+        let clean_url = validate_postgres_url(database_url)?;
+        let clean_actor = actor_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let name_lower = clean_name.to_lowercase();
+        let duplicate = self.workspaces.iter().any(|w| {
+            w.name.to_lowercase() == name_lower && edit_id.is_none_or(|id| w.id != id)
+        });
+        if duplicate {
+            return Err(CoreError::InvalidValue {
+                column: "workspace_name".to_string(),
+                expected: "unique workspace name".to_string(),
+                detail: format!("Workspace `{clean_name}` already exists"),
+            });
+        }
+
+        let saved = if let Some(target_id) = edit_id {
+            let Some(existing) = self.workspaces.iter_mut().find(|w| w.id == target_id) else {
+                return Err(CoreError::ConfigMissing(format!(
+                    "Workspace `{target_id}` not found"
+                )));
+            };
+            existing.name = clean_name.to_string();
+            existing.database_url = clean_url;
+            existing.actor_name = clean_actor;
+            existing.clone()
+        } else {
+            let new_id = generate_workspace_id(clean_name, &self.workspaces);
+            let profile = WorkspaceProfile {
+                id: new_id,
+                name: clean_name.to_string(),
+                kind: WorkspaceKind::Postgres,
+                database_url: clean_url,
+                actor_name: clean_actor,
+            };
+            self.workspaces.push(profile.clone());
+            profile
+        };
+
+        if set_active || self.active_workspace_id.is_none() {
+            self.active_workspace_id = Some(saved.id.clone());
+        }
+        self.sync_top_level_database_url();
+        Ok(saved)
+    }
+
+    /// Switch the active workspace profile by `id` and sync the backward-compatible top-level
+    /// `database_url`.
+    pub fn set_active_workspace(&mut self, id: &str) -> Result<WorkspaceProfile> {
+        self.ensure_migrated_workspaces();
+        let Some(found) = self.workspaces.iter().find(|w| w.id == id).cloned() else {
+            return Err(CoreError::ConfigMissing(format!(
+                "Workspace `{id}` not found"
+            )));
+        };
+        self.active_workspace_id = Some(found.id.clone());
+        self.sync_top_level_database_url();
+        Ok(found)
+    }
+
+    /// Delete a workspace profile by `id` from local config only (never touches remote databases).
+    /// Returns the newly active workspace profile, or `None` if no workspaces remain.
+    pub fn delete_workspace(&mut self, id: &str) -> Result<Option<WorkspaceProfile>> {
+        self.ensure_migrated_workspaces();
+        let before = self.workspaces.len();
+        self.workspaces.retain(|w| w.id != id);
+        if self.workspaces.len() == before {
+            return Err(CoreError::ConfigMissing(format!(
+                "Workspace `{id}` not found"
+            )));
+        }
+        if self.active_workspace_id.as_deref() == Some(id) {
+            self.active_workspace_id = self.workspaces.first().map(|w| w.id.clone());
+        }
+        self.sync_top_level_database_url();
+        Ok(self.active_workspace())
+    }
+
+    fn sync_top_level_database_url(&mut self) {
+        if let Some(active) = self.active_workspace() {
+            self.database_url = active.database_url;
+        } else {
+            self.database_url.clear();
+            self.active_workspace_id = None;
+        }
+    }
+
     /// Atomically persist this config (requiring a valid `database_url`) to
     /// `~/.config/teabloom/config.toml` with restrictive permissions (`0600` on Unix).
-    /// Preserves existing optional preferences (`locale`, `theme`, updater settings) when `None`.
+    /// Preserves existing optional preferences (`locale`, `theme`, updater settings, workspaces,
+    /// `actor_name`, `storage`) when unset.
     pub fn save_to_default_path(&self) -> Result<PathBuf> {
         let path = Self::default_config_path().ok_or_else(|| {
             CoreError::ConfigMissing("Could not determine user home directory".to_string())
         })?;
         let mut merged = self.clone();
-        if (merged.locale.is_none()
-            || merged.theme.is_none()
-            || merged.update_channel.is_none()
-            || merged.auto_check_updates.is_none()
-            || merged.last_update_check_at.is_none()
-            || merged.welcome_dismissed.is_none()
-            || merged.onboarding_completed.is_none()
-            || merged.storage.is_none())
-            && let Some(existing) = Self::load_preferences()
-        {
+        if let Some(existing) = Self::load_preferences() {
             if merged.locale.is_none() {
                 merged.locale = existing.locale;
             }
@@ -278,6 +624,22 @@ impl TeabloomConfig {
             if merged.storage.is_none() {
                 merged.storage = existing.storage;
             }
+            if merged.actor_name.is_none() {
+                merged.actor_name = existing.actor_name;
+            }
+            if merged.workspaces.is_empty() && !existing.workspaces.is_empty() {
+                merged.workspaces = existing.workspaces;
+                if merged.active_workspace_id.is_none() {
+                    merged.active_workspace_id = existing.active_workspace_id;
+                }
+                // Keep the active workspace's URL aligned with the newly saved database_url.
+                if let Some(active_id) = merged.active_workspace_id.clone()
+                    && let Some(ws) = merged.workspaces.iter_mut().find(|w| w.id == active_id)
+                    && !merged.database_url.trim().is_empty()
+                {
+                    ws.database_url = merged.database_url.trim().to_string();
+                }
+            }
         }
         merged.save_to_path(&path)?;
         Ok(path)
@@ -288,6 +650,19 @@ impl TeabloomConfig {
         let clean_url = self.validate()?;
         let normalized = Self {
             database_url: clean_url,
+            active_workspace_id: self
+                .active_workspace_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            actor_name: self
+                .actor_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            workspaces: self.workspaces.clone(),
             locale: self
                 .locale
                 .as_deref()
@@ -321,6 +696,61 @@ impl TeabloomConfig {
             },
         };
         Self::write_raw_to_path(&normalized, path)
+    }
+
+    /// Atomically persist the workspace registry (`workspaces`, `active_workspace_id`, synced
+    /// `database_url`, and `actor_name`) to `~/.config/teabloom/config.toml` while preserving all
+    /// other preferences (works even when the last workspace was deleted).
+    pub fn save_workspace_state(&self) -> Result<PathBuf> {
+        let path = Self::default_config_path().ok_or_else(|| {
+            CoreError::ConfigMissing("Could not determine user home directory".to_string())
+        })?;
+        self.save_workspace_state_to_path(&path)?;
+        Ok(path)
+    }
+
+    pub fn save_workspace_state_to_path(&self, path: &Path) -> Result<()> {
+        let mut on_disk = Self::load_raw_from_path(path).unwrap_or_default();
+        on_disk.workspaces = self.workspaces.clone();
+        on_disk.active_workspace_id = self
+            .active_workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        on_disk.actor_name = self
+            .actor_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        on_disk.sync_top_level_database_url();
+        Self::write_raw_to_path(&on_disk, path)
+    }
+
+    /// Atomically persist only the global `actor_name` preference to `~/.config/teabloom/config.toml`
+    /// without requiring `database_url` (safe in Demo Mode too).
+    pub fn save_actor_name(actor_name: Option<&str>) -> Result<PathBuf> {
+        let path = Self::default_config_path().ok_or_else(|| {
+            CoreError::ConfigMissing("Could not determine user home directory".to_string())
+        })?;
+        Self::save_actor_name_to_path(actor_name, &path)?;
+        Ok(path)
+    }
+
+    pub fn save_actor_name_to_path(actor_name: Option<&str>, path: &Path) -> Result<()> {
+        let mut cfg = Self::load_raw_from_path(path).unwrap_or_default();
+        cfg.actor_name = actor_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Self::write_raw_to_path(&cfg, path)
+    }
+
+    /// Load the merged workspace registry and global preferences from config files (ignoring
+    /// `DATABASE_URL` env var; returns `Default` if no config file exists yet).
+    pub fn load_workspace_registry() -> Self {
+        Self::load_preferences().unwrap_or_default()
     }
 
     /// Atomically persist only the UI `locale` preference to `~/.config/teabloom/config.toml`
@@ -572,6 +1002,21 @@ impl TeabloomConfig {
                         if acc.storage.is_none() {
                             acc.storage = cfg.storage;
                         }
+                        if acc.actor_name.is_none() {
+                            acc.actor_name = cfg.actor_name;
+                        }
+                        if acc.workspaces.is_empty() && !cfg.workspaces.is_empty() {
+                            acc.workspaces = cfg.workspaces;
+                            if acc.active_workspace_id.is_none() {
+                                acc.active_workspace_id = cfg.active_workspace_id;
+                            }
+                        } else if acc.active_workspace_id.is_none() {
+                            acc.active_workspace_id = cfg.active_workspace_id;
+                        }
+                        if acc.database_url.trim().is_empty() && !cfg.database_url.trim().is_empty()
+                        {
+                            acc.database_url = cfg.database_url;
+                        }
                     }
                 }
             }
@@ -630,15 +1075,16 @@ impl TeabloomConfig {
     }
 
     /// Load connection configuration from a specific TOML file path (requires non-empty
-    /// `database_url`).
+    /// `database_url` or at least one configured workspace).
     pub fn load_from_path(path: &Path) -> Result<Self> {
-        let cfg = Self::load_raw_from_path(path)?;
-        if cfg.database_url.trim().is_empty() {
+        let mut cfg = Self::load_raw_from_path(path)?;
+        let Some(url) = cfg.resolved_database_url() else {
             return Err(CoreError::ConfigMissing(format!(
                 "`database_url` is empty in {}",
                 path.display()
             )));
-        }
+        };
+        cfg.database_url = url;
         Ok(cfg)
     }
 
@@ -649,11 +1095,89 @@ impl TeabloomConfig {
     /// 2. `~/.config/teabloom/config.toml`
     /// 3. OS config directory (`teabloom/config.toml`)
     ///
-    /// A higher-priority config file that stores only preferences (empty `database_url`) never
-    /// shadows a valid `database_url` in a lower-priority candidate; instead, loading falls back
-    /// to the next candidate and merges saved optional preferences on top.
+    /// A higher-priority config file that stores only preferences (empty `database_url` and no
+    /// `[[workspaces]]`) never shadows a valid connection in a lower-priority candidate; instead,
+    /// loading falls back to the next candidate and merges saved optional preferences on top.
     pub fn load() -> Result<(Self, ConfigSource)> {
         Self::load_from_candidates(Self::env_database_url(), &Self::config_candidates())
+    }
+
+    /// Resolve connection configuration for an optional workspace selector (`id` or case-insensitive
+    /// `name`).
+    ///
+    /// - When `selector` is `Some(sel)`, resolves strictly from saved `config.toml` workspaces
+    ///   (bypassing `DATABASE_URL`) and returns a clear, credential-free error if not found.
+    /// - When `selector` is `None`, preserves 100% of `TeabloomConfig::load()` priority.
+    pub fn resolve_for_workspace(
+        selector: Option<&str>,
+    ) -> Result<(Self, ConfigSource, Option<WorkspaceProfile>)> {
+        Self::resolve_for_workspace_from_candidates(
+            selector,
+            Self::env_database_url(),
+            &Self::config_candidates(),
+        )
+    }
+
+    pub fn resolve_for_workspace_from_candidates(
+        selector: Option<&str>,
+        env_database_url: Option<String>,
+        candidates: &[PathBuf],
+    ) -> Result<(Self, ConfigSource, Option<WorkspaceProfile>)> {
+        if let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) {
+            let saved_prefs = Self::load_preferences_from_candidates(candidates);
+            for path in candidates {
+                if !path.is_file() {
+                    continue;
+                }
+                let mut cfg = Self::load_raw_from_path(path)?;
+                if let Some(ws) = cfg.find_workspace(sel) {
+                    let clean_url = validate_postgres_url(&ws.database_url)?;
+                    cfg.database_url = clean_url;
+                    cfg.active_workspace_id = Some(ws.id.clone());
+                    if let Some(prefs) = &saved_prefs {
+                        cfg.locale = prefs.locale.clone().or(cfg.locale);
+                        cfg.theme = prefs.theme.clone().or(cfg.theme);
+                        cfg.update_channel = prefs.update_channel.clone().or(cfg.update_channel);
+                        cfg.auto_check_updates =
+                            prefs.auto_check_updates.or(cfg.auto_check_updates);
+                        cfg.last_update_check_at = prefs
+                            .last_update_check_at
+                            .clone()
+                            .or(cfg.last_update_check_at);
+                        cfg.welcome_dismissed = prefs.welcome_dismissed.or(cfg.welcome_dismissed);
+                        cfg.onboarding_completed =
+                            prefs.onboarding_completed.or(cfg.onboarding_completed);
+                        cfg.actor_name = prefs.actor_name.clone().or(cfg.actor_name);
+                    }
+                    return Ok((cfg, ConfigSource::File(path.clone()), Some(ws)));
+                }
+            }
+            let available: Vec<String> = saved_prefs
+                .as_ref()
+                .map(|p| {
+                    p.effective_workspaces()
+                        .into_iter()
+                        .map(|w| format!("{} ({})", w.name, w.id))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let detail = if available.is_empty() {
+                format!("Workspace `{sel}` not found (no workspaces configured in config.toml)")
+            } else {
+                format!(
+                    "Workspace `{sel}` not found. Available workspaces: {}",
+                    available.join(", ")
+                )
+            };
+            return Err(CoreError::ConfigMissing(detail));
+        }
+
+        let (cfg, source) = Self::load_from_candidates(env_database_url, candidates)?;
+        let ws = match &source {
+            ConfigSource::EnvVar => None,
+            ConfigSource::File(_) => cfg.active_workspace(),
+        };
+        Ok((cfg, source, ws))
     }
 
     fn load_from_candidates(
@@ -671,10 +1195,21 @@ impl TeabloomConfig {
         let saved_welcome_dismissed = saved_prefs.as_ref().and_then(|c| c.welcome_dismissed);
         let saved_onboarding_completed = saved_prefs.as_ref().and_then(|c| c.onboarding_completed);
         let saved_storage = saved_prefs.as_ref().and_then(|c| c.storage.clone());
+        let saved_actor_name = saved_prefs.as_ref().and_then(|c| c.actor_name.clone());
+        let saved_workspaces = saved_prefs
+            .as_ref()
+            .map(|c| c.workspaces.clone())
+            .unwrap_or_default();
+        let saved_active_ws = saved_prefs
+            .as_ref()
+            .and_then(|c| c.active_workspace_id.clone());
         if let Some(trimmed) = env_database_url {
             return Ok((
                 Self {
                     database_url: trimmed,
+                    active_workspace_id: saved_active_ws,
+                    actor_name: saved_actor_name,
+                    workspaces: saved_workspaces,
                     locale: saved_locale,
                     theme: saved_theme,
                     update_channel: saved_channel,
@@ -693,12 +1228,13 @@ impl TeabloomConfig {
                 continue;
             }
             let mut cfg = Self::load_raw_from_path(path)?;
-            if cfg.database_url.trim().is_empty() {
+            let Some(resolved_url) = cfg.resolved_database_url() else {
                 // Preference-only config file (e.g. written by auto-check updates or locale/theme
                 // picker before DB setup): skip so fallback candidates with a real database_url
                 // are still consulted.
                 continue;
-            }
+            };
+            cfg.database_url = resolved_url;
             // Merge optional preferences from higher-priority candidates (e.g. default_config_path)
             // while preserving any fields from this file when unset in higher-priority files.
             cfg.locale = saved_locale.or(cfg.locale);
@@ -709,6 +1245,7 @@ impl TeabloomConfig {
             cfg.welcome_dismissed = saved_welcome_dismissed.or(cfg.welcome_dismissed);
             cfg.onboarding_completed = saved_onboarding_completed.or(cfg.onboarding_completed);
             cfg.storage = saved_storage.or(cfg.storage);
+            cfg.actor_name = saved_actor_name.or(cfg.actor_name);
             return Ok((cfg, ConfigSource::File(path.clone())));
         }
 
@@ -719,6 +1256,37 @@ impl TeabloomConfig {
         Err(CoreError::ConfigMissing(format!(
             "Set DATABASE_URL or create {hint_path} with `database_url = \"postgres://...\"`"
         )))
+    }
+}
+
+fn generate_workspace_id(name: &str, existing: &[WorkspaceProfile]) -> String {
+    let mut base = String::new();
+    let mut prev_dash = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            base.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !base.is_empty() {
+            base.push('-');
+            prev_dash = true;
+        }
+    }
+    let base = base.trim_matches('-').to_string();
+    let base = if base.is_empty() {
+        "workspace".to_string()
+    } else {
+        base
+    };
+    if !existing.iter().any(|w| w.id == base) {
+        return base;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if !existing.iter().any(|w| w.id == candidate) {
+            return candidate;
+        }
+        suffix += 1;
     }
 }
 
@@ -751,9 +1319,7 @@ mod tests {
             update_channel: Some("nightly".to_string()),
             auto_check_updates: Some(false),
             last_update_check_at: Some("2026-12-15T06:00:00Z".to_string()),
-            welcome_dismissed: None,
-            onboarding_completed: None,
-            storage: None,
+            ..Default::default()
         };
         cfg.save_to_path(&path).expect("save config");
         let loaded = TeabloomConfig::load_from_path(&path).expect("load config");
@@ -865,11 +1431,7 @@ mod tests {
             locale: Some("zh-CN".to_string()),
             theme: Some("dark".to_string()),
             update_channel: Some("stable".to_string()),
-            auto_check_updates: None,
-            last_update_check_at: None,
-            welcome_dismissed: None,
-            onboarding_completed: None,
-            storage: None,
+            ..Default::default()
         };
         os_cfg.save_to_path(&os_path).expect("save os config");
 
@@ -1077,7 +1639,6 @@ mod tests {
             path_style: true,
         };
         TeabloomConfig::save_storage_config_to_path(&storage, &path).expect("save storage");
-
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -1100,5 +1661,248 @@ mod tests {
         assert_eq!(after_clear.locale.as_deref(), Some("zh-CN"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_single_database_url_upgrades_losslessly_and_supports_workspace_crud() {
+        let dir = std::env::temp_dir().join(format!(
+            "teabloom-ws-crud-{}-{}",
+            std::process::id(),
+            CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = dir.join("config.toml");
+
+        // 1. Legacy single-URL config.toml with existing preferences.
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &path,
+            r#"
+database_url = "postgres://alice:secret123@127.0.0.1:5432/legacy_db"
+locale = "zh-CN"
+theme = "dark"
+update_channel = "nightly"
+welcome_dismissed = true
+onboarding_completed = true
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = TeabloomConfig::load_from_path(&path).expect("load legacy config");
+        let effective = cfg.effective_workspaces();
+        assert_eq!(effective.len(), 1);
+        assert_eq!(effective[0].id, "default");
+        assert_eq!(effective[0].name, "Default");
+        assert_eq!(effective[0].kind, WorkspaceKind::Postgres);
+        assert_eq!(
+            effective[0].database_url,
+            "postgres://alice:secret123@127.0.0.1:5432/legacy_db"
+        );
+
+        // 2. Adding a second workspace migrates the legacy workspace without losing it.
+        let prod = cfg
+            .upsert_workspace(
+                None,
+                "Production Ops",
+                "postgresql://ops:pw@db.internal:5432/prod",
+                Some("Alice"),
+                true,
+            )
+            .expect("create prod workspace");
+        assert_eq!(prod.id, "production-ops");
+        assert_eq!(cfg.workspaces.len(), 2);
+        assert_eq!(cfg.active_workspace_id.as_deref(), Some("production-ops"));
+        assert_eq!(cfg.database_url, "postgresql://ops:pw@db.internal:5432/prod");
+
+        // Duplicate name (case-insensitive) and invalid URL must be rejected.
+        assert!(
+            cfg.upsert_workspace(
+                None,
+                "production ops",
+                "postgres://localhost/other",
+                None,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            cfg.upsert_workspace(None, "Staging", "mysql://localhost/staging", None, false)
+                .is_err()
+        );
+        assert!(
+            cfg.upsert_workspace(None, "   ", "postgres://localhost/staging", None, false)
+                .is_err()
+        );
+
+        // 3. Atomic 0600 save preserves all unrelated preferences.
+        cfg.actor_name = Some("GlobalOperator".to_string());
+        cfg.save_workspace_state_to_path(&path)
+            .expect("save workspace state");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let reloaded = TeabloomConfig::load_from_path(&path).expect("reload upgraded config");
+        assert_eq!(reloaded.workspaces.len(), 2);
+        assert_eq!(
+            reloaded.active_workspace_id.as_deref(),
+            Some("production-ops")
+        );
+        assert_eq!(reloaded.locale.as_deref(), Some("zh-CN"));
+        assert_eq!(reloaded.theme.as_deref(), Some("dark"));
+        assert_eq!(reloaded.update_channel.as_deref(), Some("nightly"));
+        assert_eq!(reloaded.welcome_dismissed, Some(true));
+        assert_eq!(reloaded.onboarding_completed, Some(true));
+        assert_eq!(reloaded.actor_name.as_deref(), Some("GlobalOperator"));
+        assert_eq!(
+            reloaded.effective_actor_name(Some("production-ops")).as_deref(),
+            Some("Alice")
+        );
+        assert_eq!(
+            reloaded.effective_actor_name(Some("default")).as_deref(),
+            Some("GlobalOperator")
+        );
+
+        // 4. Edit existing workspace (rename + clear per-workspace actor).
+        let mut editable = reloaded;
+        let updated = editable
+            .upsert_workspace(
+                Some("production-ops"),
+                "Prod Primary",
+                "postgresql://ops:newpw@db.internal:5432/prod2",
+                None,
+                false,
+            )
+            .expect("edit prod workspace");
+        assert_eq!(updated.name, "Prod Primary");
+        assert_eq!(updated.actor_name, None);
+
+        // 5. Deleting active workspace promotes next remaining workspace.
+        let next_active = editable
+            .delete_workspace("production-ops")
+            .expect("delete active")
+            .expect("fallback active");
+        assert_eq!(next_active.id, "default");
+        assert_eq!(editable.active_workspace_id.as_deref(), Some("default"));
+        assert_eq!(
+            editable.database_url,
+            "postgres://alice:secret123@127.0.0.1:5432/legacy_db"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_for_workspace_matches_by_id_or_name_and_errors_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "teabloom-ws-resolve-{}-{}",
+            std::process::id(),
+            CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = dir.join("config.toml");
+
+        let mut cfg = TeabloomConfig {
+            actor_name: Some("DefaultBot".to_string()),
+            ..Default::default()
+        };
+        cfg.upsert_workspace(
+            None,
+            "Personal",
+            "postgres://u:pw1@127.0.0.1:5432/personal",
+            None,
+            true,
+        )
+        .unwrap();
+        cfg.upsert_workspace(
+            None,
+            "Warehouse",
+            "postgres://u:pw2@127.0.0.1:5432/warehouse",
+            Some("OpsAgent"),
+            false,
+        )
+        .unwrap();
+        cfg.save_workspace_state_to_path(&path).unwrap();
+
+        let candidates = vec![path.clone()];
+
+        // Explicit workspace selector bypasses DATABASE_URL env var and resolves by name (case-insensitive).
+        let (resolved, _src, ws) = TeabloomConfig::resolve_for_workspace_from_candidates(
+            Some("WAREHOUSE"),
+            Some("postgres://env:pw@127.0.0.1:5432/env_db".to_string()),
+            &candidates,
+        )
+        .expect("resolve by name");
+        assert_eq!(
+            resolved.database_url,
+            "postgres://u:pw2@127.0.0.1:5432/warehouse"
+        );
+        assert_eq!(ws.as_ref().map(|w| w.id.as_str()), Some("warehouse"));
+        assert_eq!(
+            resolved.effective_actor_name(Some("warehouse")).as_deref(),
+            Some("OpsAgent")
+        );
+
+        // Without selector, DATABASE_URL env var still wins (100% backward compatible).
+        let (env_cfg, env_src, env_ws) = TeabloomConfig::resolve_for_workspace_from_candidates(
+            None,
+            Some("postgres://env:pw@127.0.0.1:5432/env_db".to_string()),
+            &candidates,
+        )
+        .expect("resolve via env");
+        assert!(matches!(env_src, ConfigSource::EnvVar));
+        assert!(env_ws.is_none());
+        assert_eq!(
+            env_cfg.database_url,
+            "postgres://env:pw@127.0.0.1:5432/env_db"
+        );
+
+        // Unknown workspace returns a clear error listing available names without leaking passwords.
+        let err = TeabloomConfig::resolve_for_workspace_from_candidates(
+            Some("nonexistent"),
+            None,
+            &candidates,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("nonexistent"));
+        assert!(msg.contains("Warehouse"));
+        assert!(!msg.contains("pw1"));
+        assert!(!msg.contains("pw2"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn url_redaction_and_display_target_never_leak_passwords() {
+        let raw = "postgres://admin:super_secret_pw@db.example.com:5432/teabloom?sslmode=require";
+        let redacted = redact_database_url(raw);
+        assert!(!redacted.contains("super_secret_pw"));
+        assert!(redacted.contains("db.example.com:5432/teabloom"));
+
+        let target = display_database_target(raw);
+        assert_eq!(target, "db.example.com:5432/teabloom");
+        assert!(!target.contains("admin"));
+        assert!(!target.contains("super_secret_pw"));
+
+        let fallback = redact_database_url("postgres://admin:my secret@host:5432/db");
+        assert!(!fallback.contains("my secret"));
+        assert!(fallback.contains("***"));
+    }
+
+    #[test]
+    fn audit_context_with_actor_name_formats_and_falls_back() {
+        let with_name = crate::model::AuditContext::desktop_with_actor(Some("  Finley  "));
+        assert_eq!(with_name.detail.as_deref(), Some("Finley (desktop)"));
+        let blank = crate::model::AuditContext::desktop_with_actor(Some("   "));
+        assert_eq!(blank.detail.as_deref(), Some("teabloom-app"));
+        let none = crate::model::AuditContext::desktop_with_actor(None);
+        assert_eq!(none.detail.as_deref(), Some("teabloom-app"));
+
+        let mcp_named = crate::model::AuditContext::mcp_with_actor(Some("Agent-A"));
+        assert_eq!(mcp_named.detail.as_deref(), Some("Agent-A (mcp)"));
+        let mcp_default = crate::model::AuditContext::mcp_with_actor(None);
+        assert_eq!(mcp_default.detail.as_deref(), Some("teabloom-mcp"));
     }
 }

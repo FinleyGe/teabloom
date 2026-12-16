@@ -35,11 +35,13 @@ enum TransportMode {
 struct CliArgs {
     transport: TransportMode,
     database_url: Option<String>,
+    workspace: Option<String>,
 }
 
 fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String> {
     let mut transport = TransportMode::Stdio;
     let mut database_url = None;
+    let mut workspace = None;
     let mut iter = args.into_iter().skip(1).peekable();
 
     while let Some(arg) = iter.next() {
@@ -62,6 +64,12 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, St
                     })?;
                 database_url = Some(url);
             }
+            "--workspace" => {
+                let ws = iter
+                    .next()
+                    .ok_or_else(|| "--workspace requires a workspace id or name".to_string())?;
+                workspace = Some(ws);
+            }
             "--help" | "-h" => {
                 return Err(help_text());
             }
@@ -77,6 +85,7 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, St
     Ok(CliArgs {
         transport,
         database_url,
+        workspace,
     })
 }
 
@@ -88,20 +97,25 @@ fn help_text() -> String {
     format!(
         "teabloom-mcp {} — Teabloom Model Context Protocol Server\n\n\
          USAGE:\n  \
-           teabloom-mcp [--http [ADDR]] [--database-url URL]\n\n\
+           teabloom-mcp [--http [ADDR]] [--workspace ID_OR_NAME] [--database-url URL]\n\n\
          OPTIONS:\n  \
-           --http [ADDR]         Serve Streamable HTTP instead of stdio (default: {DEFAULT_HTTP_ADDR})\n  \
-           --database-url URL    Override DATABASE_URL / ~/.config/teabloom/config.toml\n  \
-           -V, --version         Print version\n  \
-           -h, --help            Print this help\n\n\
+           --http [ADDR]             Serve Streamable HTTP instead of stdio (default: {DEFAULT_HTTP_ADDR})\n  \
+           --workspace ID_OR_NAME    Select a named workspace profile from ~/.config/teabloom/config.toml\n  \
+           --database-url URL        Override DATABASE_URL / --workspace / config.toml\n  \
+           -V, --version             Print version\n  \
+           -h, --help                Print this help\n\n\
          ENVIRONMENT:\n  \
-           DATABASE_URL          PostgreSQL (postgres://...) or local SQLite (sqlite://...) URL\n  \
-           TEABLOOM_MCP_TOKEN    Bearer token required by --http mode\n",
+           DATABASE_URL              PostgreSQL (postgres://...) or local SQLite (sqlite://...) URL\n  \
+           TEABLOOM_WORKSPACE        Default workspace id or name from config.toml\n  \
+           TEABLOOM_MCP_TOKEN        Bearer token required by --http mode\n",
         current_app_version()
     )
 }
 
-async fn connect_core_service(db_url: &str) -> teabloom_core::Result<Arc<CoreService>> {
+async fn connect_core_service(
+    db_url: &str,
+    actor_name: Option<&str>,
+) -> teabloom_core::Result<Arc<CoreService>> {
     let validated = TeabloomConfig {
         database_url: db_url.to_string(),
         ..Default::default()
@@ -109,15 +123,16 @@ async fn connect_core_service(db_url: &str) -> teabloom_core::Result<Arc<CoreSer
     .validate()?;
 
     let formula = FormulaEngine::new();
+    let audit_ctx = AuditContext::mcp_with_actor(actor_name);
     if TeabloomConfig::is_sqlite_url(&validated) {
         let store = SqliteStore::connect(&validated)
             .await?
-            .with_audit_context(AuditContext::mcp());
+            .with_audit_context(audit_ctx);
         Ok(Arc::new(CoreService::from_store(store, formula)))
     } else {
         let store = PgStore::connect(&validated)
             .await?
-            .with_audit_context(AuditContext::mcp());
+            .with_audit_context(audit_ctx);
         store.run_migrations().await?;
         Ok(Arc::new(CoreService::from_store(store, formula)))
     }
@@ -147,12 +162,33 @@ async fn main() {
         }
     };
 
-    let db_url = match args.database_url {
-        Some(url) => url,
-        None => match TeabloomConfig::load() {
-            Ok((cfg, source)) => {
-                tracing::info!("Loaded database config from {source:?}");
-                cfg.database_url
+    let workspace_selector = args
+        .workspace
+        .or_else(TeabloomConfig::env_workspace_selector);
+
+    let (db_url, actor_name) = match args.database_url {
+        Some(url) => {
+            let actor = TeabloomConfig::load_workspace_registry()
+                .actor_name
+                .and_then(|s| {
+                    let t = s.trim().to_string();
+                    (!t.is_empty()).then_some(t)
+                });
+            (url, actor)
+        }
+        None => match TeabloomConfig::resolve_for_workspace(workspace_selector.as_deref()) {
+            Ok((cfg, source, ws)) => {
+                let actor = cfg.effective_actor_name(ws.as_ref().map(|w| w.id.as_str()));
+                if let Some(ws) = ws {
+                    tracing::info!(
+                        "Loaded workspace `{}` ({}) from {source:?}",
+                        ws.name,
+                        ws.id
+                    );
+                } else {
+                    tracing::info!("Loaded database config from {source:?}");
+                }
+                (cfg.database_url, actor)
             }
             Err(err) => {
                 eprintln!("Error loading Teabloom config: {err}");
@@ -161,7 +197,7 @@ async fn main() {
         },
     };
 
-    let core = match connect_core_service(&db_url).await {
+    let core = match connect_core_service(&db_url, actor_name.as_deref()).await {
         Ok(c) => c,
         Err(err) => {
             eprintln!("Error connecting to database: {err}");
@@ -249,6 +285,22 @@ mod tests {
             sqlite_cli.database_url.as_deref(),
             Some("sqlite:///tmp/teabloom.db")
         );
+
+        let ws_cli = parse_cli_args([
+            "teabloom-mcp".to_string(),
+            "--workspace".to_string(),
+            "warehouse".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(ws_cli.workspace.as_deref(), Some("warehouse"));
+        assert_eq!(ws_cli.database_url, None);
+
+        let missing_ws = parse_cli_args([
+            "teabloom-mcp".to_string(),
+            "--workspace".to_string(),
+        ])
+        .unwrap_err();
+        assert!(missing_ws.contains("--workspace"));
     }
 
     #[tokio::test]
@@ -265,7 +317,7 @@ mod tests {
         let db_url = TeabloomConfig::sqlite_url_for_path(&db_path);
 
         // Connect via MCP backend dispatcher (AuditContext::mcp()).
-        let mcp_core = connect_core_service(&db_url)
+        let mcp_core = connect_core_service(&db_url, None)
             .await
             .expect("connect sqlite via mcp");
         assert_eq!(mcp_core.backend_kind(), StoreKind::Sqlite);

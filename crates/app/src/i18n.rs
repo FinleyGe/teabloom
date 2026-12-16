@@ -4359,6 +4359,209 @@ impl Locale {
             Locale::ZhCn => format!("{count} 个附件"),
         }
     }
+
+    // ---- Multi-Workspace Profiles & Operator Audit Identity (P2-2a) ----
+
+    pub fn settings_nav_workspaces(self) -> &'static str {
+        self.pick("Workspaces", "工作区")
+    }
+
+    pub fn settings_workspaces_subtitle(self) -> &'static str {
+        self.pick(
+            "Manage multiple PostgreSQL workspace profiles, switch cleanly with isolated caches, and configure operator audit attribution.",
+            "管理多个 PostgreSQL 工作区配置，独立缓存隔离切换，并配置行级审计操作人归因。",
+        )
+    }
+
+    pub fn ws_switcher_demo_label(self) -> &'static str {
+        self.pick("Demo Workspace", "演示工作区")
+    }
+
+    pub fn ws_switcher_env_badge(self) -> &'static str {
+        self.pick("ENV Override", "环境变量覆盖中")
+    }
+
+    pub fn ws_switcher_env_notice(self) -> &'static str {
+        self.pick(
+            "DATABASE_URL env var is active. Select any saved workspace below to switch.",
+            "当前由 DATABASE_URL 环境变量覆盖。点击下方任意已保存工作区即可切换。",
+        )
+    }
+
+    pub fn ws_switcher_new(self) -> &'static str {
+        self.pick("New Workspace...", "新建工作区…")
+    }
+
+    pub fn ws_switcher_manage(self) -> &'static str {
+        self.pick("Manage Workspaces...", "管理工作区…")
+    }
+
+    pub fn ws_active_badge(self) -> &'static str {
+        self.pick("Active", "当前活跃")
+    }
+
+    pub fn ws_kind_postgres(self) -> &'static str {
+        self.pick("PostgreSQL", "PostgreSQL")
+    }
+
+    pub fn ws_actor_heading(self) -> &'static str {
+        self.pick("Operator Identity (Audit Attribution)", "操作人身份（审计归因）")
+    }
+
+    pub fn ws_actor_desc(self) -> &'static str {
+        self.pick(
+            "Recorded in row audit history (Detail Card → History & MCP list_row_history). Leave blank to use default \"teabloom-app\". Individual workspaces can override this.",
+            "写入行级变更审计历史（详情卡 → 历史与 MCP list_row_history）。留空默认使用 \"teabloom-app\"，也可在单个工作区中覆盖。",
+        )
+    }
+
+    pub fn ws_actor_placeholder(self) -> &'static str {
+        self.pick("e.g. Alice or Ops Lead (optional)", "例如：张三 或 运维负责人（可选）")
+    }
+
+    pub fn ws_actor_save_btn(self) -> &'static str {
+        self.pick("Save Identity", "保存身份")
+    }
+
+    pub fn ws_actor_saved_notice(self, actor: Option<&str>) -> String {
+        match actor {
+            Some(name) => match self {
+                Self::En => format!("Operator identity saved: {name} (desktop)."),
+                Self::ZhCn => format!("操作人身份已保存：{name} (desktop)。"),
+            },
+            None => self
+                .pick(
+                    "Operator identity cleared (reverted to default \"teabloom-app\").",
+                    "操作人身份已清空（恢复默认 \"teabloom-app\"）。",
+                )
+                .to_string(),
+        }
+    }
+
+    pub fn ws_profiles_heading(self) -> &'static str {
+        self.pick("Workspace Profiles", "工作区配置列表")
+    }
+
+    pub fn ws_profiles_empty(self) -> &'static str {
+        self.pick(
+            "No saved workspaces yet. Create one below to connect to PostgreSQL.",
+            "尚无已保存的工作区配置，请在下方新建 PostgreSQL 工作区。",
+        )
+    }
+
+    pub fn ws_btn_add_new(self) -> &'static str {
+        self.pick("Add Workspace", "新建工作区")
+    }
+
+    pub fn ws_btn_switch(self) -> &'static str {
+        self.pick("Switch", "切换")
+    }
+
+    pub fn ws_btn_edit(self) -> &'static str {
+        self.pick("Edit", "编辑")
+    }
+
+    pub fn ws_btn_delete(self) -> &'static str {
+        self.pick("Remove", "移除")
+    }
+
+    pub fn ws_delete_confirm_title(self, name: &str) -> String {
+        match self {
+            Self::En => format!("Remove workspace profile \"{name}\"?"),
+            Self::ZhCn => format!("确认移除工作区配置「{name}」？"),
+        }
+    }
+
+    pub fn ws_delete_confirm_note(self) -> &'static str {
+        self.pick(
+            "This only removes the local profile from config.toml. It will NOT drop or modify the remote PostgreSQL database.",
+            "此操作仅移除本地 config.toml 中的配置项，绝不会删除或修改远程 PostgreSQL 数据库。",
+        )
+    }
+
+    pub fn ws_delete_confirm_btn(self) -> &'static str {
+        self.pick("Confirm Remove", "确认移除")
+    }
+
+    pub fn ws_form_create_title(self) -> &'static str {
+        self.pick("New Workspace Profile", "新建工作区配置")
+    }
+
+    pub fn ws_form_edit_title(self, name: &str) -> String {
+        match self {
+            Self::En => format!("Edit Workspace: {name}"),
+            Self::ZhCn => format!("编辑工作区：{name}"),
+        }
+    }
+
+    pub fn ws_field_name(self) -> &'static str {
+        self.pick("Workspace Name", "工作区名称")
+    }
+
+    pub fn ws_field_name_placeholder(self) -> &'static str {
+        self.pick("e.g. Personal, Warehouse, Staging", "例如：个人、仓储、预发环境")
+    }
+
+    pub fn ws_field_url(self) -> &'static str {
+        self.pick("PostgreSQL Connection URL", "PostgreSQL 连接串")
+    }
+
+    pub fn ws_field_actor(self) -> &'static str {
+        self.pick("Workspace Operator Name (Optional)", "工作区操作人标识（可选）")
+    }
+
+    pub fn ws_field_actor_placeholder(self) -> &'static str {
+        self.pick("Override global operator name for this workspace", "留空则继承全局操作人标识")
+    }
+
+    pub fn ws_btn_test_connection(self) -> &'static str {
+        self.pick("Test Connection", "测试连接")
+    }
+
+    pub fn ws_btn_save(self) -> &'static str {
+        self.pick("Save", "保存")
+    }
+
+    pub fn ws_btn_save_and_switch(self) -> &'static str {
+        self.pick("Save & Switch", "保存并切换")
+    }
+
+    pub fn ws_test_ok(self) -> &'static str {
+        self.pick("Connection succeeded!", "连接测试成功！")
+    }
+
+    pub fn ws_saved_notice(self, name: &str) -> String {
+        match self {
+            Self::En => format!("Workspace \"{name}\" saved."),
+            Self::ZhCn => format!("工作区「{name}」已保存。"),
+        }
+    }
+
+    pub fn ws_deleted_notice(self, name: &str) -> String {
+        match self {
+            Self::En => format!("Removed local workspace profile \"{name}\" (remote database untouched)."),
+            Self::ZhCn => format!("已移除本地工作区配置「{name}」（远程数据库未受影响）。"),
+        }
+    }
+
+    pub fn ws_switched_banner(self, name: &str) -> String {
+        match self {
+            Self::En => format!("Switched to workspace \"{name}\"."),
+            Self::ZhCn => format!("已切换至工作区「{name}」。"),
+        }
+    }
+
+    pub fn palette_cat_workspaces(self) -> &'static str {
+        self.pick("Workspaces", "工作区")
+    }
+
+    pub fn palette_act_manage_workspaces(self) -> &'static str {
+        self.pick("Manage Workspaces", "管理工作区")
+    }
+
+    pub fn palette_act_new_workspace(self) -> &'static str {
+        self.pick("New Workspace", "新建工作区")
+    }
 }
 
 #[cfg(test)]
@@ -4713,5 +4916,57 @@ mod tests {
             Locale::En.welcome_slot_sqlite_failed("err"),
             Locale::ZhCn.welcome_slot_sqlite_failed("err")
         );
+    }
+
+    #[test]
+    fn multi_workspace_and_actor_labels_are_localized_in_en_and_zh() {
+        let pairs: Vec<(&str, &str)> = vec![
+            (
+                Locale::En.settings_nav_workspaces(),
+                Locale::ZhCn.settings_nav_workspaces(),
+            ),
+            (
+                Locale::En.settings_workspaces_subtitle(),
+                Locale::ZhCn.settings_workspaces_subtitle(),
+            ),
+            (
+                Locale::En.ws_switcher_demo_label(),
+                Locale::ZhCn.ws_switcher_demo_label(),
+            ),
+            (
+                Locale::En.ws_switcher_env_badge(),
+                Locale::ZhCn.ws_switcher_env_badge(),
+            ),
+            (
+                Locale::En.ws_switcher_new(),
+                Locale::ZhCn.ws_switcher_new(),
+            ),
+            (
+                Locale::En.ws_switcher_manage(),
+                Locale::ZhCn.ws_switcher_manage(),
+            ),
+            (Locale::En.ws_actor_heading(), Locale::ZhCn.ws_actor_heading()),
+            (
+                Locale::En.ws_delete_confirm_note(),
+                Locale::ZhCn.ws_delete_confirm_note(),
+            ),
+            (
+                Locale::En.palette_cat_workspaces(),
+                Locale::ZhCn.palette_cat_workspaces(),
+            ),
+            (
+                Locale::En.palette_act_manage_workspaces(),
+                Locale::ZhCn.palette_act_manage_workspaces(),
+            ),
+            (
+                Locale::En.palette_act_new_workspace(),
+                Locale::ZhCn.palette_act_new_workspace(),
+            ),
+        ];
+        for (en, zh) in pairs {
+            assert!(!en.is_empty());
+            assert!(!zh.is_empty());
+            assert_ne!(en, zh);
+        }
     }
 }

@@ -3,8 +3,9 @@ use std::sync::Arc;
 
 use gpui_kit::{Context, Window};
 use teabloom_core::{
-    ChildDeletePolicy, ConfigSource, CoreError, CoreService, PgStore, RealtimeEvent, RefTableIndex,
-    SqliteStore, TeabloomConfig, cache_key_for_database_url,
+    AuditContext, ChildDeletePolicy, ConfigSource, CoreError, CoreService, PgStore, RealtimeEvent,
+    RefTableIndex, SqliteStore, TeabloomConfig, WorkspaceProfile, cache_key_for_database_url,
+    sanitize_database_error,
 };
 
 use crate::i18n::current_locale;
@@ -15,12 +16,178 @@ use super::cache::config_source_label;
 
 impl WorkspaceView {
     // -----------------------------------------------------------------------
+    // Multi-Workspace Registry & Isolation Switching (P2-2a)
+    // -----------------------------------------------------------------------
+
+    pub(super) fn active_workspace_profile(&self) -> Option<&WorkspaceProfile> {
+        let id = self.active_workspace_id.as_deref()?;
+        self.workspaces.iter().find(|w| w.id == id)
+    }
+
+    pub(super) fn effective_actor_name(&self) -> Option<String> {
+        if let Some(ws_actor) = self
+            .active_workspace_profile()
+            .and_then(|w| w.actor_name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(ws_actor.to_string());
+        }
+        self.global_actor_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    pub(super) fn reload_workspace_registry(&mut self) {
+        let registry = TeabloomConfig::load_workspace_registry();
+        self.workspaces = registry.effective_workspaces();
+        self.active_workspace_id = registry.active_workspace().map(|w| w.id);
+        self.global_actor_name = registry.actor_name;
+        self.env_url_override_active =
+            !self.bypass_env_url && TeabloomConfig::env_database_url().is_some();
+    }
+
+    /// Cleanly switch to a saved workspace profile: stops the previous `ChangeSubscriber`,
+    /// bumps `connect_seq`/`table_load_seq` to discard in-flight tasks, clears per-workspace
+    /// in-memory caches and Undo stacks, hydrates the target workspace's isolated SHA-256
+    /// `DiskCache`, persists `active_workspace_id`, and reconnects PostgreSQL.
+    pub fn switch_workspace(
+        &mut self,
+        workspace_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .cloned()
+        else {
+            return;
+        };
+
+        // Persist active_workspace_id in config.toml so next launch restores this workspace.
+        let mut reg = TeabloomConfig::load_workspace_registry();
+        reg.ensure_migrated_workspaces();
+        if reg.set_active_workspace(&target.id).is_ok() {
+            let _ = reg.save_workspace_state();
+        }
+        self.workspaces = reg.effective_workspaces();
+        self.active_workspace_id = Some(target.id.clone());
+        self.global_actor_name = reg.actor_name;
+        self.bypass_env_url = true;
+        self.env_url_override_active = false;
+        self.url_override = Some(target.database_url.clone());
+
+        // Stop old realtime subscriber & invalidate any in-flight table/connect/disk tasks.
+        self._realtime_task = None;
+        self.live_sync_active = false;
+        self._disk_flush_task = None;
+        self._layout_save_task = None;
+        self._widgets_save_task = None;
+        self._view_save_task = None;
+        self.pending_disk_tables.clear();
+        self.pending_disk_manifest = false;
+        self.connect_seq = self.connect_seq.wrapping_add(1);
+        self.table_load_seq = self.table_load_seq.wrapping_add(1);
+        self.row_writes.clear_all();
+        self.undo = UndoManager::new();
+        self.table_cache.clear();
+        self.tables.clear();
+        self.active_table_name.clear();
+        self.views_by_table.clear();
+        self.active_view_id_by_table.clear();
+        self.cached_layout = None;
+        self.widgets_config = WorkspaceWidgetsConfig::default();
+        self.active_sheet = None;
+        self.close_column_popovers(cx);
+
+        // Hydrate isolated SWR disk cache for the target workspace before connecting.
+        let cache_key = cache_key_for_database_url(&target.database_url);
+        let manifest = self
+            .disk_cache
+            .as_ref()
+            .and_then(|c| c.load_manifest(&cache_key));
+        let preferred_name = manifest.as_ref().and_then(|m| {
+            m.last_active_table
+                .as_ref()
+                .filter(|name| m.tables.iter().any(|t| &t.name == *name))
+                .cloned()
+                .or_else(|| m.tables.first().map(|t| t.name.clone()))
+        });
+        let hydrated_cached = preferred_name.as_deref().and_then(|name| {
+            self.disk_cache
+                .as_ref()
+                .and_then(|c| c.load_table(&cache_key, name))
+                .map(|raw| (name.to_string(), raw.into_snapshot()))
+        });
+
+        let locale = current_locale(cx);
+        if let Some((active_name, mut snap)) = hydrated_cached {
+            let (ref_index, ref_schemas) = hydrate_refs_from_disk_cache(
+                &snap.schema,
+                self.disk_cache.as_ref(),
+                &cache_key,
+                &mut self.table_cache,
+            );
+            if snap.schema.has_formula_columns() {
+                let _ = self.formula.evaluate_snapshot(&mut snap, &ref_index);
+            }
+            self.tables = manifest
+                .as_ref()
+                .map(|m| m.tables.clone())
+                .unwrap_or_default();
+            self.active_table_name = active_name.clone();
+            self.table_cache.insert(
+                active_name,
+                CachedTable {
+                    snapshot: snap.clone(),
+                    dirty: true,
+                },
+            );
+            self.db = DbBackend::Connecting {
+                cache_key: cache_key.clone(),
+                hydrated_from_cache: true,
+                offline_error: None,
+            };
+            self.apply_loaded_snapshot(snap, ref_index, ref_schemas, None, cx);
+        } else {
+            let placeholder =
+                empty_placeholder_snapshot("", locale.connecting_placeholder_title());
+            self.db = DbBackend::Connecting {
+                cache_key: cache_key.clone(),
+                hydrated_from_cache: false,
+                offline_error: None,
+            };
+            self.apply_loaded_snapshot(
+                placeholder,
+                RefTableIndex::default(),
+                HashMap::new(),
+                None,
+                cx,
+            );
+        }
+
+        self.settings_page = None;
+        self.connect_postgres(window, cx);
+        self.banner = Some(BannerMessage {
+            kind: BannerKind::Info,
+            text: locale.ws_switched_banner(&target.name),
+        });
+        cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
     // PostgreSQL Connection & Real-time PgListener
     // -----------------------------------------------------------------------
 
     pub fn connect_postgres(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.connect_seq = self.connect_seq.wrapping_add(1);
         let connect_seq = self.connect_seq;
+        self._realtime_task = None;
+        self.live_sync_active = false;
         self.row_writes.clear_all();
 
         let cfg_res = if let Some(override_url) = self.url_override.clone() {
@@ -34,6 +201,23 @@ impl WorkspaceView {
                         .unwrap_or_else(|| std::path::PathBuf::from("config.toml")),
                 ),
             ))
+        } else if self.bypass_env_url {
+            let reg = TeabloomConfig::load_workspace_registry();
+            match reg.resolved_database_url() {
+                Some(url) => Ok((
+                    TeabloomConfig {
+                        database_url: url,
+                        ..reg
+                    },
+                    ConfigSource::File(
+                        TeabloomConfig::default_config_path()
+                            .unwrap_or_else(|| std::path::PathBuf::from("config.toml")),
+                    ),
+                )),
+                None => Err(CoreError::ConfigMissing(
+                    "No workspace configured".to_string(),
+                )),
+            }
         } else {
             TeabloomConfig::load()
         };
@@ -133,12 +317,14 @@ impl WorkspaceView {
         cx.notify();
 
         let formula = self.formula.clone();
+        let audit_ctx = AuditContext::desktop_with_actor(self.effective_actor_name().as_deref());
+        let raw_url_for_redaction = cfg.database_url.clone();
         let rx = self.tokio.spawn(async move {
             let validated_url = cfg.validate()?;
             let (core, backend_kind) = if TeabloomConfig::is_sqlite_url(&validated_url) {
                 let store = SqliteStore::connect(&validated_url)
                     .await?
-                    .with_audit_context(teabloom_core::AuditContext::desktop());
+                    .with_audit_context(audit_ctx);
                 let display_name = TeabloomConfig::sqlite_display_name(&validated_url);
                 (
                     Arc::new(CoreService::from_store(store, formula)),
@@ -147,7 +333,7 @@ impl WorkspaceView {
             } else {
                 let store = PgStore::connect(&validated_url)
                     .await?
-                    .with_audit_context(teabloom_core::AuditContext::desktop());
+                    .with_audit_context(audit_ctx);
                 store.run_migrations().await?;
                 (
                     Arc::new(CoreService::from_store(store, formula)),
@@ -316,23 +502,25 @@ impl WorkspaceView {
                         this.loading_phase = LoadingPhase::Idle;
                         this.live_sync_active = false;
                         let locale = current_locale(cx);
+                        let safe_err =
+                            sanitize_database_error(&err.to_string(), &raw_url_for_redaction);
                         if hydrated_from_cache {
                             this.db = DbBackend::Connecting {
                                 cache_key: cache_key.clone(),
                                 hydrated_from_cache: true,
-                                offline_error: Some(err.to_string()),
+                                offline_error: Some(safe_err.clone()),
                             };
                             this.suppress_layout_save = true;
                             this.banner = Some(BannerMessage {
                                 kind: BannerKind::OfflineCached,
-                                text: locale.banner_pg_unreachable_cached(&err.to_string()),
+                                text: locale.banner_pg_unreachable_cached(&safe_err),
                             });
                         } else {
                             let banner = BannerMessage {
                                 kind: BannerKind::Warning,
-                                text: locale.banner_pg_failed_demo(&err.to_string()),
+                                text: locale.banner_pg_failed_demo(&safe_err),
                             };
-                            this.fallback_to_demo(err.to_string(), banner, cx);
+                            this.fallback_to_demo(safe_err, banner, cx);
                         }
                     }
                     Err(_) => {
