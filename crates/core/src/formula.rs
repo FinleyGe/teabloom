@@ -1607,6 +1607,39 @@ fn cell_to_js_value<'js>(ctx: &Ctx<'js>, val: &CellValue) -> std::result::Result
             }
             Ok(arr.into_value())
         }
+        CellValue::Attachments(items) => {
+            let arr = rquickjs::Array::new(ctx.clone()).map_err(|e| e.to_string())?;
+            for (idx, item) in items.iter().enumerate() {
+                let obj = Object::new(ctx.clone()).map_err(|e| e.to_string())?;
+                obj.set("id", item.id.as_str()).map_err(|e| e.to_string())?;
+                obj.set("key", item.key.as_str())
+                    .map_err(|e| e.to_string())?;
+                obj.set("filename", item.filename.as_str())
+                    .map_err(|e| e.to_string())?;
+                obj.set("content_type", item.content_type.as_str())
+                    .map_err(|e| e.to_string())?;
+                obj.set("size_bytes", item.size_bytes as f64)
+                    .map_err(|e| e.to_string())?;
+                obj.set("sha256", item.sha256.as_str())
+                    .map_err(|e| e.to_string())?;
+                match item.width {
+                    Some(w) => obj.set("width", w as i32).map_err(|e| e.to_string())?,
+                    None => obj
+                        .set("width", JsValue::new_null(ctx.clone()))
+                        .map_err(|e| e.to_string())?,
+                }
+                match item.height {
+                    Some(h) => obj.set("height", h as i32).map_err(|e| e.to_string())?,
+                    None => obj
+                        .set("height", JsValue::new_null(ctx.clone()))
+                        .map_err(|e| e.to_string())?,
+                }
+                obj.set("uploaded_at", item.uploaded_at.as_str())
+                    .map_err(|e| e.to_string())?;
+                arr.set(idx, obj).map_err(|e| e.to_string())?;
+            }
+            Ok(arr.into_value())
+        }
     }
 }
 

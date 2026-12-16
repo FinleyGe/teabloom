@@ -43,7 +43,7 @@ pub(crate) struct McpColumnDefParam {
     /// Human-readable column title (defaults to `name` if omitted).
     #[serde(default)]
     pub(crate) display_name: Option<String>,
-    /// Column type: `"text"`, `"url"`, `"number"`, `"integer"`, `"boolean"`, `"date"`, `"created_at"`, `"updated_at"`, `"single_select"`, `"multi_select"`, `"reference"`, or `"formula"`.
+    /// Column type: `"text"`, `"url"`, `"number"`, `"integer"`, `"boolean"`, `"date"`, `"created_at"`, `"updated_at"`, `"single_select"`, `"multi_select"`, `"attachment"`, `"reference"`, or `"formula"`.
     pub(crate) col_type: String,
     /// Formula JS expression (only when `col_type` is `"formula"`).
     #[serde(default)]

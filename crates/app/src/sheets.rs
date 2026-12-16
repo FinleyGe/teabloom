@@ -3,8 +3,8 @@ use gpui_kit::{App, AppContext as _, Entity, Subscription, Window};
 use teabloom_core::{
     CellValue, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch, ConditionalStyleRule,
     DataFileFormat, ExportScope, ImportMappingConfig, ImportValidationReport, NewColumnDef,
-    NewTableDef, ParsedImportTable, RowId, SelectOption, StyleConditionOp, StyleTarget,
-    TeabloomConfig, ViewType, validate_column_name_for_type, validate_table_name,
+    NewTableDef, ParsedImportTable, RowId, SelectOption, StorageConfig, StyleConditionOp,
+    StyleTarget, TeabloomConfig, ViewType, validate_column_name_for_type, validate_table_name,
 };
 
 use crate::date_picker::DatePickerState;
@@ -19,6 +19,7 @@ pub const PHYSICAL_COL_TYPES: &[ColType] = &[
     ColType::Date,
     ColType::SingleSelect,
     ColType::MultiSelect,
+    ColType::Attachment,
     ColType::Reference,
 ];
 
@@ -33,6 +34,7 @@ pub const ADDABLE_COL_TYPES: &[ColType] = &[
     ColType::UpdatedAt,
     ColType::SingleSelect,
     ColType::MultiSelect,
+    ColType::Attachment,
     ColType::Reference,
 ];
 
@@ -165,6 +167,7 @@ pub enum SettingsSection {
     #[default]
     General,
     Database,
+    Storage,
     Mcp,
     Workspace,
     Developer,
@@ -433,6 +436,7 @@ impl DraftColumnInput {
             ColType::Date => 120.0,
             ColType::CreatedAt | ColType::UpdatedAt => 148.0,
             ColType::SingleSelect | ColType::MultiSelect | ColType::Reference => 140.0,
+            ColType::Attachment => 200.0,
             ColType::Formula => 120.0,
         };
 
@@ -698,6 +702,7 @@ impl QuickAddColumnForm {
             ColType::Date => 120.0,
             ColType::CreatedAt | ColType::UpdatedAt => 148.0,
             ColType::SingleSelect | ColType::MultiSelect | ColType::Reference => 140.0,
+            ColType::Attachment => 200.0,
             ColType::Formula => 120.0,
         };
 
@@ -1223,6 +1228,7 @@ impl ViewForm {
 pub struct SettingsForm {
     pub section: SettingsSection,
     pub connection: ConnectionForm,
+    pub storage: StorageForm,
     pub mcp: McpSettingsState,
     pub notice: Option<String>,
 }
@@ -1237,9 +1243,117 @@ impl SettingsForm {
         Self {
             section,
             connection: ConnectionForm::new(initial_url, window, cx),
+            storage: StorageForm::new(window, cx),
             mcp: McpSettingsState::default(),
             notice: None,
         }
+    }
+}
+
+pub struct StorageForm {
+    pub endpoint_input: Entity<InputState>,
+    pub region_input: Entity<InputState>,
+    pub bucket_input: Entity<InputState>,
+    pub prefix_input: Entity<InputState>,
+    pub access_key_input: Entity<InputState>,
+    pub secret_key_input: Entity<InputState>,
+    pub path_style: bool,
+    pub env_override_active: bool,
+    pub testing: bool,
+    pub error: Option<String>,
+    pub status: Option<String>,
+}
+
+impl StorageForm {
+    pub fn new(window: &mut Window, cx: &mut App) -> Self {
+        let env_override_active = StorageConfig::has_env_override();
+        let loaded = TeabloomConfig::load_storage_config()
+            .ok()
+            .flatten()
+            .map(|(cfg, _)| cfg);
+        let init = loaded.clone().unwrap_or_default();
+
+        let endpoint_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("https://s3.amazonaws.com");
+            if !init.endpoint.is_empty() {
+                s.set_value(&init.endpoint, window, cx);
+            }
+            s
+        });
+        let region_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("us-east-1");
+            if !init.region.is_empty() {
+                s.set_value(&init.region, window, cx);
+            }
+            s
+        });
+        let bucket_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("my-teabloom-bucket");
+            if !init.bucket.is_empty() {
+                s.set_value(&init.bucket, window, cx);
+            }
+            s
+        });
+        let prefix_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("workspace/prod");
+            if let Some(p) = &init.prefix {
+                s.set_value(p, window, cx);
+            }
+            s
+        });
+        let access_key_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("AKIA...");
+            if !init.access_key_id.is_empty() {
+                s.set_value(&init.access_key_id, window, cx);
+            }
+            s
+        });
+        let secret_key_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("••••••••••••");
+            s.set_masked(true, window, cx);
+            if !init.secret_access_key.is_empty() {
+                s.set_value(&init.secret_access_key, window, cx);
+            }
+            s
+        });
+
+        Self {
+            endpoint_input,
+            region_input,
+            bucket_input,
+            prefix_input,
+            access_key_input,
+            secret_key_input,
+            path_style: init.path_style,
+            env_override_active,
+            testing: false,
+            error: None,
+            status: None,
+        }
+    }
+
+    pub fn build_config(&self, cx: &App) -> StorageConfig {
+        let prefix_raw = self.prefix_input.read(cx).value().trim().to_string();
+        StorageConfig {
+            endpoint: self.endpoint_input.read(cx).value().trim().to_string(),
+            region: self.region_input.read(cx).value().trim().to_string(),
+            bucket: self.bucket_input.read(cx).value().trim().to_string(),
+            prefix: (!prefix_raw.is_empty()).then_some(prefix_raw),
+            access_key_id: self.access_key_input.read(cx).value().trim().to_string(),
+            secret_access_key: self.secret_key_input.read(cx).value().trim().to_string(),
+            path_style: self.path_style,
+        }
+    }
+
+    pub fn clear_inputs(&mut self, window: &mut Window, cx: &mut App) {
+        self.endpoint_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.region_input.update(cx, |s, cx| s.set_value("us-east-1", window, cx));
+        self.bucket_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.prefix_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.access_key_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.secret_key_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.path_style = true;
+        self.error = None;
     }
 }
 

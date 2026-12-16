@@ -326,6 +326,19 @@ fn group_key_for_cell(cell: Option<&CellValue>) -> Option<String> {
                 Some(items.join(", "))
             }
         }
+        CellValue::Attachments(items) => {
+            if items.is_empty() {
+                None
+            } else {
+                Some(
+                    items
+                        .iter()
+                        .map(|a| a.filename.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                )
+            }
+        }
         CellValue::Number(_) => None,
     }
 }

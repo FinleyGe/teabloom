@@ -13,6 +13,7 @@ pub mod pg;
 pub mod realtime;
 pub mod seed;
 pub mod service;
+pub mod storage;
 pub mod store;
 pub mod templates;
 pub mod tree;
@@ -65,16 +66,17 @@ pub use kanban::{
 };
 pub use memory_store::InMemoryStore;
 pub use model::{
-    ALLOWED_URL_SCHEMES, ActorSource, AuditContext, BatchOpResult, BatchRowOp, BatchWriteResult,
-    CellValue, ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch,
-    ConditionalStyleRule, FilterCombinator, FilterGroup, FilterOp, FilterRule, FormulaError,
-    GanttScale, GanttViewConfig, GetTreeOptions, GroupAggOp, GroupByConfig, KanbanViewConfig,
-    MAX_BATCH_ROW_OPS, MAX_COLUMN_WIDTH_PX, MIN_COLUMN_WIDTH_PX, NewColumnDef, NewTableDef,
-    PageLayout, QueryRowsOptions, RollbackResult, RowAuditEntry, RowData, RowId, SelectOption,
-    SortDirection, SortSpec, StyleConditionOp, StyleTarget, TableSchema, TableSummary,
-    TimestampFilterRange, ViewConfig, ViewDef, ViewType, WidgetLink, WidgetLinkKind,
+    ALLOWED_URL_SCHEMES, ActorSource, AttachmentItem, AuditContext, BatchOpResult, BatchRowOp,
+    BatchWriteResult, CellValue, ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema,
+    ColumnUpdatePatch, ConditionalStyleRule, FilterCombinator, FilterGroup, FilterOp, FilterRule,
+    FormulaError, GanttScale, GanttViewConfig, GetTreeOptions, GroupAggOp, GroupByConfig,
+    KanbanViewConfig, MAX_BATCH_ROW_OPS, MAX_COLUMN_WIDTH_PX, MIN_COLUMN_WIDTH_PX, NewColumnDef,
+    NewTableDef, PageLayout, QueryRowsOptions, RollbackResult, RowAuditEntry, RowData, RowId,
+    SelectOption, SortDirection, SortSpec, StyleConditionOp, StyleTarget, TableSchema,
+    TableSummary, TimestampFilterRange, ViewConfig, ViewDef, ViewType, WidgetLink, WidgetLinkKind,
     build_default_row_values, clamp_column_width, display_url_text, is_safe_url,
     parse_timestamp_filter_range, sanitize_column_widths, validate_and_normalize_url,
+    validate_attachments,
 };
 pub use pg::{PgStore, validate_batch_ops_structure};
 pub use realtime::{
@@ -89,6 +91,16 @@ pub use seed::{
 pub use service::{
     CommandHandler, CoreService, EvaluatedRow, LoadedSnapshotWithRefs, QueryRowsResult,
     TreeNodeResult, UpsertFormulaResult,
+};
+#[cfg(feature = "s3")]
+pub use storage::S3ObjectStore;
+pub use storage::{
+    AttachmentCache, InMemoryObjectStore, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_CELL,
+    ObjectStore, PREVIEWABLE_IMAGE_MIMES, StorageConfig, build_attachment_object_key,
+    compute_sha256_hex, download_attachment_bytes, extract_image_dimensions,
+    is_previewable_image_mime, sanitize_attachment_filename, sniff_content_type,
+    storage_cache_namespace_key, upload_attachment_bytes, validate_storage_endpoint,
+    verify_sha256_hex,
 };
 pub use store::{ChangeSubscriber, StoreKind, WorkspaceStore};
 pub use templates::{

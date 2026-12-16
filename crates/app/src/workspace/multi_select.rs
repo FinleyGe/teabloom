@@ -520,7 +520,9 @@ impl WorkspaceView {
                         }
                     }
                 }
-                ColType::Formula | ColType::CreatedAt | ColType::UpdatedAt => return,
+                ColType::Attachment | ColType::Formula | ColType::CreatedAt | ColType::UpdatedAt => {
+                    return;
+                }
             }
         };
 

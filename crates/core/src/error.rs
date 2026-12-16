@@ -66,4 +66,7 @@ pub enum CoreError {
 
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+
+    #[error("Object storage error: {0}")]
+    Storage(String),
 }

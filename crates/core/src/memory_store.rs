@@ -333,6 +333,16 @@ impl WorkspaceStore for InMemoryStore {
                         .to_string(),
                 ));
             }
+            if cur_type == ColType::Attachment && next_type != ColType::Text {
+                return Err(CoreError::ConstraintViolation(
+                    "attachment columns can only be converted to text (filename list)".to_string(),
+                ));
+            }
+            if cur_type != ColType::Attachment && next_type == ColType::Attachment {
+                return Err(CoreError::ConstraintViolation(
+                    "cannot convert an existing column into an attachment column".to_string(),
+                ));
+            }
             let lossless_text_swap = matches!(
                 (cur_type, next_type),
                 (ColType::Text, ColType::Url) | (ColType::Url, ColType::Text)
@@ -2425,6 +2435,10 @@ fn coerce_cell_for_column(col: &ColumnSchema, val: &CellValue) -> Result<CellVal
         (ColType::Date, CellValue::Date(d)) => Ok(CellValue::Date(*d)),
         (ColType::MultiSelect, CellValue::MultiSelect(items)) => {
             Ok(CellValue::MultiSelect(items.clone()))
+        }
+        (ColType::Attachment, CellValue::Attachments(items)) => {
+            crate::model::validate_attachments(&col.name, items)?;
+            Ok(CellValue::Attachments(items.clone()))
         }
         (ty, other) => Err(CoreError::InvalidValue {
             column: col.name.clone(),

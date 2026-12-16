@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
+use crate::storage::StorageConfig;
 
 static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -34,6 +35,9 @@ pub struct TeabloomConfig {
     /// Whether the user has completed or skipped the 4-step interactive onboarding guide.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub onboarding_completed: Option<bool>,
+    /// Optional S3-compatible object storage configuration for attachment columns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<StorageConfig>,
 }
 
 /// Persisted software-update preferences loaded from `config.toml`.
@@ -119,7 +123,8 @@ impl TeabloomConfig {
             || merged.auto_check_updates.is_none()
             || merged.last_update_check_at.is_none()
             || merged.welcome_dismissed.is_none()
-            || merged.onboarding_completed.is_none())
+            || merged.onboarding_completed.is_none()
+            || merged.storage.is_none())
             && let Some(existing) = Self::load_preferences()
         {
             if merged.locale.is_none() {
@@ -142,6 +147,9 @@ impl TeabloomConfig {
             }
             if merged.onboarding_completed.is_none() {
                 merged.onboarding_completed = existing.onboarding_completed;
+            }
+            if merged.storage.is_none() {
+                merged.storage = existing.storage;
             }
         }
         merged.save_to_path(&path)?;
@@ -180,6 +188,10 @@ impl TeabloomConfig {
                 .map(str::to_string),
             welcome_dismissed: self.welcome_dismissed,
             onboarding_completed: self.onboarding_completed,
+            storage: match &self.storage {
+                Some(s) => Some(s.validated()?),
+                None => None,
+            },
         };
         Self::write_raw_to_path(&normalized, path)
     }
@@ -324,6 +336,62 @@ impl TeabloomConfig {
             .unwrap_or(false)
     }
 
+    /// Atomically persist `[storage]` config to `~/.config/teabloom/config.toml` (`0600`)
+    /// without overwriting `database_url` or other preferences.
+    pub fn save_storage_config(storage: &StorageConfig) -> Result<PathBuf> {
+        let path = Self::default_config_path().ok_or_else(|| {
+            CoreError::ConfigMissing("Could not determine user home directory".to_string())
+        })?;
+        Self::save_storage_config_to_path(storage, &path)?;
+        Ok(path)
+    }
+
+    pub fn save_storage_config_to_path(storage: &StorageConfig, path: &Path) -> Result<()> {
+        let validated = storage.validated()?;
+        let mut cfg = Self::load_raw_from_path(path).unwrap_or_default();
+        cfg.storage = Some(validated);
+        Self::write_raw_to_path(&cfg, path)
+    }
+
+    /// Atomically remove `[storage]` from `~/.config/teabloom/config.toml` while preserving
+    /// all other fields (`database_url`, `locale`, `theme`, updater prefs, etc.).
+    pub fn clear_storage_config() -> Result<PathBuf> {
+        let path = Self::default_config_path().ok_or_else(|| {
+            CoreError::ConfigMissing("Could not determine user home directory".to_string())
+        })?;
+        Self::clear_storage_config_to_path(&path)?;
+        Ok(path)
+    }
+
+    pub fn clear_storage_config_to_path(path: &Path) -> Result<()> {
+        if !path.is_file() {
+            return Ok(());
+        }
+        let mut cfg = Self::load_raw_from_path(path).unwrap_or_default();
+        cfg.storage = None;
+        Self::write_raw_to_path(&cfg, path)
+    }
+
+    /// Load effective S3 storage configuration.
+    ///
+    /// Priority:
+    /// 1. `TEABLOOM_S3_*` environment variables (`ConfigSource::EnvVar`)
+    /// 2. `[storage]` section in `config.toml` (`ConfigSource::File(path)`)
+    pub fn load_storage_config() -> Result<Option<(StorageConfig, ConfigSource)>> {
+        if let Some(env_cfg) = StorageConfig::from_env()? {
+            return Ok(Some((env_cfg, ConfigSource::EnvVar)));
+        }
+        for path in Self::config_candidates() {
+            if path.is_file()
+                && let Ok(cfg) = Self::load_raw_from_path(&path)
+                && let Some(storage) = cfg.storage
+            {
+                return Ok(Some((storage.validated()?, ConfigSource::File(path))));
+            }
+        }
+        Ok(None)
+    }
+
     fn config_candidates() -> Vec<PathBuf> {
         let mut candidates = Vec::new();
         for path in [Self::default_config_path(), Self::os_config_path()]
@@ -373,6 +441,9 @@ impl TeabloomConfig {
                         }
                         if acc.onboarding_completed.is_none() {
                             acc.onboarding_completed = cfg.onboarding_completed;
+                        }
+                        if acc.storage.is_none() {
+                            acc.storage = cfg.storage;
                         }
                     }
                 }
@@ -472,6 +543,7 @@ impl TeabloomConfig {
             .and_then(|c| c.last_update_check_at.clone());
         let saved_welcome_dismissed = saved_prefs.as_ref().and_then(|c| c.welcome_dismissed);
         let saved_onboarding_completed = saved_prefs.as_ref().and_then(|c| c.onboarding_completed);
+        let saved_storage = saved_prefs.as_ref().and_then(|c| c.storage.clone());
         if let Some(trimmed) = env_database_url {
             return Ok((
                 Self {
@@ -483,6 +555,7 @@ impl TeabloomConfig {
                     last_update_check_at: saved_last_check,
                     welcome_dismissed: saved_welcome_dismissed,
                     onboarding_completed: saved_onboarding_completed,
+                    storage: saved_storage,
                 },
                 ConfigSource::EnvVar,
             ));
@@ -508,6 +581,7 @@ impl TeabloomConfig {
             cfg.last_update_check_at = saved_last_check.or(cfg.last_update_check_at);
             cfg.welcome_dismissed = saved_welcome_dismissed.or(cfg.welcome_dismissed);
             cfg.onboarding_completed = saved_onboarding_completed.or(cfg.onboarding_completed);
+            cfg.storage = saved_storage.or(cfg.storage);
             return Ok((cfg, ConfigSource::File(path.clone())));
         }
 
@@ -552,6 +626,7 @@ mod tests {
             last_update_check_at: Some("2026-12-15T06:00:00Z".to_string()),
             welcome_dismissed: None,
             onboarding_completed: None,
+            storage: None,
         };
         cfg.save_to_path(&path).expect("save config");
         let loaded = TeabloomConfig::load_from_path(&path).expect("load config");
@@ -667,6 +742,7 @@ mod tests {
             last_update_check_at: None,
             welcome_dismissed: None,
             onboarding_completed: None,
+            storage: None,
         };
         os_cfg.save_to_path(&os_path).expect("save os config");
 
@@ -777,6 +853,58 @@ mod tests {
         assert_eq!(loaded.database_url, "postgres://localhost/teabloom");
         assert_eq!(loaded.welcome_dismissed, Some(true));
         assert_eq!(loaded.onboarding_completed, Some(true));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_config_saves_clears_preserves_other_fields_and_sets_0600() {
+        let dir = std::env::temp_dir().join(format!(
+            "teabloom-storage-cfg-test-{}-{}",
+            std::process::id(),
+            CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = dir.join("config.toml");
+
+        let base = TeabloomConfig {
+            database_url: "postgres://localhost/teabloom".to_string(),
+            locale: Some("zh-CN".to_string()),
+            theme: Some("dark".to_string()),
+            ..Default::default()
+        };
+        base.save_to_path(&path).expect("save base");
+
+        let storage = StorageConfig {
+            endpoint: "http://127.0.0.1:9000/".to_string(),
+            region: "us-east-1".to_string(),
+            bucket: "teabloom-files".to_string(),
+            prefix: Some("/org-a/".to_string()),
+            access_key_id: "minio-ak".to_string(),
+            secret_access_key: "minio-sk".to_string(),
+            path_style: true,
+        };
+        TeabloomConfig::save_storage_config_to_path(&storage, &path).expect("save storage");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let loaded = TeabloomConfig::load_from_path(&path).expect("reload");
+        assert_eq!(loaded.database_url, "postgres://localhost/teabloom");
+        assert_eq!(loaded.locale.as_deref(), Some("zh-CN"));
+        let s = loaded.storage.expect("storage present");
+        assert_eq!(s.endpoint, "http://127.0.0.1:9000");
+        assert_eq!(s.prefix.as_deref(), Some("org-a"));
+        assert_eq!(s.bucket, "teabloom-files");
+
+        TeabloomConfig::clear_storage_config_to_path(&path).expect("clear storage");
+        let after_clear = TeabloomConfig::load_from_path(&path).expect("reload after clear");
+        assert!(after_clear.storage.is_none());
+        assert_eq!(after_clear.database_url, "postgres://localhost/teabloom");
+        assert_eq!(after_clear.locale.as_deref(), Some("zh-CN"));
 
         let _ = fs::remove_dir_all(&dir);
     }

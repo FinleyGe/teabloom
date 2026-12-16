@@ -209,6 +209,26 @@ impl WorkspaceView {
 
         let (row_id, col_name, col_type, ref_choice_count, original_value) = info;
 
+        // Attachment cells are managed via upload / DetailCardPanel rather than inline text input.
+        if col_type == ColType::Attachment {
+            if self.can_upload_attachments() {
+                self.pick_and_upload_attachments(row_id, col_name, window, cx);
+            } else {
+                let locale = current_locale(cx);
+                let msg = if self.is_storage_configured() {
+                    locale.attachment_demo_or_readonly_hint()
+                } else {
+                    locale.attachment_unconfigured_hint()
+                };
+                self.banner = Some(BannerMessage {
+                    kind: BannerKind::Info,
+                    text: msg.to_string(),
+                });
+                cx.notify();
+            }
+            return;
+        }
+
         // Boolean toggles immediately on Enter / double-click.
         if col_type == ColType::Boolean {
             let next = !matches!(original_value, CellValue::Boolean(true));

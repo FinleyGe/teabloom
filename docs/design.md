@@ -516,6 +516,10 @@ V0.3 引入 `gpui-shell` 时，只需新增一个 `ShellWidgetFactory` 实现上
    - 为未来服务端鉴权记人名（`actor_detail = user_id`）以及离线可写后的 Outbox 队列回放预留一致语义。
 4. **显式 Workspace 上下文思维**：
    - 配置、本地磁盘缓存（已按连接串 SHA-256 隔离）、设置页与侧边栏布局避免焊死「全局唯一数据库连接」假设，为后续 `WorkspaceProfile` 多工作区切换预留空间。
+5. **附件列与可选对象存储边界（`ColType::Attachment` + `ObjectStore` — P2-4 已落地）**：
+   - `ColType::Attachment` 在 PostgreSQL 中直接映射为 `JSONB`（零历史表 Migration），单元格仅持久化脱敏后的 `Vec<AttachmentItem>` 元数据（`id`/`key`/`filename`/`content_type`/`size_bytes`/`sha256`/`width`/`height`/`uploaded_at`），绝不落库凭证或签名 URL。
+   - 对象存储经 `ObjectStore` trait 解耦，S3 兼容客户端（`S3ObjectStore`，复用既有 `hyper` + `hyper-rustls` + `sha2` 实现纯 Rust AWS SigV4）挂在可选 Cargo feature `s3`（`default = ["s3"]`）下，`--no-default-features` 可零 S3 绑定独立编译。
+   - 安全护栏统一收口在 `crates/core/src/storage.rs`：端点白名单（仅 `https://` 与环回 `http://localhost` / `127.0.0.1` / `[::1]`）、单文件 ≤ 25 MiB、单格 ≤ 20 附件、拒绝空文件、文件名防路径穿越清洗、禁止内联预览 `image/svg+xml`（仅允许 `png`/`jpeg`/`webp`/`gif`）、下载强制 SHA-256 校验、本地 `AttachmentCache` 沿用 `<cache_dir>/attachments/<sha256(endpoint|bucket)>/<sha256>`（`0700`/`0600` 原子写），以及删除单元格引用时不发 `DeleteObject` 以保障 Undo/Redo 与行级审计回滚可恢复。
 
 ### 现阶段明确不提前做的 3 件事
 

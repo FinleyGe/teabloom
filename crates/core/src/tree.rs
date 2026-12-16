@@ -774,6 +774,16 @@ impl TableSnapshot {
                         .to_string(),
                 ));
             }
+            if old_type == ColType::Attachment && next_ty != ColType::Text {
+                return Err(CoreError::ConstraintViolation(
+                    "attachment columns can only be converted to text (filename list)".to_string(),
+                ));
+            }
+            if old_type != ColType::Attachment && next_ty == ColType::Attachment {
+                return Err(CoreError::ConstraintViolation(
+                    "cannot convert an existing column into an attachment column".to_string(),
+                ));
+            }
             self.schema.columns[pos].col_type = next_ty;
             let lossless_text_swap = matches!(
                 (old_type, next_ty),

@@ -1133,12 +1133,29 @@ impl PgStore {
                         .to_string(),
                 ));
             }
+            if cur_type == ColType::Attachment && next_type != ColType::Text {
+                return Err(CoreError::ConstraintViolation(
+                    "attachment columns can only be converted to text (filename list)".to_string(),
+                ));
+            }
+            if cur_type != ColType::Attachment && next_type == ColType::Attachment {
+                return Err(CoreError::ConstraintViolation(
+                    "cannot convert an existing column into an attachment column".to_string(),
+                ));
+            }
             let old_sql = cur_type.pg_sql_type();
             let new_sql = next_type.pg_sql_type();
             if old_sql != new_sql {
                 let fq_table = qualified_data_table(table_name)?;
                 let qcol = quote_ident(col_name)?;
                 let using_expr = match (cur_type, next_type) {
+                    (ColType::Attachment, ColType::Text) => {
+                        format!(
+                            "CASE WHEN {qcol} IS NULL THEN NULL \
+                             ELSE (SELECT string_agg(elem->>'filename', ', ') \
+                             FROM jsonb_array_elements({qcol}) AS elem) END"
+                        )
+                    }
                     (
                         ColType::MultiSelect,
                         ColType::Text | ColType::Url | ColType::SingleSelect,
@@ -1184,7 +1201,7 @@ impl PgStore {
                              THEN ARRAY[]::TEXT[] ELSE string_to_array({qcol}::TEXT, ',') END"
                         )
                     }
-                    (_, ColType::Formula | ColType::CreatedAt | ColType::UpdatedAt) => {
+                    (_, ColType::Attachment | ColType::Formula | ColType::CreatedAt | ColType::UpdatedAt) => {
                         unreachable!()
                     }
                 };
@@ -3531,6 +3548,13 @@ fn push_cell_bind(
         (ColType::MultiSelect, CellValue::MultiSelect(items)) => {
             qb.push_bind(Some(items));
         }
+        (ColType::Attachment, CellValue::Null) => {
+            qb.push_bind(None::<sqlx::types::Json<Vec<crate::model::AttachmentItem>>>);
+        }
+        (ColType::Attachment, CellValue::Attachments(items)) => {
+            crate::model::validate_attachments(&col.name, &items)?;
+            qb.push_bind(Some(sqlx::types::Json(items)));
+        }
         (ColType::Formula, _) => {
             return Err(CoreError::InvalidValue {
                 column: col.name.clone(),
@@ -3590,6 +3614,12 @@ fn decode_row(pg_row: &PgRow, schema: &TableSchema) -> Result<RowData> {
             ColType::MultiSelect => pg_row
                 .try_get::<Option<Vec<String>>, _>(col.name.as_str())?
                 .map(CellValue::MultiSelect)
+                .unwrap_or(CellValue::Null),
+            ColType::Attachment => pg_row
+                .try_get::<Option<sqlx::types::Json<Vec<crate::model::AttachmentItem>>>, _>(
+                    col.name.as_str(),
+                )?
+                .map(|j| CellValue::Attachments(j.0))
                 .unwrap_or(CellValue::Null),
             ColType::Formula => CellValue::Null,
         };

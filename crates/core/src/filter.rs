@@ -16,6 +16,7 @@ pub fn is_cell_empty(cell: &CellValue) -> bool {
         CellValue::Null => true,
         CellValue::Text(s) => s.trim().is_empty(),
         CellValue::MultiSelect(v) => v.is_empty(),
+        CellValue::Attachments(v) => v.is_empty(),
         CellValue::Error(_) => false,
         _ => false,
     }
@@ -34,6 +35,11 @@ pub fn allowed_filter_ops(col_type: ColType) -> &'static [FilterOp] {
         ColType::MultiSelect => &[
             FilterOp::Contains,
             FilterOp::Ne,
+            FilterOp::IsEmpty,
+            FilterOp::IsNotEmpty,
+        ],
+        ColType::Attachment => &[
+            FilterOp::Contains,
             FilterOp::IsEmpty,
             FilterOp::IsNotEmpty,
         ],
@@ -82,7 +88,7 @@ pub fn allowed_filter_ops(col_type: ColType) -> &'static [FilterOp] {
 pub fn default_filter_op(col_type: ColType) -> FilterOp {
     match col_type {
         ColType::Boolean => FilterOp::IsTrue,
-        ColType::MultiSelect => FilterOp::Contains,
+        ColType::MultiSelect | ColType::Attachment => FilterOp::Contains,
         _ => FilterOp::Eq,
     }
 }
@@ -267,6 +273,11 @@ pub fn evaluate_filter_rule(
                 CellValue::MultiSelect(items) => {
                     Some(items.iter().any(|s| s.to_lowercase().contains(&needle)))
                 }
+                CellValue::Attachments(items) => Some(
+                    items
+                        .iter()
+                        .any(|a| a.filename.to_lowercase().contains(&needle)),
+                ),
                 other => Some(other.display_string().to_lowercase().contains(&needle)),
             }
         }
@@ -296,6 +307,15 @@ pub fn evaluate_filter_rule(
                     match cell {
                         CellValue::MultiSelect(items) => {
                             items.iter().any(|s| s.eq_ignore_ascii_case(&target))
+                        }
+                        _ => false,
+                    }
+                }
+                ColType::Attachment => {
+                    let target = json_as_nonempty_str(rule.value.as_ref())?;
+                    match cell {
+                        CellValue::Attachments(items) => {
+                            items.iter().any(|a| a.filename.eq_ignore_ascii_case(&target))
                         }
                         _ => false,
                     }

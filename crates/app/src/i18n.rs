@@ -207,6 +207,7 @@ impl Locale {
             ColType::UpdatedAt => self.pick("Updated Time", "更新时间"),
             ColType::SingleSelect => self.pick("Select", "单选"),
             ColType::MultiSelect => self.pick("Multi-select", "多选"),
+            ColType::Attachment => self.pick("Attachment", "附件"),
             ColType::Reference => self.pick("Reference", "关联"),
             ColType::Formula => self.pick("Formula", "公式"),
         }
@@ -4125,6 +4126,182 @@ impl Locale {
     pub fn settings_btn_replay_guide(self) -> &'static str {
         self.pick("Replay Quick Start Guide", "重播上手引导")
     }
+
+    // --- Object Storage (S3) & Attachments ---
+
+    pub fn settings_nav_storage(self) -> &'static str {
+        self.pick("Object Storage (S3)", "对象存储（S3）")
+    }
+
+    pub fn settings_storage_subtitle(self) -> &'static str {
+        self.pick(
+            "Configure optional S3-compatible object storage (AWS S3, Cloudflare R2, MinIO, RustFS, OSS) for image and file attachments.",
+            "按需配置 S3 兼容对象存储（AWS S3、Cloudflare R2、MinIO、RustFS、阿里云 OSS），用于图片与文件附件上传和预览。",
+        )
+    }
+
+    pub fn settings_storage_env_notice(self) -> &'static str {
+        self.pick(
+            "Managed by TEABLOOM_S3_* environment variables (read-only here). Unset those variables to edit via config.toml.",
+            "当前由 TEABLOOM_S3_* 环境变量接管（此处仅只读展示）。如需改用 config.toml 配置，请先取消对应环境变量。",
+        )
+    }
+
+    pub fn settings_storage_endpoint(self) -> &'static str {
+        self.pick("Endpoint URL", "服务端点（Endpoint）")
+    }
+
+    pub fn settings_storage_region(self) -> &'static str {
+        self.pick("Region", "区域（Region）")
+    }
+
+    pub fn settings_storage_bucket(self) -> &'static str {
+        self.pick("Bucket", "存储桶（Bucket）")
+    }
+
+    pub fn settings_storage_prefix(self) -> &'static str {
+        self.pick("Key Prefix (optional)", "路径前缀（可选）")
+    }
+
+    pub fn settings_storage_access_key(self) -> &'static str {
+        self.pick("Access Key ID", "Access Key ID")
+    }
+
+    pub fn settings_storage_secret_key(self) -> &'static str {
+        self.pick("Secret Access Key", "Secret Access Key")
+    }
+
+    pub fn settings_storage_path_style(self) -> &'static str {
+        self.pick(
+            "Use path-style URLs (recommended for MinIO / R2 / self-hosted S3)",
+            "使用 Path-Style 路径风格（推荐 MinIO / R2 / 自建 S3 开启）",
+        )
+    }
+
+    pub fn settings_storage_btn_save(self) -> &'static str {
+        self.pick("Save Storage Config", "保存存储配置")
+    }
+
+    pub fn settings_storage_btn_test(self) -> &'static str {
+        self.pick("Test Connection", "测试连接")
+    }
+
+    pub fn settings_storage_btn_testing(self) -> &'static str {
+        self.pick("Testing…", "测试中…")
+    }
+
+    pub fn settings_storage_btn_clear(self) -> &'static str {
+        self.pick("Clear Config", "清除配置")
+    }
+
+    pub fn settings_storage_saved(self) -> &'static str {
+        self.pick(
+            "Object storage configuration saved (0600).",
+            "对象存储配置已安全保存（0600 权限）。",
+        )
+    }
+
+    pub fn settings_storage_cleared(self) -> &'static str {
+        self.pick(
+            "Object storage configuration cleared.",
+            "已清除对象存储配置。",
+        )
+    }
+
+    pub fn settings_storage_test_ok(self) -> &'static str {
+        self.pick(
+            "Connection verified (HeadBucket succeeded).",
+            "连接测试成功（HeadBucket 校验通过）。",
+        )
+    }
+
+    pub fn settings_storage_security_hint(self) -> &'static str {
+        self.pick(
+            "Only https:// endpoints (and loopback http://localhost / 127.0.0.1) are allowed. Credentials are stored locally with 0600 permissions and never exported in MCP snippets.",
+            "仅允许 https:// 端点及本地环回 http://localhost / 127.0.0.1；凭证以 0600 权限仅存本地，绝不写入 MCP 配置片段或日志。",
+        )
+    }
+
+    pub fn attachment_upload_btn(self) -> &'static str {
+        self.pick("Upload files…", "上传附件…")
+    }
+
+    pub fn attachment_uploading(self) -> &'static str {
+        self.pick("Uploading…", "上传中…")
+    }
+
+    pub fn attachment_empty(self) -> &'static str {
+        self.pick("No attachments", "暂无附件")
+    }
+
+    pub fn attachment_preview_btn(self) -> &'static str {
+        self.pick("Preview", "预览")
+    }
+
+    pub fn attachment_download_btn(self) -> &'static str {
+        self.pick("Download", "下载")
+    }
+
+    pub fn attachment_remove_btn(self) -> &'static str {
+        self.pick("Remove", "移除")
+    }
+
+    pub fn attachment_open_settings_btn(self) -> &'static str {
+        self.pick("Configure S3…", "去配置 S3…")
+    }
+
+    pub fn attachment_unconfigured_hint(self) -> &'static str {
+        self.pick(
+            "Configure S3 object storage in Settings to upload or download attachments.",
+            "请先在「设置 → 对象存储（S3）」中完成配置后上传或下载附件。",
+        )
+    }
+
+    pub fn attachment_demo_or_readonly_hint(self) -> &'static str {
+        self.pick(
+            "Uploads are disabled in Demo or offline read-only mode.",
+            "演示模式或离线只读状态下已禁用附件上传。",
+        )
+    }
+
+    pub fn attachment_svg_no_inline_hint(self) -> &'static str {
+        self.pick(
+            "SVG inline preview is disabled for security — download to inspect.",
+            "出于安全策略禁止内联渲染 SVG，请下载后查看。",
+        )
+    }
+
+    pub fn attachment_lightbox_close(self) -> &'static str {
+        self.pick("Close (Esc)", "关闭 (Esc)")
+    }
+
+    pub fn attachment_uploaded_banner(self, count: usize) -> String {
+        match self {
+            Locale::En => format!("Uploaded {count} attachment(s)."),
+            Locale::ZhCn => format!("已上传 {count} 个附件。"),
+        }
+    }
+
+    pub fn attachment_downloaded_banner(self, filename: &str) -> String {
+        match self {
+            Locale::En => format!("Saved attachment `{filename}` (SHA-256 verified)."),
+            Locale::ZhCn => format!("已安全保存附件「{filename}」（SHA-256 校验通过）。"),
+        }
+    }
+
+    pub fn attachment_removed_banner(self, filename: &str) -> String {
+        match self {
+            Locale::En => format!("Removed attachment reference `{filename}` (Undo to restore)."),
+            Locale::ZhCn => format!("已移除附件引用「{filename}」（可通过撤销恢复）。"),
+        }
+    }
+
+    pub fn attachment_count_badge(self, count: usize) -> String {
+        match self {
+            Locale::En => format!("{count} files"),
+            Locale::ZhCn => format!("{count} 个附件"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4398,6 +4575,38 @@ mod tests {
             (
                 Locale::En.settings_onboarding_heading(),
                 Locale::ZhCn.settings_onboarding_heading(),
+            ),
+            (
+                Locale::En.settings_nav_storage(),
+                Locale::ZhCn.settings_nav_storage(),
+            ),
+            (
+                Locale::En.settings_storage_subtitle(),
+                Locale::ZhCn.settings_storage_subtitle(),
+            ),
+            (
+                Locale::En.settings_storage_env_notice(),
+                Locale::ZhCn.settings_storage_env_notice(),
+            ),
+            (
+                Locale::En.settings_storage_security_hint(),
+                Locale::ZhCn.settings_storage_security_hint(),
+            ),
+            (
+                Locale::En.attachment_upload_btn(),
+                Locale::ZhCn.attachment_upload_btn(),
+            ),
+            (
+                Locale::En.attachment_unconfigured_hint(),
+                Locale::ZhCn.attachment_unconfigured_hint(),
+            ),
+            (
+                Locale::En.attachment_svg_no_inline_hint(),
+                Locale::ZhCn.attachment_svg_no_inline_hint(),
+            ),
+            (
+                Locale::En.col_type_label(ColType::Attachment),
+                Locale::ZhCn.col_type_label(ColType::Attachment),
             ),
         ];
         for (en, zh) in pairs {

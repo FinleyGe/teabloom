@@ -2,6 +2,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
     h_flex,
     input::Input,
     spinner::Spinner,
@@ -13,7 +14,8 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use teabloom_core::{
-    CoreError, PgStore, TeabloomConfig, UpdateChannel, current_app_version, format_bytes,
+    CoreError, ObjectStore as _, PgStore, S3ObjectStore, TeabloomConfig, UpdateChannel,
+    current_app_version, format_bytes,
 };
 
 use crate::build_app_menus;
@@ -344,7 +346,7 @@ impl WorkspaceView {
             theme.muted_foreground.opacity(0.45)
         };
 
-        let nav_items: [(SettingsSection, IconName, &str); 5] = [
+        let nav_items: [(SettingsSection, IconName, &str); 6] = [
             (
                 SettingsSection::General,
                 IconName::SlidersHorizontal,
@@ -354,6 +356,11 @@ impl WorkspaceView {
                 SettingsSection::Database,
                 IconName::Database,
                 locale.settings_nav_database(),
+            ),
+            (
+                SettingsSection::Storage,
+                IconName::Paperclip,
+                locale.settings_nav_storage(),
             ),
             (
                 SettingsSection::Mcp,
@@ -386,6 +393,10 @@ impl WorkspaceView {
                 locale.settings_nav_database(),
                 locale.settings_database_subtitle(),
             ),
+            SettingsSection::Storage => (
+                locale.settings_nav_storage(),
+                locale.settings_storage_subtitle(),
+            ),
             SettingsSection::Mcp => (locale.settings_nav_mcp(), locale.settings_mcp_subtitle()),
             SettingsSection::Workspace => (
                 locale.settings_nav_workspace(),
@@ -402,6 +413,7 @@ impl WorkspaceView {
             SettingsSection::Database => {
                 self.render_settings_database(settings, db_dot_color, locale, cx)
             }
+            SettingsSection::Storage => self.render_settings_storage(settings, locale, cx),
             SettingsSection::Mcp => self.render_settings_mcp(settings, locale, cx),
             SettingsSection::Workspace => self.render_settings_workspace(settings, locale, cx),
             SettingsSection::Developer => self.render_settings_developer(settings, locale, cx),
@@ -2577,6 +2589,394 @@ impl WorkspaceView {
                         .child(msg),
                 )
             })
+            .into_any_element()
+    }
+
+    fn save_storage_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = current_locale(cx);
+        let Some(settings) = &self.settings_page else {
+            return;
+        };
+        if settings.storage.env_override_active {
+            return;
+        }
+        let cfg = settings.storage.build_config(cx);
+        let validated = match cfg.validated() {
+            Ok(v) => v,
+            Err(err) => {
+                if let Some(settings) = &mut self.settings_page {
+                    settings.storage.error = Some(err.to_string());
+                    settings.storage.status = None;
+                }
+                cx.notify();
+                return;
+            }
+        };
+
+        let cfg_bg = validated.clone();
+        let rx = self.tokio.spawn(async move {
+            tokio::task::spawn_blocking(move || TeabloomConfig::save_storage_config(&cfg_bg))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            Ok::<(), String>(())
+        });
+
+        let saved_msg = locale.settings_storage_saved().to_string();
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = rx.await;
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok(Ok(())) => {
+                        this.storage_config = Some(validated);
+                        this.attachment_thumb_paths.clear();
+                        if let Some(settings) = &mut this.settings_page {
+                            settings.storage.error = None;
+                            settings.storage.status = Some(saved_msg);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        if let Some(settings) = &mut this.settings_page {
+                            settings.storage.error = Some(err);
+                            settings.storage.status = None;
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(settings) = &mut this.settings_page {
+                            settings.storage.error = Some(err.to_string());
+                            settings.storage.status = None;
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clear_storage_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = current_locale(cx);
+        if self
+            .settings_page
+            .as_ref()
+            .is_some_and(|s| s.storage.env_override_active)
+        {
+            return;
+        }
+
+        let rx = self.tokio.spawn(async move {
+            tokio::task::spawn_blocking(TeabloomConfig::clear_storage_config)
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            Ok::<(), String>(())
+        });
+
+        let cleared_msg = locale.settings_storage_cleared().to_string();
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = rx.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok(Ok(())) => {
+                        this.storage_config = None;
+                        this.attachment_thumb_paths.clear();
+                        if let Some(settings) = &mut this.settings_page {
+                            settings.storage.clear_inputs(window, cx);
+                            settings.storage.status = Some(cleared_msg);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        if let Some(settings) = &mut this.settings_page {
+                            settings.storage.error = Some(err);
+                            settings.storage.status = None;
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(settings) = &mut this.settings_page {
+                            settings.storage.error = Some(err.to_string());
+                            settings.storage.status = None;
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn test_storage_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = current_locale(cx);
+        let Some(settings) = &mut self.settings_page else {
+            return;
+        };
+        if settings.storage.testing {
+            return;
+        }
+        let cfg = settings.storage.build_config(cx);
+        let validated = match cfg.validated() {
+            Ok(v) => v,
+            Err(err) => {
+                settings.storage.error = Some(err.to_string());
+                settings.storage.status = None;
+                cx.notify();
+                return;
+            }
+        };
+        settings.storage.testing = true;
+        settings.storage.error = None;
+        settings.storage.status = None;
+        cx.notify();
+
+        let ok_msg = locale.settings_storage_test_ok().to_string();
+        let rx = self.tokio.spawn(async move {
+            let s3 = S3ObjectStore::new(validated).map_err(|e| e.to_string())?;
+            s3.head_bucket().await.map_err(|e| e.to_string())
+        });
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = rx.await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(settings) = &mut this.settings_page {
+                    settings.storage.testing = false;
+                    match res {
+                        Ok(Ok(())) => {
+                            settings.storage.error = None;
+                            settings.storage.status = Some(ok_msg);
+                        }
+                        Ok(Err(err)) => {
+                            settings.storage.error = Some(err);
+                            settings.storage.status = None;
+                        }
+                        Err(err) => {
+                            settings.storage.error = Some(err.to_string());
+                            settings.storage.status = None;
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_settings_storage(
+        &self,
+        settings: &SettingsForm,
+        locale: Locale,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let border_color = theme.border;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let card_bg = theme.secondary.opacity(0.32);
+        let st = &settings.storage;
+        let readonly = st.env_override_active;
+        let testing = st.testing;
+
+        v_flex()
+            .gap(px(16.0))
+            .when(readonly, |el| {
+                el.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(theme.warning.opacity(0.5))
+                        .bg(theme.warning.opacity(0.12))
+                        .text_xs()
+                        .text_color(fg)
+                        .child(locale.settings_storage_env_notice()),
+                )
+            })
+            .child(
+                v_flex()
+                    .p(px(16.0))
+                    .gap(px(12.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(border_color)
+                    .bg(card_bg)
+                    .child(
+                        v_flex()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(fg)
+                                    .child(locale.settings_storage_endpoint()),
+                            )
+                            .child(Input::new(&st.endpoint_input).small().disabled(readonly)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(12.0))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(fg)
+                                            .child(locale.settings_storage_region()),
+                                    )
+                                    .child(Input::new(&st.region_input).small().disabled(readonly)),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(fg)
+                                            .child(locale.settings_storage_bucket()),
+                                    )
+                                    .child(Input::new(&st.bucket_input).small().disabled(readonly)),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(fg)
+                                    .child(locale.settings_storage_prefix()),
+                            )
+                            .child(Input::new(&st.prefix_input).small().disabled(readonly)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(12.0))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(fg)
+                                            .child(locale.settings_storage_access_key()),
+                                    )
+                                    .child(
+                                        Input::new(&st.access_key_input).small().disabled(readonly),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(fg)
+                                            .child(locale.settings_storage_secret_key()),
+                                    )
+                                    .child(
+                                        Input::new(&st.secret_key_input)
+                                            .small()
+                                            .mask_toggle()
+                                            .disabled(readonly),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        Checkbox::new("storage-path-style")
+                            .checked(st.path_style)
+                            .disabled(readonly)
+                            .label(locale.settings_storage_path_style())
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                if let Some(settings) = &mut this.settings_page {
+                                    settings.storage.path_style = *checked;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(8.0))
+                            .pt(px(4.0))
+                            .items_center()
+                            .child(
+                                Button::new("storage-save-btn")
+                                    .small()
+                                    .primary()
+                                    .disabled(readonly || testing)
+                                    .label(locale.settings_storage_btn_save())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_storage_settings(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("storage-test-btn")
+                                    .small()
+                                    .outline()
+                                    .disabled(testing)
+                                    .label(if testing {
+                                        locale.settings_storage_btn_testing()
+                                    } else {
+                                        locale.settings_storage_btn_test()
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.test_storage_connection(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("storage-clear-btn")
+                                    .small()
+                                    .ghost()
+                                    .disabled(readonly || testing)
+                                    .label(locale.settings_storage_btn_clear())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.clear_storage_settings(window, cx);
+                                    })),
+                            )
+                            .when(testing, |el| el.child(Spinner::new().xsmall())),
+                    )
+                    .when_some(st.error.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(theme.danger.opacity(0.45))
+                                .bg(theme.danger.opacity(0.1))
+                                .text_xs()
+                                .text_color(theme.danger)
+                                .child(err),
+                        )
+                    })
+                    .when_some(st.status.clone(), |el, ok| {
+                        el.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(theme.success.opacity(0.45))
+                                .bg(theme.success.opacity(0.1))
+                                .text_xs()
+                                .text_color(fg)
+                                .child(ok),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(locale.settings_storage_security_hint()),
+                    ),
+            )
             .into_any_element()
     }
 }

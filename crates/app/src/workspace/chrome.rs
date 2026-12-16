@@ -1704,6 +1704,7 @@ impl WorkspaceView {
                     }
                     ColType::Text
                     | ColType::Url
+                    | ColType::Attachment
                     | ColType::Integer
                     | ColType::Number
                     | ColType::CreatedAt

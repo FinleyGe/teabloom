@@ -1,3 +1,4 @@
+mod attachments;
 mod cache;
 mod chrome;
 mod command_palette;
@@ -22,6 +23,7 @@ mod welcome;
 mod write_queue;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -319,6 +321,12 @@ pub struct WorkspaceView {
     quick_add_child_in_flight: bool,
     row_writes: RowWriteCoordinator,
     updater: UpdaterState,
+    storage_config: Option<teabloom_core::StorageConfig>,
+    attachment_cache: Option<teabloom_core::AttachmentCache>,
+    attachment_thumb_paths: HashMap<String, PathBuf>,
+    attachment_inflight_thumbs: HashSet<String>,
+    attachment_uploading: bool,
+    attachment_lightbox: Option<attachments::AttachmentLightboxState>,
     suppress_table_select_sync: bool,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -813,6 +821,15 @@ impl WorkspaceView {
             quick_add_child_in_flight: false,
             row_writes: RowWriteCoordinator::new(),
             updater: UpdaterState::from_config(),
+            storage_config: TeabloomConfig::load_storage_config()
+                .ok()
+                .flatten()
+                .map(|(cfg, _)| cfg),
+            attachment_cache: teabloom_core::AttachmentCache::default_location(),
+            attachment_thumb_paths: HashMap::new(),
+            attachment_inflight_thumbs: HashSet::new(),
+            attachment_uploading: false,
+            attachment_lightbox: None,
             suppress_table_select_sync: false,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
@@ -1015,6 +1032,12 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &ToggleDarkMode, window, cx| {
                 this.toggle_dark_mode(window, cx);
             }))
+            .on_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" && this.attachment_lightbox.is_some() {
+                    this.close_attachment_lightbox(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_mouse_up(
                 gpui_kit::MouseButton::Left,
                 cx.listener(|this, event: &gpui_kit::MouseUpEvent, window, cx| {
@@ -1057,6 +1080,7 @@ impl Render for WorkspaceView {
             )
             .child(self.render_status_bar(cx))
             .children(self.render_onboarding_card(cx))
+            .children(self.render_attachment_lightbox(cx))
             .children(self.render_view_form_modal(cx))
             .children(self.render_welcome_overlay(cx))
             .children(self.render_command_palette(cx))

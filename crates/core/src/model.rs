@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::error::{CoreError, Result};
+use crate::storage::{
+    MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_CELL, is_previewable_image_mime,
+    is_valid_sha256_hex,
+};
 
 pub type RowId = i64;
 pub type ColId = i64;
@@ -283,6 +287,7 @@ pub enum ColType {
     UpdatedAt,
     SingleSelect,
     MultiSelect,
+    Attachment,
     Reference,
     Formula,
 }
@@ -300,6 +305,7 @@ impl ColType {
             Self::UpdatedAt => "updated_at",
             Self::SingleSelect => "single_select",
             Self::MultiSelect => "multi_select",
+            Self::Attachment => "attachment",
             Self::Reference => "reference",
             Self::Formula => "formula",
         }
@@ -317,6 +323,7 @@ impl ColType {
             "updated_at" => Ok(Self::UpdatedAt),
             "single_select" => Ok(Self::SingleSelect),
             "multi_select" => Ok(Self::MultiSelect),
+            "attachment" => Ok(Self::Attachment),
             "reference" => Ok(Self::Reference),
             "formula" => Ok(Self::Formula),
             other => Err(CoreError::InvalidValue {
@@ -336,6 +343,7 @@ impl ColType {
             Self::Date => "DATE",
             Self::CreatedAt | Self::UpdatedAt => "TIMESTAMPTZ",
             Self::MultiSelect => "TEXT[]",
+            Self::Attachment => "JSONB",
         }
     }
 
@@ -482,6 +490,7 @@ impl ConditionalStyleRule {
                 CellValue::Null => true,
                 CellValue::Text(s) => s.trim().is_empty(),
                 CellValue::MultiSelect(v) => v.is_empty(),
+                CellValue::Attachments(v) => v.is_empty(),
                 _ => false,
             },
             StyleConditionOp::IsNotEmpty => !Self {
@@ -753,6 +762,123 @@ impl FormulaError {
     }
 }
 
+/// Metadata for a single uploaded attachment stored in a `ColType::Attachment` JSONB cell.
+/// Binary payloads live in the configured `ObjectStore`; credentials and signed URLs are never
+/// persisted inside `AttachmentItem`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentItem {
+    pub id: String,
+    pub key: String,
+    pub filename: String,
+    pub content_type: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    pub uploaded_at: String,
+}
+
+impl AttachmentItem {
+    /// True only for allowlisted raster image MIME types (`png`, `jpeg`, `webp`, `gif`).
+    /// Explicitly returns `false` for `image/svg+xml`.
+    pub fn is_previewable_image(&self) -> bool {
+        is_previewable_image_mime(&self.content_type)
+    }
+
+    pub fn validate(&self, column_name: &str) -> Result<()> {
+        if self.id.trim().is_empty() || self.id.chars().any(|c| c.is_control()) {
+            return Err(CoreError::InvalidValue {
+                column: column_name.to_string(),
+                expected: "valid attachment metadata".to_string(),
+                detail: "attachment `id` cannot be empty".to_string(),
+            });
+        }
+        if self.key.trim().is_empty()
+            || self.key.contains("..")
+            || self.key.contains('\\')
+            || self.key.chars().any(|c| c.is_control())
+        {
+            return Err(CoreError::InvalidValue {
+                column: column_name.to_string(),
+                expected: "valid attachment object key".to_string(),
+                detail: format!("invalid attachment key `{}`", self.key),
+            });
+        }
+        if self.filename.trim().is_empty()
+            || self.filename.contains('/')
+            || self.filename.contains('\\')
+            || self.filename.contains("..")
+            || self.filename.chars().any(|c| c.is_control())
+        {
+            return Err(CoreError::InvalidValue {
+                column: column_name.to_string(),
+                expected: "safe attachment filename".to_string(),
+                detail: format!("invalid attachment filename `{}`", self.filename),
+            });
+        }
+        if self.content_type.trim().is_empty() || self.content_type.chars().any(|c| c.is_control())
+        {
+            return Err(CoreError::InvalidValue {
+                column: column_name.to_string(),
+                expected: "valid MIME content_type".to_string(),
+                detail: "attachment `content_type` cannot be empty".to_string(),
+            });
+        }
+        if self.size_bytes == 0 {
+            return Err(CoreError::InvalidValue {
+                column: column_name.to_string(),
+                expected: "non-empty file".to_string(),
+                detail: format!("attachment `{}` cannot be empty (0 bytes)", self.filename),
+            });
+        }
+        if self.size_bytes > MAX_ATTACHMENT_BYTES {
+            return Err(CoreError::InvalidValue {
+                column: column_name.to_string(),
+                expected: format!("file size <= {MAX_ATTACHMENT_BYTES} bytes (25 MiB)"),
+                detail: format!(
+                    "attachment `{}` is {} bytes, exceeding 25 MiB limit",
+                    self.filename, self.size_bytes
+                ),
+            });
+        }
+        if !is_valid_sha256_hex(&self.sha256) {
+            return Err(CoreError::InvalidValue {
+                column: column_name.to_string(),
+                expected: "64-character lowercase hex sha256".to_string(),
+                detail: format!("invalid attachment sha256 `{}`", self.sha256),
+            });
+        }
+        if DateTime::parse_from_rfc3339(&self.uploaded_at).is_err() {
+            return Err(CoreError::InvalidValue {
+                column: column_name.to_string(),
+                expected: "RFC 3339 UTC timestamp".to_string(),
+                detail: format!("invalid attachment uploaded_at `{}`", self.uploaded_at),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Validate a slice of `AttachmentItem` metadata against per-cell count and per-item invariants.
+pub fn validate_attachments(column_name: &str, items: &[AttachmentItem]) -> Result<()> {
+    if items.len() > MAX_ATTACHMENTS_PER_CELL {
+        return Err(CoreError::InvalidValue {
+            column: column_name.to_string(),
+            expected: format!("at most {MAX_ATTACHMENTS_PER_CELL} attachments per cell"),
+            detail: format!(
+                "cell contains {} attachments, exceeding limit of {MAX_ATTACHMENTS_PER_CELL}",
+                items.len()
+            ),
+        });
+    }
+    for item in items {
+        item.validate(column_name)?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum CellValue {
@@ -764,6 +890,7 @@ pub enum CellValue {
     Date(NaiveDate),
     Timestamp(DateTime<Utc>),
     MultiSelect(Vec<String>),
+    Attachments(Vec<AttachmentItem>),
     Error(FormulaError),
 }
 
@@ -780,6 +907,13 @@ impl CellValue {
         match self {
             Self::Error(err) => Some(err),
             _ => None,
+        }
+    }
+
+    pub fn as_attachments(&self) -> &[AttachmentItem] {
+        match self {
+            Self::Attachments(items) => items.as_slice(),
+            _ => &[],
         }
     }
 
@@ -813,6 +947,11 @@ impl CellValue {
             Self::Date(d) => d.format("%Y-%m-%d").to_string(),
             Self::Timestamp(dt) => dt.to_rfc3339_opts(SecondsFormat::AutoSi, true),
             Self::MultiSelect(items) => items.join(", "),
+            Self::Attachments(items) => items
+                .iter()
+                .map(|a| a.filename.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
             Self::Error(err) => err.badge().to_string(),
         }
     }
@@ -836,6 +975,9 @@ impl CellValue {
                     .map(|s| serde_json::Value::String(s.clone()))
                     .collect(),
             ),
+            Self::Attachments(items) => {
+                serde_json::to_value(items).unwrap_or_else(|_| serde_json::Value::Array(Vec::new()))
+            }
             Self::Error(err) => serde_json::json!({
                 "__error": err.badge(),
                 "detail": err.detail(),
@@ -980,6 +1122,25 @@ impl CellValue {
                     detail: format!("unexpected JSON value `{raw}`"),
                 }),
             },
+            ColType::Attachment => match raw {
+                serde_json::Value::Array(_) => {
+                    let items: Vec<AttachmentItem> =
+                        serde_json::from_value(raw.clone()).map_err(|e| {
+                            CoreError::InvalidValue {
+                                column: col.name.clone(),
+                                expected: "array of attachment metadata objects".to_string(),
+                                detail: format!("invalid attachment metadata: {e}"),
+                            }
+                        })?;
+                    validate_attachments(&col.name, &items)?;
+                    Ok(Self::Attachments(items))
+                }
+                _ => Err(CoreError::InvalidValue {
+                    column: col.name.clone(),
+                    expected: "array of attachment metadata objects".to_string(),
+                    detail: format!("unexpected JSON value `{raw}`"),
+                }),
+            },
             ColType::Formula => Err(CoreError::InvalidValue {
                 column: col.name.clone(),
                 expected: "writable column".to_string(),
@@ -1121,6 +1282,26 @@ impl CellValue {
                     Ok(Self::MultiSelect(items))
                 }
             }
+            ColType::Attachment => {
+                if trimmed.is_empty() {
+                    Ok(Self::Null)
+                } else if trimmed.starts_with('[') {
+                    let items: Vec<AttachmentItem> =
+                        serde_json::from_str(trimmed).map_err(|e| CoreError::InvalidValue {
+                            column: column_name.to_string(),
+                            expected: "JSON array of attachment metadata objects".to_string(),
+                            detail: format!("invalid attachment JSON: {e}"),
+                        })?;
+                    validate_attachments(column_name, &items)?;
+                    Ok(Self::Attachments(items))
+                } else {
+                    Err(CoreError::InvalidValue {
+                        column: column_name.to_string(),
+                        expected: "attachment metadata array".to_string(),
+                        detail: "attachments must be uploaded via object storage or provided as valid metadata JSON".to_string(),
+                    })
+                }
+            }
             ColType::Formula => Err(CoreError::InvalidValue {
                 column: column_name.to_string(),
                 expected: "writable column".to_string(),
@@ -1158,6 +1339,11 @@ impl CellValue {
             (Self::Date(a), Self::Date(b)) => a.cmp(b),
             (Self::Timestamp(a), Self::Timestamp(b)) => a.cmp(b),
             (Self::MultiSelect(a), Self::MultiSelect(b)) => a.cmp(b),
+            (Self::Attachments(a), Self::Attachments(b)) => a.len().cmp(&b.len()).then_with(|| {
+                let first_a = a.first().map(|item| item.filename.to_lowercase());
+                let first_b = b.first().map(|item| item.filename.to_lowercase());
+                first_a.cmp(&first_b)
+            }),
             (a, b) => a.display_string().cmp(&b.display_string()),
         }
     }

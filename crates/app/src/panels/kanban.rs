@@ -891,6 +891,46 @@ fn render_card_field_row(
                 )
                 .into_any_element()
         }
+        (ColType::Attachment, CellValue::Attachments(items)) if !items.is_empty() => {
+            let first = &items[0];
+            let extra = items.len().saturating_sub(1);
+            h_flex()
+                .min_w_0()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    Icon::new(if first.is_previewable_image() {
+                        IconName::Image
+                    } else {
+                        IconName::Paperclip
+                    })
+                    .size(px(12.0))
+                    .text_color(theme.muted_foreground),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .child(first.filename.clone()),
+                )
+                .when(extra > 0, |el| {
+                    el.child(
+                        div()
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(theme.secondary)
+                            .text_size(px(10.0))
+                            .text_color(theme.muted_foreground)
+                            .child(format!("+{extra}")),
+                    )
+                })
+                .into_any_element()
+        }
         (ColType::Url, CellValue::Text(raw)) if teabloom_core::is_safe_url(raw.trim()) => {
             let full_url = raw.trim().to_string();
             let label = teabloom_core::display_url_text(&full_url).to_string();

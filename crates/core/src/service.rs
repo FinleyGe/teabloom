@@ -1238,6 +1238,7 @@ fn cell_equals_json(actual: &CellValue, expected: &serde_json::Value) -> bool {
             CellValue::Timestamp(dt) => crate::model::parse_timestamp_filter_range(s)
                 .is_some_and(|range| *dt >= range.start && *dt <= range.end),
             CellValue::MultiSelect(items) => items.iter().any(|item| item == s),
+            CellValue::Attachments(items) => items.iter().any(|a| a.filename == *s),
             _ => false,
         },
         serde_json::Value::Array(arr) => match actual {
@@ -1314,6 +1315,9 @@ fn cell_matches_filter_json(actual: &CellValue, expected: &serde_json::Value) ->
                 CellValue::MultiSelect(items) => {
                     items.iter().any(|item| item.to_lowercase() == needle)
                 }
+                CellValue::Attachments(items) => items
+                    .iter()
+                    .any(|a| a.filename.to_lowercase().contains(&needle)),
                 _ => actual.display_string().to_lowercase().contains(&needle),
             }
         }

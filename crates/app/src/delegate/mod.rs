@@ -707,6 +707,95 @@ impl TreeGridDelegate {
                 }
                 row.into_any_element()
             }
+            ColType::Attachment => {
+                let items = match value {
+                    CellValue::Attachments(v) => v.as_slice(),
+                    _ => &[],
+                };
+                if items.is_empty() {
+                    return div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground.opacity(0.5))
+                        .child("—")
+                        .into_any_element();
+                }
+                let ws_opt = self.workspace.upgrade();
+                let mut row = h_flex().w_full().items_center().gap(px(4.0)).overflow_hidden();
+                for item in items.iter().take(3) {
+                    let cached_path = if item.is_previewable_image() {
+                        ws_opt
+                            .as_ref()
+                            .and_then(|ws| ws.read(cx).cached_thumbnail_path(&item.sha256))
+                    } else {
+                        None
+                    };
+                    if let Some(path) = cached_path {
+                        row = row.child(
+                            gpui_kit::StyledImage::object_fit(
+                                gpui_kit::img(path)
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(3.0)),
+                                gpui_kit::ObjectFit::Cover,
+                            ),
+                        );
+                    } else {
+                        row = row.child(
+                            div()
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .flex_shrink_0()
+                                .rounded(px(3.0))
+                                .bg(theme.secondary)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Icon::new(if item.is_previewable_image() {
+                                        IconName::Image
+                                    } else {
+                                        IconName::Paperclip
+                                    })
+                                    .size(px(11.0))
+                                    .text_color(theme.muted_foreground),
+                                ),
+                        );
+                    }
+                }
+                if let Some(first) = items.first() {
+                    let text_color = if is_context_ancestor {
+                        theme.muted_foreground
+                    } else {
+                        theme.foreground
+                    };
+                    row = row.child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_xs()
+                            .text_color(text_color)
+                            .child(first.filename.clone()),
+                    );
+                }
+                if items.len() > 3 {
+                    row = row.child(
+                        div()
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .flex_shrink_0()
+                            .rounded(px(4.0))
+                            .bg(theme.secondary)
+                            .text_size(px(10.0))
+                            .text_color(theme.muted_foreground)
+                            .child(format!("+{}", items.len() - 3)),
+                    );
+                }
+                row.into_any_element()
+            }
             ColType::Integer | ColType::Number => {
                 let text = value.display_string();
                 let is_stepper = col.options.stepper || col.name == "qty";
@@ -3861,6 +3950,18 @@ pub(crate) fn estimate_fit_column_content_width_px(
                 }
                 _ => 0.0,
             },
+            ColType::Attachment => match val {
+                CellValue::Attachments(items) if !items.is_empty() => {
+                    let icons_w = (items.len().min(3) as f32) * 22.0;
+                    let first_w = items
+                        .first()
+                        .map(|a| estimate_text_width_px(&a.filename, 12.0))
+                        .unwrap_or(0.0);
+                    let extra_w = if items.len() > 3 { 28.0 } else { 0.0 };
+                    (icons_w + first_w + extra_w + 12.0).min(360.0)
+                }
+                _ => 0.0,
+            },
             ColType::CreatedAt | ColType::UpdatedAt => match val {
                 CellValue::Timestamp(ts) => {
                     let s = format_timestamp_local_short(ts);
@@ -4000,6 +4101,7 @@ pub fn icon_for_col_type(col_type: ColType, is_formula: bool) -> IconName {
         ColType::CreatedAt | ColType::UpdatedAt => IconName::Clock,
         ColType::SingleSelect => IconName::CircleDot,
         ColType::MultiSelect => IconName::Tags,
+        ColType::Attachment => IconName::Paperclip,
         ColType::Reference => IconName::ArrowUpRight,
         ColType::Formula => IconName::SquareFunction,
     }

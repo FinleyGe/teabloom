@@ -86,6 +86,11 @@ fn format_csv_cell(val: &CellValue) -> String {
         CellValue::Date(d) => d.format("%Y-%m-%d").to_string(),
         CellValue::Timestamp(dt) => dt.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
         CellValue::MultiSelect(items) => items.join(", "),
+        CellValue::Attachments(items) => items
+            .iter()
+            .map(|a| a.filename.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
         CellValue::Error(err) => err.badge().to_string(),
     }
 }

@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["s3"]
+s3 = []
+
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true

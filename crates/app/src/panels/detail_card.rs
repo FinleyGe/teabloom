@@ -20,7 +20,7 @@ use gpui_kit::{
     Anchor, AnyElement, App, AppContext as _, Context, Entity, EntityInputHandler as _,
     EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div, px,
+    StyledImage as _, Subscription, Task, Window, div, px,
 };
 use teabloom_core::{ActorSource, CellValue, ChildDeletePolicy, ColType, RowAuditEntry, RowId};
 
@@ -516,6 +516,7 @@ impl DetailCardPanel {
                             ColType::Boolean
                                 | ColType::SingleSelect
                                 | ColType::MultiSelect
+                                | ColType::Attachment
                                 | ColType::Reference
                                 | ColType::Formula
                                 | ColType::CreatedAt
@@ -1560,6 +1561,302 @@ impl Render for DetailCardPanel {
                             .text_color(theme.muted_foreground)
                             .child(formatted)
                             .into_any_element()
+                    }
+                    ColType::Attachment => {
+                        let items = val.as_attachments().to_vec();
+                        let (storage_configured, can_upload, thumb_paths) = self
+                            .host
+                            .workspace
+                            .upgrade()
+                            .map(|ws| {
+                                let ws_ref = ws.read(cx);
+                                let paths: Vec<Option<std::path::PathBuf>> = items
+                                    .iter()
+                                    .map(|it| {
+                                        if it.is_previewable_image() {
+                                            ws_ref.cached_thumbnail_path(&it.sha256)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .collect();
+                                (
+                                    ws_ref.is_storage_configured(),
+                                    ws_ref.can_upload_attachments(),
+                                    paths,
+                                )
+                            })
+                            .unwrap_or_else(|| (false, false, vec![None; items.len()]));
+
+                        // Schedule non-blocking background thumbnail hydration for uncached previewable images.
+                        if storage_configured {
+                            let missing_items: Vec<teabloom_core::AttachmentItem> = items
+                                .iter()
+                                .zip(thumb_paths.iter())
+                                .filter(|(it, path)| it.is_previewable_image() && path.is_none())
+                                .map(|(it, _)| it.clone())
+                                .collect();
+                            if !missing_items.is_empty() {
+                                let ws_bg = self.host.workspace.clone();
+                                window.defer(cx, move |window, cx| {
+                                    let _ = ws_bg.update(cx, |ws, cx| {
+                                        for item in &missing_items {
+                                            ws.ensure_thumbnail_cached(item, window, cx);
+                                        }
+                                    });
+                                });
+                            }
+                        }
+
+                        let ws_upload = self.host.workspace.clone();
+                        let ws_settings = self.host.workspace.clone();
+                        let col_for_upload = col.name.clone();
+                        let upload_allowed = !is_read_only && can_upload;
+
+                        let mut container = v_flex().w_full().gap(px(6.0));
+
+                        if items.is_empty() {
+                            container = container.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(locale.attachment_empty()),
+                            );
+                        } else {
+                            for (idx, (item, cached_path)) in
+                                items.iter().zip(thumb_paths).enumerate()
+                            {
+                                let ws_preview = self.host.workspace.clone();
+                                let ws_dl = self.host.workspace.clone();
+                                let ws_rm = self.host.workspace.clone();
+                                let item_preview = item.clone();
+                                let item_dl = item.clone();
+                                let att_id_rm = item.id.clone();
+                                let col_rm = col.name.clone();
+                                let is_previewable = item.is_previewable_image();
+                                let is_svg = item
+                                    .content_type
+                                    .to_ascii_lowercase()
+                                    .starts_with("image/svg");
+                                let meta_text = match (item.width, item.height) {
+                                    (Some(w), Some(h)) => format!(
+                                        "{}×{} · {}",
+                                        w,
+                                        h,
+                                        teabloom_core::format_bytes(item.size_bytes)
+                                    ),
+                                    _ => teabloom_core::format_bytes(item.size_bytes),
+                                };
+
+                                let thumb: AnyElement = if let Some(path) = cached_path {
+                                    gpui_kit::img(path)
+                                        .w(px(32.0))
+                                        .h(px(32.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(4.0))
+                                        .object_fit(gpui_kit::ObjectFit::Cover)
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .w(px(32.0))
+                                        .h(px(32.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(4.0))
+                                        .bg(theme.secondary)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            Icon::new(if is_previewable {
+                                                IconName::Image
+                                            } else {
+                                                IconName::Paperclip
+                                            })
+                                            .size(px(14.0))
+                                            .text_color(theme.muted_foreground),
+                                        )
+                                        .into_any_element()
+                                };
+
+                                container = container.child(
+                                    h_flex()
+                                        .w_full()
+                                        .px(px(8.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .bg(theme.secondary.opacity(0.28))
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(thumb)
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap(px(1.0))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .text_color(theme.foreground)
+                                                        .truncate()
+                                                        .child(item.filename.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .text_color(theme.muted_foreground)
+                                                        .truncate()
+                                                        .child(meta_text),
+                                                ),
+                                        )
+                                        .when(is_previewable && storage_configured, |el| {
+                                            el.child(
+                                                Button::new((
+                                                    "detail-att-preview",
+                                                    (col.id as usize) * 64 + idx,
+                                                ))
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(
+                                                    Icon::new(IconName::Eye)
+                                                        .size(px(12.0))
+                                                        .text_color(theme.primary),
+                                                )
+                                                .tooltip(locale.attachment_preview_btn())
+                                                .on_click(move |_, window, cx| {
+                                                    let _ = ws_preview.update(cx, |ws, cx| {
+                                                        ws.open_attachment_preview(
+                                                            item_preview.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                            )
+                                        })
+                                        .when(is_svg, |el| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("SVG"),
+                                            )
+                                        })
+                                        .when(storage_configured, |el| {
+                                            el.child(
+                                                Button::new((
+                                                    "detail-att-download",
+                                                    (col.id as usize) * 64 + idx,
+                                                ))
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(
+                                                    Icon::new(IconName::Download)
+                                                        .size(px(12.0))
+                                                        .text_color(theme.muted_foreground),
+                                                )
+                                                .tooltip(if is_svg {
+                                                    locale.attachment_svg_no_inline_hint()
+                                                } else {
+                                                    locale.attachment_download_btn()
+                                                })
+                                                .on_click(move |_, window, cx| {
+                                                    let _ = ws_dl.update(cx, |ws, cx| {
+                                                        ws.download_attachment_to_disk(
+                                                            item_dl.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                            )
+                                        })
+                                        .when(!is_read_only, |el| {
+                                            el.child(
+                                                Button::new((
+                                                    "detail-att-remove",
+                                                    (col.id as usize) * 64 + idx,
+                                                ))
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(
+                                                    Icon::new(IconName::Trash)
+                                                        .size(px(12.0))
+                                                        .text_color(theme.muted_foreground),
+                                                )
+                                                .tooltip(locale.attachment_remove_btn())
+                                                .on_click(move |_, window, cx| {
+                                                    let _ = ws_rm.update(cx, |ws, cx| {
+                                                        ws.remove_attachment_reference(
+                                                            row_id,
+                                                            col_rm.clone(),
+                                                            att_id_rm.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                            )
+                                        }),
+                                );
+                            }
+                        }
+
+                        container = container.child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .pt(px(2.0))
+                                .child(
+                                    Button::new(("detail-att-upload", col.id as usize))
+                                        .outline()
+                                        .xsmall()
+                                        .disabled(!upload_allowed)
+                                        .icon(Icon::new(IconName::Upload).size(px(12.0)))
+                                        .label(locale.attachment_upload_btn())
+                                        .on_click(move |_, window, cx| {
+                                            let _ = ws_upload.update(cx, |ws, cx| {
+                                                ws.pick_and_upload_attachments(
+                                                    row_id,
+                                                    col_for_upload.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                )
+                                .when(!storage_configured, |el| {
+                                    el.child(
+                                        Button::new(("detail-att-config-s3", col.id as usize))
+                                            .ghost()
+                                            .xsmall()
+                                            .label(locale.attachment_open_settings_btn())
+                                            .on_click(move |_, window, cx| {
+                                                let _ = ws_settings.update(cx, |ws, cx| {
+                                                    ws.open_storage_settings(window, cx);
+                                                });
+                                            }),
+                                    )
+                                }),
+                        );
+
+                        if !upload_allowed {
+                            let hint = if !storage_configured {
+                                locale.attachment_unconfigured_hint()
+                            } else {
+                                locale.attachment_demo_or_readonly_hint()
+                            };
+                            container = container.child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(theme.muted_foreground)
+                                    .child(hint),
+                            );
+                        }
+
+                        container.into_any_element()
                     }
                     ColType::Url => {
                         let safe_url = match &val {
