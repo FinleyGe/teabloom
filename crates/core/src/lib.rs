@@ -20,7 +20,8 @@ pub use config::{ConfigSource, TeabloomConfig, UpdatePreferences};
 pub use error::{CoreError, Result};
 pub use formula::{
     DEFAULT_BATCH_TIMEOUT_MS, DEFAULT_CELL_TIMEOUT_MS, FormulaColPlan, FormulaDeps, FormulaEngine,
-    FormulaPlan, RefTableIndex, analyze_formula_deps,
+    FormulaPlan, MAX_DESCENDANT_DEPTH, MAX_DESCENDANTS_PER_ROW, RefTableIndex,
+    analyze_formula_deps,
 };
 pub use ident::{qualified_data_table, quote_ident, validate_column_name, validate_table_name};
 pub use import_export::{

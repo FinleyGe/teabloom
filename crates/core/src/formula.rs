@@ -8,13 +8,15 @@ use std::time::{Duration, Instant};
 use rquickjs::{CatchResultExt, CaughtError, Context as JsContext, Ctx, Function, Object, Runtime, Value as JsValue};
 
 use crate::error::{CoreError, Result};
-use crate::model::{CellValue, ColId, ColType, ColumnSchema, FormulaError, RowId, TableSchema};
+use crate::model::{CellValue, ColId, ColType, ColumnSchema, FormulaError, RowData, RowId, TableSchema};
 use crate::tree::TableSnapshot;
 
 pub const DEFAULT_CELL_TIMEOUT_MS: u64 = 50;
 pub const DEFAULT_BATCH_TIMEOUT_MS: u64 = 2_000;
 pub const QUICKJS_STACK_LIMIT_BYTES: usize = 256 * 1024;
 pub const QUICKJS_MEMORY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_DESCENDANT_DEPTH: usize = 64;
+pub const MAX_DESCENDANTS_PER_ROW: usize = 10_000;
 
 const HELPER_PRELUDE: &str = r#"
 function sum(arr) {
@@ -104,11 +106,13 @@ function formatDate(d) {
     return y + "-" + m + "-" + day;
 }
 
+var __teabloom_empty_arr = Object.freeze([]);
+
 function __teabloom_compile(expr) {
     try {
-        return new Function("row", "children", "parent", "ref", "return (\n" + expr + "\n);");
+        return new Function("row", "children", "parent", "ref", "descendants", "return (\n" + expr + "\n);");
     } catch (e1) {
-        return new Function("row", "children", "parent", "ref", expr);
+        return new Function("row", "children", "parent", "ref", "descendants", expr);
     }
 }
 
@@ -117,6 +121,17 @@ function __teabloom_make_ref(refMap) {
         if (!refMap || typeof colName !== "string") return null;
         return Object.prototype.hasOwnProperty.call(refMap, colName) ? refMap[colName] : null;
     };
+}
+
+function __teabloom_freeze(obj) {
+    return Object.freeze(obj);
+}
+
+function __teabloom_wrap_descendant(base, depth, isLeaf) {
+    const view = Object.create(base);
+    view._depth = depth;
+    view._is_leaf = isLeaf;
+    return Object.freeze(view);
 }
 "#;
 
@@ -127,6 +142,7 @@ pub struct FormulaDeps {
     pub parent_cols: HashSet<String>,
     pub ref_cols: HashSet<String>,
     pub uses_children: bool,
+    pub uses_descendants: bool,
     pub uses_parent: bool,
     pub uses_ref: bool,
 }
@@ -143,7 +159,7 @@ pub struct FormulaColPlan {
 pub struct FormulaPlan {
     /// Formula columns ordered topologically (upstream before downstream).
     pub ordered: Vec<FormulaColPlan>,
-    /// Formula columns that reference `children` (cannot be exposed via `parent`).
+    /// Formula columns that reference `children` or `descendants` (cannot be exposed via `parent`).
     pub tree_aggregating: HashSet<String>,
 }
 
@@ -167,7 +183,7 @@ impl FormulaPlan {
         for col in &formula_cols {
             let expr = col.formula_expr.as_deref().unwrap_or("");
             let deps = analyze_formula_deps(expr, &all_col_names);
-            if deps.uses_children {
+            if deps.uses_children || deps.uses_descendants {
                 tree_aggregating.insert(col.name.clone());
             }
             deps_by_col.insert(col.name.clone(), deps);
@@ -451,6 +467,9 @@ pub fn analyze_formula_deps(expr: &str, known_columns: &HashSet<&str>) -> Formul
             JsToken::Ident(ident) if ident == "children" => {
                 deps.uses_children = true;
             }
+            JsToken::Ident(ident) if ident == "descendants" => {
+                deps.uses_descendants = true;
+            }
             JsToken::Ident(ident) if ident == "parent" => {
                 deps.uses_parent = true;
                 if let Some(prop) = extract_member_after(&tokens, i) {
@@ -485,6 +504,26 @@ pub fn analyze_formula_deps(expr: &str, known_columns: &HashSet<&str>) -> Formul
                     }
                 }
             }
+            JsToken::LBracket => {
+                if let Some(JsToken::StringLit(prop)) = tokens.get(i + 1)
+                    && known_columns.contains(prop.as_str())
+                {
+                    let prev = i.checked_sub(1).and_then(|idx| tokens.get(idx));
+                    let is_member_access = match prev {
+                        Some(JsToken::Ident(p)) => p != "row" && p != "parent",
+                        Some(JsToken::RParen | JsToken::RBracket) => true,
+                        // Optional chaining bracket access: `d?.["col"]`
+                        Some(JsToken::Dot) => !matches!(
+                            i.checked_sub(2).and_then(|idx| tokens.get(idx)),
+                            Some(JsToken::Ident(p)) if p == "row" || p == "parent"
+                        ),
+                        _ => false,
+                    };
+                    if is_member_access {
+                        deps.child_cols.insert(prop.clone());
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -493,9 +532,12 @@ pub fn analyze_formula_deps(expr: &str, known_columns: &HashSet<&str>) -> Formul
 }
 
 fn extract_member_after(tokens: &[JsToken], idx: usize) -> Option<String> {
-    match (tokens.get(idx + 1), tokens.get(idx + 2)) {
-        (Some(JsToken::Dot), Some(JsToken::Ident(prop))) => Some(prop.clone()),
-        (Some(JsToken::LBracket), Some(JsToken::StringLit(prop))) => Some(prop.clone()),
+    match (tokens.get(idx + 1), tokens.get(idx + 2), tokens.get(idx + 3)) {
+        (Some(JsToken::Dot), Some(JsToken::Ident(prop)), _) => Some(prop.clone()),
+        (Some(JsToken::LBracket), Some(JsToken::StringLit(prop)), _) => Some(prop.clone()),
+        (Some(JsToken::Dot), Some(JsToken::LBracket), Some(JsToken::StringLit(prop))) => {
+            Some(prop.clone())
+        }
         _ => None,
     }
 }
@@ -573,6 +615,182 @@ impl RefTableIndex {
         }
         Some(format!("#{target_row_id}"))
     }
+}
+
+/// View-independent canonical logical tree topology built directly from `snapshot.rows`.
+/// Ignores UI state (`flat_mode`, collapsed nodes, temporary column sort, text/FK filters)
+/// so desktop TreeGrid, Flat Grid, and MCP `get_tree` / `query_rows` produce identical results.
+struct LogicalTree {
+    parents: HashMap<RowId, Option<RowId>>,
+    children_by_parent: HashMap<RowId, Vec<RowId>>,
+    roots: Vec<RowId>,
+}
+
+impl LogicalTree {
+    fn from_snapshot(snapshot: &TableSnapshot) -> Self {
+        let tree_enabled = snapshot.schema.tree_enabled;
+        let mut parents = HashMap::with_capacity(snapshot.rows.len());
+        let mut children_by_parent: HashMap<RowId, Vec<RowId>> = HashMap::new();
+        let mut roots = Vec::new();
+
+        for (&id, row) in &snapshot.rows {
+            let pid = if tree_enabled {
+                row.parent_id
+                    .filter(|pid| *pid != id && snapshot.rows.contains_key(pid))
+            } else {
+                None
+            };
+            parents.insert(id, pid);
+            match pid {
+                Some(parent_id) => children_by_parent.entry(parent_id).or_default().push(id),
+                None => roots.push(id),
+            }
+        }
+
+        let cmp_rows = |a_id: &RowId, b_id: &RowId| {
+            let a = &snapshot.rows[a_id];
+            let b = &snapshot.rows[b_id];
+            a.sort_order
+                .total_cmp(&b.sort_order)
+                .then_with(|| a.id.cmp(&b.id))
+        };
+        roots.sort_by(cmp_rows);
+        for kids in children_by_parent.values_mut() {
+            kids.sort_by(cmp_rows);
+        }
+
+        Self {
+            parents,
+            children_by_parent,
+            roots,
+        }
+    }
+
+    fn ancestor_chain(&self, row_id: RowId) -> Vec<RowId> {
+        let mut chain = Vec::new();
+        let mut visited = HashSet::new();
+        visited.insert(row_id);
+        let mut curr = self.parents.get(&row_id).copied().flatten();
+        while let Some(pid) = curr {
+            if !visited.insert(pid) {
+                break;
+            }
+            chain.push(pid);
+            curr = self.parents.get(&pid).copied().flatten();
+        }
+        chain
+    }
+
+    /// Iterative, cycle-safe post-order DFS (all descendants before ancestors).
+    fn post_order_row_ids(&self, rows: &HashMap<RowId, RowData>) -> Vec<RowId> {
+        let mut out = Vec::with_capacity(rows.len());
+        let mut visited = HashSet::with_capacity(rows.len());
+        let mut stack: Vec<(RowId, bool)> = Vec::new();
+
+        let traverse = |start_id: RowId,
+                        children_by_parent: &HashMap<RowId, Vec<RowId>>,
+                        visited: &mut HashSet<RowId>,
+                        stack: &mut Vec<(RowId, bool)>,
+                        out: &mut Vec<RowId>| {
+            if !visited.insert(start_id) {
+                return;
+            }
+            stack.push((start_id, false));
+            while let Some((curr_id, expanded)) = stack.pop() {
+                if expanded {
+                    out.push(curr_id);
+                    continue;
+                }
+                stack.push((curr_id, true));
+                if let Some(kids) = children_by_parent.get(&curr_id) {
+                    for &cid in kids.iter().rev() {
+                        if visited.insert(cid) {
+                            stack.push((cid, false));
+                        }
+                    }
+                }
+            }
+        };
+
+        for &rid in &self.roots {
+            traverse(rid, &self.children_by_parent, &mut visited, &mut stack, &mut out);
+        }
+        if visited.len() < rows.len() {
+            let mut remaining: Vec<RowId> = rows
+                .keys()
+                .copied()
+                .filter(|id| !visited.contains(id))
+                .collect();
+            remaining.sort_unstable();
+            for rid in remaining {
+                traverse(rid, &self.children_by_parent, &mut visited, &mut stack, &mut out);
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DescendantEntry {
+    row_id: RowId,
+    depth: usize,
+    is_leaf: bool,
+}
+
+/// Collect all descendants of `root_id` in deterministic preorder DFS using an explicit stack.
+/// Guards against dirty DB cycles and enforces `MAX_DESCENDANT_DEPTH` and `MAX_DESCENDANTS_PER_ROW`.
+fn collect_descendants(
+    root_id: RowId,
+    children_by_parent: &HashMap<RowId, Vec<RowId>>,
+) -> std::result::Result<Vec<DescendantEntry>, FormulaError> {
+    let Some(direct_children) = children_by_parent.get(&root_id) else {
+        return Ok(Vec::new());
+    };
+    if direct_children.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    visited.insert(root_id);
+    let mut stack: Vec<(RowId, usize)> = Vec::with_capacity(direct_children.len());
+    for &cid in direct_children.iter().rev() {
+        if !visited.contains(&cid) {
+            stack.push((cid, 1));
+        }
+    }
+
+    while let Some((curr_id, depth)) = stack.pop() {
+        if !visited.insert(curr_id) {
+            continue;
+        }
+        if depth > MAX_DESCENDANT_DEPTH {
+            return Err(FormulaError::Runtime(format!(
+                "descendants limit exceeded: depth > {MAX_DESCENDANT_DEPTH} for row {root_id}; use `children` for bottom-up level-by-level rollup instead"
+            )));
+        }
+        if out.len() >= MAX_DESCENDANTS_PER_ROW {
+            return Err(FormulaError::Runtime(format!(
+                "descendants limit exceeded: count > {MAX_DESCENDANTS_PER_ROW} for row {root_id}; use `children` for bottom-up level-by-level rollup instead"
+            )));
+        }
+        let kids = children_by_parent.get(&curr_id);
+        let is_leaf = kids.is_none_or(|c| c.is_empty());
+        out.push(DescendantEntry {
+            row_id: curr_id,
+            depth,
+            is_leaf,
+        });
+        if let Some(kids) = kids {
+            for &kid in kids.iter().rev() {
+                if !visited.contains(&kid) {
+                    stack.push((kid, depth + 1));
+                }
+            }
+        }
+    }
+
+    Ok(out)
 }
 
 struct EvalBatchRequest {
@@ -681,8 +899,16 @@ impl FormulaEngine {
             return Ok(());
         }
 
-        let eval_order = snapshot.post_order_row_ids();
-        let computed = self.run_eval_job(snapshot, plan, eval_order, HashMap::new(), refs)?;
+        let logical_tree = LogicalTree::from_snapshot(snapshot);
+        let eval_order = logical_tree.post_order_row_ids(&snapshot.rows);
+        let computed = self.run_eval_job(
+            snapshot,
+            plan,
+            logical_tree,
+            eval_order,
+            HashMap::new(),
+            refs,
+        )?;
         snapshot.computed = computed;
         // Re-apply sort/filter if sorting or filtering touches formula values.
         if snapshot
@@ -713,12 +939,14 @@ impl FormulaEngine {
             return Ok(());
         }
 
+        let logical_tree = LogicalTree::from_snapshot(snapshot);
+
         // Collect target rows + all ancestors so bottom-up tree rollups stay consistent.
         let mut dirty_set: HashSet<RowId> = HashSet::new();
         for &rid in changed_row_ids {
             if snapshot.rows.contains_key(&rid) {
                 dirty_set.insert(rid);
-                for anc in snapshot.ancestor_chain(rid) {
+                for anc in logical_tree.ancestor_chain(rid) {
                     dirty_set.insert(anc);
                 }
             }
@@ -728,8 +956,8 @@ impl FormulaEngine {
         }
 
         // Filter post-order sequence to only dirty rows (guarantees children before ancestors).
-        let eval_order: Vec<RowId> = snapshot
-            .post_order_row_ids()
+        let eval_order: Vec<RowId> = logical_tree
+            .post_order_row_ids(&snapshot.rows)
             .into_iter()
             .filter(|id| dirty_set.contains(id))
             .collect();
@@ -737,6 +965,7 @@ impl FormulaEngine {
         let patch = self.run_eval_job(
             snapshot,
             plan,
+            logical_tree,
             eval_order,
             snapshot.computed.clone(),
             refs,
@@ -816,12 +1045,12 @@ impl FormulaEngine {
         &self,
         snapshot: &TableSnapshot,
         plan: FormulaPlan,
+        logical_tree: LogicalTree,
         eval_row_order: Vec<RowId>,
         existing_computed: HashMap<(RowId, ColId), CellValue>,
         refs: &RefTableIndex,
     ) -> Result<HashMap<(RowId, ColId), CellValue>> {
         let mut rows = HashMap::with_capacity(snapshot.rows.len());
-        let mut parents = HashMap::with_capacity(snapshot.rows.len());
         for (&id, row) in &snapshot.rows {
             let mut vals = HashMap::with_capacity(row.values.len() + 1);
             vals.insert("id".to_string(), CellValue::Integer(id));
@@ -829,14 +1058,6 @@ impl FormulaEngine {
                 vals.insert(k.clone(), v.clone());
             }
             rows.insert(id, vals);
-            parents.insert(id, row.parent_id);
-        }
-
-        let mut children_by_parent: HashMap<RowId, Vec<RowId>> = HashMap::new();
-        for (&parent_opt, kids) in &snapshot.tree.children_by_parent {
-            if let Some(pid) = parent_opt {
-                children_by_parent.insert(pid, kids.clone());
-            }
         }
 
         let (reply_tx, reply_rx) = mpsc::channel();
@@ -846,8 +1067,8 @@ impl FormulaEngine {
                 plan,
                 rows,
                 existing_computed,
-                parents,
-                children_by_parent,
+                parents: logical_tree.parents,
+                children_by_parent: logical_tree.children_by_parent,
                 eval_row_order,
                 refs: Arc::new(refs.clone()),
                 cell_timeout_ms: self.cell_timeout_ms,
@@ -1018,6 +1239,15 @@ fn eval_batch_in_worker(
             continue;
         }
 
+        let mut cached_descendant_rows: HashSet<RowId> = HashSet::new();
+        let mut descendant_views_since_gc: usize = 0;
+        if col_plan.deps.uses_descendants {
+            state.deadline_ms.store(0, AtomicOrdering::Relaxed);
+            let _ = state.context.with(|ctx| {
+                ctx.eval::<(), _>("globalThis.__teabloom_row_cache = Object.create(null);")
+            });
+        }
+
         for &row_id in &eval_row_order {
             if batch_start.elapsed() > Duration::from_millis(batch_timeout_ms) {
                 let val = CellValue::Error(FormulaError::Timeout);
@@ -1026,15 +1256,35 @@ fn eval_batch_in_worker(
                 continue;
             }
 
+            let descendant_entries: Vec<DescendantEntry> = if col_plan.deps.uses_descendants {
+                match collect_descendants(row_id, &children_by_parent) {
+                    Ok(entries) => entries,
+                    Err(err) => {
+                        let val = CellValue::Error(err);
+                        computed.insert((row_id, col_plan.col_id), val.clone());
+                        updated_entries.insert((row_id, col_plan.col_id), val);
+                        continue;
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+
             if needs_runtime_reset {
                 state.reset();
                 needs_runtime_reset = false;
+                cached_descendant_rows.clear();
+                descendant_views_since_gc = 0;
                 let recompile = state.context.with(|ctx| {
                     let compile_fn: Function = ctx.globals().get("__teabloom_compile").ok()?;
                     let compiled = compile_fn
                         .call::<_, Function>((col_plan.expr.as_str(),))
                         .ok()?;
                     ctx.globals().set("__teabloom_curr_fn", compiled).ok()?;
+                    if col_plan.deps.uses_descendants {
+                        ctx.eval::<(), _>("globalThis.__teabloom_row_cache = Object.create(null);")
+                            .ok()?;
+                    }
                     Some(())
                 });
                 if recompile.is_none() {
@@ -1045,6 +1295,7 @@ fn eval_batch_in_worker(
                 }
             }
 
+            let mut newly_cached: Vec<RowId> = Vec::new();
             let eval_res = state.context.with(|ctx| -> std::result::Result<CellValue, (FormulaError, bool)> {
                 state.deadline_ms.store(0, AtomicOrdering::Relaxed);
 
@@ -1142,6 +1393,62 @@ fn eval_batch_in_worker(
                         .map_err(|e| (FormulaError::Runtime(e.to_string()), false))?
                 };
 
+                let js_descendants: JsValue = if descendant_entries.is_empty() {
+                    ctx.globals()
+                        .get("__teabloom_empty_arr")
+                        .map_err(|e| (FormulaError::Runtime(e.to_string()), false))?
+                } else {
+                    let row_cache: Object = ctx
+                        .globals()
+                        .get("__teabloom_row_cache")
+                        .map_err(|e| (FormulaError::Runtime(e.to_string()), false))?;
+                    let freeze_fn: Function = ctx
+                        .globals()
+                        .get("__teabloom_freeze")
+                        .map_err(|e| (FormulaError::Runtime(e.to_string()), false))?;
+                    let wrap_fn: Function = ctx
+                        .globals()
+                        .get("__teabloom_wrap_descendant")
+                        .map_err(|e| (FormulaError::Runtime(e.to_string()), false))?;
+                    let arr = rquickjs::Array::new(ctx.clone())
+                        .map_err(|e| (FormulaError::Runtime(e.to_string()), false))?;
+                    for (idx, entry) in descendant_entries.iter().enumerate() {
+                        let key = entry.row_id.to_string();
+                        let cached_val: JsValue = row_cache
+                            .get(key.as_str())
+                            .map_err(|e| (FormulaError::Runtime(e.to_string()), false))?;
+                        let base_val = if cached_val.is_undefined() {
+                            let base_obj = build_row_js_object(
+                                &ctx,
+                                entry.row_id,
+                                &rows,
+                                &computed,
+                                &schema,
+                                None,
+                            )
+                            .map_err(|e| (FormulaError::Runtime(e), false))?;
+                            let frozen = freeze_fn
+                                .call::<_, JsValue>((base_obj,))
+                                .map_err(|e| (FormulaError::Runtime(e.to_string()), false))?;
+                            row_cache
+                                .set(key.as_str(), frozen.clone())
+                                .map_err(|e| (FormulaError::Runtime(e.to_string()), false))?;
+                            newly_cached.push(entry.row_id);
+                            frozen
+                        } else {
+                            cached_val
+                        };
+                        let wrapped: JsValue = wrap_fn
+                            .call::<_, JsValue>((base_val, entry.depth as i32, entry.is_leaf))
+                            .map_err(|e| (FormulaError::Runtime(e.to_string()), false))?;
+                        arr.set(idx, wrapped)
+                            .map_err(|e| (FormulaError::Runtime(e.to_string()), false))?;
+                    }
+                    freeze_fn
+                        .call::<_, JsValue>((arr,))
+                        .map_err(|e| (FormulaError::Runtime(e.to_string()), false))?
+                };
+
                 let func: Function = ctx
                     .globals()
                     .get("__teabloom_curr_fn")
@@ -1150,7 +1457,7 @@ fn eval_batch_in_worker(
                 let deadline = state.now_ms().saturating_add(cell_timeout_ms).max(1);
                 state.deadline_ms.store(deadline, AtomicOrdering::Relaxed);
                 let call_result = func
-                    .call::<_, JsValue>((js_row, js_children, js_parent, js_ref_fn))
+                    .call::<_, JsValue>((js_row, js_children, js_parent, js_ref_fn, js_descendants))
                     .catch(&ctx);
                 let timed_out = state.now_ms() >= deadline;
                 state.deadline_ms.store(0, AtomicOrdering::Relaxed);
@@ -1171,6 +1478,10 @@ fn eval_batch_in_worker(
                 }
             });
 
+            for rid in newly_cached {
+                cached_descendant_rows.insert(rid);
+            }
+
             let cell = match eval_res {
                 Ok(v) => v,
                 Err((err, reset_needed)) => {
@@ -1183,10 +1494,33 @@ fn eval_batch_in_worker(
             let _ = col_id_by_name;
             computed.insert((row_id, col_plan.col_id), cell.clone());
             updated_entries.insert((row_id, col_plan.col_id), cell);
+
+            if col_plan.deps.uses_descendants && !needs_runtime_reset {
+                // If a dirty DB cycle caused `row_id` to be cached before its own evaluation,
+                // evict the stale cached base object so subsequent rows see the updated value.
+                if cached_descendant_rows.remove(&row_id) {
+                    let key = row_id.to_string();
+                    let _ = state.context.with(|ctx| -> rquickjs::Result<()> {
+                        let row_cache: Object = ctx.globals().get("__teabloom_row_cache")?;
+                        row_cache.remove(key.as_str())
+                    });
+                }
+                descendant_views_since_gc += descendant_entries.len();
+                if descendant_views_since_gc >= 8_000 {
+                    descendant_views_since_gc = 0;
+                    state.deadline_ms.store(0, AtomicOrdering::Relaxed);
+                    state.runtime.run_gc();
+                }
+            }
         }
 
-        // Run GC periodically between formula columns to keep memory tight.
+        // Release per-column row cache and run GC between formula columns to keep memory tight.
         state.deadline_ms.store(0, AtomicOrdering::Relaxed);
+        if col_plan.deps.uses_descendants && !needs_runtime_reset {
+            let _ = state.context.with(|ctx| {
+                ctx.eval::<(), _>("globalThis.__teabloom_row_cache = null;")
+            });
+        }
         state.runtime.run_gc();
     }
 
@@ -1569,5 +1903,585 @@ mod tests {
         // Subsequent formula evaluation still works cleanly after timeout!
         assert_eq!(snap.computed.get(&(1, 3)), Some(&CellValue::Integer(42)));
         assert!(elapsed < Duration::from_millis(400), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn descendants_multilevel_rollup_leaf_progress_depth_and_preorder() {
+        let schema = TableSchema {
+            id: 1,
+            name: "todos".to_string(),
+            display_name: "Todos".to_string(),
+            tree_enabled: true,
+            primary_col_id: Some(1),
+            columns: vec![
+                col(1, "title", ColType::Text),
+                col(2, "done", ColType::Boolean),
+                col(3, "qty", ColType::Integer),
+                formula_col(
+                    4,
+                    "subtree_qty",
+                    "(row.qty ?? 0) + sum(descendants.map(d => d.qty))",
+                ),
+                formula_col(
+                    5,
+                    "leaf_progress",
+                    "const l = descendants.filter(d => d._is_leaf); return l.length ? round(l.filter(d => d.done).length / l.length * 100, 0) : (row.done ? 100 : 0);",
+                ),
+                formula_col(
+                    6,
+                    "near_count",
+                    "descendants.filter(d => d._depth <= 2).length",
+                ),
+                formula_col(
+                    7,
+                    "preorder_ids",
+                    "descendants.map(d => d.id).join(',')",
+                ),
+                formula_col(
+                    8,
+                    "mutation_probe",
+                    "if (descendants.length > 0) { descendants[0].qty = 9999; try { descendants.push({ qty: 1 }); } catch (_) {} } return sum(descendants.map(d => d.qty));",
+                ),
+            ],
+        };
+
+        // 4-level unbalanced tree:
+        // 1 (Epic, qty=1)
+        // ├── 2 (Milestone A, sort=2000, qty=2)
+        // │   └── 4 (Task A1, leaf, done=true, qty=10)
+        // └── 3 (Milestone B, sort=1000, qty=3) -- earlier sort_order than 2!
+        //     └── 5 (Task B1, qty=4)
+        //         ├── 6 (Sub B1a, leaf, done=false, qty=5)
+        //         ├── 7 (Sub B1b, leaf, done=false, qty=6)
+        //         └── 8 (Sub B1c, leaf, done=false, qty=7)
+        let mut r2 = row(
+            2,
+            Some(1),
+            vec![
+                ("title", CellValue::Text("Milestone A".into())),
+                ("done", CellValue::Boolean(false)),
+                ("qty", CellValue::Integer(2)),
+            ],
+        );
+        r2.sort_order = 2000.0;
+        let mut r3 = row(
+            3,
+            Some(1),
+            vec![
+                ("title", CellValue::Text("Milestone B".into())),
+                ("done", CellValue::Boolean(false)),
+                ("qty", CellValue::Integer(3)),
+            ],
+        );
+        r3.sort_order = 1000.0;
+
+        let rows = vec![
+            row(
+                1,
+                None,
+                vec![
+                    ("title", CellValue::Text("Epic".into())),
+                    ("done", CellValue::Boolean(false)),
+                    ("qty", CellValue::Integer(1)),
+                ],
+            ),
+            r2,
+            r3,
+            row(
+                4,
+                Some(2),
+                vec![
+                    ("title", CellValue::Text("Task A1".into())),
+                    ("done", CellValue::Boolean(true)),
+                    ("qty", CellValue::Integer(10)),
+                ],
+            ),
+            row(
+                5,
+                Some(3),
+                vec![
+                    ("title", CellValue::Text("Task B1".into())),
+                    ("done", CellValue::Boolean(false)),
+                    ("qty", CellValue::Integer(4)),
+                ],
+            ),
+            row(
+                6,
+                Some(5),
+                vec![
+                    ("title", CellValue::Text("Sub B1a".into())),
+                    ("done", CellValue::Boolean(false)),
+                    ("qty", CellValue::Integer(5)),
+                ],
+            ),
+            row(
+                7,
+                Some(5),
+                vec![
+                    ("title", CellValue::Text("Sub B1b".into())),
+                    ("done", CellValue::Boolean(false)),
+                    ("qty", CellValue::Integer(6)),
+                ],
+            ),
+            row(
+                8,
+                Some(5),
+                vec![
+                    ("title", CellValue::Text("Sub B1c".into())),
+                    ("done", CellValue::Boolean(false)),
+                    ("qty", CellValue::Integer(7)),
+                ],
+            ),
+        ];
+
+        let mut snap = TableSnapshot::new(schema, rows);
+        let engine = FormulaEngine::new();
+        engine
+            .evaluate_snapshot(&mut snap, &RefTableIndex::default())
+            .unwrap();
+
+        // Subtree qty (self + all descendants, no double count)
+        assert_eq!(snap.computed.get(&(1, 4)), Some(&CellValue::Integer(38)));
+        assert_eq!(snap.computed.get(&(2, 4)), Some(&CellValue::Integer(12)));
+        assert_eq!(snap.computed.get(&(3, 4)), Some(&CellValue::Integer(25)));
+        assert_eq!(snap.computed.get(&(5, 4)), Some(&CellValue::Integer(22)));
+        assert_eq!(snap.computed.get(&(4, 4)), Some(&CellValue::Integer(10)));
+
+        // True leaf-weighted completion rate: 1 of 4 leaves done -> 25% (not 50% from avg(children)!)
+        assert_eq!(snap.computed.get(&(1, 5)), Some(&CellValue::Integer(25)));
+        assert_eq!(snap.computed.get(&(2, 5)), Some(&CellValue::Integer(100)));
+        assert_eq!(snap.computed.get(&(3, 5)), Some(&CellValue::Integer(0)));
+        assert_eq!(snap.computed.get(&(4, 5)), Some(&CellValue::Integer(100)));
+        assert_eq!(snap.computed.get(&(6, 5)), Some(&CellValue::Integer(0)));
+
+        // Relative _depth <= 2 from root 1: nodes {3, 5, 2, 4} => 4 nodes (excludes 6,7,8 at depth 3)
+        assert_eq!(snap.computed.get(&(1, 6)), Some(&CellValue::Integer(4)));
+        // From node 3: {5 (d=1), 6 (d=2), 7 (d=2), 8 (d=2)} => 4 nodes
+        assert_eq!(snap.computed.get(&(3, 6)), Some(&CellValue::Integer(4)));
+        // Leaf has empty descendants
+        assert_eq!(snap.computed.get(&(6, 6)), Some(&CellValue::Integer(0)));
+
+        // Deterministic preorder DFS by (sort_order ASC, id ASC): 3 comes before 2
+        assert_eq!(
+            snap.computed.get(&(1, 7)),
+            Some(&CellValue::Text("3,5,6,7,8,2,4".to_string()))
+        );
+        assert_eq!(
+            snap.computed.get(&(6, 7)),
+            Some(&CellValue::Text(String::new()))
+        );
+
+        // Read-only protection: attempted mutation in formula did not corrupt qty sum (37 = 38 - 1)
+        assert_eq!(snap.computed.get(&(1, 8)), Some(&CellValue::Integer(37)));
+
+        // Non-tree table (`tree_enabled: false`) always gets empty `descendants`
+        let mut flat_schema = snap.schema.clone();
+        flat_schema.tree_enabled = false;
+        let flat_rows: Vec<RowData> = snap.rows.values().cloned().collect();
+        let mut flat_snap = TableSnapshot::new(flat_schema, flat_rows);
+        engine
+            .evaluate_snapshot(&mut flat_snap, &RefTableIndex::default())
+            .unwrap();
+        assert_eq!(flat_snap.computed.get(&(1, 4)), Some(&CellValue::Integer(1)));
+        assert_eq!(
+            flat_snap.computed.get(&(1, 7)),
+            Some(&CellValue::Text(String::new()))
+        );
+    }
+
+    #[test]
+    fn descendants_dag_deps_bracket_access_self_recursion_and_parent_cycle_guard() {
+        // Place dependent columns BEFORE upstream `stock_value` to verify topological sorting
+        let schema = TableSchema {
+            id: 1,
+            name: "inv".to_string(),
+            display_name: "Inv".to_string(),
+            tree_enabled: true,
+            primary_col_id: Some(1),
+            columns: vec![
+                col(1, "qty", ColType::Integer),
+                col(2, "price", ColType::Integer),
+                formula_col(
+                    3,
+                    "desc_val_dot",
+                    "sum(descendants.map(d => d.stock_value))",
+                ),
+                formula_col(
+                    4,
+                    "desc_val_bracket",
+                    r#"sum(descendants.map(d => d["stock_value"]))"#,
+                ),
+                formula_col(
+                    5,
+                    "self_rec",
+                    "descendants.length === 0 ? (row.qty ?? 0) : max(descendants.map(d => d.self_rec))",
+                ),
+                formula_col(6, "stock_value", "(row.qty ?? 0) * (row.price ?? 0)"),
+                // Dynamic parent lookup must NOT expose tree_aggregating columns at runtime
+                formula_col(
+                    7,
+                    "parent_probe",
+                    r#"const k = "desc_val_dot"; return parent ? (parent[k] ?? -1) : -2;"#,
+                ),
+            ],
+        };
+
+        let rows = vec![
+            row(1, None, vec![("qty", CellValue::Integer(0)), ("price", CellValue::Integer(0))]),
+            row(2, Some(1), vec![("qty", CellValue::Integer(3)), ("price", CellValue::Integer(10))]),
+            row(3, Some(2), vec![("qty", CellValue::Integer(5)), ("price", CellValue::Integer(20))]),
+        ];
+
+        let mut snap = TableSnapshot::new(schema.clone(), rows);
+        let engine = FormulaEngine::new();
+        engine
+            .evaluate_snapshot(&mut snap, &RefTableIndex::default())
+            .unwrap();
+
+        // stock_value: row 2 = 30, row 3 = 100 -> row 1 descendants sum = 130
+        assert_eq!(snap.computed.get(&(1, 3)), Some(&CellValue::Integer(130)));
+        assert_eq!(snap.computed.get(&(1, 4)), Some(&CellValue::Integer(130)));
+        // self_rec: row 3 = 5, row 2 = max([5]) = 5, row 1 = max([5, 5]) = 5
+        assert_eq!(snap.computed.get(&(1, 5)), Some(&CellValue::Integer(5)));
+        // parent_probe: row 1 has no parent (-2), row 2 has parent 1 but desc_val_dot is hidden (-1)
+        assert_eq!(snap.computed.get(&(1, 7)), Some(&CellValue::Integer(-2)));
+        assert_eq!(snap.computed.get(&(2, 7)), Some(&CellValue::Integer(-1)));
+
+        // Static cycle guard: reading `parent.desc_val_dot` must be rejected by FormulaPlan & dry-run
+        let bad_col = formula_col(8, "bad_parent_read", "parent?.desc_val_dot ?? 0");
+        let mut bad_schema = schema.clone();
+        bad_schema.columns.push(bad_col.clone());
+        assert!(matches!(
+            FormulaPlan::build(&bad_schema),
+            Err(CoreError::FormulaCycle(_))
+        ));
+        assert!(matches!(
+            engine.validate_and_dry_run(&schema, &bad_col, &snap, &RefTableIndex::default(), 5),
+            Err(CoreError::FormulaCycle(_))
+        ));
+
+        // Valid dry-run with descendants returns expected samples
+        let good_col = formula_col(9, "desc_count", "descendants.length");
+        let samples = engine
+            .validate_and_dry_run(&schema, &good_col, &snap, &RefTableIndex::default(), 5)
+            .unwrap();
+        let by_id: HashMap<RowId, CellValue> = samples.into_iter().collect();
+        assert_eq!(by_id.get(&1), Some(&CellValue::Integer(2)));
+        assert_eq!(by_id.get(&2), Some(&CellValue::Integer(1)));
+        assert_eq!(by_id.get(&3), Some(&CellValue::Integer(0)));
+    }
+
+    #[test]
+    fn descendants_dirty_cycle_depth_limit_and_count_limit_guardrails() {
+        let engine = FormulaEngine::new();
+
+        // 1. Dirty DB cycle: 1 -> 2 -> 3 -> 2 and 10 <-> 11
+        let cycle_schema = TableSchema {
+            id: 1,
+            name: "cyc".to_string(),
+            display_name: "Cyc".to_string(),
+            tree_enabled: true,
+            primary_col_id: Some(1),
+            columns: vec![
+                col(1, "qty", ColType::Integer),
+                formula_col(2, "desc_ids", "descendants.map(d => d.id).join(',')"),
+            ],
+        };
+        let cycle_rows = vec![
+            row(1, None, vec![("qty", CellValue::Integer(1))]),
+            row(2, Some(1), vec![("qty", CellValue::Integer(2))]),
+            row(3, Some(2), vec![("qty", CellValue::Integer(3))]),
+            row(10, Some(11), vec![("qty", CellValue::Integer(10))]),
+            row(11, Some(10), vec![("qty", CellValue::Integer(11))]),
+        ];
+        let mut cycle_snap = TableSnapshot::new(cycle_schema, cycle_rows);
+        // Inject cycle 2 -> parent 3? Keep 1 -> 2 -> 3 -> 2 by making 2's parent 3 won't keep 1->2,
+        // so inject 10 <-> 11 (already cyclic) and 1 -> 2 -> 1 by setting row 1's parent to 2.
+        cycle_snap.rows.get_mut(&1).unwrap().parent_id = Some(2);
+        engine
+            .evaluate_snapshot(&mut cycle_snap, &RefTableIndex::default())
+            .unwrap();
+        // Terminated cleanly, never includes self, no duplicates
+        assert_eq!(
+            cycle_snap.computed.get(&(1, 2)),
+            Some(&CellValue::Text("2,3".to_string()))
+        );
+        assert_eq!(
+            cycle_snap.computed.get(&(10, 2)),
+            Some(&CellValue::Text("11".to_string()))
+        );
+        assert_eq!(
+            cycle_snap.computed.get(&(11, 2)),
+            Some(&CellValue::Text("10".to_string()))
+        );
+
+        // 2. Depth > MAX_DESCENDANT_DEPTH (64): chain of 66 nodes (1 -> 2 -> ... -> 66)
+        // Root 1 has descendant 66 at relative depth 65 (> 64) -> #ERR
+        // Node 2 has descendant 66 at relative depth 64 (== 64) -> OK (64 descendants)
+        let depth_schema = TableSchema {
+            id: 2,
+            name: "deep".to_string(),
+            display_name: "Deep".to_string(),
+            tree_enabled: true,
+            primary_col_id: Some(1),
+            columns: vec![
+                col(1, "qty", ColType::Integer),
+                formula_col(2, "desc_cnt", "descendants.length"),
+                formula_col(3, "ok_col", "(row.qty ?? 0) * 2"),
+            ],
+        };
+        let mut depth_rows = Vec::with_capacity(MAX_DESCENDANT_DEPTH + 2);
+        for id in 1..=(MAX_DESCENDANT_DEPTH as RowId + 2) {
+            let pid = if id == 1 { None } else { Some(id - 1) };
+            depth_rows.push(row(id, pid, vec![("qty", CellValue::Integer(id))]));
+        }
+        let mut depth_snap = TableSnapshot::new(depth_schema, depth_rows);
+        engine
+            .evaluate_snapshot(&mut depth_snap, &RefTableIndex::default())
+            .unwrap();
+        match depth_snap.computed.get(&(1, 2)) {
+            Some(CellValue::Error(FormulaError::Runtime(msg))) => {
+                assert!(msg.contains("descendants limit exceeded"), "msg={msg}");
+                assert!(msg.contains("children"), "msg={msg}");
+            }
+            other => panic!("expected descendants limit error on root, got {other:?}"),
+        }
+        assert_eq!(
+            depth_snap.computed.get(&(2, 2)),
+            Some(&CellValue::Integer(MAX_DESCENDANT_DEPTH as i64))
+        );
+        // Subsequent formula column on root 1 still evaluates normally
+        assert_eq!(depth_snap.computed.get(&(1, 3)), Some(&CellValue::Integer(2)));
+
+        // 3. Descendants count > MAX_DESCENDANTS_PER_ROW (10,000): 1 root + 10,001 children
+        let wide_schema = TableSchema {
+            id: 3,
+            name: "wide".to_string(),
+            display_name: "Wide".to_string(),
+            tree_enabled: true,
+            primary_col_id: Some(1),
+            columns: vec![
+                col(1, "qty", ColType::Integer),
+                formula_col(2, "desc_cnt", "descendants.length"),
+                formula_col(3, "ok_col", "(row.qty ?? 0) + 1"),
+            ],
+        };
+        let mut wide_rows = Vec::with_capacity(MAX_DESCENDANTS_PER_ROW + 2);
+        wide_rows.push(row(1, None, vec![("qty", CellValue::Integer(10))]));
+        for id in 2..=(MAX_DESCENDANTS_PER_ROW as RowId + 2) {
+            wide_rows.push(row(id, Some(1), vec![("qty", CellValue::Integer(1))]));
+        }
+        let mut wide_snap = TableSnapshot::new(wide_schema, wide_rows);
+        engine
+            .evaluate_snapshot(&mut wide_snap, &RefTableIndex::default())
+            .unwrap();
+        match wide_snap.computed.get(&(1, 2)) {
+            Some(CellValue::Error(FormulaError::Runtime(msg))) => {
+                assert!(msg.contains("descendants limit exceeded"), "msg={msg}");
+                assert!(msg.contains("children"), "msg={msg}");
+            }
+            other => panic!("expected descendants count limit error on root, got {other:?}"),
+        }
+        assert_eq!(wide_snap.computed.get(&(2, 2)), Some(&CellValue::Integer(0)));
+        assert_eq!(wide_snap.computed.get(&(1, 3)), Some(&CellValue::Integer(11)));
+    }
+
+    #[test]
+    fn descendants_10k_stress_tree_and_incremental_recompute() {
+        let mut snap = crate::seed::build_stress_test_snapshot(10_000);
+        let next_col_id = snap
+            .schema
+            .columns
+            .iter()
+            .map(|c| c.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        snap.schema.columns.push(formula_col(
+            next_col_id,
+            "desc_total_qty",
+            "(row.qty ?? 0) + sum(descendants.map(d => d.qty))",
+        ));
+
+        let engine = FormulaEngine::new();
+        engine
+            .evaluate_snapshot(&mut snap, &RefTableIndex::default())
+            .unwrap();
+
+        // Zero Timeout or MemoryLimit errors across all 10,000 rows
+        for &rid in snap.rows.keys() {
+            let val = snap.computed.get(&(rid, next_col_id));
+            assert!(
+                !matches!(val, Some(CellValue::Error(_)) | None),
+                "unexpected error/missing value for row {rid}: {val:?}"
+            );
+        }
+
+        // Pick a leaf SKU and verify its root warehouse total matches manual sum
+        let leaf_id = snap
+            .rows
+            .values()
+            .find(|r| {
+                r.parent_id.is_some()
+                    && snap
+                        .tree
+                        .children_by_parent
+                        .get(&Some(r.id))
+                        .is_none_or(|c| c.is_empty())
+            })
+            .unwrap()
+            .id;
+        let ancestors = snap.ancestor_chain(leaf_id);
+        assert_eq!(ancestors.len(), 3, "expected 4-level tree");
+        let root_wh_id = *ancestors.last().unwrap();
+
+        let before_wh = match snap.computed.get(&(root_wh_id, next_col_id)) {
+            Some(CellValue::Integer(v)) => *v,
+            other => panic!("expected integer warehouse sum, got {other:?}"),
+        };
+
+        // Mutate 1 leaf by +100 and run O(depth) incremental recompute
+        let old_leaf_qty = match snap.rows[&leaf_id].get("qty") {
+            CellValue::Integer(v) => *v,
+            _ => 0,
+        };
+        snap.rows
+            .get_mut(&leaf_id)
+            .unwrap()
+            .values
+            .insert("qty".to_string(), CellValue::Integer(old_leaf_qty + 100));
+
+        engine
+            .recompute_incremental(&mut snap, &[leaf_id], &RefTableIndex::default())
+            .unwrap();
+
+        assert_eq!(
+            snap.computed.get(&(root_wh_id, next_col_id)),
+            Some(&CellValue::Integer(before_wh + 100))
+        );
+    }
+
+    #[test]
+    fn descendants_consistent_across_view_modes_and_tree_mutations() {
+        use crate::model::{ChildDeletePolicy, SortDirection, SortSpec};
+
+        let schema = TableSchema {
+            id: 1,
+            name: "items".to_string(),
+            display_name: "Items".to_string(),
+            tree_enabled: true,
+            primary_col_id: Some(1),
+            columns: vec![
+                col(1, "name", ColType::Text),
+                col(2, "qty", ColType::Integer),
+                formula_col(
+                    3,
+                    "subtree_qty",
+                    "(row.qty ?? 0) + sum(descendants.map(d => d.qty))",
+                ),
+                formula_col(4, "desc_order", "descendants.map(d => d.id).join(',')"),
+            ],
+        };
+        let rows = vec![
+            row(1, None, vec![("name", CellValue::Text("Root A".into())), ("qty", CellValue::Integer(1))]),
+            row(2, Some(1), vec![("name", CellValue::Text("Mid A1".into())), ("qty", CellValue::Integer(2))]),
+            row(3, Some(2), vec![("name", CellValue::Text("Leaf A1a".into())), ("qty", CellValue::Integer(10))]),
+            row(4, Some(2), vec![("name", CellValue::Text("Leaf A1b".into())), ("qty", CellValue::Integer(20))]),
+            row(5, None, vec![("name", CellValue::Text("Root B".into())), ("qty", CellValue::Integer(5))]),
+        ];
+
+        let engine = FormulaEngine::new();
+        let mut baseline = TableSnapshot::new(schema.clone(), rows.clone());
+        engine
+            .evaluate_snapshot(&mut baseline, &RefTableIndex::default())
+            .unwrap();
+
+        // 1. Collapsed + filtered + temporary descending sort on name
+        let mut collapsed_sorted = TableSnapshot::new(schema.clone(), rows.clone());
+        collapsed_sorted.collapse_all();
+        collapsed_sorted.set_filter("Leaf A1a");
+        collapsed_sorted.set_sort(Some(SortSpec {
+            column_name: "name".to_string(),
+            direction: SortDirection::Descending,
+        }));
+        engine
+            .evaluate_snapshot(&mut collapsed_sorted, &RefTableIndex::default())
+            .unwrap();
+        assert_eq!(collapsed_sorted.computed, baseline.computed);
+
+        // 2. Flat Grid mode (`flat_mode = true`): both full evaluate and incremental recompute
+        let mut flat_snap = TableSnapshot::new(schema.clone(), rows.clone());
+        flat_snap.set_flat_mode(true);
+        engine
+            .evaluate_snapshot(&mut flat_snap, &RefTableIndex::default())
+            .unwrap();
+        assert_eq!(flat_snap.computed, baseline.computed);
+
+        flat_snap
+            .rows
+            .get_mut(&3)
+            .unwrap()
+            .values
+            .insert("qty".to_string(), CellValue::Integer(15));
+        engine
+            .recompute_incremental(&mut flat_snap, &[3], &RefTableIndex::default())
+            .unwrap();
+        assert_eq!(flat_snap.computed.get(&(1, 3)), Some(&CellValue::Integer(38)));
+        assert_eq!(flat_snap.computed.get(&(2, 3)), Some(&CellValue::Integer(37)));
+
+        // 3. Tree mutations + incremental recompute match fresh full evaluation:
+        // 3a. Add child row 6 under row 2
+        let mut mut_snap = baseline.clone();
+        mut_snap.upsert_row(row(
+            6,
+            Some(2),
+            vec![("name", CellValue::Text("Leaf A1c".into())), ("qty", CellValue::Integer(7))],
+        ));
+        engine
+            .recompute_incremental(&mut mut_snap, &[6], &RefTableIndex::default())
+            .unwrap();
+        let mut expected = mut_snap.clone();
+        engine
+            .evaluate_snapshot(&mut expected, &RefTableIndex::default())
+            .unwrap();
+        assert_eq!(mut_snap.computed, expected.computed);
+
+        // 3b. Move subtree row 2 from parent 1 to parent 5
+        let move_plan = mut_snap.plan_move_row(2, Some(5), None).unwrap();
+        mut_snap.apply_move_local(2, Some(5), &move_plan).unwrap();
+        engine
+            .recompute_incremental(&mut mut_snap, &[2, 1, 5], &RefTableIndex::default())
+            .unwrap();
+        let mut expected = mut_snap.clone();
+        engine
+            .evaluate_snapshot(&mut expected, &RefTableIndex::default())
+            .unwrap();
+        assert_eq!(mut_snap.computed, expected.computed);
+
+        // 3c. Delete row 2 with Reparent (children 3, 4, 6 move under 5)
+        mut_snap
+            .remove_row_local(2, ChildDeletePolicy::Reparent)
+            .unwrap();
+        engine
+            .recompute_incremental(&mut mut_snap, &[5], &RefTableIndex::default())
+            .unwrap();
+        let mut expected = mut_snap.clone();
+        engine
+            .evaluate_snapshot(&mut expected, &RefTableIndex::default())
+            .unwrap();
+        assert_eq!(mut_snap.computed, expected.computed);
+
+        // 3d. Delete row 5 with Cascade (removes 5, 3, 4, 6)
+        mut_snap
+            .remove_row_local(5, ChildDeletePolicy::Cascade)
+            .unwrap();
+        engine
+            .recompute_incremental(&mut mut_snap, &[1], &RefTableIndex::default())
+            .unwrap();
+        let mut expected = mut_snap.clone();
+        engine
+            .evaluate_snapshot(&mut expected, &RefTableIndex::default())
+            .unwrap();
+        assert_eq!(mut_snap.computed, expected.computed);
     }
 }

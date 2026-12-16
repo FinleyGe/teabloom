@@ -334,22 +334,24 @@ children.length === 0
 ref("supplier_id")?.name ?? "未指定"
 ```
 
-- **内置只读全局变量**：
+- **内置只读全局变量**（函数签名 `(row, children, parent, ref, descendants)`）：
   - `row`：当前行原始列 + 拓扑上游已求值的公式列。
   - `children`：直接子节点数组（每个子节点已包含其自身计算完成的公式列值）。
-  - `parent`：父节点原始列（为避免上下双向依赖成环，`parent` 仅暴露非树汇总列）。
+  - `parent`：父节点原始列（为避免上下双向依赖成环，`parent` 仅暴露非树汇总列，排除引用 `children` 或 `descendants` 的列）。
   - `ref(colName)`：按外键列同步查询已加载目标表的对应行（只读）。
+  - `descendants`：只读先序 DFS 扁平数组，包含当前节点子树下全部后代（严格不含 `row` 自身；叶子节点或非树表恒为 `[]`），按 `(sort_order ASC, id ASC)` 规范排序，每个元素附带只读树元字段 `_depth`（相对深度，直接子节点为 `1`）与 `_is_leaf`（是否叶子节点）；内置环防护与护栏上限（深度 > `64` 或单行后代 > `10,000` 时显式返回 `#ERR` 并提示改用 `children` 逐层汇总）。
   - 纯函数辅助库：`sum`, `avg`, `min`, `max`, `count`, `round`, `clamp`, `daysBetween`, `formatDate`。
 - **禁用能力**：沙箱内不注入网络、文件系统、定时器或随机非确定性 API，保证公式纯函数、可重复求值。
 
 ### 5.2 依赖 DAG 与自底向上求值
 
 1. **依赖分析与防环**：
-   - 保存公式列时，在 `crates/core` 对表达式做静态标识符扫描（提取 `row.<col>`、`children` 成员访问、`ref("<col>")`），结合可选显式依赖构建列依赖有向图 `FormulaGraph`。
-   - 对列依赖图做拓扑排序，若存在环依赖（如 A 依赖 B 且 B 依赖 A）直接在保存阶段拒绝并报错。
-2. **求值顺序**：
+   - 保存公式列时，在 `crates/core` 对表达式做静态标识符扫描（提取 `row.<col>`、`children` / `descendants` 点访问与 `["col"]` 括号成员访问、`ref("<col>")`），结合可选显式依赖构建列依赖有向图 `FormulaGraph`。
+   - 对列依赖图做拓扑排序，若存在环依赖（如 A 依赖 B 且 B 依赖 A，或 `parent.<tree_agg_col>`）直接在保存阶段拒绝并报错。
+2. **求值顺序与视图无关拓扑**：
+   - 公式求值统一从 `snapshot.rows` 的逻辑 `parent_id`（受 `schema.tree_enabled` 控制，按 `(sort_order, id)` 规范排序）构建树拓扑，彻底脱离 `flat_mode` / 折叠 / 临时列排序 / 筛选等 UI 视图态，确保桌面端 TreeGrid、Flat Grid 与 MCP `get_tree` / `query_rows` 结果 100% 一致；
    - 拓扑序逐列求值；
-   - 若某公式列引用了 `children`（树汇总列），对该列按 **后序 DFS（叶子节点 → 根节点）** 遍历整棵树，保证计算父节点时所有子节点的该列结果已经就绪，单趟完成整棵树汇总。
+   - 若某公式列引用了 `children` 或 `descendants`（树汇总列），对该列按 **显式迭代栈后序 DFS（叶子节点 → 根节点）** 遍历整棵树，保证计算父节点时所有子孙节点的该列结果已经就绪，单趟完成整棵树汇总（`descendants` 同列求值趟内复用冻结行基对象 + `Object.create(base)` 只读包装，控制 32 MB 内存预算）。
 3. **增量缓存与精确失效**：
    - 缓存键概念上对应 `(row_id, row_version, formula_version)`。
    - 单行编辑时，仅重算：

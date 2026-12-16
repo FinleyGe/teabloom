@@ -13,11 +13,15 @@ Every formula runs inside a sandboxed QuickJS worker with strict limits (**50 ms
 
 ### Available Parameters
 
-Formulas receive four arguments and can be either a single JS expression or a statement block with `return`:
+Formulas receive five arguments and can be either a single JS expression or a statement block with `return`:
 - `row`: object of current row's physical and earlier formula column values (e.g. `row.price`, `row.status`).
 - `children`: array of direct child row objects (already evaluated bottom-up, so a parent formula can safely read `children.map(c => c.my_rollup_col)`).
-- `parent`: direct parent row object or `null` for top-level rows.
+- `parent`: direct parent row object or `null` for top-level rows (excludes tree-aggregating columns using `children` or `descendants`).
 - `ref(colName)`: resolves a `reference` column on the current row to the referenced target row object, or `null` if unset/dangling (e.g. `ref("supplier_id")?.lead_days`).
+- `descendants`: read-only preorder DFS array of **all** subtree descendant row objects (never includes `row` itself; `[]` for leaves or non-tree tables), ordered deterministically by `(sort_order, id)`. Each element includes read-only tree metadata:
+  - `d._depth`: relative depth from `row` (`1` for direct children, `2` for grandchildren, etc.).
+  - `d._is_leaf`: `true` if the descendant has no children.
+  - Guardrails: depth > `64` or more than `10,000` descendants for a single row returns `#ERR` and advises switching to level-by-level `children` rollup.
 
 ### Built-in Helper Functions
 
@@ -54,13 +58,20 @@ Formulas receive four arguments and can be either a single JS expression or a st
 
 ## Examples
 
-1. **Bottom-up Todo completion percentage (`progress`, `unit: "%"`)**:
+1. **True leaf-weighted Todo completion percentage (`progress`, `unit: "%"`, using `descendants`)**:
+   ```js
+   const leaves = descendants.filter(d => d._is_leaf);
+   return leaves.length > 0
+     ? round(leaves.filter(d => d.done).length / leaves.length * 100, 0)
+     : (row.done ? 100 : 0);
+   ```
+2. **Bottom-up level-by-level Todo completion percentage (`children`)**:
    ```js
    children.length > 0
      ? round(avg(children.map(c => c.progress)), 0)
      : (row.status === "Done" ? 100 : 0)
    ```
-2. **Inventory value with cross-table supplier lead alert**:
+3. **Inventory value with cross-table supplier lead alert**:
    ```js
    round((row.stock ?? 0) * (row.unit_cost ?? 0), 2)
    ```
