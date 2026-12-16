@@ -938,6 +938,138 @@ pub enum ViewFormMode {
     Rename { view_id: i64 },
 }
 
+/// Generate a localized default view name for `view_type`, deduplicating against
+/// `existing_names` (case-insensitive) by appending ` 2`, ` 3`, ... when needed.
+pub fn default_view_name(
+    view_type: ViewType,
+    locale: Locale,
+    existing_names: &[String],
+) -> String {
+    let base = locale.view_default_name_for_type(view_type);
+    if !existing_names
+        .iter()
+        .any(|existing| existing.trim().eq_ignore_ascii_case(base))
+    {
+        return base.to_string();
+    }
+    for n in 2usize..=9999 {
+        let candidate = format!("{base} {n}");
+        if !existing_names
+            .iter()
+            .any(|existing| existing.trim().eq_ignore_ascii_case(&candidate))
+        {
+            return candidate;
+        }
+    }
+    base.to_string()
+}
+
+/// Resolve the default Kanban grouping column: keep `current` if valid and non-empty,
+/// otherwise preselect the first available `SingleSelect` column.
+pub fn resolve_default_kanban_group(
+    current: Option<&str>,
+    select_columns: &[(String, String)],
+) -> Option<String> {
+    current
+        .map(str::trim)
+        .filter(|col| !col.is_empty() && select_columns.iter().any(|(name, _)| name == col))
+        .map(str::to_string)
+        .or_else(|| select_columns.first().map(|(name, _)| name.clone()))
+}
+
+/// Resolve the default Gantt `(start_date_col, end_date_col)` pair:
+/// - Keeps valid existing columns when present;
+/// - Preselects the first date column for start and the second distinct date column for end
+///   when `auto_pick_end` is true;
+/// - Never allows `end_date_col` to equal `start_date_col`.
+pub fn resolve_default_gantt_columns(
+    current_start: Option<&str>,
+    current_end: Option<&str>,
+    date_columns: &[(String, String)],
+    auto_pick_end: bool,
+) -> (Option<String>, Option<String>) {
+    let start = current_start
+        .map(str::trim)
+        .filter(|col| !col.is_empty() && date_columns.iter().any(|(name, _)| name == col))
+        .map(str::to_string)
+        .or_else(|| date_columns.first().map(|(name, _)| name.clone()));
+
+    let mut end = current_end
+        .map(str::trim)
+        .filter(|col| {
+            !col.is_empty()
+                && start.as_deref() != Some(*col)
+                && date_columns.iter().any(|(name, _)| name == col)
+        })
+        .map(str::to_string);
+
+    if end.is_none()
+        && auto_pick_end
+        && let Some(ref start_col) = start
+    {
+        end = date_columns
+            .iter()
+            .find(|(name, _)| name != start_col)
+            .map(|(name, _)| name.clone());
+    }
+
+    (start, end)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewFormValidationError {
+    EmptyName,
+    MissingKanbanColumn,
+    MissingGanttColumn,
+    DuplicateName(String),
+}
+
+impl ViewFormValidationError {
+    pub fn message(&self, locale: Locale) -> String {
+        match self {
+            Self::EmptyName => locale.err_view_name_required().to_string(),
+            Self::MissingKanbanColumn => locale.kanban_no_select_columns().to_string(),
+            Self::MissingGanttColumn => locale.gantt_no_date_columns().to_string(),
+            Self::DuplicateName(name) => locale.err_view_name_exists(name),
+        }
+    }
+}
+
+/// Validate view modal form fields prior to submission.
+/// Returns the trimmed view name on success.
+pub fn validate_view_form_inputs(
+    raw_name: &str,
+    view_type: ViewType,
+    kanban_group_by: Option<&str>,
+    gantt_start_col: Option<&str>,
+    existing_names: &[String],
+    original_name: Option<&str>,
+) -> Result<String, ViewFormValidationError> {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return Err(ViewFormValidationError::EmptyName);
+    }
+    if view_type == ViewType::Kanban
+        && kanban_group_by.is_none_or(|col| col.trim().is_empty())
+    {
+        return Err(ViewFormValidationError::MissingKanbanColumn);
+    }
+    if view_type == ViewType::Gantt
+        && gantt_start_col.is_none_or(|col| col.trim().is_empty())
+    {
+        return Err(ViewFormValidationError::MissingGanttColumn);
+    }
+    let unchanged = original_name.is_some_and(|orig| orig.trim().eq_ignore_ascii_case(trimmed));
+    if !unchanged
+        && existing_names
+            .iter()
+            .any(|existing| existing.trim().eq_ignore_ascii_case(trimmed))
+    {
+        return Err(ViewFormValidationError::DuplicateName(trimmed.to_string()));
+    }
+    Ok(trimmed.to_string())
+}
+
 pub struct ViewForm {
     pub mode: ViewFormMode,
     pub name_input: Entity<InputState>,
@@ -954,8 +1086,17 @@ pub struct ViewForm {
     pub gantt_end_col: Option<String>,
     /// Optional SingleSelect color column when `view_type == ViewType::Gantt`.
     pub gantt_color_col: Option<String>,
+    /// Existing view names on the active table (for default name deduplication & duplicate check).
+    pub existing_view_names: Vec<String>,
+    /// Original view name when renaming (allowed to match itself).
+    pub original_name: Option<String>,
+    /// Becomes `true` once the user manually edits the name input so type switching won't overwrite it.
+    pub name_customized: bool,
+    /// Guard to suppress `InputEvent::Change` from setting `name_customized` during programmatic updates.
+    pub suppress_name_sync: bool,
     pub error: Option<String>,
     pub submitting: bool,
+    pub _subscriptions: Vec<Subscription>,
 }
 
 impl ViewForm {
@@ -963,18 +1104,20 @@ impl ViewForm {
         default_type: ViewType,
         select_columns: Vec<(String, String)>,
         date_columns: Vec<(String, String)>,
+        existing_view_names: Vec<String>,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
         let locale = current_locale(cx);
+        let initial_name = default_view_name(default_type, locale, &existing_view_names);
         let name_input = cx.new(|cx| {
-            let s = InputState::new(window, cx).placeholder(locale.ph_view_name());
-            s.focus(window, cx);
+            let mut s = InputState::new(window, cx).placeholder(locale.ph_view_name());
+            s.set_value(&initial_name, window, cx);
             s
         });
-        let kanban_group_by = select_columns.first().map(|(name, _)| name.clone());
-        let gantt_start_col = date_columns.first().map(|(name, _)| name.clone());
-        let gantt_end_col = date_columns.get(1).map(|(name, _)| name.clone());
+        let kanban_group_by = resolve_default_kanban_group(None, &select_columns);
+        let (gantt_start_col, gantt_end_col) =
+            resolve_default_gantt_columns(None, None, &date_columns, true);
         Self {
             mode: ViewFormMode::Create,
             name_input,
@@ -985,8 +1128,13 @@ impl ViewForm {
             gantt_start_col,
             gantt_end_col,
             gantt_color_col: None,
+            existing_view_names,
+            original_name: None,
+            name_customized: false,
+            suppress_name_sync: false,
             error: None,
             submitting: false,
+            _subscriptions: Vec::new(),
         }
     }
 
@@ -999,6 +1147,7 @@ impl ViewForm {
         current_kanban_group_by: Option<String>,
         date_columns: Vec<(String, String)>,
         current_gantt: Option<&teabloom_core::GanttViewConfig>,
+        existing_view_names: Vec<String>,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
@@ -1006,26 +1155,16 @@ impl ViewForm {
         let name_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder(locale.field_view_name());
             s.set_value(current_name, window, cx);
-            s.focus(window, cx);
             s
         });
-        let kanban_group_by = current_kanban_group_by
-            .filter(|col| !col.trim().is_empty())
-            .or_else(|| select_columns.first().map(|(name, _)| name.clone()));
-        let gantt_start_col = current_gantt
-            .map(|g| g.start_date_col.clone())
-            .filter(|col| !col.trim().is_empty())
-            .or_else(|| date_columns.first().map(|(name, _)| name.clone()));
-        let gantt_end_col = current_gantt
-            .and_then(|g| g.end_date_col.clone())
-            .filter(|col| !col.trim().is_empty())
-            .or_else(|| {
-                if current_gantt.is_none() {
-                    date_columns.get(1).map(|(name, _)| name.clone())
-                } else {
-                    None
-                }
-            });
+        let kanban_group_by =
+            resolve_default_kanban_group(current_kanban_group_by.as_deref(), &select_columns);
+        let (gantt_start_col, gantt_end_col) = resolve_default_gantt_columns(
+            current_gantt.map(|g| g.start_date_col.as_str()),
+            current_gantt.and_then(|g| g.end_date_col.as_deref()),
+            &date_columns,
+            current_gantt.is_none(),
+        );
         let gantt_color_col = current_gantt
             .and_then(|g| g.color_by_column.clone())
             .filter(|col| !col.trim().is_empty());
@@ -1039,8 +1178,13 @@ impl ViewForm {
             gantt_start_col,
             gantt_end_col,
             gantt_color_col,
+            existing_view_names,
+            original_name: Some(current_name.to_string()),
+            name_customized: true,
+            suppress_name_sync: false,
             error: None,
             submitting: false,
+            _subscriptions: Vec::new(),
         }
     }
 }
@@ -1245,5 +1389,135 @@ mod tests {
         assert_eq!(import_sheet.bound_table_name(), Some(schema.name.as_str()));
         assert!(!import_sheet.is_mismatched_for_table(&schema.name));
         assert!(import_sheet.is_mismatched_for_table("suppliers"));
+    }
+
+    #[test]
+    fn default_view_name_covers_all_types_and_deduplicates() {
+        assert_eq!(default_view_name(ViewType::TreeGrid, Locale::En, &[]), "Tree view");
+        assert_eq!(default_view_name(ViewType::Grid, Locale::En, &[]), "Grid view");
+        assert_eq!(default_view_name(ViewType::Kanban, Locale::En, &[]), "Kanban view");
+        assert_eq!(default_view_name(ViewType::Gantt, Locale::En, &[]), "Gantt view");
+
+        assert_eq!(default_view_name(ViewType::TreeGrid, Locale::ZhCn, &[]), "树状视图");
+        assert_eq!(default_view_name(ViewType::Grid, Locale::ZhCn, &[]), "平铺视图");
+        assert_eq!(default_view_name(ViewType::Kanban, Locale::ZhCn, &[]), "看板视图");
+        assert_eq!(default_view_name(ViewType::Gantt, Locale::ZhCn, &[]), "甘特图");
+
+        let existing = vec!["kanban view".to_string(), "Kanban view 2".to_string()];
+        assert_eq!(
+            default_view_name(ViewType::Kanban, Locale::En, &existing),
+            "Kanban view 3"
+        );
+        let existing_zh = vec!["看板视图".to_string()];
+        assert_eq!(
+            default_view_name(ViewType::Kanban, Locale::ZhCn, &existing_zh),
+            "看板视图 2"
+        );
+    }
+
+    #[test]
+    fn resolve_default_kanban_and_gantt_columns_pick_sane_defaults() {
+        let select_cols = vec![
+            ("status".to_string(), "Status".to_string()),
+            ("priority".to_string(), "Priority".to_string()),
+        ];
+        assert_eq!(
+            resolve_default_kanban_group(None, &select_cols).as_deref(),
+            Some("status")
+        );
+        assert_eq!(
+            resolve_default_kanban_group(Some("priority"), &select_cols).as_deref(),
+            Some("priority")
+        );
+        assert_eq!(
+            resolve_default_kanban_group(Some("deleted_col"), &select_cols).as_deref(),
+            Some("status")
+        );
+        assert_eq!(resolve_default_kanban_group(None, &[]), None);
+
+        let date_cols = vec![
+            ("start_date".to_string(), "Start".to_string()),
+            ("due_date".to_string(), "Due".to_string()),
+        ];
+        assert_eq!(
+            resolve_default_gantt_columns(None, None, &date_cols, true),
+            (Some("start_date".to_string()), Some("due_date".to_string()))
+        );
+        // Same start and end should not produce identical columns.
+        assert_eq!(
+            resolve_default_gantt_columns(Some("start_date"), Some("start_date"), &date_cols, false),
+            (Some("start_date".to_string()), None)
+        );
+        // Single date column leaves end as None.
+        let one_date = vec![("due_date".to_string(), "Due".to_string())];
+        assert_eq!(
+            resolve_default_gantt_columns(None, None, &one_date, true),
+            (Some("due_date".to_string()), None)
+        );
+        assert_eq!(resolve_default_gantt_columns(None, None, &[], true), (None, None));
+    }
+
+    #[test]
+    fn validate_view_form_inputs_enforces_name_and_type_guards() {
+        let existing = vec!["Default".to_string(), "Sprint Board".to_string()];
+
+        assert_eq!(
+            validate_view_form_inputs("   ", ViewType::TreeGrid, None, None, &existing, None),
+            Err(ViewFormValidationError::EmptyName)
+        );
+        assert_eq!(
+            validate_view_form_inputs("  My Grid  ", ViewType::Grid, None, None, &existing, None),
+            Ok("My Grid".to_string())
+        );
+        assert_eq!(
+            validate_view_form_inputs("sprint board", ViewType::Grid, None, None, &existing, None),
+            Err(ViewFormValidationError::DuplicateName(
+                "sprint board".to_string()
+            ))
+        );
+        // Rename allows keeping the view's own name (case-insensitively).
+        assert_eq!(
+            validate_view_form_inputs(
+                "Sprint Board",
+                ViewType::Grid,
+                None,
+                None,
+                &existing,
+                Some("Sprint Board")
+            ),
+            Ok("Sprint Board".to_string())
+        );
+        // Kanban requires a grouping column.
+        assert_eq!(
+            validate_view_form_inputs("Board", ViewType::Kanban, None, None, &existing, None),
+            Err(ViewFormValidationError::MissingKanbanColumn)
+        );
+        assert_eq!(
+            validate_view_form_inputs(
+                "Board",
+                ViewType::Kanban,
+                Some("status"),
+                None,
+                &existing,
+                None
+            ),
+            Ok("Board".to_string())
+        );
+        // Gantt requires a start date column.
+        assert_eq!(
+            validate_view_form_inputs("Timeline", ViewType::Gantt, None, None, &existing, None),
+            Err(ViewFormValidationError::MissingGanttColumn)
+        );
+        assert_eq!(
+            validate_view_form_inputs(
+                "Timeline",
+                ViewType::Gantt,
+                None,
+                Some("start_date"),
+                &existing,
+                None
+            ),
+            Ok("Timeline".to_string())
+        );
     }
 }

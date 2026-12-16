@@ -1,13 +1,17 @@
 use std::time::Duration;
 
-use gpui_kit::{Context, Window};
+use gpui_kit::component::input::InputEvent;
+use gpui_kit::{Context, EntityInputHandler as _, KeyDownEvent, Window};
 use teabloom_core::{
     CoreError, GanttScale, GanttViewConfig, KanbanViewConfig, SortSpec, ViewConfig, ViewDef,
     ViewType, available_gantt_date_columns, available_kanban_group_columns,
     default_kanban_card_columns,
 };
 
-use crate::sheets::{ActiveSheet, ViewForm, ViewFormMode};
+use crate::sheets::{
+    ActiveSheet, ViewForm, ViewFormMode, default_view_name, resolve_default_gantt_columns,
+    resolve_default_kanban_group, validate_view_form_inputs,
+};
 
 use super::*;
 
@@ -339,7 +343,11 @@ impl WorkspaceView {
         if !self.guard_writable(cx) || self.active_table_name.is_empty() {
             return;
         }
+        self.cancel_active_edit(window, cx);
         self.close_column_popovers(cx);
+        self.close_picker_if_open(window, cx);
+        self.command_palette = None;
+
         let (tree_enabled, select_columns, date_columns) = {
             let schema = &self.table_state.read(cx).delegate().snapshot.schema;
             let select_cols = available_kanban_group_columns(schema)
@@ -357,13 +365,36 @@ impl WorkspaceView {
         } else {
             ViewType::Grid
         };
-        self.active_sheet = Some(ActiveSheet::ViewForm(ViewForm::new_create(
+        let existing_view_names: Vec<String> = self
+            .views_for_active_table()
+            .iter()
+            .map(|v| v.name.clone())
+            .collect();
+        let mut form = ViewForm::new_create(
             default_type,
             select_columns,
             date_columns,
+            existing_view_names,
             window,
             cx,
-        )));
+        );
+        let name_input = form.name_input.clone();
+        let sub = cx.subscribe_in(&name_input, window, |this, _, event, _, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Some(ActiveSheet::ViewForm(f)) = &mut this.active_sheet
+            {
+                if !f.suppress_name_sync {
+                    f.name_customized = true;
+                }
+                f.error = None;
+                cx.notify();
+            }
+        });
+        form._subscriptions.push(sub);
+        self.active_sheet = Some(ActiveSheet::ViewForm(form));
+        window.defer(cx, move |window, cx| {
+            name_input.update(cx, |s, cx| s.focus(window, cx));
+        });
         cx.notify();
     }
 
@@ -376,7 +407,11 @@ impl WorkspaceView {
         if !self.guard_writable(cx) || self.active_table_name.is_empty() {
             return;
         }
+        self.cancel_active_edit(window, cx);
         self.close_column_popovers(cx);
+        self.close_picker_if_open(window, cx);
+        self.command_palette = None;
+
         let Some(view) = self
             .views_for_active_table()
             .iter()
@@ -402,7 +437,12 @@ impl WorkspaceView {
             .kanban
             .as_ref()
             .map(|k| k.group_by_column.clone());
-        self.active_sheet = Some(ActiveSheet::ViewForm(ViewForm::new_rename(
+        let existing_view_names: Vec<String> = self
+            .views_for_active_table()
+            .iter()
+            .map(|v| v.name.clone())
+            .collect();
+        let mut form = ViewForm::new_rename(
             view.id,
             &view.name,
             view.view_type,
@@ -410,10 +450,126 @@ impl WorkspaceView {
             current_group_by,
             date_columns,
             view.config.gantt.as_ref(),
+            existing_view_names,
             window,
             cx,
-        )));
+        );
+        let name_input = form.name_input.clone();
+        let sub = cx.subscribe_in(&name_input, window, |this, _, event, _, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Some(ActiveSheet::ViewForm(f)) = &mut this.active_sheet
+            {
+                f.error = None;
+                cx.notify();
+            }
+        });
+        form._subscriptions.push(sub);
+        self.active_sheet = Some(ActiveSheet::ViewForm(form));
+        window.defer(cx, move |window, cx| {
+            name_input.update(cx, |s, cx| s.focus(window, cx));
+        });
         cx.notify();
+    }
+
+    pub(super) fn select_view_form_type(
+        &mut self,
+        next_type: ViewType,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tree_enabled = self
+            .table_state
+            .read(cx)
+            .delegate()
+            .snapshot
+            .schema
+            .tree_enabled;
+        if next_type == ViewType::TreeGrid && !tree_enabled {
+            return;
+        }
+        let locale = current_locale(cx);
+        let auto_name_update = if let Some(ActiveSheet::ViewForm(f)) = &mut self.active_sheet {
+            f.view_type = next_type;
+            if next_type == ViewType::Kanban {
+                f.kanban_group_by = resolve_default_kanban_group(
+                    f.kanban_group_by.as_deref(),
+                    &f.select_columns,
+                );
+            } else if next_type == ViewType::Gantt {
+                let (start, end) = resolve_default_gantt_columns(
+                    f.gantt_start_col.as_deref(),
+                    f.gantt_end_col.as_deref(),
+                    &f.date_columns,
+                    f.gantt_end_col.is_none(),
+                );
+                f.gantt_start_col = start;
+                f.gantt_end_col = end;
+            }
+            f.error = None;
+            if matches!(f.mode, ViewFormMode::Create) && !f.name_customized {
+                f.suppress_name_sync = true;
+                Some((
+                    f.name_input.clone(),
+                    default_view_name(next_type, locale, &f.existing_view_names),
+                ))
+            } else {
+                None
+            }
+        } else {
+            return;
+        };
+
+        if let Some((input, next_name)) = auto_name_update {
+            input.update(cx, |s, cx| {
+                s.set_value(&next_name, window, cx);
+            });
+            if let Some(ActiveSheet::ViewForm(f)) = &mut self.active_sheet {
+                f.suppress_name_sync = false;
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn close_view_form_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.active_sheet, Some(ActiveSheet::ViewForm(_))) {
+            return;
+        }
+        self.active_sheet = None;
+        if self.settings_page.is_none() {
+            self.focus_grid(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn handle_view_form_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (name_input, submitting) = match &self.active_sheet {
+            Some(ActiveSheet::ViewForm(form)) => (form.name_input.clone(), form.submitting),
+            _ => return,
+        };
+        // CJK IME composition guard: never intercept Enter/Esc while composing.
+        let is_composing =
+            name_input.update(cx, |s, cx| s.marked_text_range(window, cx).is_some());
+        if is_composing {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+        if key == "escape" && !mods.control && !mods.platform && !mods.alt {
+            cx.stop_propagation();
+            self.close_view_form_modal(window, cx);
+            return;
+        }
+        if key == "enter" && !mods.control && !mods.platform && !mods.alt && !mods.shift {
+            cx.stop_propagation();
+            if !submitting {
+                self.submit_view_form(window, cx);
+            }
+        }
     }
 
     pub fn switch_view_to_type(
@@ -503,49 +659,48 @@ impl WorkspaceView {
         if !self.guard_writable(cx) {
             return;
         }
-        let (mode, name, view_type, kanban_group_by, gantt_start, gantt_end, gantt_color) =
-            match &self.active_sheet {
-                Some(ActiveSheet::ViewForm(form)) => (
-                    form.mode,
-                    form.name_input.read(cx).value().trim().to_string(),
-                    form.view_type,
-                    form.kanban_group_by.clone(),
-                    form.gantt_start_col.clone(),
-                    form.gantt_end_col.clone(),
-                    form.gantt_color_col.clone(),
-                ),
-                _ => return,
-            };
+        let (
+            mode,
+            raw_name,
+            view_type,
+            kanban_group_by,
+            gantt_start,
+            gantt_end,
+            gantt_color,
+            existing_names,
+            original_name,
+        ) = match &self.active_sheet {
+            Some(ActiveSheet::ViewForm(form)) => (
+                form.mode,
+                form.name_input.read(cx).value().to_string(),
+                form.view_type,
+                form.kanban_group_by.clone(),
+                form.gantt_start_col.clone(),
+                form.gantt_end_col.clone(),
+                form.gantt_color_col.clone(),
+                form.existing_view_names.clone(),
+                form.original_name.clone(),
+            ),
+            _ => return,
+        };
         let locale = current_locale(cx);
-        if name.is_empty() {
-            if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
-                form.error = Some(locale.pick("Enter a view name.", "请输入视图名称。").to_string());
+        let name = match validate_view_form_inputs(
+            &raw_name,
+            view_type,
+            kanban_group_by.as_deref(),
+            gantt_start.as_deref(),
+            &existing_names,
+            original_name.as_deref(),
+        ) {
+            Ok(valid) => valid,
+            Err(err) => {
+                if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
+                    form.error = Some(err.message(locale));
+                }
+                cx.notify();
+                return;
             }
-            cx.notify();
-            return;
-        }
-        if view_type == ViewType::Kanban
-            && kanban_group_by
-                .as_deref()
-                .is_none_or(|c| c.trim().is_empty())
-        {
-            if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
-                form.error = Some(locale.kanban_no_select_columns().to_string());
-            }
-            cx.notify();
-            return;
-        }
-        if view_type == ViewType::Gantt
-            && gantt_start
-                .as_deref()
-                .is_none_or(|c| c.trim().is_empty())
-        {
-            if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
-                form.error = Some(locale.gantt_no_date_columns().to_string());
-            }
-            cx.notify();
-            return;
-        }
+        };
 
         let active_table = self.active_table_name.clone();
         let table_id = self.table_state.read(cx).delegate().snapshot.schema.id;
@@ -581,7 +736,7 @@ impl WorkspaceView {
                             .is_some_and(|vs| vs.iter().any(|v| v.name.eq_ignore_ascii_case(&name)));
                         if exists {
                             if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
-                                form.error = Some(format!("A view named `{name}` already exists."));
+                                form.error = Some(locale.err_view_name_exists(&name));
                             }
                             cx.notify();
                             return;
@@ -606,6 +761,9 @@ impl WorkspaceView {
                             .push(new_view);
                         self.active_sheet = None;
                         self.select_view(id, window, cx);
+                        if self.settings_page.is_none() {
+                            self.focus_grid(window, cx);
+                        }
                     }
                     DbBackend::Connected { core, .. } => {
                         if let Some(ActiveSheet::ViewForm(form)) = &mut self.active_sheet {
@@ -633,6 +791,9 @@ impl WorkspaceView {
                                         this.active_sheet = None;
                                         if this.active_table_name == active_table {
                                             this.select_view(created.id, window, cx);
+                                        }
+                                        if this.settings_page.is_none() {
+                                            this.focus_grid(window, cx);
                                         }
                                     }
                                     Ok(Err(err)) => {
@@ -703,6 +864,9 @@ impl WorkspaceView {
                         if self.active_view().is_some_and(|v| v.id == view_id) {
                             self.apply_active_view_to_grid(cx);
                         }
+                        if self.settings_page.is_none() {
+                            self.focus_grid(window, cx);
+                        }
                         cx.notify();
                     }
                     DbBackend::Connected { core, .. } => {
@@ -731,6 +895,9 @@ impl WorkspaceView {
                                         if this.active_table_name == active_table {
                                             this.sync_filter_input_from_active_view(window, cx);
                                             this.apply_active_view_to_grid(cx);
+                                        }
+                                        if this.settings_page.is_none() {
+                                            this.focus_grid(window, cx);
                                         }
                                     }
                                     Ok(Err(err)) => {

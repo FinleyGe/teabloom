@@ -74,6 +74,9 @@ impl WorkspaceView {
     }
 
     pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_sheet.is_some() {
+            return;
+        }
         // Safely exit any active inline edit and close popovers/pickers before opening.
         self.cancel_active_edit(window, cx);
         self.close_column_popovers(cx);

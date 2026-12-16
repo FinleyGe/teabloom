@@ -962,6 +962,7 @@ impl Render for WorkspaceView {
                     ),
             )
             .child(self.render_status_bar(cx))
+            .children(self.render_view_form_modal(cx))
             .children(self.render_command_palette(cx))
             .into_any_element()
     }
