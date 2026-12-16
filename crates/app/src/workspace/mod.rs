@@ -18,6 +18,7 @@ mod tables;
 mod undo_ops;
 mod updater;
 mod views;
+mod welcome;
 mod write_queue;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -55,6 +56,7 @@ use self::command_palette::CommandPaletteState;
 pub use self::fill_handle::FillDragState;
 pub use self::row_drag::{RowDragPayload, RowDropPosition, RowDropTarget, count_descendants};
 use self::updater::{UpdaterPhase, UpdaterState, download_percentage};
+use self::welcome::{OnboardingState, WelcomeState};
 use self::write_queue::RowWriteCoordinator;
 
 use self::cache::{
@@ -69,6 +71,8 @@ gpui_kit::actions!(
         QuitApp,
         OpenSettings,
         CloseSettings,
+        OpenWelcome,
+        StartOnboarding,
         ToggleCommandPalette,
         CheckForUpdates,
         ToggleLeftSidebar,
@@ -298,6 +302,10 @@ pub struct WorkspaceView {
     group_by_panel_open: bool,
     settings_page: Option<SettingsForm>,
     command_palette: Option<CommandPaletteState>,
+    welcome_state: Option<WelcomeState>,
+    onboarding_state: Option<OnboardingState>,
+    welcome_dismissed: bool,
+    onboarding_completed: bool,
     undo: UndoManager,
     views_by_table: HashMap<String, Vec<ViewDef>>,
     active_view_id_by_table: HashMap<String, i64>,
@@ -786,6 +794,10 @@ impl WorkspaceView {
             group_by_panel_open: false,
             settings_page: None,
             command_palette: None,
+            welcome_state: None,
+            onboarding_state: None,
+            welcome_dismissed: TeabloomConfig::load_welcome_dismissed(),
+            onboarding_completed: TeabloomConfig::load_onboarding_completed(),
             undo: UndoManager::new(),
             views_by_table,
             active_view_id_by_table,
@@ -821,6 +833,10 @@ impl WorkspaceView {
                 });
             })
             .detach();
+        } else if !view.welcome_dismissed {
+            view.open_welcome_screen(window, cx);
+        } else if !view.onboarding_completed {
+            view.start_onboarding(window, cx);
         }
 
         view.init_updater_background_tasks(window, cx);
@@ -845,6 +861,7 @@ impl WorkspaceView {
     pub fn has_blocking_overlay(&self) -> bool {
         self.active_sheet.is_some()
             || self.settings_page.is_some()
+            || self.welcome_state.is_some()
             || self.command_palette.is_some()
             || self.quick_add_col_popover.is_some()
             || self.edit_col_popover.is_some()
@@ -934,6 +951,12 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.toggle_settings_page(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenWelcome, window, cx| {
+                this.open_welcome_screen(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &StartOnboarding, window, cx| {
+                this.start_onboarding(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &CheckForUpdates, window, cx| {
                 this.open_updater_and_check(window, cx);
             }))
@@ -1005,7 +1028,9 @@ impl Render for WorkspaceView {
                     ),
             )
             .child(self.render_status_bar(cx))
+            .children(self.render_onboarding_card(cx))
             .children(self.render_view_form_modal(cx))
+            .children(self.render_welcome_overlay(cx))
             .children(self.render_command_palette(cx))
             .into_any_element()
     }

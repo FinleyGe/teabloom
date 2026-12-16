@@ -699,6 +699,69 @@ impl WorkspaceView {
                     .border_1()
                     .border_color(border_color)
                     .bg(card_bg)
+                    .px_4()
+                    .py_3()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .gap(px(2.0))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(IconName::Leaf)
+                                            .size(px(14.0))
+                                            .text_color(muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(fg)
+                                            .child(locale.settings_onboarding_heading()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(locale.settings_onboarding_desc()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("settings-open-welcome-btn")
+                                    .small()
+                                    .outline()
+                                    .icon(IconName::Leaf)
+                                    .label(locale.settings_btn_open_welcome())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_welcome_screen(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("settings-replay-guide-btn")
+                                    .small()
+                                    .outline()
+                                    .icon(IconName::ListChecks)
+                                    .label(locale.settings_btn_replay_guide())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.start_onboarding(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(border_color)
+                    .bg(card_bg)
                     .child(
                         h_flex()
                             .w_full()

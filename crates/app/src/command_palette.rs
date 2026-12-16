@@ -41,6 +41,8 @@ pub enum PaletteActionId {
     ToggleFreezeFirstColumn,
     FocusFilter,
     OpenSettings,
+    OpenWelcome,
+    StartOnboarding,
     CheckForUpdates,
     Undo,
     Redo,
@@ -375,6 +377,18 @@ const ACTION_SPECS: &[ActionSpec] = &[
         shortcut_other: Some("Ctrl+,"),
     },
     ActionSpec {
+        id: PaletteActionId::OpenWelcome,
+        aliases: "welcome templates starter gallery 欢迎 模板 开箱模板",
+        shortcut_macos: None,
+        shortcut_other: None,
+    },
+    ActionSpec {
+        id: PaletteActionId::StartOnboarding,
+        aliases: "onboarding quick start guide tutorial 上手 引导 教程 指引",
+        shortcut_macos: None,
+        shortcut_other: None,
+    },
+    ActionSpec {
         id: PaletteActionId::CheckForUpdates,
         aliases: "check updates upgrade version 检查更新 更新",
         shortcut_macos: None,
@@ -423,6 +437,8 @@ pub fn action_title(id: PaletteActionId, locale: Locale) -> &'static str {
         }
         PaletteActionId::FocusFilter => locale.palette_act_focus_filter(),
         PaletteActionId::OpenSettings => locale.palette_act_open_settings(),
+        PaletteActionId::OpenWelcome => locale.palette_act_open_welcome(),
+        PaletteActionId::StartOnboarding => locale.palette_act_start_onboarding(),
         PaletteActionId::CheckForUpdates => locale.palette_act_check_updates(),
         PaletteActionId::Undo => locale.palette_act_undo(),
         PaletteActionId::Redo => locale.palette_act_redo(),
@@ -527,6 +543,8 @@ pub fn action_disabled_reason(
         | PaletteActionId::ToggleNotesPanel
         | PaletteActionId::ToggleInventoryAlertPanel
         | PaletteActionId::OpenSettings
+        | PaletteActionId::OpenWelcome
+        | PaletteActionId::StartOnboarding
         | PaletteActionId::CheckForUpdates => None,
     }
 }
@@ -1340,6 +1358,38 @@ mod tests {
         assert!(!kanban_hits.iter().any(|i| matches!(
             i.command,
             PaletteCommand::Action(PaletteActionId::ToggleFreezeFirstColumn)
+        )));
+    }
+
+    #[test]
+    fn welcome_and_onboarding_palette_actions_are_bilingual_and_always_enabled() {
+        let ro_ctx = PaletteActionContext {
+            is_read_only: true,
+            is_blocking_grid: true,
+            has_active_table: false,
+            is_tree_view: false,
+            is_kanban_view: false,
+            can_undo: false,
+            can_redo: false,
+            is_macos: false,
+        };
+        assert_eq!(action_disabled_reason(PaletteActionId::OpenWelcome, ro_ctx), None);
+        assert_eq!(
+            action_disabled_reason(PaletteActionId::StartOnboarding, ro_ctx),
+            None
+        );
+
+        let welcome_en =
+            filter_static_items("templates", Locale::En, ro_ctx, &[], "", &[], None);
+        assert!(welcome_en.iter().any(|i| matches!(
+            i.command,
+            PaletteCommand::Action(PaletteActionId::OpenWelcome)
+        )));
+
+        let guide_zh = filter_static_items("上手引导", Locale::ZhCn, ro_ctx, &[], "", &[], None);
+        assert!(guide_zh.iter().any(|i| matches!(
+            i.command,
+            PaletteCommand::Action(PaletteActionId::StartOnboarding)
         )));
     }
 }

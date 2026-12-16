@@ -12,6 +12,7 @@ pub mod pg;
 pub mod realtime;
 pub mod seed;
 pub mod service;
+pub mod templates;
 pub mod tree;
 pub mod updater;
 pub mod widgets;
@@ -85,6 +86,11 @@ pub use seed::{
 pub use service::{
     CommandHandler, CoreService, EvaluatedRow, LoadedSnapshotWithRefs, QueryRowsResult,
     TreeNodeResult, UpsertFormulaResult,
+};
+pub use templates::{
+    TemplateId, TemplateLocale, TemplateRowSpec, TemplateSpec, TemplateViewSpec,
+    all_template_specs, build_demo_template_snapshot, build_template_batch_ops,
+    resolve_unique_table_name, template_spec,
 };
 pub use tree::{
     DisplayRow, GroupAggValue, GroupHeaderRow, SortOrderPlan, TableSnapshot, TreeIndex, VisibleRow,

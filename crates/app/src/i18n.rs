@@ -3859,6 +3859,272 @@ impl Locale {
     pub fn alert_jump_tooltip(self) -> &'static str {
         self.pick("Click to select and scroll to row", "点击跳转并选中该行")
     }
+
+    // -----------------------------------------------------------------------
+    // P2-3: Welcome Screen, Starter Templates & Interactive Onboarding
+    // -----------------------------------------------------------------------
+
+    pub fn menu_welcome_templates(self) -> &'static str {
+        self.pick("Welcome & Templates…", "欢迎页与模板库…")
+    }
+
+    pub fn menu_quick_start_guide(self) -> &'static str {
+        self.pick("Quick Start Guide…", "上手引导…")
+    }
+
+    pub fn palette_act_open_welcome(self) -> &'static str {
+        self.pick("Open Welcome & Templates", "打开欢迎页与模板库")
+    }
+
+    pub fn palette_act_start_onboarding(self) -> &'static str {
+        self.pick("Start Quick Start Guide", "开始上手引导")
+    }
+
+    pub fn sidebar_btn_templates(self) -> &'static str {
+        self.pick("Templates", "模板库")
+    }
+
+    pub fn welcome_title(self) -> &'static str {
+        self.pick("Welcome to Teabloom", "欢迎使用 Teabloom")
+    }
+
+    pub fn welcome_subtitle(self) -> &'static str {
+        self.pick(
+            "Tree-structured database workspace with QuickJS formulas, Kanban, and Gantt views.",
+            "融合树形数据库、QuickJS 公式、看板与甘特图的桌面工作区。",
+        )
+    }
+
+    pub fn welcome_section_launch(self) -> &'static str {
+        self.pick("Choose How to Start", "选择启动方式")
+    }
+
+    pub fn welcome_section_templates(self) -> &'static str {
+        self.pick("Starter Templates", "开箱即用模板库")
+    }
+
+    pub fn welcome_templates_subtitle(self) -> &'static str {
+        self.pick(
+            "Create a ready-to-use table with sample hierarchy, QuickJS formulas, and recommended views.",
+            "一键创建带树形示例数据、QuickJS 公式列与推荐视图的新表。",
+        )
+    }
+
+    pub fn welcome_slot_pg_title(self) -> &'static str {
+        self.pick("Connect PostgreSQL", "连接 PostgreSQL")
+    }
+
+    pub fn welcome_slot_pg_desc(self) -> &'static str {
+        self.pick(
+            "Connect to your PostgreSQL database with real-time sync, audit history, and MCP support.",
+            "连接自有 PostgreSQL 数据库，开启实时同步、行级审计与 MCP 协作。",
+        )
+    }
+
+    pub fn welcome_slot_pg_cta(self) -> &'static str {
+        self.pick("Configure Database", "配置数据库连接")
+    }
+
+    pub fn welcome_slot_pg_connected_badge(self) -> &'static str {
+        self.pick("Connected", "已连接")
+    }
+
+    pub fn welcome_slot_sqlite_title(self) -> &'static str {
+        self.pick("Local File (SQLite)", "本地单机文件（SQLite）")
+    }
+
+    pub fn welcome_slot_sqlite_desc(self) -> &'static str {
+        self.pick(
+            "Zero-config single-file local workspace without running a database server.",
+            "无需部署数据库服务，单文件开箱即用的纯本地工作区。",
+        )
+    }
+
+    pub fn welcome_slot_coming_soon(self) -> &'static str {
+        self.pick("Coming Soon", "即将推出")
+    }
+
+    pub fn welcome_slot_demo_title(self) -> &'static str {
+        self.pick("Explore Demo Mode", "体验演示模式")
+    }
+
+    pub fn welcome_slot_demo_desc(self) -> &'static str {
+        self.pick(
+            "Try TreeGrid, QuickJS rollups, Kanban, and Gantt immediately in memory — no setup needed.",
+            "无需配置数据库，立即在内存中体验树形表格、QuickJS 汇总公式与多视图。",
+        )
+    }
+
+    pub fn welcome_slot_demo_cta(self) -> &'static str {
+        self.pick("Start Demo & Guide", "进入演示并开始引导")
+    }
+
+    pub fn welcome_slot_demo_continue_cta(self) -> &'static str {
+        self.pick("Continue Workspace", "进入当前工作区")
+    }
+
+    pub fn welcome_btn_use_template(self) -> &'static str {
+        self.pick("Use Template", "使用此模板")
+    }
+
+    pub fn welcome_btn_creating_template(self) -> &'static str {
+        self.pick("Creating…", "创建中…")
+    }
+
+    pub fn welcome_offline_templates_hint(self) -> &'static str {
+        self.pick(
+            "Offline read-only mode: reconnect PostgreSQL before creating a template table.",
+            "当前为离线只读模式：请先重新连接 PostgreSQL 后再从模板创建新表。",
+        )
+    }
+
+    pub fn welcome_footer_hint(self) -> &'static str {
+        self.pick(
+            "Reopen anytime via Teabloom menu, Command Palette, or Settings → General.",
+            "可随时从应用菜单、命令面板或「设置 → 通用」重新打开欢迎页与引导。",
+        )
+    }
+
+    pub fn welcome_btn_skip_close(self) -> &'static str {
+        self.pick("Close", "关闭")
+    }
+
+    pub fn template_created_banner(self, display_name: &str, physical_name: &str) -> String {
+        match self {
+            Locale::En => format!("Created table \"{display_name}\" ({physical_name}) from template."),
+            Locale::ZhCn => format!("已从模板创建表「{display_name}」（{physical_name}）。"),
+        }
+    }
+
+    pub fn template_create_failed_banner(self, err: &str) -> String {
+        match self {
+            Locale::En => format!("Failed to create table from template: {err}"),
+            Locale::ZhCn => format!("从模板创建表失败：{err}"),
+        }
+    }
+
+    pub fn template_meta_counts(self, rows: usize, views: usize) -> String {
+        match self {
+            Locale::En => format!("{rows} sample rows · {views} views"),
+            Locale::ZhCn => format!("{rows} 条示例行 · {views} 个视图"),
+        }
+    }
+
+    // 4-step Interactive Onboarding Card
+    pub fn onboarding_badge(self) -> &'static str {
+        self.pick("Quick Start", "上手引导")
+    }
+
+    pub fn onboarding_step_counter(self, current: usize, total: usize) -> String {
+        match self {
+            Locale::En => format!("Step {current} of {total}"),
+            Locale::ZhCn => format!("第 {current} / {total} 步"),
+        }
+    }
+
+    pub fn onboarding_step1_title(self) -> &'static str {
+        self.pick("1. Connection & Workspace", "1. 连接与工作区模式")
+    }
+
+    pub fn onboarding_step1_body_pg(self) -> &'static str {
+        self.pick(
+            "Connected to PostgreSQL! All edits sync in real time with full row audit history. You can check status or switch DB anytime in Settings → Database.",
+            "已连接 PostgreSQL！所有修改均实时同步并记录行级审计历史。随时可在「设置 → 数据库」查看状态或切换连接。",
+        )
+    }
+
+    pub fn onboarding_step1_body_demo(self) -> &'static str {
+        self.pick(
+            "You are in in-memory Demo Mode — feel free to edit, drag, and experiment safely. Connect PostgreSQL anytime in Settings → Database to persist your data.",
+            "当前为内存演示模式，你可以放心编辑、拖拽和尝试公式。随时可在「设置 → 数据库」连接 PostgreSQL 持久化数据。",
+        )
+    }
+
+    pub fn onboarding_step1_action_settings(self) -> &'static str {
+        self.pick("Database Settings", "数据库设置")
+    }
+
+    pub fn onboarding_step2_title(self) -> &'static str {
+        self.pick("2. TreeGrid Hierarchy & Drag", "2. 树形缩进与行拖拽")
+    }
+
+    pub fn onboarding_step2_body(self, is_macos: bool) -> &'static str {
+        if is_macos {
+            self.pick(
+                "Press ⌘] / ⌘[ to indent or outdent rows, hover a row and click + to add a child, or drag the row number handle to reorder and nest items.",
+                "按 ⌘] / ⌘[ 快速缩进或反缩进行，悬停数据行点击 + 快速添加子项，或拖动左侧行号抓手自由调整排序与父子归属。",
+            )
+        } else {
+            self.pick(
+                "Press Ctrl+] / Ctrl+[ to indent or outdent rows, hover a row and click + to add a child, or drag the row number handle to reorder and nest items.",
+                "按 Ctrl+] / Ctrl+[ 快速缩进或反缩进行，悬停数据行点击 + 快速添加子项，或拖动左侧行号抓手自由调整排序与父子归属。",
+            )
+        }
+    }
+
+    pub fn onboarding_step3_title(self) -> &'static str {
+        self.pick("3. QuickJS Formula Rollups", "3. QuickJS 公式列汇总")
+    }
+
+    pub fn onboarding_step3_body(self) -> &'static str {
+        self.pick(
+            "Formula columns evaluate sandboxed JavaScript with `row`, `children`, `parent`, and `descendants`. Toggle a child checkbox or number to watch parent rollups update live.",
+            "公式列在安全沙箱中运行 JavaScript，原生提供 `row`、`children`、`parent` 与 `descendants`。试着勾选子项或修改数量，观察父级进度/货值实时汇总。",
+        )
+    }
+
+    pub fn onboarding_step4_title(self) -> &'static str {
+        self.pick("4. Multi-View & Command Palette", "4. 多视图与命令面板")
+    }
+
+    pub fn onboarding_step4_body(self, is_macos: bool) -> &'static str {
+        if is_macos {
+            self.pick(
+                "Switch between TreeGrid, Flat Grid, Kanban, and Gantt from the view bar above. Press ⌘K anytime to jump across tables, views, rows, and actions.",
+                "在顶部视图栏一键切换树形表、平铺表、看板与甘特图；随时按 ⌘K 呼出全局命令面板，极速跳转表、视图、数据行与所有功能。",
+            )
+        } else {
+            self.pick(
+                "Switch between TreeGrid, Flat Grid, Kanban, and Gantt from the view bar above. Press Ctrl+K anytime to jump across tables, views, rows, and actions.",
+                "在顶部视图栏一键切换树形表、平铺表、看板与甘特图；随时按 Ctrl+K 呼出全局命令面板，极速跳转表、视图、数据行与所有功能。",
+            )
+        }
+    }
+
+    pub fn onboarding_btn_prev(self) -> &'static str {
+        self.pick("Previous", "上一步")
+    }
+
+    pub fn onboarding_btn_next(self) -> &'static str {
+        self.pick("Next", "下一步")
+    }
+
+    pub fn onboarding_btn_skip(self) -> &'static str {
+        self.pick("Skip", "跳过")
+    }
+
+    pub fn onboarding_btn_done(self) -> &'static str {
+        self.pick("Done", "完成引导")
+    }
+
+    pub fn settings_onboarding_heading(self) -> &'static str {
+        self.pick("Welcome & Onboarding", "欢迎页与上手引导")
+    }
+
+    pub fn settings_onboarding_desc(self) -> &'static str {
+        self.pick(
+            "Reopen the Welcome & Starter Templates screen or replay the 4-step interactive Quick Start Guide.",
+            "随时重新打开欢迎页与开箱模板库，或重播 4 步交互式上手引导。",
+        )
+    }
+
+    pub fn settings_btn_open_welcome(self) -> &'static str {
+        self.pick("Open Welcome & Templates", "打开欢迎页与模板库")
+    }
+
+    pub fn settings_btn_replay_guide(self) -> &'static str {
+        self.pick("Replay Quick Start Guide", "重播上手引导")
+    }
 }
 
 #[cfg(test)]
@@ -4061,6 +4327,78 @@ mod tests {
             ),
             (Locale::En.alert_low_stock(), Locale::ZhCn.alert_low_stock()),
             (Locale::En.alert_leaf_only(), Locale::ZhCn.alert_leaf_only()),
+        ];
+        for (en, zh) in pairs {
+            assert!(!en.is_empty());
+            assert!(!zh.is_empty());
+            assert_ne!(en, zh);
+        }
+    }
+
+    #[test]
+    fn welcome_templates_and_onboarding_labels_are_localized_in_en_and_zh() {
+        let pairs: Vec<(&str, &str)> = vec![
+            (
+                Locale::En.menu_welcome_templates(),
+                Locale::ZhCn.menu_welcome_templates(),
+            ),
+            (
+                Locale::En.menu_quick_start_guide(),
+                Locale::ZhCn.menu_quick_start_guide(),
+            ),
+            (
+                Locale::En.palette_act_open_welcome(),
+                Locale::ZhCn.palette_act_open_welcome(),
+            ),
+            (
+                Locale::En.palette_act_start_onboarding(),
+                Locale::ZhCn.palette_act_start_onboarding(),
+            ),
+            (
+                Locale::En.sidebar_btn_templates(),
+                Locale::ZhCn.sidebar_btn_templates(),
+            ),
+            (Locale::En.welcome_title(), Locale::ZhCn.welcome_title()),
+            (
+                Locale::En.welcome_slot_pg_title(),
+                Locale::ZhCn.welcome_slot_pg_title(),
+            ),
+            (
+                Locale::En.welcome_slot_sqlite_title(),
+                Locale::ZhCn.welcome_slot_sqlite_title(),
+            ),
+            (
+                Locale::En.welcome_slot_coming_soon(),
+                Locale::ZhCn.welcome_slot_coming_soon(),
+            ),
+            (
+                Locale::En.welcome_slot_demo_title(),
+                Locale::ZhCn.welcome_slot_demo_title(),
+            ),
+            (
+                Locale::En.onboarding_step1_title(),
+                Locale::ZhCn.onboarding_step1_title(),
+            ),
+            (
+                Locale::En.onboarding_step2_body(true),
+                Locale::ZhCn.onboarding_step2_body(true),
+            ),
+            (
+                Locale::En.onboarding_step2_body(false),
+                Locale::ZhCn.onboarding_step2_body(false),
+            ),
+            (
+                Locale::En.onboarding_step3_title(),
+                Locale::ZhCn.onboarding_step3_title(),
+            ),
+            (
+                Locale::En.onboarding_step4_body(false),
+                Locale::ZhCn.onboarding_step4_body(false),
+            ),
+            (
+                Locale::En.settings_onboarding_heading(),
+                Locale::ZhCn.settings_onboarding_heading(),
+            ),
         ];
         for (en, zh) in pairs {
             assert!(!en.is_empty());

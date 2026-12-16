@@ -206,6 +206,10 @@ impl WorkspaceView {
                         });
                         this.tables = tables;
                         this.loading_phase = LoadingPhase::Idle;
+                        if !this.welcome_dismissed {
+                            this.welcome_dismissed = true;
+                            this.persist_welcome_dismissed(true);
+                        }
 
                         // Mark any pre-connect cached tables dirty and drop deleted tables.
                         for entry in this.table_cache.values_mut() {

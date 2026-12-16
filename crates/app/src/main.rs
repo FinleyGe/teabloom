@@ -116,17 +116,19 @@ use crate::runtime::TokioBridge;
 use crate::workspace::{
     AddChildRow, AddSiblingRow, CancelEditCell, CheckForUpdates, CloseSettings, CollapseAllRows,
     CopySelection, DeleteSelectedRow, DuplicateSelectedRows, ExpandAllRows, ExtendSelectionDown,
-    ExtendSelectionUp, FocusFilter, IndentRow, MoveRowDown, MoveRowUp, OpenSettings, OutdentRow,
-    PasteSelection, QuitApp, RedoAction, RefreshTable, SelectAllRows, StartEditCell,
-    ToggleCommandPalette, ToggleDarkMode, ToggleExpandSelected, ToggleFreezeFirstColumn,
-    ToggleLeftSidebar, ToggleRightDock, ToggleRowNumbers, ToggleRowSelection, UndoAction,
-    WorkspaceView,
+    ExtendSelectionUp, FocusFilter, IndentRow, MoveRowDown, MoveRowUp, OpenSettings, OpenWelcome,
+    OutdentRow, PasteSelection, QuitApp, RedoAction, RefreshTable, SelectAllRows, StartEditCell,
+    StartOnboarding, ToggleCommandPalette, ToggleDarkMode, ToggleExpandSelected,
+    ToggleFreezeFirstColumn, ToggleLeftSidebar, ToggleRightDock, ToggleRowNumbers,
+    ToggleRowSelection, UndoAction, WorkspaceView,
 };
 
 pub fn build_app_menus(locale: Locale) -> Vec<Menu> {
     vec![
         Menu::new("Teabloom").items(vec![
             MenuItem::action(locale.menu_settings(), OpenSettings),
+            MenuItem::action(locale.menu_welcome_templates(), OpenWelcome),
+            MenuItem::action(locale.menu_quick_start_guide(), StartOnboarding),
             MenuItem::action(locale.menu_check_updates(), CheckForUpdates),
             MenuItem::separator(),
             MenuItem::action(locale.menu_quit(), QuitApp),

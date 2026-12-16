@@ -28,6 +28,12 @@ pub struct TeabloomConfig {
     /// RFC 3339 UTC timestamp of the last completed update check (used for 24h startup throttling).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_update_check_at: Option<String>,
+    /// Whether the user has dismissed the first-launch Welcome & Templates screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub welcome_dismissed: Option<bool>,
+    /// Whether the user has completed or skipped the 4-step interactive onboarding guide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onboarding_completed: Option<bool>,
 }
 
 /// Persisted software-update preferences loaded from `config.toml`.
@@ -111,7 +117,9 @@ impl TeabloomConfig {
             || merged.theme.is_none()
             || merged.update_channel.is_none()
             || merged.auto_check_updates.is_none()
-            || merged.last_update_check_at.is_none())
+            || merged.last_update_check_at.is_none()
+            || merged.welcome_dismissed.is_none()
+            || merged.onboarding_completed.is_none())
             && let Some(existing) = Self::load_preferences()
         {
             if merged.locale.is_none() {
@@ -128,6 +136,12 @@ impl TeabloomConfig {
             }
             if merged.last_update_check_at.is_none() {
                 merged.last_update_check_at = existing.last_update_check_at;
+            }
+            if merged.welcome_dismissed.is_none() {
+                merged.welcome_dismissed = existing.welcome_dismissed;
+            }
+            if merged.onboarding_completed.is_none() {
+                merged.onboarding_completed = existing.onboarding_completed;
             }
         }
         merged.save_to_path(&path)?;
@@ -164,6 +178,8 @@ impl TeabloomConfig {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
+            welcome_dismissed: self.welcome_dismissed,
+            onboarding_completed: self.onboarding_completed,
         };
         Self::write_raw_to_path(&normalized, path)
     }
@@ -262,6 +278,52 @@ impl TeabloomConfig {
             .unwrap_or_default()
     }
 
+    /// Atomically persist `welcome_dismissed` to `~/.config/teabloom/config.toml`
+    /// without requiring `database_url` (safe in Demo Mode too).
+    pub fn save_welcome_dismissed(dismissed: bool) -> Result<PathBuf> {
+        let path = Self::default_config_path().ok_or_else(|| {
+            CoreError::ConfigMissing("Could not determine user home directory".to_string())
+        })?;
+        Self::save_welcome_dismissed_to_path(dismissed, &path)?;
+        Ok(path)
+    }
+
+    pub fn save_welcome_dismissed_to_path(dismissed: bool, path: &Path) -> Result<()> {
+        let mut cfg = Self::load_raw_from_path(path).unwrap_or_default();
+        cfg.welcome_dismissed = Some(dismissed);
+        Self::write_raw_to_path(&cfg, path)
+    }
+
+    /// Load `welcome_dismissed` preference from `config.toml` (defaults to `false`).
+    pub fn load_welcome_dismissed() -> bool {
+        Self::load_preferences()
+            .and_then(|c| c.welcome_dismissed)
+            .unwrap_or(false)
+    }
+
+    /// Atomically persist `onboarding_completed` to `~/.config/teabloom/config.toml`
+    /// without requiring `database_url` (safe in Demo Mode too).
+    pub fn save_onboarding_completed(completed: bool) -> Result<PathBuf> {
+        let path = Self::default_config_path().ok_or_else(|| {
+            CoreError::ConfigMissing("Could not determine user home directory".to_string())
+        })?;
+        Self::save_onboarding_completed_to_path(completed, &path)?;
+        Ok(path)
+    }
+
+    pub fn save_onboarding_completed_to_path(completed: bool, path: &Path) -> Result<()> {
+        let mut cfg = Self::load_raw_from_path(path).unwrap_or_default();
+        cfg.onboarding_completed = Some(completed);
+        Self::write_raw_to_path(&cfg, path)
+    }
+
+    /// Load `onboarding_completed` preference from `config.toml` (defaults to `false`).
+    pub fn load_onboarding_completed() -> bool {
+        Self::load_preferences()
+            .and_then(|c| c.onboarding_completed)
+            .unwrap_or(false)
+    }
+
     fn config_candidates() -> Vec<PathBuf> {
         let mut candidates = Vec::new();
         for path in [Self::default_config_path(), Self::os_config_path()]
@@ -305,6 +367,12 @@ impl TeabloomConfig {
                         }
                         if acc.last_update_check_at.is_none() {
                             acc.last_update_check_at = cfg.last_update_check_at;
+                        }
+                        if acc.welcome_dismissed.is_none() {
+                            acc.welcome_dismissed = cfg.welcome_dismissed;
+                        }
+                        if acc.onboarding_completed.is_none() {
+                            acc.onboarding_completed = cfg.onboarding_completed;
                         }
                     }
                 }
@@ -402,6 +470,8 @@ impl TeabloomConfig {
         let saved_last_check = saved_prefs
             .as_ref()
             .and_then(|c| c.last_update_check_at.clone());
+        let saved_welcome_dismissed = saved_prefs.as_ref().and_then(|c| c.welcome_dismissed);
+        let saved_onboarding_completed = saved_prefs.as_ref().and_then(|c| c.onboarding_completed);
         if let Some(trimmed) = env_database_url {
             return Ok((
                 Self {
@@ -411,6 +481,8 @@ impl TeabloomConfig {
                     update_channel: saved_channel,
                     auto_check_updates: saved_auto_check,
                     last_update_check_at: saved_last_check,
+                    welcome_dismissed: saved_welcome_dismissed,
+                    onboarding_completed: saved_onboarding_completed,
                 },
                 ConfigSource::EnvVar,
             ));
@@ -434,6 +506,8 @@ impl TeabloomConfig {
             cfg.update_channel = saved_channel.or(cfg.update_channel);
             cfg.auto_check_updates = saved_auto_check.or(cfg.auto_check_updates);
             cfg.last_update_check_at = saved_last_check.or(cfg.last_update_check_at);
+            cfg.welcome_dismissed = saved_welcome_dismissed.or(cfg.welcome_dismissed);
+            cfg.onboarding_completed = saved_onboarding_completed.or(cfg.onboarding_completed);
             return Ok((cfg, ConfigSource::File(path.clone())));
         }
 
@@ -476,6 +550,8 @@ mod tests {
             update_channel: Some("nightly".to_string()),
             auto_check_updates: Some(false),
             last_update_check_at: Some("2026-12-15T06:00:00Z".to_string()),
+            welcome_dismissed: None,
+            onboarding_completed: None,
         };
         cfg.save_to_path(&path).expect("save config");
         let loaded = TeabloomConfig::load_from_path(&path).expect("load config");
@@ -589,6 +665,8 @@ mod tests {
             update_channel: Some("stable".to_string()),
             auto_check_updates: None,
             last_update_check_at: None,
+            welcome_dismissed: None,
+            onboarding_completed: None,
         };
         os_cfg.save_to_path(&os_path).expect("save os config");
 
@@ -665,5 +743,41 @@ mod tests {
             .validate()
             .is_ok()
         );
+    }
+
+    #[test]
+    fn welcome_and_onboarding_flags_persist_without_database_url_and_merge() {
+        let dir = std::env::temp_dir().join(format!(
+            "teabloom-welcome-test-{}-{}",
+            std::process::id(),
+            CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = dir.join("config.toml");
+
+        TeabloomConfig::save_welcome_dismissed_to_path(true, &path)
+            .expect("save welcome_dismissed without db");
+        TeabloomConfig::save_onboarding_completed_to_path(true, &path)
+            .expect("save onboarding_completed without db");
+
+        let raw = TeabloomConfig::load_raw_from_path(&path).expect("read raw");
+        assert!(raw.database_url.is_empty());
+        assert_eq!(raw.welcome_dismissed, Some(true));
+        assert_eq!(raw.onboarding_completed, Some(true));
+
+        // Saving a database_url later preserves welcome/onboarding flags when merged via candidates.
+        let os_path = dir.join("os").join("config.toml");
+        let os_cfg = TeabloomConfig {
+            database_url: "postgres://localhost/teabloom".to_string(),
+            ..Default::default()
+        };
+        os_cfg.save_to_path(&os_path).expect("save os config");
+
+        let (loaded, _src) = TeabloomConfig::load_from_candidates(None, &[path.clone(), os_path])
+            .expect("load merged");
+        assert_eq!(loaded.database_url, "postgres://localhost/teabloom");
+        assert_eq!(loaded.welcome_dismissed, Some(true));
+        assert_eq!(loaded.onboarding_completed, Some(true));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

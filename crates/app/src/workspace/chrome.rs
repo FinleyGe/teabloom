@@ -180,15 +180,30 @@ impl WorkspaceView {
                                     .child(locale.sidebar_tables()),
                             )
                             .child(
-                                Button::new("btn-new-table")
-                                    .xsmall()
-                                    .ghost()
-                                    .disabled(self.is_read_only() || is_connecting)
-                                    .icon(IconName::Plus)
-                                    .label(locale.btn_new())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_create_table_sheet(window, cx);
-                                    })),
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("btn-open-templates")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Leaf)
+                                            .tooltip(locale.sidebar_btn_templates())
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_welcome_screen(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("btn-new-table")
+                                            .xsmall()
+                                            .ghost()
+                                            .disabled(self.is_read_only() || is_connecting)
+                                            .icon(IconName::Plus)
+                                            .label(locale.btn_new())
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_create_table_sheet(window, cx);
+                                            })),
+                                    ),
                             ),
                     )
                     .when(show_sidebar_skeleton, |el| {

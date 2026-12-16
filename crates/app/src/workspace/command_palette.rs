@@ -372,6 +372,8 @@ impl WorkspaceView {
                     | PaletteActionId::LocaleZhCn
                     | PaletteActionId::LocaleSystem
                     | PaletteActionId::OpenSettings
+                    | PaletteActionId::OpenWelcome
+                    | PaletteActionId::StartOnboarding
                     | PaletteActionId::CheckForUpdates
             )
         );
@@ -495,6 +497,8 @@ impl WorkspaceView {
             PaletteActionId::OpenSettings => {
                 self.open_settings_page(SettingsSection::General, window, cx);
             }
+            PaletteActionId::OpenWelcome => self.open_welcome_screen(window, cx),
+            PaletteActionId::StartOnboarding => self.start_onboarding(window, cx),
             PaletteActionId::CheckForUpdates => self.open_updater_and_check(window, cx),
             PaletteActionId::Undo => {
                 self.perform_undo(window, cx);
@@ -975,6 +979,8 @@ fn palette_item_icon(cmd: &PaletteCommand, ws: &WorkspaceView, _cx: &App) -> Ico
             PaletteActionId::ToggleFreezeFirstColumn => IconName::PanelLeft,
             PaletteActionId::FocusFilter => IconName::Search,
             PaletteActionId::OpenSettings => IconName::Settings,
+            PaletteActionId::OpenWelcome => IconName::Leaf,
+            PaletteActionId::StartOnboarding => IconName::ListChecks,
             PaletteActionId::CheckForUpdates => IconName::Download,
             PaletteActionId::Undo => IconName::Undo2,
             PaletteActionId::Redo => IconName::Redo2,
