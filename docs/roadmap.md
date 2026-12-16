@@ -51,8 +51,9 @@ P0 全部 4 项已完成并合入主线，详见实施记录 [docs/plans/mcp-and
   - 首次启动欢迎页、开箱即用模板（Todo / 仓储 / 项目管理）以及 PostgreSQL 连接与 TreeGrid/公式交互式上手引导。
 - [ ] **图片/附件列与对象存储（可选 S3 依赖）**
   - 按需接入 S3 兼容对象存储（作为 optional dependency，避免核心单机/PG 链路强绑定），支持图片/附件上传、缩略图预览与安全下载。
-- [ ] **公开发布文档站（`website/`）与插件扩展宿主**
-  - 在根目录独立创建 `website/` 承载面向外部用户的中英双语文档站（与内部 `docs/` 物理隔离）。
+- [x] **公开发布文档站（`website/`）**（P2-5a）
+  - 已交付：在仓库根目录独立新建中英双语（EN `/` + `zh-CN` `/zh/`）VitePress 静态文档站 `website/`（与内部 `docs/` 与 Rust workspace 严格物理隔离），配置 Deep Tea Moss 品牌配色、Light/Dark 双主题与内置本地搜索（`provider: 'local'`），完整覆盖 Landing、快速开始、TreeGrid 与多视图、QuickJS 公式、批量操作/审计/小组件、22 个 MCP 工具与 3 客户端配置片段及 5 个官方 Skills，并补齐仅监听 `website/**` 与 `.github/workflows/docs.yml` 的 GitHub Pages 自动部署工作流。
+- [ ] **插件扩展宿主（`gpui-shell`）**（P2-5b）
   - 评估并接入 `gpui-shell`（QuickJS）插件宿主，支持外部自定义小组件与集成插件。
 
 ---
