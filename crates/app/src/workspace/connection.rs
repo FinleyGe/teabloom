@@ -147,20 +147,20 @@ impl WorkspaceView {
                     dirty: true,
                 },
             );
-            self.db = DbBackend::Connecting {
+            self.set_db(DbBackend::Connecting {
                 cache_key: cache_key.clone(),
                 hydrated_from_cache: true,
                 offline_error: None,
-            };
+            });
             self.apply_loaded_snapshot(snap, ref_index, ref_schemas, None, cx);
         } else {
             let placeholder =
                 empty_placeholder_snapshot("", locale.connecting_placeholder_title());
-            self.db = DbBackend::Connecting {
+            self.set_db(DbBackend::Connecting {
                 cache_key: cache_key.clone(),
                 hydrated_from_cache: false,
                 offline_error: None,
-            };
+            });
             self.apply_loaded_snapshot(
                 placeholder,
                 RefTableIndex::default(),
@@ -295,11 +295,11 @@ impl WorkspaceView {
             None
         };
 
-        self.db = DbBackend::Connecting {
+        self.set_db(DbBackend::Connecting {
             cache_key: cache_key.clone(),
             hydrated_from_cache,
             offline_error: None,
-        };
+        });
         self.table_state.update(cx, |table, _| {
             table.delegate_mut().set_read_only(true);
         });
@@ -413,7 +413,7 @@ impl WorkspaceView {
                     ))) => {
                         let current_active = this.active_table_name.clone();
                         let is_pg_ready = matches!(backend_kind, BackendKind::Postgres);
-                        this.db = DbBackend::Ready {
+                        this.set_db(DbBackend::Ready {
                             core: core.clone(),
                             kind: backend_kind,
                             cache_key: if is_pg_ready {
@@ -421,7 +421,7 @@ impl WorkspaceView {
                             } else {
                                 None
                             },
-                        };
+                        });
                         this.table_state.update(cx, |table, _| {
                             table.delegate_mut().set_read_only(false);
                         });
@@ -505,11 +505,11 @@ impl WorkspaceView {
                         let safe_err =
                             sanitize_database_error(&err.to_string(), &raw_url_for_redaction);
                         if hydrated_from_cache {
-                            this.db = DbBackend::Connecting {
+                            this.set_db(DbBackend::Connecting {
                                 cache_key: cache_key.clone(),
                                 hydrated_from_cache: true,
                                 offline_error: Some(safe_err.clone()),
-                            };
+                            });
                             this.suppress_layout_save = true;
                             this.banner = Some(BannerMessage {
                                 kind: BannerKind::OfflineCached,
@@ -528,11 +528,11 @@ impl WorkspaceView {
                         this.live_sync_active = false;
                         let locale = current_locale(cx);
                         if hydrated_from_cache {
-                            this.db = DbBackend::Connecting {
+                            this.set_db(DbBackend::Connecting {
                                 cache_key: cache_key.clone(),
                                 hydrated_from_cache: true,
                                 offline_error: Some("Background worker stopped.".to_string()),
-                            };
+                            });
                             this.suppress_layout_save = true;
                             this.banner = Some(BannerMessage {
                                 kind: BannerKind::OfflineCached,

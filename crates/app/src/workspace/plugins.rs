@@ -7,9 +7,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, IntoElement, ParentElement as _, Styled as _, Window, div, px,
+    AnyElement, App, Context, IntoElement, ParentElement as _, Styled as _, Window, div, px,
 };
-use gpui_shell::ScriptView;
 use teabloom_core::TeabloomConfig;
 
 use crate::i18n::{Locale, current_locale};
@@ -18,7 +17,7 @@ use crate::plugins::{
     plugin_panel_name,
 };
 use crate::theme;
-use crate::widgets::{DockHostRegistry, WidgetFactory, WidgetHostContext};
+use crate::widgets::{DockHostRegistry, WidgetFactory};
 
 use super::dock::find_panel_by_name;
 use super::{BannerKind, BannerMessage, WorkspaceView};
@@ -27,40 +26,26 @@ impl WorkspaceView {
     /// Register `WidgetFactory` / `DockArea` deserialization callbacks for every discovered,
     /// policy-compliant, and explicitly enabled plugin.
     pub(super) fn register_enabled_plugin_panels(&self, cx: &mut App) {
-        for plugin in self.plugin_host.discovered() {
-            if !plugin.is_ready() || !self.plugin_host.is_enabled(&plugin.id) {
-                continue;
-            }
-            register_single_plugin_panel(&plugin.id, &plugin.name, cx);
+        let to_register: Vec<(String, String)> = {
+            let host = self.plugin_host.read(cx);
+            host.discovered()
+                .iter()
+                .filter(|p| p.is_ready() && host.is_enabled(&p.id))
+                .map(|p| (p.id.clone(), p.name.clone()))
+                .collect()
+        };
+        for (id, name) in to_register {
+            register_single_plugin_panel(&id, &name, cx);
         }
     }
 
-    pub fn ensure_shell_plugin_loaded(
-        &mut self,
-        plugin_id: &str,
-        host_ctx: WidgetHostContext,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<Entity<ScriptView>, String> {
-        self.plugin_host
-            .ensure_plugin_loaded(plugin_id, host_ctx, window, cx)
-    }
-
-    pub fn reload_shell_plugin(
-        &mut self,
-        plugin_id: &str,
-        host_ctx: WidgetHostContext,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<Entity<ScriptView>, String> {
-        self.plugin_host
-            .reload_plugin(plugin_id, host_ctx, window, cx)
-    }
-
     pub(super) fn rescan_plugins(&mut self, cx: &mut Context<Self>) {
-        self.plugin_host.rescan();
+        let count = self.plugin_host.update(cx, |host, cx| {
+            host.rescan();
+            cx.notify();
+            host.discovered().len()
+        });
         self.register_enabled_plugin_panels(cx);
-        let count = self.plugin_host.discovered().len();
         let msg = current_locale(cx).settings_plugins_rescanned(count);
         if let Some(settings) = &mut self.settings_page {
             settings.notice = Some(msg);
@@ -75,21 +60,28 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let changed = self.plugin_host.set_enabled(plugin_id, enabled);
+        let (changed, meta, enabled_ids) = self.plugin_host.update(cx, |host, cx| {
+            let changed = host.set_enabled(plugin_id, enabled);
+            if changed {
+                cx.notify();
+            }
+            let meta = host.find_plugin(plugin_id).cloned();
+            let ids = host.sorted_enabled_ids();
+            (changed, meta, ids)
+        });
         if !changed {
             return;
         }
 
         let panel_name = plugin_panel_name(plugin_id);
         if enabled {
-            if let Some(meta) = self.plugin_host.find_plugin(plugin_id).cloned() {
+            if let Some(meta) = meta {
                 register_single_plugin_panel(&meta.id, &meta.name, cx);
             }
         } else {
             self.remove_plugin_panel_from_dock(panel_name, window, cx);
         }
 
-        let enabled_ids = self.plugin_host.sorted_enabled_ids();
         if let Err(err) = TeabloomConfig::save_enabled_plugins(&enabled_ids) {
             tracing::warn!("Failed to persist enabled_plugins: {err}");
         }
@@ -102,10 +94,14 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(meta) = self.plugin_host.find_plugin(plugin_id).cloned() else {
+        let (meta, is_enabled) = {
+            let host = self.plugin_host.read(cx);
+            (host.find_plugin(plugin_id).cloned(), host.is_enabled(plugin_id))
+        };
+        let Some(meta) = meta else {
             return;
         };
-        if !meta.is_ready() || !self.plugin_host.is_enabled(plugin_id) {
+        if !meta.is_ready() || !is_enabled {
             return;
         }
         register_single_plugin_panel(&meta.id, &meta.name, cx);
@@ -176,15 +172,19 @@ impl WorkspaceView {
         let locale = current_locale(cx);
         let display_name = self
             .plugin_host
+            .read(cx)
             .find_plugin(plugin_id)
             .map(|p| p.name.clone())
             .unwrap_or_else(|| plugin_id.to_string());
         let host_ctx = self.widget_host_context(cx);
-        let result = self
-            .plugin_host
-            .reload_plugin(plugin_id, host_ctx, window, cx);
+        let result = self.plugin_host.update(cx, |host, cx| {
+            let res = host.reload_plugin(plugin_id, host_ctx, window, cx);
+            cx.notify();
+            res
+        });
 
-        // If the panel is currently docked, trigger its reload so it binds the fresh ScriptView.
+        // If the panel is currently docked, bind the freshly loaded ScriptView/error directly
+        // without reloading the plugin a second time.
         let panel_name = plugin_panel_name(plugin_id);
         if let Some(loc) = find_panel_by_name(self.dock_area.read(cx), panel_name, cx) {
             let view = self
@@ -195,8 +195,9 @@ impl WorkspaceView {
             if let Some(view) = view
                 && let Ok(entity) = view.downcast::<ShellWidgetPanel>()
             {
+                let panel_result = result.clone();
                 entity.update(cx, |panel, cx| {
-                    panel.reload(window, cx);
+                    panel.apply_load_result(panel_result, cx);
                 });
             }
         }
@@ -239,7 +240,12 @@ impl WorkspaceView {
 
     pub(super) fn open_plugins_folder(&mut self, cx: &mut Context<Self>) {
         let locale = current_locale(cx);
-        let Some(dir) = self.plugin_host.plugins_dir().map(std::path::Path::to_path_buf) else {
+        let Some(dir) = self
+            .plugin_host
+            .read(cx)
+            .plugins_dir()
+            .map(std::path::Path::to_path_buf)
+        else {
             if let Some(settings) = &mut self.settings_page {
                 settings.notice = Some(
                     locale.settings_plugins_dir_open_failed("Could not resolve plugins directory"),
@@ -291,13 +297,28 @@ impl WorkspaceView {
         let (_, warn_bg, warn_fg) = theme::tag_colors(Some("amber"), is_dark);
         let (_, err_bg, err_fg) = theme::tag_colors(Some("red"), is_dark);
 
-        let plugins_dir_str = self
-            .plugin_host
-            .plugins_dir()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "~/.config/teabloom/plugins".to_string());
-
-        let discovered: Vec<DiscoveredPlugin> = self.plugin_host.discovered().to_vec();
+        let (plugins_dir_str, discovered, enabled_flags, load_errors): (
+            String,
+            Vec<DiscoveredPlugin>,
+            Vec<bool>,
+            Vec<Option<String>>,
+        ) = {
+            let host = self.plugin_host.read(cx);
+            let dir_str = host
+                .plugins_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "~/.config/teabloom/plugins".to_string());
+            let discovered: Vec<DiscoveredPlugin> = host.discovered().to_vec();
+            let enabled_flags = discovered
+                .iter()
+                .map(|p| p.is_ready() && host.is_enabled(&p.id))
+                .collect();
+            let load_errors = discovered
+                .iter()
+                .map(|p| host.load_error(&p.id).map(str::to_string))
+                .collect();
+            (dir_str, discovered, enabled_flags, load_errors)
+        };
 
         let mut list = v_flex().gap(px(12.0));
 
@@ -417,8 +438,8 @@ impl WorkspaceView {
             for (idx, plugin) in discovered.into_iter().enumerate() {
                 let plugin_id = plugin.id.clone();
                 let is_ready = plugin.is_ready();
-                let is_enabled = is_ready && self.plugin_host.is_enabled(&plugin.id);
-                let load_error = self.plugin_host.load_error(&plugin.id).map(str::to_string);
+                let is_enabled = enabled_flags[idx];
+                let load_error = load_errors[idx].clone();
 
                 let (badge_label, badge_bg, badge_fg) = match &plugin.status {
                     PluginDiscoveryStatus::Ready { .. } if is_enabled => {

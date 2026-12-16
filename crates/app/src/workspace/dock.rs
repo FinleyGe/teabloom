@@ -107,7 +107,7 @@ impl WorkspaceView {
         };
 
         // Gracefully skip any persisted `shell:*` plugin panels that are disabled or uninstalled.
-        let allowed_shell_panels = self.plugin_host.enabled_panel_names();
+        let allowed_shell_panels = self.plugin_host.read(cx).enabled_panel_names();
         if crate::plugins::prune_unknown_shell_panels(&mut state, &allowed_shell_panels) {
             tracing::info!("Pruned missing or disabled gpui-shell plugin panels from saved dock layout");
         }

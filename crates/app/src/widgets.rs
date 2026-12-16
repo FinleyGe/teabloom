@@ -1,12 +1,14 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use gpui_kit::component::dock::{BasePanelView, DockArea};
 use gpui_kit::component::table::TableState;
 use gpui_kit::{App, Context, Entity, EntityId, EventEmitter, Global, WeakEntity, Window};
-use teabloom_core::RowId;
+use teabloom_core::{CoreService, RowId};
 
 use crate::delegate::TreeGridDelegate;
+use crate::plugins::ShellPluginHost;
+use crate::runtime::TokioBridge;
 use crate::workspace::WorkspaceView;
 
 /// Event emitted by [`SelectionChannel`] whenever the active table or a table's selected row changes.
@@ -256,12 +258,46 @@ pub fn compute_range_selection(
     visible_ids[start..=end].iter().copied().collect()
 }
 
-/// Host handles injected into built-in panels and future V0.3 `gpui-shell` widgets.
+/// Thread-safe handle to the active `CoreService` and `TokioBridge` so `gpui-shell` host modules
+/// can execute read-only queries without borrowing `WorkspaceView` (preventing GPUI entity
+/// reentrancy panics during layout restore, panel creation, or settings reload).
+#[derive(Clone)]
+pub struct SharedCoreHandle {
+    core: Arc<RwLock<Option<Arc<CoreService>>>>,
+    tokio: TokioBridge,
+}
+
+impl SharedCoreHandle {
+    pub fn new(initial_core: Option<Arc<CoreService>>, tokio: TokioBridge) -> Self {
+        Self {
+            core: Arc::new(RwLock::new(initial_core)),
+            tokio,
+        }
+    }
+
+    pub fn set_core(&self, core: Option<Arc<CoreService>>) {
+        if let Ok(mut guard) = self.core.write() {
+            *guard = core;
+        }
+    }
+
+    pub fn core(&self) -> Option<Arc<CoreService>> {
+        self.core.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn tokio(&self) -> TokioBridge {
+        self.tokio.clone()
+    }
+}
+
+/// Host handles injected into built-in panels and `gpui-shell` plugin widgets.
 #[derive(Clone)]
 pub struct WidgetHostContext {
     pub workspace: WeakEntity<WorkspaceView>,
     pub table_state: Entity<TableState<TreeGridDelegate>>,
     pub selection: Entity<SelectionChannel>,
+    pub plugin_host: Entity<ShellPluginHost>,
+    pub shared_core: SharedCoreHandle,
 }
 
 /// Shared registration boundary for built-in panels and future V0.3 `gpui-shell` plugins
@@ -345,5 +381,20 @@ mod tests {
             compute_range_selection(&visible, 999, 40),
             HashSet::from([40])
         );
+    }
+
+    #[test]
+    fn shared_core_handle_updates_without_workspace_borrow() {
+        let tokio = TokioBridge::new();
+        let handle = SharedCoreHandle::new(None, tokio);
+        assert!(handle.core().is_none());
+
+        let store = Arc::new(teabloom_core::InMemoryStore::new());
+        let core = Arc::new(CoreService::new(store, teabloom_core::FormulaEngine::new()));
+        handle.set_core(Some(core.clone()));
+        assert!(handle.core().is_some());
+
+        handle.set_core(None);
+        assert!(handle.core().is_none());
     }
 }

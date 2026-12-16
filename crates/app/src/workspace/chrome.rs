@@ -2665,38 +2665,38 @@ impl WorkspaceView {
                                 this.toggle_right_panel(PANEL_INVENTORY_ALERT, window, cx);
                             })),
                     )
-                    .children(
-                        self.plugin_host
-                            .discovered()
-                            .iter()
-                            .filter(|p| p.is_ready() && self.plugin_host.is_enabled(&p.id))
-                            .enumerate()
-                            .map(|(idx, p)| {
-                                let pid = p.id.clone();
-                                let pname = p.name.clone();
-                                let visible = p
-                                    .panel_name
-                                    .is_some_and(|pn| self.is_panel_visible(pn, cx));
-                                Button::new(("status-toggle-plugin-panel", idx))
-                                    .xsmall()
-                                    .ghost()
-                                    .compact()
-                                    .selected(visible)
-                                    .toggled(visible)
-                                    .icon(Icon::new(IconName::Puzzle).size(px(14.0)).text_color(
-                                        if visible {
-                                            active_icon_color
-                                        } else {
-                                            inactive_icon_color
-                                        },
-                                    ))
-                                    .tooltip(locale.status_toggle_plugin_panel(&pname))
-                                    .tooltip_placement(Placement::Top)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_or_toggle_plugin_panel(&pid, window, cx);
-                                    }))
-                            }),
-                    )
+                    .children({
+                        let enabled_plugins: Vec<(String, String, Option<&'static str>)> = {
+                            let host = self.plugin_host.read(cx);
+                            host.discovered()
+                                .iter()
+                                .filter(|p| p.is_ready() && host.is_enabled(&p.id))
+                                .map(|p| (p.id.clone(), p.name.clone(), p.panel_name))
+                                .collect()
+                        };
+                        enabled_plugins.into_iter().enumerate().map(|(idx, (pid, pname, panel_name))| {
+                            let visible = panel_name
+                                .is_some_and(|pn| self.is_panel_visible(pn, cx));
+                            Button::new(("status-toggle-plugin-panel", idx))
+                                .xsmall()
+                                .ghost()
+                                .compact()
+                                .selected(visible)
+                                .toggled(visible)
+                                .icon(Icon::new(IconName::Puzzle).size(px(14.0)).text_color(
+                                    if visible {
+                                        active_icon_color
+                                    } else {
+                                        inactive_icon_color
+                                    },
+                                ))
+                                .tooltip(locale.status_toggle_plugin_panel(&pname))
+                                .tooltip_placement(Placement::Top)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_or_toggle_plugin_panel(&pid, window, cx);
+                                }))
+                        })
+                    })
                     .child(
                         Button::new("status-toggle-right-dock")
                             .xsmall()

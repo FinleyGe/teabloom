@@ -87,23 +87,16 @@ impl ShellWidgetPanel {
         cx.notify();
     }
 
-    fn ensure_loaded(&mut self, force_reload: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ws) = self.host.workspace.upgrade() else {
-            self.script_view = None;
-            self.load_error = Some("Workspace unavailable".to_string());
-            return;
-        };
+    pub fn apply_load_result(
+        &mut self,
+        result: Result<Entity<ScriptView>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.store_load_result(result);
+        cx.notify();
+    }
 
-        let host_ctx = self.host.clone();
-        let plugin_id = self.plugin_id.clone();
-        let result = ws.update(cx, |ws, cx| {
-            if force_reload {
-                ws.reload_shell_plugin(&plugin_id, host_ctx, window, cx)
-            } else {
-                ws.ensure_shell_plugin_loaded(&plugin_id, host_ctx, window, cx)
-            }
-        });
-
+    fn store_load_result(&mut self, result: Result<Entity<ScriptView>, String>) {
         match result {
             Ok(view) => {
                 self.script_view = Some(view);
@@ -114,6 +107,22 @@ impl ShellWidgetPanel {
                 self.load_error = Some(err);
             }
         }
+    }
+
+    fn ensure_loaded(&mut self, force_reload: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let host_ctx = self.host.clone();
+        let plugin_id = self.plugin_id.clone();
+        let result = self.host.plugin_host.update(cx, |plugin_host, cx| {
+            let res = if force_reload {
+                plugin_host.reload_plugin(&plugin_id, host_ctx, window, cx)
+            } else {
+                plugin_host.ensure_plugin_loaded(&plugin_id, host_ctx, window, cx)
+            };
+            cx.notify();
+            res
+        });
+
+        self.store_load_result(result);
     }
 }
 

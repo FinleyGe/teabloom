@@ -4,6 +4,10 @@ import { get_selection, list_tables } from "teabloom";
 
 function formatCellValue(value) {
   if (value === null || value === undefined) return "—";
+  if (typeof value === "object" && !Array.isArray(value) && "kind" in value) {
+    if ("value" in value) return formatCellValue(value.value);
+    if ("error" in value) return `#ERR: ${value.error}`;
+  }
   if (typeof value === "boolean") return value ? "true" : "false";
   if (typeof value === "object") {
     try {

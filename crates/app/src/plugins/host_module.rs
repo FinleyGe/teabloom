@@ -147,24 +147,11 @@ pub fn build_teabloom_host_module(host: WidgetHostContext) -> HostModule {
 fn resolve_core_and_tokio(
     host: &WidgetHostContext,
 ) -> Result<(Arc<CoreService>, TokioBridge), HostError> {
-    let resolved = gpui_shell::with_current_app(|cx| {
-        let ws = host
-            .workspace
-            .upgrade()
-            .ok_or_else(|| HostError::new("Teabloom workspace is no longer available"))?;
-        let ws_ref = ws.read(cx);
-        let core = ws_ref
-            .core_service()
-            .ok_or_else(|| HostError::new("Teabloom workspace is currently offline or connecting"))?;
-        let tokio = ws_ref.tokio_bridge();
-        Ok((core, tokio))
-    });
-    match resolved {
-        Some(res) => res,
-        None => Err(HostError::new(
-            "teabloom host module called outside active GPUI app scope",
-        )),
-    }
+    let core = host
+        .shared_core
+        .core()
+        .ok_or_else(|| HostError::new("Teabloom workspace is currently offline or connecting"))?;
+    Ok((core, host.shared_core.tokio()))
 }
 
 fn read_selection_snapshot(host: &WidgetHostContext) -> HostResult {

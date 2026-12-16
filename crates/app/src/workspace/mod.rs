@@ -55,7 +55,9 @@ use crate::i18n::{Locale, current_locale};
 use crate::runtime::TokioBridge;
 use crate::sheets::{ActiveSheet, BatchEditForm, EditColumnForm, QuickAddColumnForm, SettingsForm};
 use crate::undo::UndoManager;
-use crate::widgets::{DockHostRegistry, SelectionChannel, WidgetHostContext, dock_area_entity_id};
+use crate::widgets::{
+    DockHostRegistry, SelectionChannel, SharedCoreHandle, WidgetHostContext, dock_area_entity_id,
+};
 use self::command_palette::CommandPaletteState;
 pub use self::fill_handle::FillDragState;
 pub use self::row_drag::{RowDragPayload, RowDropPosition, RowDropTarget, count_descendants};
@@ -335,7 +337,8 @@ pub struct WorkspaceView {
     attachment_inflight_thumbs: HashSet<String>,
     attachment_uploading: bool,
     attachment_lightbox: Option<attachments::AttachmentLightboxState>,
-    plugin_host: crate::plugins::ShellPluginHost,
+    plugin_host: Entity<crate::plugins::ShellPluginHost>,
+    shared_core: SharedCoreHandle,
     suppress_table_select_sync: bool,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -555,6 +558,18 @@ impl WorkspaceView {
             ch
         });
 
+        let plugin_host = cx.new(|_| {
+            crate::plugins::ShellPluginHost::new(
+                TeabloomConfig::default_plugins_dir(),
+                TeabloomConfig::load_enabled_plugins(),
+            )
+        });
+        let initial_core = match &db {
+            DbBackend::Ready { core, .. } => Some(core.clone()),
+            DbBackend::Connecting { .. } => None,
+        };
+        let shared_core = SharedCoreHandle::new(initial_core, tokio.clone());
+
         let (dock_area, dock_skin) =
             DockSkin::dock_area("teabloom-main-dock", Some(DOCK_LAYOUT_VERSION), window, cx);
         dock_skin.set_toggle_button_visible(false, cx);
@@ -563,6 +578,8 @@ impl WorkspaceView {
             workspace: weak_self,
             table_state: table_state.clone(),
             selection: selection.clone(),
+            plugin_host: plugin_host.clone(),
+            shared_core: shared_core.clone(),
         };
         DockHostRegistry::register_host(dock_area_id, host_ctx.clone(), cx);
 
@@ -570,6 +587,9 @@ impl WorkspaceView {
         let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder(filter_placeholder));
 
         let mut subscriptions = Vec::new();
+        subscriptions.push(cx.observe(&plugin_host, |_, _, cx| {
+            cx.notify();
+        }));
         subscriptions.push(cx.observe(&selection, |this, _sel, cx| {
             this.sync_delegate_multi_selection(cx);
         }));
@@ -861,10 +881,8 @@ impl WorkspaceView {
             attachment_inflight_thumbs: HashSet::new(),
             attachment_uploading: false,
             attachment_lightbox: None,
-            plugin_host: crate::plugins::ShellPluginHost::new(
-                TeabloomConfig::default_plugins_dir(),
-                TeabloomConfig::load_enabled_plugins(),
-            ),
+            plugin_host,
+            shared_core,
             suppress_table_select_sync: false,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
@@ -900,6 +918,15 @@ impl WorkspaceView {
         view
     }
 
+    fn set_db(&mut self, db: DbBackend) {
+        let next_core = match &db {
+            DbBackend::Ready { core, .. } => Some(core.clone()),
+            DbBackend::Connecting { .. } => None,
+        };
+        self.shared_core.set_core(next_core);
+        self.db = db;
+    }
+
     pub fn loading_phase(&self) -> &LoadingPhase {
         &self.loading_phase
     }
@@ -910,17 +937,6 @@ impl WorkspaceView {
 
     pub fn active_table_name(&self) -> &str {
         &self.active_table_name
-    }
-
-    pub fn core_service(&self) -> Option<Arc<CoreService>> {
-        match &self.db {
-            DbBackend::Ready { core, .. } => Some(core.clone()),
-            DbBackend::Connecting { .. } => None,
-        }
-    }
-
-    pub fn tokio_bridge(&self) -> TokioBridge {
-        self.tokio.clone()
     }
 
     /// True when any modal sheet, full-window settings page, command palette,
@@ -1028,6 +1044,8 @@ impl WorkspaceView {
             workspace: cx.entity().downgrade(),
             table_state: self.table_state.clone(),
             selection: self.selection.clone(),
+            plugin_host: self.plugin_host.clone(),
+            shared_core: self.shared_core.clone(),
         }
     }
 

@@ -267,11 +267,11 @@ impl WorkspaceView {
             }
         }
 
-        self.db = DbBackend::Ready {
+        self.set_db(DbBackend::Ready {
             core: demo.core,
             kind: BackendKind::Demo { reason },
             cache_key: None,
-        };
+        });
         self.tables = demo.summaries;
         self.table_cache.clear();
         self.views_by_table = views_by_table;
