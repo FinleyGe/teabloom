@@ -59,13 +59,13 @@ teabloom/
 
 | 领域 | Crate | 目标版本 | 说明 |
 | :--- | :--- | :--- | :--- |
-| UI 框架与组件库 | `gpui-kit` | `0.11.x`（待上游移除 unstable `trim_prefix` 或工具链稳定后升级 `0.12.x`） | 统一 re-export 上游 GPUI 快照（`gpui-pre`）、`DataTable`、`DockArea` 等组件 |
+| UI 框架与组件库 | `gpui-kit` | `1.0.x` | 统一 re-export 上游 GPUI（`gpui = 0.3.0`）、`gpui-base`、`DataTable`、`DockArea` 等组件 |
 | 数据库访问 | `sqlx` | `0.8.x` | 异步 PostgreSQL 驱动、连接池、`PgListener`、迁移管理 |
 | 公式引擎 | `rquickjs` | `0.15.x` | 嵌入式 QuickJS，与未来 `gpui-shell` 统一 JS 运行时 |
 | MCP Server | `rmcp` | `3.12.x` | 官方 Rust MCP SDK（Tokio + `#[tool]` 宏，支持 `stdio` 与 `StreamableHttpService`） |
 | 异步运行时 | `tokio` | `1.x` | 驱动 `sqlx`、`PgListener`、`rmcp` 与后台任务 |
 
-> **编译期性能约定**：在根 `Cargo.toml` 的 `[profile.dev.package.*]` 中为 `gpui-pre` / `gpui-component` 开启 `opt-level = 2`，避免 debug 模式下文本排版与布局计算卡顿，同时保持业务 crate 2–5 秒级增量编译。
+> **编译期性能约定**：在根 `Cargo.toml` 的 `[profile.dev.package.*]` 中为 `gpui` / `gpui-component` / `gpui-base` 开启 `opt-level = 2`，避免 debug 模式下文本排版与布局计算卡顿，同时保持业务 crate 2–5 秒级增量编译。
 
 ---
 

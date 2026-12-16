@@ -15,8 +15,8 @@ use std::borrow::Cow;
 
 use gpui_kit::{
     AppContext as _, AssetSource, Bounds, KeyBinding, Menu, MenuItem, Result as GpuiResult,
-    SharedString, Size, TitlebarOptions, WindowBounds, WindowOptions, application, assets, init,
-    open_window, px,
+    SharedString, Size, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions, application,
+    assets, init, open_window, px,
 };
 use teabloom_core::TeabloomConfig;
 
@@ -336,7 +336,7 @@ fn main() {
                     .detach();
                 cx.new(|cx| WorkspaceView::new(bridge, window, cx))
             })
-            .expect("failed to open Teabloom window");
+            .detach_and_log_err(cx);
 
             cx.activate(true);
         });
