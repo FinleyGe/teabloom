@@ -663,7 +663,7 @@ impl WorkspaceView {
             theme.muted_foreground.opacity(0.45)
         };
 
-        let nav_items: [(SettingsSection, IconName, &str); 7] = [
+        let nav_items: [(SettingsSection, IconName, &str); 8] = [
             (
                 SettingsSection::General,
                 IconName::SlidersHorizontal,
@@ -688,6 +688,11 @@ impl WorkspaceView {
                 SettingsSection::Mcp,
                 IconName::Settings2,
                 locale.settings_nav_mcp(),
+            ),
+            (
+                SettingsSection::Plugins,
+                IconName::Puzzle,
+                locale.settings_nav_plugins(),
             ),
             (
                 SettingsSection::Workspace,
@@ -724,6 +729,10 @@ impl WorkspaceView {
                 locale.settings_storage_subtitle(),
             ),
             SettingsSection::Mcp => (locale.settings_nav_mcp(), locale.settings_mcp_subtitle()),
+            SettingsSection::Plugins => (
+                locale.settings_nav_plugins(),
+                locale.settings_plugins_subtitle(),
+            ),
             SettingsSection::Workspace => (
                 locale.settings_nav_workspace(),
                 locale.settings_workspace_subtitle(),
@@ -744,6 +753,7 @@ impl WorkspaceView {
             }
             SettingsSection::Storage => self.render_settings_storage(settings, locale, cx),
             SettingsSection::Mcp => self.render_settings_mcp(settings, locale, cx),
+            SettingsSection::Plugins => self.render_settings_plugins(locale, cx),
             SettingsSection::Workspace => self.render_settings_workspace(settings, locale, cx),
             SettingsSection::Developer => self.render_settings_developer(settings, locale, cx),
         };

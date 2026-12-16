@@ -159,6 +159,9 @@ pub struct TeabloomConfig {
     /// Optional S3-compatible object storage configuration for attachment columns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<StorageConfig>,
+    /// Plugin IDs explicitly enabled by the user (discovered plugins default to disabled).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enabled_plugins: Vec<String>,
 }
 
 /// Persisted software-update preferences loaded from `config.toml`.
@@ -202,6 +205,32 @@ impl TeabloomConfig {
         dirs::cache_dir()
             .map(|dir| dir.join("teabloom"))
             .or_else(|| dirs::home_dir().map(|home| home.join(".cache").join("teabloom")))
+    }
+
+    /// Default local plugins directory (`~/.config/teabloom/plugins`), with optional
+    /// `TEABLOOM_PLUGINS_DIR` environment variable override (supports `~/` expansion).
+    pub fn default_plugins_dir() -> Option<PathBuf> {
+        Self::resolve_plugins_dir(
+            std::env::var("TEABLOOM_PLUGINS_DIR").ok().as_deref(),
+            dirs::home_dir().as_deref(),
+        )
+    }
+
+    /// Resolve the plugins directory given an optional `TEABLOOM_PLUGINS_DIR` override and home dir.
+    pub fn resolve_plugins_dir(
+        env_override: Option<&str>,
+        home_dir: Option<&Path>,
+    ) -> Option<PathBuf> {
+        if let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+            if raw == "~" {
+                return home_dir.map(Path::to_path_buf);
+            }
+            if let Some(rel) = raw.strip_prefix("~/") {
+                return home_dir.map(|home| home.join(rel.trim_start_matches('/')));
+            }
+            return Some(PathBuf::from(raw));
+        }
+        home_dir.map(|home| home.join(".config").join("teabloom").join("plugins"))
     }
 
     /// Returns the trimmed `DATABASE_URL` environment variable if set and non-empty.
@@ -640,6 +669,9 @@ impl TeabloomConfig {
                     ws.database_url = merged.database_url.trim().to_string();
                 }
             }
+            if merged.enabled_plugins.is_empty() {
+                merged.enabled_plugins = existing.enabled_plugins;
+            }
         }
         merged.save_to_path(&path)?;
         Ok(path)
@@ -694,6 +726,7 @@ impl TeabloomConfig {
                 Some(s) => Some(s.validated()?),
                 None => None,
             },
+            enabled_plugins: normalize_enabled_plugins(&self.enabled_plugins),
         };
         Self::write_raw_to_path(&normalized, path)
     }
@@ -753,6 +786,29 @@ impl TeabloomConfig {
         Self::load_preferences().unwrap_or_default()
     }
 
+    /// Load the persisted list of explicitly enabled plugin IDs from `config.toml`.
+    pub fn load_enabled_plugins() -> Vec<String> {
+        Self::load_preferences()
+            .map(|c| normalize_enabled_plugins(&c.enabled_plugins))
+            .unwrap_or_default()
+    }
+
+    /// Atomically persist only `enabled_plugins` to `~/.config/teabloom/config.toml`
+    /// without requiring `database_url` to be configured (safe in Demo Mode too).
+    pub fn save_enabled_plugins(enabled: &[String]) -> Result<PathBuf> {
+        let path = Self::default_config_path().ok_or_else(|| {
+            CoreError::ConfigMissing("Could not determine user home directory".to_string())
+        })?;
+        Self::save_enabled_plugins_to_path(enabled, &path)?;
+        Ok(path)
+    }
+
+    /// Atomically persist only `enabled_plugins` to an explicit path.
+    pub fn save_enabled_plugins_to_path(enabled: &[String], path: &Path) -> Result<()> {
+        let mut cfg = Self::load_raw_from_path(path).unwrap_or_default();
+        cfg.enabled_plugins = normalize_enabled_plugins(enabled);
+        Self::write_raw_to_path(&cfg, path)
+    }
     /// Atomically persist only the UI `locale` preference to `~/.config/teabloom/config.toml`
     /// without requiring `database_url` to be configured (safe in Demo Mode too).
     pub fn save_locale_preference(locale: Option<&str>) -> Result<PathBuf> {
@@ -1203,6 +1259,10 @@ impl TeabloomConfig {
         let saved_active_ws = saved_prefs
             .as_ref()
             .and_then(|c| c.active_workspace_id.clone());
+        let saved_enabled_plugins = saved_prefs
+            .as_ref()
+            .map(|c| normalize_enabled_plugins(&c.enabled_plugins))
+            .unwrap_or_default();
         if let Some(trimmed) = env_database_url {
             return Ok((
                 Self {
@@ -1218,6 +1278,7 @@ impl TeabloomConfig {
                     welcome_dismissed: saved_welcome_dismissed,
                     onboarding_completed: saved_onboarding_completed,
                     storage: saved_storage,
+                    enabled_plugins: saved_enabled_plugins,
                 },
                 ConfigSource::EnvVar,
             ));
@@ -1246,6 +1307,11 @@ impl TeabloomConfig {
             cfg.onboarding_completed = saved_onboarding_completed.or(cfg.onboarding_completed);
             cfg.storage = saved_storage.or(cfg.storage);
             cfg.actor_name = saved_actor_name.or(cfg.actor_name);
+            if !saved_enabled_plugins.is_empty() {
+                cfg.enabled_plugins = saved_enabled_plugins;
+            } else {
+                cfg.enabled_plugins = normalize_enabled_plugins(&cfg.enabled_plugins);
+            }
             return Ok((cfg, ConfigSource::File(path.clone())));
         }
 
@@ -1288,6 +1354,17 @@ fn generate_workspace_id(name: &str, existing: &[WorkspaceProfile]) -> String {
         }
         suffix += 1;
     }
+}
+
+fn normalize_enabled_plugins(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for id in raw {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
 }
 
 fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
@@ -1904,5 +1981,66 @@ onboarding_completed = true
         assert_eq!(mcp_named.detail.as_deref(), Some("Agent-A (mcp)"));
         let mcp_default = crate::model::AuditContext::mcp_with_actor(None);
         assert_eq!(mcp_default.detail.as_deref(), Some("teabloom-mcp"));
+    }
+
+    #[test]
+    fn enabled_plugins_round_trip_and_plugins_dir_resolution() {
+        let dir = std::env::temp_dir().join(format!(
+            "teabloom-plugins-cfg-test-{}-{}",
+            std::process::id(),
+            CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = dir.join("config.toml");
+
+        let base = TeabloomConfig {
+            database_url: "postgres://localhost/teabloom".to_string(),
+            locale: Some("en".to_string()),
+            ..Default::default()
+        };
+        base.save_to_path(&path).expect("save base");
+
+        TeabloomConfig::save_enabled_plugins_to_path(
+            &[
+                " com.teabloom.row-inspector ".to_string(),
+                "".to_string(),
+                "com.teabloom.row-inspector".to_string(),
+                "com.example.other".to_string(),
+            ],
+            &path,
+        )
+        .expect("save enabled plugins");
+
+        let loaded = TeabloomConfig::load_from_path(&path).expect("reload");
+        assert_eq!(
+            loaded.enabled_plugins,
+            vec![
+                "com.teabloom.row-inspector".to_string(),
+                "com.example.other".to_string()
+            ]
+        );
+        assert_eq!(loaded.database_url, "postgres://localhost/teabloom");
+        assert_eq!(loaded.locale.as_deref(), Some("en"));
+
+        // Clearing back to empty omits the field and preserves other settings.
+        TeabloomConfig::save_enabled_plugins_to_path(&[], &path).expect("clear enabled plugins");
+        let after_clear = TeabloomConfig::load_from_path(&path).expect("reload after clear");
+        assert!(after_clear.enabled_plugins.is_empty());
+        assert_eq!(after_clear.locale.as_deref(), Some("en"));
+
+        let home = PathBuf::from("/tmp/fake-home");
+        assert_eq!(
+            TeabloomConfig::resolve_plugins_dir(None, Some(&home)),
+            Some(home.join(".config").join("teabloom").join("plugins"))
+        );
+        assert_eq!(
+            TeabloomConfig::resolve_plugins_dir(Some("~/my-plugins"), Some(&home)),
+            Some(home.join("my-plugins"))
+        );
+        assert_eq!(
+            TeabloomConfig::resolve_plugins_dir(Some("  /opt/tb-plugins  "), Some(&home)),
+            Some(PathBuf::from("/opt/tb-plugins"))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

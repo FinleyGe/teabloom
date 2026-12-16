@@ -49,8 +49,8 @@ P2 第一波基座（P2-1 `WorkspaceStore` 抽象）已落地，解锁 P2 第二
   - 在 P2-2a（多 Workspace Profile 管理切换与操作人审计归因，已交付）基础上，远期推进多用户账户注册/登录、应用层细粒度 RBAC 权限隔离、独立自托管服务端 API（`teabloom-server`）与多租户存储扩展。
 - [x] **[P2-4] 图片/附件列与对象存储（可选 S3 依赖）**
   - 已交付：零 DB Migration 与零新增重量级依赖落地端到端图片/附件列与可选 S3 兼容对象存储闭环。`crates/core` 新增 `ColType::Attachment`（`"attachment"`，PostgreSQL 物理列类型 `JSONB`）与 `CellValue::Attachments(Vec<AttachmentItem>)`（含 `id`/`key`/`filename`/`content_type`/`size_bytes`/`sha256`/`width`/`height`/`uploaded_at`，同步支持 `PgStore` 与 `InMemoryStore`、审计回滚、`IsEmpty`/`IsNotEmpty`/`Contains` 筛选、数量+首文件名排序、QuickJS 只读元数据数组、CSV/TSV 文件名导出与仅允许转 `Text` 的列类型转换护栏）；新增 `crates/core/src/storage.rs`（`ObjectStore` trait、`InMemoryObjectStore`、可选 Cargo feature `s3` 默认开启且 `--no-default-features` 可独立编译、复用既有 `hyper`/`hyper-rustls`/`sha2`/`url`/`chrono` 实现纯 Rust AWS SigV4 `S3ObjectStore` 支持 `HeadBucket`/`PutObject`/`GetObject`/`DeleteObject`、`AttachmentCache` 凭证安全本地缓存 `0700`/`0600` + SHA-256 校验、`https://` 与环回 `http://` 端点白名单、25 MiB / 20 附件 / 禁止空文件 / 文件名防穿越 / 禁止内联渲染 `image/svg+xml` 护栏）；`TeabloomConfig` 向后兼容扩展可选 `[storage]`（`0600` 原子写）与 `TEABLOOM_S3_*` 环境变量覆盖；`crates/mcp` 保持 22 工具向后兼容；`crates/app` 新增 `Settings → 对象存储（S3）` 配置页（密文遮罩、异步 `HeadBucket` 测试连接、保存/清除、环境变量接管提示、MCP 片段零密钥泄露）、TreeGrid / Flat Grid 紧凑微缩略图/图标 + `+N` 角标、`DetailCardPanel` 多选异步上传（含 Undo/Redo）、应用内大图预览弹窗（`Esc` 关闭）、安全另存下载（SHA-256 校验）与移除引用（不发 `DeleteObject` 保障撤销与审计回滚），完整覆盖 EN / `zh-CN` 双语与 `AppIconAssets` 注册。
-- [ ] **[P2-5b] gpui-shell（QuickJS）插件扩展宿主**
-  - 评估并接入 `gpui-shell`（QuickJS）插件宿主，支持外部自定义小组件与集成插件。
+- [x] **[P2-5b] gpui-shell（QuickJS）插件扩展宿主**
+  - 已交付：在完成 `gpui-kit 1.0.0` 升级前置基础上，在 `crates/app` 关闭 `webview` feature 接入 `gpui-shell = "1.0.0"`（`default-features = false, features = ["gpui-pre", "quickjs", "components"]`，零 DB Migration、`crates/core` 与 `crates/mcp` 零侵入）。在 `crates/core/src/config.rs` 向后兼容扩展 `enabled_plugins: Vec<String>` 与 `default_plugins_dir()`（默认 `~/.config/teabloom/plugins`，支持 `TEABLOOM_PLUGINS_DIR` 覆盖）；新增 `crates/app/src/plugins/{mod,host_module,panel}.rs` 实现零执行 `gpui-shell.json` 清单发现与 **1A 最小权限沙箱策略校验**（拒绝远程 `dependencies` 及全部 `fs`/`network`/`clipboard`/`process` 系统能力，仅允许空权限或可选插件私有 `storage`，默认禁用需手动开启）、只读 `teabloom` `HostModule`（统一走 `CoreService` 与 `TokioBridge` 暴露 `get_selection`/`list_tables`/`describe_table`/`query_rows`/`get_tree`，不暴露物理 Schema、凭证或任何写/DDL 操作）、`ShellWidgetFactory` / `ShellWidgetPanel` 接入 `DockArea` 与 `SelectionChannel` 实时联动、故障隔离双语错误卡片与重载按钮，以及 `prune_unknown_shell_panels` 布局反序列化缺失插件优雅跳过；新增 `Settings → Plugins`（EN/`zh-CN` 双语 + Dark/Light 主题）与底栏快捷开关，附带官方免编译示例插件 `plugins/examples/row-inspector/`。
 
 ---
 
@@ -70,8 +70,8 @@ P2 第一波基座（P2-1 `WorkspaceStore` 抽象）已落地，解锁 P2 第二
   - 按需接入 S3 兼容对象存储（作为 optional dependency，避免核心单机/PG 链路强绑定），支持图片/附件上传、缩略图预览与安全下载。
 - [x] **公开发布文档站（`website/`）**（P2-5a）
   - 已交付：在仓库根目录独立新建中英双语（EN `/` + `zh-CN` `/zh/`）VitePress 静态文档站 `website/`（与内部 `docs/` 与 Rust workspace 严格物理隔离），配置 Deep Tea Moss 品牌配色、Light/Dark 双主题与内置本地搜索（`provider: 'local'`），完整覆盖 Landing、快速开始、TreeGrid 与多视图、QuickJS 公式、批量操作/审计/小组件、22 个 MCP 工具与 3 客户端配置片段及 5 个官方 Skills，并补齐仅监听 `website/**` 与 `.github/workflows/docs.yml` 的 GitHub Pages 自动部署工作流。
-- [ ] **插件扩展宿主（`gpui-shell`）**（P2-5b）
-  - 评估并接入 `gpui-shell`（QuickJS）插件宿主，支持外部自定义小组件与集成插件。
+- [x] **插件扩展宿主（`gpui-shell`）**（P2-5b）
+  - 已交付：关闭 `webview` feature 接入 `gpui-shell 1.0.0` 插件宿主与 **1A 最小权限只读沙箱**、`Settings → Plugins` 管理页、故障隔离降级卡片及官方示例插件 `plugins/examples/row-inspector/`（详见上方 `## Next` 与 [docs/design.md](design.md) §6.3）。
 
 ---
 

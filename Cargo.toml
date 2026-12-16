@@ -18,6 +18,7 @@ bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
 gpui-kit = "1.0.0"
+gpui-shell = { version = "1.0.0", default-features = false, features = ["gpui-pre", "quickjs", "components"] }
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2"] }

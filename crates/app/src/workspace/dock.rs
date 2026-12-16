@@ -101,10 +101,16 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let parsed: Result<DockAreaState, _> = serde_json::from_value(layout_json);
-        let Ok(state) = parsed else {
+        let Ok(mut state) = parsed else {
             tracing::warn!("Saved DockAreaState JSON could not be parsed; keeping default layout");
             return;
         };
+
+        // Gracefully skip any persisted `shell:*` plugin panels that are disabled or uninstalled.
+        let allowed_shell_panels = self.plugin_host.enabled_panel_names();
+        if crate::plugins::prune_unknown_shell_panels(&mut state, &allowed_shell_panels) {
+            tracing::info!("Pruned missing or disabled gpui-shell plugin panels from saved dock layout");
+        }
 
         if state.version != Some(DOCK_LAYOUT_VERSION) {
             tracing::info!(
@@ -625,9 +631,9 @@ impl WorkspaceView {
 }
 
 pub(super) struct PanelLocation {
-    placement: DockPlacement,
-    panel_id: PanelId,
-    is_visible: bool,
+    pub(super) placement: DockPlacement,
+    pub(super) panel_id: PanelId,
+    pub(super) is_visible: bool,
 }
 
 pub(super) fn find_panel_by_name(

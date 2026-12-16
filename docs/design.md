@@ -397,33 +397,30 @@ ref("supplier_id")?.name ?? "未指定"
 - **`detail_of_selected`**：目标 `DetailCardPanel` 订阅源面板的 `SelectionChannel`，自动展示当前选中记录的全部字段、备注与父子上下文，支持直接编辑并回写同一个 `TableStore`。
 - **`filter_by_foreign_key`**：目标子表订阅源面板选中行的 `RowId`，自动以 `target_column_name == selected_row_id` 过滤（例如左侧选中「仓库 A」，右侧自动列出「仓库 A」下的所有库存明细）。
 
-### 6.3 面向 V0.3 `gpui-shell` 的插件扩展边界
+### 6.3 `gpui-shell`（QuickJS）插件扩展宿主（已落地 · 1A 最小权限）
 
-`gpui-kit` 官方扩展运行时 [`gpui-shell`](https://gpui-kit.com/shell)（QuickJS + `gpui-shell.json` 清单）目前处于 M0 阶段（高阶 List/Tree 等元素仍在演进，见 [Elements 文档](https://gpui-kit.com/shell/elements)）。因此采用**「内置核心视图纯 Rust + 内部先抽清晰 trait + V0.3 接入 `gpui-shell`」**策略：
+`crates/app` 已关闭 `webview` feature 接入 `gpui-shell = "1.0.0"`（`default-features = false, features = ["gpui-pre", "quickjs", "components"]`），与内置纯 Rust 高频视图共享同一 `WidgetFactory` / `DockHostRegistry` / `SelectionChannel` 边界（`crates/app/src/plugins/{mod,host_module,panel}.rs`）：
 
 ```rust
-/// 所有内置视图与未来外部插件共享的注册边界
+/// 所有内置视图与外部 `gpui-shell` 插件共享的注册边界
 pub trait WidgetFactory: Send + Sync {
     fn kind(&self) -> &'static str;
     fn create_panel(
         &self,
         widget_id: String,
         config: serde_json::Value,
-        ctx: WidgetHostContext, // 提供 TableStore 句柄、SelectionChannel、受控命令执行器
+        ctx: WidgetHostContext,
         window: &mut Window,
         cx: &mut App,
-    ) -> AnyPanelHandle;
-}
-
-/// 面向命令面板、快捷键与外部扩展插件（如自定义导入器、批量操作脚本）的命令边界
-#[async_trait]
-pub trait CommandHandler: Send + Sync {
-    fn id(&self) -> &'static str;
-    async fn execute(&self, input: serde_json::Value, core: Arc<CoreService>) -> Result<serde_json::Value>;
+    ) -> Arc<dyn BasePanelView>;
 }
 ```
 
-V0.3 引入 `gpui-shell` 时，只需新增一个 `ShellWidgetFactory` 实现上述 trait，通过 `PluginManager::discover` 扫描插件目录的 `gpui-shell.json`，即可把用户编写的 JS/TS 自定义小组件（如自定义仪表盘、看板、入库扫码面板）直接挂载进 `DockArea` 并接入 `SelectionChannel` 与 `CoreService`，**核心表格与 Dock 代码零侵入改动**。
+核心架构与安全不变量（1A 最小权限策略）：
+- **零执行发现与清单校验**：扫描 `~/.config/teabloom/plugins`（支持 `TEABLOOM_PLUGINS_DIR` 覆盖）中的 `gpui-shell.json` 清单，发现阶段零 JS 执行；强制拒绝任何声明了远程 `dependencies` 或 `fs`/`network`/`clipboard`/`process` 能力请求的插件，仅允许空系统能力或可选插件私有 `storage`；新发现插件默认禁用，启用态持久化于 `config.toml` 的 `enabled_plugins`。
+- **只读 `teabloom` `HostModule`**：通过 `TokioBridge` + `CoreService` 异步暴露 `list_tables` / `describe_table` / `query_rows` / `get_tree` 及同步 `get_selection`，仅返回逻辑表名与数据，不暴露物理 Schema、连接凭证或写库/DDL 能力。
+- **故障隔离与布局兼容**：`ShellWidgetPanel` 订阅 `SelectionChannel` / `TableState` 自动刷新，脚本语法或运行期异常时仅在插件面板内渲染双语错误卡片与「重新加载」按钮；`DockArea` 布局反序列化前通过 `prune_unknown_shell_panels` 优雅跳过已禁用或已删除的 `shell:<id>/main` 面板，避免损坏主布局。
+- **官方示例插件**：仓库内提供免编译示例 `plugins/examples/row-inspector/`。
 
 ---
 

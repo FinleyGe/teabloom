@@ -1,0 +1,8 @@
+{
+  "id": "com.teabloom.row-inspector",
+  "name": "Row Inspector",
+  "version": "0.1.0",
+  "shell-version": "1.0.0",
+  "entry": "main.js",
+  "capabilities": {}
+}

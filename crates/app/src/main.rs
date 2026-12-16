@@ -4,6 +4,7 @@ mod delegate;
 mod i18n;
 mod macos_icon;
 mod panels;
+mod plugins;
 mod runtime;
 mod sheets;
 mod theme;
@@ -52,6 +53,7 @@ assets::icon_assets!(
         FileDown,
         FileUp,
         FoldVertical,
+        FolderOpen,
         GripVertical,
         HardDrive,
         Hash,
@@ -70,10 +72,13 @@ assets::icon_assets!(
         Paperclip,
         Pencil,
         Plus,
+        Puzzle,
         Redo2,
         RefreshCw,
         Settings,
         Settings2,
+        ShieldAlert,
+        ShieldCheck,
         SlidersHorizontal,
         SortAscending,
         SortDescending,
@@ -175,6 +180,7 @@ fn main() {
         .with_assets(TeabloomAssets)
         .run(move |cx| {
             init(cx);
+            gpui_shell::init(cx);
             let initial_theme_pref = theme::ThemePreference::from_config_str(
                 TeabloomConfig::load_theme_preference().as_deref(),
             );

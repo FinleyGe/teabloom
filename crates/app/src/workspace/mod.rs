@@ -11,6 +11,7 @@ mod import_export;
 mod modals;
 mod multi_select;
 mod paste;
+mod plugins;
 mod row_drag;
 mod rows;
 mod schema_ops;
@@ -334,6 +335,7 @@ pub struct WorkspaceView {
     attachment_inflight_thumbs: HashSet<String>,
     attachment_uploading: bool,
     attachment_lightbox: Option<attachments::AttachmentLightboxState>,
+    plugin_host: crate::plugins::ShellPluginHost,
     suppress_table_select_sync: bool,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -859,11 +861,16 @@ impl WorkspaceView {
             attachment_inflight_thumbs: HashSet::new(),
             attachment_uploading: false,
             attachment_lightbox: None,
+            plugin_host: crate::plugins::ShellPluginHost::new(
+                TeabloomConfig::default_plugins_dir(),
+                TeabloomConfig::load_enabled_plugins(),
+            ),
             suppress_table_select_sync: false,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
 
+        view.register_enabled_plugin_panels(cx);
         view.install_default_layout(window, cx);
         if let Some(layout_json) = initial_layout {
             view.restore_saved_layout(layout_json, window, cx);
@@ -903,6 +910,17 @@ impl WorkspaceView {
 
     pub fn active_table_name(&self) -> &str {
         &self.active_table_name
+    }
+
+    pub fn core_service(&self) -> Option<Arc<CoreService>> {
+        match &self.db {
+            DbBackend::Ready { core, .. } => Some(core.clone()),
+            DbBackend::Connecting { .. } => None,
+        }
+    }
+
+    pub fn tokio_bridge(&self) -> TokioBridge {
+        self.tokio.clone()
     }
 
     /// True when any modal sheet, full-window settings page, command palette,

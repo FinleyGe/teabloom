@@ -4562,6 +4562,162 @@ impl Locale {
     pub fn palette_act_new_workspace(self) -> &'static str {
         self.pick("New Workspace", "新建工作区")
     }
+
+    // -----------------------------------------------------------------------
+    // gpui-shell Plugins (P2-5b)
+    // -----------------------------------------------------------------------
+
+    pub fn settings_nav_plugins(self) -> &'static str {
+        self.pick("Plugins", "插件扩展")
+    }
+
+    pub fn settings_plugins_subtitle(self) -> &'static str {
+        self.pick(
+            "Sandboxed local QuickJS widgets powered by gpui-shell (read-only data API, disabled by default).",
+            "基于 gpui-shell 的本地 QuickJS 沙箱小组件（仅只读数据接口，默认禁用需手动开启）。",
+        )
+    }
+
+    pub fn settings_plugins_dir_label(self) -> &'static str {
+        self.pick("Plugins directory", "插件目录")
+    }
+
+    pub fn settings_plugins_btn_open_dir(self) -> &'static str {
+        self.pick("Open Folder", "打开目录")
+    }
+
+    pub fn settings_plugins_btn_rescan(self) -> &'static str {
+        self.pick("Rescan", "重新扫描")
+    }
+
+    pub fn settings_plugins_sandbox_note(self) -> &'static str {
+        self.pick(
+            "Security Policy (1A): System filesystem, subprocess, network, clipboard, and remote Git dependencies are blocked. Plugins may only call Teabloom's read-only data API (and optional private storage).",
+            "安全策略（1A）：禁止访问系统文件、子进程、网络、剪贴板与远程 Git 依赖。插件仅可调用 Teabloom 只读数据接口（及可选插件私有存储）。",
+        )
+    }
+
+    pub fn settings_plugins_empty_title(self) -> &'static str {
+        self.pick("No local plugins discovered", "未发现本地插件")
+    }
+
+    pub fn settings_plugins_empty_hint(self) -> &'static str {
+        self.pick(
+            "Copy a plugin folder containing gpui-shell.json and main.js into the plugins directory (for example plugins/examples/row-inspector), then click Rescan.",
+            "将包含 gpui-shell.json 与 main.js 的插件目录放入插件目录（例如仓库自带的 plugins/examples/row-inspector），然后点击「重新扫描」。",
+        )
+    }
+
+    pub fn settings_plugins_perm_readonly(self) -> &'static str {
+        self.pick("Read-only Teabloom API", "仅 Teabloom 只读数据")
+    }
+
+    pub fn settings_plugins_perm_storage(self) -> &'static str {
+        self.pick("Private Storage", "私有存储")
+    }
+
+    pub fn settings_plugins_status_enabled(self) -> &'static str {
+        self.pick("Enabled", "已启用")
+    }
+
+    pub fn settings_plugins_status_disabled(self) -> &'static str {
+        self.pick("Disabled", "已禁用")
+    }
+
+    pub fn settings_plugins_status_blocked(self) -> &'static str {
+        self.pick("Blocked by Policy", "策略已拦截")
+    }
+
+    pub fn settings_plugins_status_invalid(self) -> &'static str {
+        self.pick("Invalid Manifest", "清单无效")
+    }
+
+    pub fn settings_plugins_btn_enable(self) -> &'static str {
+        self.pick("Enable", "启用")
+    }
+
+    pub fn settings_plugins_btn_disable(self) -> &'static str {
+        self.pick("Disable", "禁用")
+    }
+
+    pub fn settings_plugins_btn_open_panel(self) -> &'static str {
+        self.pick("Open Panel", "打开面板")
+    }
+
+    pub fn settings_plugins_btn_reload(self) -> &'static str {
+        self.pick("Reload", "重载")
+    }
+
+    pub fn settings_plugins_blocked_detail(self, violations: &str) -> String {
+        match self {
+            Locale::En => format!("Disallowed capabilities or dependencies: {violations}"),
+            Locale::ZhCn => format!("声明了不允许的系统权限或远程依赖：{violations}"),
+        }
+    }
+
+    pub fn settings_plugins_rescanned(self, count: usize) -> String {
+        match self {
+            Locale::En => format!("Scanned plugins directory: {count} plugin(s) found."),
+            Locale::ZhCn => format!("已重新扫描插件目录：共发现 {count} 个插件。"),
+        }
+    }
+
+    pub fn settings_plugins_reloaded(self, name: &str) -> String {
+        match self {
+            Locale::En => format!("Reloaded plugin \"{name}\"."),
+            Locale::ZhCn => format!("已重载插件「{name}」。"),
+        }
+    }
+
+    pub fn settings_plugins_reload_failed(self, name: &str, err: &str) -> String {
+        match self {
+            Locale::En => format!("Failed to reload \"{name}\": {err}"),
+            Locale::ZhCn => format!("重载插件「{name}」失败：{err}"),
+        }
+    }
+
+    pub fn settings_plugins_dir_opened(self, path: &str) -> String {
+        match self {
+            Locale::En => format!("Opened plugins folder: {path}"),
+            Locale::ZhCn => format!("已打开插件目录：{path}"),
+        }
+    }
+
+    pub fn settings_plugins_dir_open_failed(self, err: &str) -> String {
+        match self {
+            Locale::En => format!("Could not open plugins folder: {err}"),
+            Locale::ZhCn => format!("无法打开插件目录：{err}"),
+        }
+    }
+
+    pub fn plugin_error_title(self, name: &str) -> String {
+        match self {
+            Locale::En => format!("Plugin \"{name}\" encountered an error"),
+            Locale::ZhCn => format!("插件「{name}」运行出错"),
+        }
+    }
+
+    pub fn plugin_error_hint(self) -> &'static str {
+        self.pick(
+            "Fault isolated: your table data and built-in panels are unaffected. Fix the script and reload.",
+            "故障已隔离：主表格与内置面板不受影响。修复脚本后点击下方按钮重新加载。",
+        )
+    }
+
+    pub fn plugin_btn_reload(self) -> &'static str {
+        self.pick("Reload Plugin", "重新加载插件")
+    }
+
+    pub fn plugin_not_loaded(self) -> &'static str {
+        self.pick("Plugin is not loaded.", "插件尚未加载。")
+    }
+
+    pub fn status_toggle_plugin_panel(self, name: &str) -> String {
+        match self {
+            Locale::En => format!("Toggle plugin panel: {name}"),
+            Locale::ZhCn => format!("开关插件面板：{name}"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4968,5 +5124,47 @@ mod tests {
             assert!(!zh.is_empty());
             assert_ne!(en, zh);
         }
+    }
+
+    #[test]
+    fn plugin_host_labels_are_localized_in_en_and_zh() {
+        let pairs: Vec<(&str, &str)> = vec![
+            (Locale::En.settings_nav_plugins(), Locale::ZhCn.settings_nav_plugins()),
+            (
+                Locale::En.settings_plugins_subtitle(),
+                Locale::ZhCn.settings_plugins_subtitle(),
+            ),
+            (
+                Locale::En.settings_plugins_sandbox_note(),
+                Locale::ZhCn.settings_plugins_sandbox_note(),
+            ),
+            (
+                Locale::En.settings_plugins_btn_open_dir(),
+                Locale::ZhCn.settings_plugins_btn_open_dir(),
+            ),
+            (
+                Locale::En.settings_plugins_btn_rescan(),
+                Locale::ZhCn.settings_plugins_btn_rescan(),
+            ),
+            (
+                Locale::En.settings_plugins_status_blocked(),
+                Locale::ZhCn.settings_plugins_status_blocked(),
+            ),
+            (Locale::En.plugin_error_hint(), Locale::ZhCn.plugin_error_hint()),
+            (Locale::En.plugin_btn_reload(), Locale::ZhCn.plugin_btn_reload()),
+        ];
+        for (en, zh) in pairs {
+            assert!(!en.is_empty());
+            assert!(!zh.is_empty());
+            assert_ne!(en, zh);
+        }
+        assert_ne!(
+            Locale::En.plugin_error_title("Demo"),
+            Locale::ZhCn.plugin_error_title("Demo")
+        );
+        assert_ne!(
+            Locale::En.settings_plugins_rescanned(2),
+            Locale::ZhCn.settings_plugins_rescanned(2)
+        );
     }
 }

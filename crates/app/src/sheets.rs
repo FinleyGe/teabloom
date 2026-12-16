@@ -170,6 +170,7 @@ pub enum SettingsSection {
     Database,
     Storage,
     Mcp,
+    Plugins,
     Workspace,
     Developer,
 }
