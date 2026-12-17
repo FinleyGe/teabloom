@@ -157,6 +157,10 @@ impl Locale {
 
     // --- Native menus ---
 
+    pub fn menu_open_main_window(self) -> &'static str {
+        self.pick("Open Main Window", "打开主窗口")
+    }
+
     pub fn menu_settings(self) -> &'static str {
         self.pick("Settings…", "设置…")
     }

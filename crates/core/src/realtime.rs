@@ -142,19 +142,33 @@ async fn run_listener_loop(database_url: String, tx: mpsc::Sender<RealtimeEvent>
             return;
         }
 
-        let mut listener = match PgListener::connect(&database_url).await {
+        let connect_res = tokio::select! {
+            _ = tx.closed() => return,
+            res = PgListener::connect(&database_url) => res,
+        };
+        let mut listener = match connect_res {
             Ok(l) => l,
             Err(err) => {
                 tracing::warn!("PgListener connect failed: {err}; retrying in {backoff_ms}ms");
-                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                }
                 backoff_ms = (backoff_ms * 2).min(5_000);
                 continue;
             }
         };
 
-        if let Err(err) = listener.listen(NOTIFY_CHANNEL).await {
+        let listen_res = tokio::select! {
+            _ = tx.closed() => return,
+            res = listener.listen(NOTIFY_CHANNEL) => res,
+        };
+        if let Err(err) = listen_res {
             tracing::warn!("PgListener LISTEN failed: {err}; retrying in {backoff_ms}ms");
-            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            tokio::select! {
+                _ = tx.closed() => return,
+                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+            }
             backoff_ms = (backoff_ms * 2).min(5_000);
             continue;
         }
@@ -178,11 +192,15 @@ async fn run_listener_loop(database_url: String, tx: mpsc::Sender<RealtimeEvent>
 
             let next_notif = if let Some(deadline) = flush_deadline {
                 tokio::select! {
+                    _ = tx.closed() => return,
                     res = listener.try_recv() => Some(res),
                     _ = tokio::time::sleep_until(deadline) => None,
                 }
             } else {
-                Some(listener.try_recv().await)
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    res = listener.try_recv() => Some(res),
+                }
             };
 
             match next_notif {
@@ -316,5 +334,20 @@ mod tests {
                 table: "todos".into()
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn listener_loop_exits_promptly_when_receiver_dropped() {
+        let (tx, rx) = mpsc::channel(4);
+        let handle = tokio::spawn(run_listener_loop(
+            "postgres://127.0.0.1:1/nonexistent".to_string(),
+            tx,
+        ));
+        // Drop the receiver right away (simulating WorkspaceView drop on window close).
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("listener loop should exit promptly once receiver is dropped")
+            .expect("listener task should not panic");
     }
 }

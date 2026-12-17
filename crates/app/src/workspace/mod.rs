@@ -75,6 +75,7 @@ gpui_kit::actions!(
     teabloom,
     [
         QuitApp,
+        OpenMainWindow,
         OpenSettings,
         CloseSettings,
         OpenWelcome,

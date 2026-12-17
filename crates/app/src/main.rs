@@ -15,9 +15,9 @@ mod workspace;
 use std::borrow::Cow;
 
 use gpui_kit::{
-    AppContext as _, AssetSource, Bounds, KeyBinding, Menu, MenuItem, Result as GpuiResult,
-    SharedString, Size, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions, application,
-    assets, init, open_window, px,
+    App, AppContext as _, AssetSource, Bounds, Global, KeyBinding, Menu, MenuItem,
+    Result as GpuiResult, SharedString, Size, TitlebarOptions, WindowBounds, WindowOptions,
+    application, assets, init, open_window, px,
 };
 use teabloom_core::TeabloomConfig;
 
@@ -123,16 +123,111 @@ use crate::runtime::TokioBridge;
 use crate::workspace::{
     AddChildRow, AddSiblingRow, CancelEditCell, CheckForUpdates, CloseSettings, CollapseAllRows,
     CopySelection, DeleteSelectedRow, DuplicateSelectedRows, ExpandAllRows, ExtendSelectionDown,
-    ExtendSelectionUp, FocusFilter, IndentRow, MoveRowDown, MoveRowUp, OpenSettings, OpenWelcome,
-    OutdentRow, PasteSelection, QuitApp, RedoAction, RefreshTable, SelectAllRows, StartEditCell,
-    StartOnboarding, ToggleCommandPalette, ToggleDarkMode, ToggleExpandSelected,
-    ToggleFreezeFirstColumn, ToggleLeftSidebar, ToggleRightDock, ToggleRowNumbers,
-    ToggleRowSelection, UndoAction, WorkspaceView,
+    ExtendSelectionUp, FocusFilter, IndentRow, MoveRowDown, MoveRowUp, OpenMainWindow,
+    OpenSettings, OpenWelcome, OutdentRow, PasteSelection, QuitApp, RedoAction, RefreshTable,
+    SelectAllRows, StartEditCell, StartOnboarding, ToggleCommandPalette, ToggleDarkMode,
+    ToggleExpandSelected, ToggleFreezeFirstColumn, ToggleLeftSidebar, ToggleRightDock,
+    ToggleRowNumbers, ToggleRowSelection, UndoAction, WorkspaceView,
 };
+
+#[derive(Debug, Default)]
+struct MainWindowOpenGuard {
+    opening: bool,
+}
+
+impl Global for MainWindowOpenGuard {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReopenDecision {
+    ActivateExisting,
+    SkipAlreadyOpening,
+    OpenNewWindow,
+}
+
+fn decide_reopen_action(open_window_count: usize, opening_in_flight: bool) -> ReopenDecision {
+    if open_window_count > 0 {
+        ReopenDecision::ActivateExisting
+    } else if opening_in_flight {
+        ReopenDecision::SkipAlreadyOpening
+    } else {
+        ReopenDecision::OpenNewWindow
+    }
+}
+
+fn should_quit_on_last_window_closed(is_macos: bool, remaining_windows: usize) -> bool {
+    !is_macos && remaining_windows == 0
+}
+
+fn set_main_window_opening(cx: &mut App, opening: bool) {
+    cx.set_global(MainWindowOpenGuard { opening });
+}
+
+fn is_main_window_opening(cx: &App) -> bool {
+    cx.try_global::<MainWindowOpenGuard>()
+        .is_some_and(|guard| guard.opening)
+}
+
+fn open_main_window(tokio: TokioBridge, cx: &mut App) {
+    set_main_window_opening(cx, true);
+
+    let bounds = Bounds::centered(None, Size::new(px(1440.0), px(880.0)), cx);
+    let options = WindowOptions {
+        titlebar: Some(TitlebarOptions {
+            title: Some("Teabloom".into()),
+            ..Default::default()
+        }),
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        ..WindowOptions::default()
+    };
+
+    let open_task = open_window(options, cx, move |window, cx| {
+        let current_pref = theme::current_theme_preference(cx);
+        theme::apply_theme_preference(current_pref, Some(window), cx);
+        window
+            .observe_window_appearance(|window, cx| {
+                if theme::current_theme_preference(cx) == theme::ThemePreference::System {
+                    theme::apply_theme_preference(theme::ThemePreference::System, Some(window), cx);
+                }
+            })
+            .detach();
+        cx.new(|cx| WorkspaceView::new(tokio, window, cx))
+    });
+
+    cx.spawn(async move |cx| {
+        let result = open_task.await;
+        cx.update(|cx| {
+            set_main_window_opening(cx, false);
+        });
+        if let Err(err) = result {
+            tracing::error!("Failed to open Teabloom main window: {err:#}");
+        }
+    })
+    .detach();
+}
+
+fn reopen_or_activate_main_window(tokio: &TokioBridge, cx: &mut App) {
+    let windows = cx.windows();
+    match decide_reopen_action(windows.len(), is_main_window_opening(cx)) {
+        ReopenDecision::ActivateExisting => {
+            if let Some(existing) = windows.into_iter().next() {
+                let _ = existing.update(cx, |_, window, _| {
+                    window.activate_window();
+                });
+            }
+        }
+        ReopenDecision::SkipAlreadyOpening => {}
+        ReopenDecision::OpenNewWindow => {
+            open_main_window(tokio.clone(), cx);
+        }
+    }
+    cx.activate(true);
+}
 
 pub fn build_app_menus(locale: Locale) -> Vec<Menu> {
     vec![
         Menu::new("Teabloom").items(vec![
+            MenuItem::action(locale.menu_open_main_window(), OpenMainWindow),
+            MenuItem::separator(),
             MenuItem::action(locale.menu_settings(), OpenSettings),
             MenuItem::action(locale.menu_welcome_templates(), OpenWelcome),
             MenuItem::action(locale.menu_quick_start_guide(), StartOnboarding),
@@ -176,176 +271,164 @@ fn main() {
 
     let tokio = TokioBridge::new();
 
-    application()
-        .with_assets(TeabloomAssets)
-        .run(move |cx| {
-            init(cx);
-            gpui_shell::init(cx);
-            let initial_theme_pref = theme::ThemePreference::from_config_str(
-                TeabloomConfig::load_theme_preference().as_deref(),
-            );
-            theme::apply_theme_preference(initial_theme_pref, None, cx);
-            macos_icon::install_app_icon();
+    let app = application().with_assets(TeabloomAssets);
+    let reopen_tokio = tokio.clone();
+    app.on_reopen(move |cx| {
+        reopen_or_activate_main_window(&reopen_tokio, cx);
+    });
 
-            let initial_i18n = I18n::from_config(TeabloomConfig::load_locale_preference().as_deref());
-            let initial_locale = initial_i18n.locale;
-            cx.set_global(initial_i18n);
+    app.run(move |cx| {
+        init(cx);
+        gpui_shell::init(cx);
+        let initial_theme_pref = theme::ThemePreference::from_config_str(
+            TeabloomConfig::load_theme_preference().as_deref(),
+        );
+        theme::apply_theme_preference(initial_theme_pref, None, cx);
+        macos_icon::install_app_icon();
 
-            register_builtin_panels(cx);
+        let initial_i18n = I18n::from_config(TeabloomConfig::load_locale_preference().as_deref());
+        let initial_locale = initial_i18n.locale;
+        cx.set_global(initial_i18n);
 
-            cx.on_action(|_: &QuitApp, cx| cx.quit());
-            cx.set_menus(build_app_menus(initial_locale));
+        register_builtin_panels(cx);
 
-            cx.bind_keys([
-                KeyBinding::new("cmd-q", QuitApp, None),
-                KeyBinding::new("ctrl-q", QuitApp, None),
-                KeyBinding::new("cmd-,", OpenSettings, None),
-                KeyBinding::new("ctrl-,", OpenSettings, None),
-                KeyBinding::new("cmd-k", ToggleCommandPalette, None),
-                KeyBinding::new("ctrl-k", ToggleCommandPalette, None),
-                KeyBinding::new("escape", CloseSettings, Some("TeabloomSettings && !Input")),
-                #[cfg(target_os = "macos")]
-                KeyBinding::new("cmd-b", ToggleLeftSidebar, Some("TeabloomWorkspace")),
-                #[cfg(not(target_os = "macos"))]
-                KeyBinding::new("ctrl-b", ToggleLeftSidebar, Some("TeabloomWorkspace")),
-                #[cfg(target_os = "macos")]
-                KeyBinding::new("cmd-alt-b", ToggleRightDock, Some("TeabloomWorkspace")),
-                #[cfg(not(target_os = "macos"))]
-                KeyBinding::new("ctrl-alt-b", ToggleRightDock, Some("TeabloomWorkspace")),
-                KeyBinding::new("cmd-z", UndoAction, Some("TeabloomWorkspace && !Input")),
-                KeyBinding::new("ctrl-z", UndoAction, Some("TeabloomWorkspace && !Input")),
-                KeyBinding::new(
-                    "cmd-shift-z",
-                    RedoAction,
-                    Some("TeabloomWorkspace && !Input"),
-                ),
-                KeyBinding::new(
-                    "ctrl-shift-z",
-                    RedoAction,
-                    Some("TeabloomWorkspace && !Input"),
-                ),
-                KeyBinding::new("ctrl-y", RedoAction, Some("TeabloomWorkspace && !Input")),
-                KeyBinding::new("cmd-f", FocusFilter, Some("TeabloomWorkspace")),
-                KeyBinding::new("ctrl-f", FocusFilter, Some("TeabloomWorkspace")),
-                KeyBinding::new("cmd-r", RefreshTable, Some("TeabloomWorkspace && !Input")),
-                KeyBinding::new("ctrl-r", RefreshTable, Some("TeabloomWorkspace && !Input")),
-                KeyBinding::new(
-                    "enter",
-                    StartEditCell,
-                    Some("TeabloomGrid && DataTable && !Input"),
-                ),
-                KeyBinding::new(
-                    "f2",
-                    StartEditCell,
-                    Some("TeabloomGrid && DataTable && !Input"),
-                ),
-                KeyBinding::new("escape", CancelEditCell, Some("TeabloomGrid && DataTable")),
-                KeyBinding::new("escape", CancelEditCell, Some("TeabloomGrid && !Input")),
-                KeyBinding::new(
-                    "space",
-                    ToggleExpandSelected,
-                    Some("TeabloomGrid && DataTable && !Input"),
-                ),
-                KeyBinding::new(
-                    "shift-space",
-                    ToggleRowSelection,
-                    Some("TeabloomGrid && !Input"),
-                ),
-                KeyBinding::new("cmd-a", SelectAllRows, Some("TeabloomGrid && !Input")),
-                KeyBinding::new("ctrl-a", SelectAllRows, Some("TeabloomGrid && !Input")),
-                KeyBinding::new("shift-up", ExtendSelectionUp, Some("TeabloomGrid && !Input")),
-                KeyBinding::new(
-                    "shift-down",
-                    ExtendSelectionDown,
-                    Some("TeabloomGrid && !Input"),
-                ),
-                KeyBinding::new("cmd-c", CopySelection, Some("TeabloomGrid && !Input")),
-                KeyBinding::new("ctrl-c", CopySelection, Some("TeabloomGrid && !Input")),
-                KeyBinding::new("cmd-v", PasteSelection, Some("TeabloomGrid && !Input")),
-                KeyBinding::new("ctrl-v", PasteSelection, Some("TeabloomGrid && !Input")),
-                KeyBinding::new(
-                    "cmd-d",
-                    DuplicateSelectedRows,
-                    Some("TeabloomGrid && !Input"),
-                ),
-                KeyBinding::new(
-                    "ctrl-d",
-                    DuplicateSelectedRows,
-                    Some("TeabloomGrid && !Input"),
-                ),
-                KeyBinding::new(
-                    "cmd-shift-e",
-                    ExpandAllRows,
-                    Some("TeabloomGrid && !Input"),
-                ),
-                KeyBinding::new(
-                    "ctrl-shift-e",
-                    ExpandAllRows,
-                    Some("TeabloomGrid && !Input"),
-                ),
-                KeyBinding::new(
-                    "cmd-shift-c",
-                    CollapseAllRows,
-                    Some("TeabloomGrid && !Input"),
-                ),
-                KeyBinding::new(
-                    "ctrl-shift-c",
-                    CollapseAllRows,
-                    Some("TeabloomGrid && !Input"),
-                ),
-                KeyBinding::new("cmd-n", AddSiblingRow, Some("TeabloomGrid && !Input")),
-                KeyBinding::new("ctrl-n", AddSiblingRow, Some("TeabloomGrid && !Input")),
-                KeyBinding::new("cmd-shift-n", AddChildRow, Some("TeabloomGrid && !Input")),
-                KeyBinding::new("ctrl-shift-n", AddChildRow, Some("TeabloomGrid && !Input")),
-                KeyBinding::new(
-                    "cmd-backspace",
-                    DeleteSelectedRow,
-                    Some("TeabloomGrid && !Input"),
-                ),
-                KeyBinding::new(
-                    "ctrl-backspace",
-                    DeleteSelectedRow,
-                    Some("TeabloomGrid && !Input"),
-                ),
-                KeyBinding::new("delete", DeleteSelectedRow, Some("TeabloomGrid && !Input")),
-                KeyBinding::new("alt-up", MoveRowUp, Some("TeabloomGrid && !Input")),
-                KeyBinding::new("alt-down", MoveRowDown, Some("TeabloomGrid && !Input")),
-                KeyBinding::new("cmd-]", IndentRow, Some("TeabloomGrid && !Input")),
-                KeyBinding::new("ctrl-]", IndentRow, Some("TeabloomGrid && !Input")),
-                KeyBinding::new("cmd-[", OutdentRow, Some("TeabloomGrid && !Input")),
-                KeyBinding::new("ctrl-[", OutdentRow, Some("TeabloomGrid && !Input")),
-            ]);
-
-            let bounds = Bounds::centered(None, Size::new(px(1440.0), px(880.0)), cx);
-            let options = WindowOptions {
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Teabloom".into()),
-                    ..Default::default()
-                }),
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..WindowOptions::default()
-            };
-
-            let bridge = tokio.clone();
-            open_window(options, cx, move |window, cx| {
-                theme::apply_theme_preference(initial_theme_pref, Some(window), cx);
-                window
-                    .observe_window_appearance(|window, cx| {
-                        if theme::current_theme_preference(cx) == theme::ThemePreference::System {
-                            theme::apply_theme_preference(
-                                theme::ThemePreference::System,
-                                Some(window),
-                                cx,
-                            );
-                        }
-                    })
-                    .detach();
-                cx.new(|cx| WorkspaceView::new(bridge, window, cx))
-            })
-            .detach_and_log_err(cx);
-
-            cx.activate(true);
+        let open_action_tokio = tokio.clone();
+        cx.on_action(move |_: &OpenMainWindow, cx| {
+            reopen_or_activate_main_window(&open_action_tokio, cx);
         });
+        cx.on_action(|_: &QuitApp, cx| cx.quit());
+        cx.on_window_closed(|cx, _window_id| {
+            if should_quit_on_last_window_closed(cfg!(target_os = "macos"), cx.windows().len()) {
+                cx.quit();
+            }
+        })
+        .detach();
+        cx.set_menus(build_app_menus(initial_locale));
+
+        cx.bind_keys([
+            KeyBinding::new("cmd-n", OpenMainWindow, None),
+            KeyBinding::new("cmd-q", QuitApp, None),
+            KeyBinding::new("ctrl-q", QuitApp, None),
+            KeyBinding::new("cmd-,", OpenSettings, None),
+            KeyBinding::new("ctrl-,", OpenSettings, None),
+            KeyBinding::new("cmd-k", ToggleCommandPalette, None),
+            KeyBinding::new("ctrl-k", ToggleCommandPalette, None),
+            KeyBinding::new("escape", CloseSettings, Some("TeabloomSettings && !Input")),
+            #[cfg(target_os = "macos")]
+            KeyBinding::new("cmd-b", ToggleLeftSidebar, Some("TeabloomWorkspace")),
+            #[cfg(not(target_os = "macos"))]
+            KeyBinding::new("ctrl-b", ToggleLeftSidebar, Some("TeabloomWorkspace")),
+            #[cfg(target_os = "macos")]
+            KeyBinding::new("cmd-alt-b", ToggleRightDock, Some("TeabloomWorkspace")),
+            #[cfg(not(target_os = "macos"))]
+            KeyBinding::new("ctrl-alt-b", ToggleRightDock, Some("TeabloomWorkspace")),
+            KeyBinding::new("cmd-z", UndoAction, Some("TeabloomWorkspace && !Input")),
+            KeyBinding::new("ctrl-z", UndoAction, Some("TeabloomWorkspace && !Input")),
+            KeyBinding::new(
+                "cmd-shift-z",
+                RedoAction,
+                Some("TeabloomWorkspace && !Input"),
+            ),
+            KeyBinding::new(
+                "ctrl-shift-z",
+                RedoAction,
+                Some("TeabloomWorkspace && !Input"),
+            ),
+            KeyBinding::new("ctrl-y", RedoAction, Some("TeabloomWorkspace && !Input")),
+            KeyBinding::new("cmd-f", FocusFilter, Some("TeabloomWorkspace")),
+            KeyBinding::new("ctrl-f", FocusFilter, Some("TeabloomWorkspace")),
+            KeyBinding::new("cmd-r", RefreshTable, Some("TeabloomWorkspace && !Input")),
+            KeyBinding::new("ctrl-r", RefreshTable, Some("TeabloomWorkspace && !Input")),
+            KeyBinding::new(
+                "enter",
+                StartEditCell,
+                Some("TeabloomGrid && DataTable && !Input"),
+            ),
+            KeyBinding::new(
+                "f2",
+                StartEditCell,
+                Some("TeabloomGrid && DataTable && !Input"),
+            ),
+            KeyBinding::new("escape", CancelEditCell, Some("TeabloomGrid && DataTable")),
+            KeyBinding::new("escape", CancelEditCell, Some("TeabloomGrid && !Input")),
+            KeyBinding::new(
+                "space",
+                ToggleExpandSelected,
+                Some("TeabloomGrid && DataTable && !Input"),
+            ),
+            KeyBinding::new(
+                "shift-space",
+                ToggleRowSelection,
+                Some("TeabloomGrid && !Input"),
+            ),
+            KeyBinding::new("cmd-a", SelectAllRows, Some("TeabloomGrid && !Input")),
+            KeyBinding::new("ctrl-a", SelectAllRows, Some("TeabloomGrid && !Input")),
+            KeyBinding::new(
+                "shift-up",
+                ExtendSelectionUp,
+                Some("TeabloomGrid && !Input"),
+            ),
+            KeyBinding::new(
+                "shift-down",
+                ExtendSelectionDown,
+                Some("TeabloomGrid && !Input"),
+            ),
+            KeyBinding::new("cmd-c", CopySelection, Some("TeabloomGrid && !Input")),
+            KeyBinding::new("ctrl-c", CopySelection, Some("TeabloomGrid && !Input")),
+            KeyBinding::new("cmd-v", PasteSelection, Some("TeabloomGrid && !Input")),
+            KeyBinding::new("ctrl-v", PasteSelection, Some("TeabloomGrid && !Input")),
+            KeyBinding::new(
+                "cmd-d",
+                DuplicateSelectedRows,
+                Some("TeabloomGrid && !Input"),
+            ),
+            KeyBinding::new(
+                "ctrl-d",
+                DuplicateSelectedRows,
+                Some("TeabloomGrid && !Input"),
+            ),
+            KeyBinding::new("cmd-shift-e", ExpandAllRows, Some("TeabloomGrid && !Input")),
+            KeyBinding::new(
+                "ctrl-shift-e",
+                ExpandAllRows,
+                Some("TeabloomGrid && !Input"),
+            ),
+            KeyBinding::new(
+                "cmd-shift-c",
+                CollapseAllRows,
+                Some("TeabloomGrid && !Input"),
+            ),
+            KeyBinding::new(
+                "ctrl-shift-c",
+                CollapseAllRows,
+                Some("TeabloomGrid && !Input"),
+            ),
+            KeyBinding::new("cmd-n", AddSiblingRow, Some("TeabloomGrid && !Input")),
+            KeyBinding::new("ctrl-n", AddSiblingRow, Some("TeabloomGrid && !Input")),
+            KeyBinding::new("cmd-shift-n", AddChildRow, Some("TeabloomGrid && !Input")),
+            KeyBinding::new("ctrl-shift-n", AddChildRow, Some("TeabloomGrid && !Input")),
+            KeyBinding::new(
+                "cmd-backspace",
+                DeleteSelectedRow,
+                Some("TeabloomGrid && !Input"),
+            ),
+            KeyBinding::new(
+                "ctrl-backspace",
+                DeleteSelectedRow,
+                Some("TeabloomGrid && !Input"),
+            ),
+            KeyBinding::new("delete", DeleteSelectedRow, Some("TeabloomGrid && !Input")),
+            KeyBinding::new("alt-up", MoveRowUp, Some("TeabloomGrid && !Input")),
+            KeyBinding::new("alt-down", MoveRowDown, Some("TeabloomGrid && !Input")),
+            KeyBinding::new("cmd-]", IndentRow, Some("TeabloomGrid && !Input")),
+            KeyBinding::new("ctrl-]", IndentRow, Some("TeabloomGrid && !Input")),
+            KeyBinding::new("cmd-[", OutdentRow, Some("TeabloomGrid && !Input")),
+            KeyBinding::new("ctrl-[", OutdentRow, Some("TeabloomGrid && !Input")),
+        ]);
+
+        open_main_window(tokio, cx);
+        cx.activate(true);
+    });
 }
 
 #[cfg(test)]
@@ -437,6 +520,62 @@ mod tests {
                 "missing SVG asset for {:?} at {}",
                 icon,
                 path
+            );
+        }
+    }
+
+    #[test]
+    fn reopen_decision_opens_only_when_no_windows_and_not_opening() {
+        assert_eq!(
+            decide_reopen_action(0, false),
+            ReopenDecision::OpenNewWindow
+        );
+        assert_eq!(
+            decide_reopen_action(0, true),
+            ReopenDecision::SkipAlreadyOpening
+        );
+        assert_eq!(
+            decide_reopen_action(1, false),
+            ReopenDecision::ActivateExisting
+        );
+        assert_eq!(
+            decide_reopen_action(2, true),
+            ReopenDecision::ActivateExisting
+        );
+    }
+
+    #[test]
+    fn last_window_closed_quits_only_off_macos() {
+        // macOS keeps the app resident in the Dock when all windows close.
+        assert!(!should_quit_on_last_window_closed(true, 0));
+        assert!(!should_quit_on_last_window_closed(true, 1));
+        // Linux / non-macOS quits once the last window closes to avoid headless zombie processes.
+        assert!(should_quit_on_last_window_closed(false, 0));
+        assert!(!should_quit_on_last_window_closed(false, 1));
+    }
+
+    #[test]
+    fn app_menus_include_open_main_window_and_quit_in_both_locales() {
+        for locale in [Locale::En, Locale::ZhCn] {
+            let menus = build_app_menus(locale);
+            assert_eq!(menus.len(), 3);
+            let app_menu = &menus[0];
+            assert_eq!(app_menu.name.as_ref(), "Teabloom");
+            assert!(
+                app_menu.items.iter().any(|item| matches!(
+                    item,
+                    MenuItem::Action { name, .. } if name.as_ref() == locale.menu_open_main_window()
+                )),
+                "Teabloom menu missing Open Main Window for {:?}",
+                locale
+            );
+            assert!(
+                app_menu.items.iter().any(|item| matches!(
+                    item,
+                    MenuItem::Action { name, .. } if name.as_ref() == locale.menu_quit()
+                )),
+                "Teabloom menu missing Quit for {:?}",
+                locale
             );
         }
     }
