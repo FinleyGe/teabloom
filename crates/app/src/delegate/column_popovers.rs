@@ -228,6 +228,8 @@ pub(super) fn render_quick_add_col_popover(
 
     v_flex()
         .w_full()
+        .min_w_0()
+        .whitespace_normal()
         .gap(px(10.0))
         .on_action(cx.listener(
             |state, _: &gpui_kit::component::input::Escape, window, cx| {
@@ -364,7 +366,16 @@ pub(super) fn render_quick_add_col_popover(
             )
         })
         .when_some(error_text, |el, msg| {
-            el.child(div().text_xs().text_color(err_color).child(msg))
+            el.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .overflow_hidden()
+                    .text_xs()
+                    .text_color(err_color)
+                    .child(msg),
+            )
         })
         .child(
             h_flex()
@@ -532,6 +543,7 @@ pub(super) fn render_edit_col_popover(
 
             v_flex()
                 .w_full()
+                .min_w_0()
                 .gap(px(9.0))
                 .child(Input::new(&display_name_input).small())
                 .when_some(type_grid, |el, grid| {
@@ -559,7 +571,16 @@ pub(super) fn render_edit_col_popover(
                             format!("将 {from_ty} 转换为 {to_ty}：无法解析的已有值将被清空。")
                         }
                     };
-                    el.child(div().text_xs().text_color(warn_color).child(msg))
+                    el.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .overflow_hidden()
+                            .text_xs()
+                            .text_color(warn_color)
+                            .child(msg),
+                    )
                 })
                 .when(is_formula, |el| {
                     el.child(
@@ -1148,6 +1169,8 @@ pub(super) fn render_edit_col_popover(
 
     v_flex()
         .w_full()
+        .min_w_0()
+        .whitespace_normal()
         .gap(px(10.0))
         .on_action(cx.listener(
             |state, _: &gpui_kit::component::input::Escape, window, cx| {
@@ -1184,7 +1207,16 @@ pub(super) fn render_edit_col_popover(
         .child(tab_strip)
         .child(body)
         .when_some(error_text, |el, msg| {
-            el.child(div().text_xs().text_color(err_color).child(msg))
+            el.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .overflow_hidden()
+                    .text_xs()
+                    .text_color(err_color)
+                    .child(msg),
+            )
         })
         .child(
             h_flex()

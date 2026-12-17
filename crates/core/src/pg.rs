@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
+use std::str::FromStr;
 
 use chrono::{DateTime, NaiveDate, Utc};
-use sqlx::postgres::{PgPoolOptions, PgRow};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow};
 use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 
 use crate::error::{CoreError, Result};
@@ -37,9 +38,15 @@ pub struct PgStore {
 
 impl PgStore {
     pub async fn connect(database_url: &str) -> Result<Self> {
+        let connect_options = PgConnectOptions::from_str(database_url)?
+            // Teabloom executes dynamic DDL (ALTER TABLE ... ADD/DROP/ALTER COLUMN) on
+            // `teabloom_data.<table>` at runtime. Disabling sqlx's per-connection prepared
+            // statement cache prevents PostgreSQL `0A000: cached plan must not change result type`
+            // when a subsequent query reuses the same SQL text after a column type change.
+            .statement_cache_capacity(0);
         let pool = PgPoolOptions::new()
             .max_connections(8)
-            .connect(database_url)
+            .connect_with(connect_options)
             .await?;
         Ok(Self {
             pool,
@@ -1148,63 +1155,7 @@ impl PgStore {
             if old_sql != new_sql {
                 let fq_table = qualified_data_table(table_name)?;
                 let qcol = quote_ident(col_name)?;
-                let using_expr = match (cur_type, next_type) {
-                    (ColType::Attachment, ColType::Text) => {
-                        format!(
-                            "CASE WHEN {qcol} IS NULL THEN NULL \
-                             ELSE (SELECT string_agg(elem->>'filename', ', ') \
-                             FROM jsonb_array_elements({qcol}) AS elem) END"
-                        )
-                    }
-                    (
-                        ColType::MultiSelect,
-                        ColType::Text | ColType::Url | ColType::SingleSelect,
-                    ) => {
-                        format!("array_to_string({qcol}, ', ')")
-                    }
-                    (_, ColType::Text | ColType::Url | ColType::SingleSelect) => {
-                        format!("{qcol}::TEXT")
-                    }
-                    (ColType::Number, ColType::Integer | ColType::Reference) => {
-                        format!("ROUND({qcol})::BIGINT")
-                    }
-                    (ColType::Boolean, ColType::Integer | ColType::Reference) => {
-                        format!("CASE WHEN {qcol} THEN 1::BIGINT ELSE 0::BIGINT END")
-                    }
-                    (_, ColType::Integer | ColType::Reference) => {
-                        format!(
-                            "NULLIF(regexp_replace({qcol}::TEXT, '[^0-9\\-]', '', 'g'), '')::BIGINT"
-                        )
-                    }
-                    (ColType::Integer | ColType::Reference, ColType::Number) => {
-                        format!("{qcol}::DOUBLE PRECISION")
-                    }
-                    (ColType::Boolean, ColType::Number) => {
-                        format!("CASE WHEN {qcol} THEN 1.0::DOUBLE PRECISION ELSE 0.0::DOUBLE PRECISION END")
-                    }
-                    (_, ColType::Number) => {
-                        format!("NULLIF(trim({qcol}::TEXT), '')::DOUBLE PRECISION")
-                    }
-                    (ColType::Integer | ColType::Number | ColType::Reference, ColType::Boolean) => {
-                        format!("({qcol} <> 0)")
-                    }
-                    (_, ColType::Boolean) => {
-                        format!(
-                            "CASE WHEN {qcol} IS NULL OR trim({qcol}::TEXT) = '' THEN NULL \
-                             ELSE lower(trim({qcol}::TEXT)) IN ('true', 't', '1', 'yes', 'y') END"
-                        )
-                    }
-                    (_, ColType::Date) => format!("NULLIF(trim({qcol}::TEXT), '')::DATE"),
-                    (_, ColType::MultiSelect) => {
-                        format!(
-                            "CASE WHEN {qcol} IS NULL OR trim({qcol}::TEXT) = '' \
-                             THEN ARRAY[]::TEXT[] ELSE string_to_array({qcol}::TEXT, ',') END"
-                        )
-                    }
-                    (_, ColType::Attachment | ColType::Formula | ColType::CreatedAt | ColType::UpdatedAt) => {
-                        unreachable!()
-                    }
-                };
+                let using_expr = build_column_type_using_expr(cur_type, next_type, &qcol);
                 let alter_sql = format!(
                     "ALTER TABLE {fq_table} ALTER COLUMN {qcol} TYPE {new_sql} USING {using_expr}"
                 );
@@ -4021,5 +3972,170 @@ impl crate::store::WorkspaceStore for PgStore {
 
     async fn seed_stress_table(&self, table_name: &str, total_rows: usize) -> Result<usize> {
         PgStore::seed_stress_table(self, table_name, total_rows).await
+    }
+}
+
+/// Build a PostgreSQL `ALTER COLUMN ... TYPE ... USING <expr>` expression that safely converts
+/// existing values and turns any unparseable or out-of-range values into `NULL` (aligned with
+/// SQLite `CellValue::parse_from_input(...).unwrap_or(CellValue::Null)` and the UI notice).
+///
+/// Uses nested `CASE WHEN` guards around casts (`::INT`, `::NUMERIC`, `::BIGINT`, `::DOUBLE PRECISION`,
+/// `::DATE`) because PostgreSQL does not guarantee left-to-right short-circuiting of `AND` inside a
+/// single `WHEN` predicate.
+fn build_column_type_using_expr(cur_type: ColType, next_type: ColType, qcol: &str) -> String {
+    match (cur_type, next_type) {
+        (ColType::Attachment, ColType::Text) => {
+            format!(
+                "CASE WHEN {qcol} IS NULL THEN NULL \
+                 ELSE (SELECT string_agg(elem->>'filename', ', ') \
+                 FROM jsonb_array_elements({qcol}) AS elem) END"
+            )
+        }
+        (ColType::MultiSelect, ColType::Text | ColType::Url | ColType::SingleSelect) => {
+            format!("array_to_string({qcol}, ', ')")
+        }
+        (_, ColType::Text | ColType::Url | ColType::SingleSelect) => {
+            format!("{qcol}::TEXT")
+        }
+        (ColType::Number, ColType::Integer | ColType::Reference) => {
+            format!(
+                "CASE WHEN {qcol} IS NOT NULL AND {qcol} = {qcol} \
+                 AND {qcol} >= -9223372036854775808.0::DOUBLE PRECISION \
+                 AND {qcol} < 9223372036854775808.0::DOUBLE PRECISION THEN \
+                   CASE WHEN ROUND({qcol}::NUMERIC) BETWEEN -9223372036854775808 AND 9223372036854775807 \
+                   THEN ROUND({qcol}::NUMERIC)::BIGINT ELSE NULL END \
+                 ELSE NULL END"
+            )
+        }
+        (ColType::Boolean, ColType::Integer | ColType::Reference) => {
+            format!(
+                "CASE WHEN {qcol} IS NULL THEN NULL \
+                 WHEN {qcol} THEN 1::BIGINT ELSE 0::BIGINT END"
+            )
+        }
+        (
+            ColType::Date | ColType::MultiSelect | ColType::Attachment,
+            ColType::Integer | ColType::Reference,
+        ) => "NULL::BIGINT".to_string(),
+        (_, ColType::Integer | ColType::Reference) => {
+            format!(
+                "CASE WHEN {qcol} IS NOT NULL \
+                 AND regexp_replace(trim({qcol}::TEXT), '^#', '') ~ '^[+-]?[0-9]+$' THEN \
+                   CASE WHEN regexp_replace(trim({qcol}::TEXT), '^#', '')::NUMERIC \
+                        BETWEEN -9223372036854775808 AND 9223372036854775807 \
+                   THEN regexp_replace(trim({qcol}::TEXT), '^#', '')::BIGINT ELSE NULL END \
+                 ELSE NULL END"
+            )
+        }
+        (ColType::Integer | ColType::Reference, ColType::Number) => {
+            format!("{qcol}::DOUBLE PRECISION")
+        }
+        (ColType::Boolean, ColType::Number) => {
+            format!(
+                "CASE WHEN {qcol} IS NULL THEN NULL \
+                 WHEN {qcol} THEN 1.0::DOUBLE PRECISION ELSE 0.0::DOUBLE PRECISION END"
+            )
+        }
+        (ColType::Date | ColType::MultiSelect | ColType::Attachment, ColType::Number) => {
+            "NULL::DOUBLE PRECISION".to_string()
+        }
+        (_, ColType::Number) => {
+            format!(
+                "CASE WHEN {qcol} IS NOT NULL \
+                 AND trim({qcol}::TEXT) ~ '^[+-]?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][+-]?[0-9]{{1,4}})?$' THEN \
+                   CASE WHEN trim({qcol}::TEXT)::NUMERIC BETWEEN -1e307 AND 1e307 \
+                   THEN trim({qcol}::TEXT)::DOUBLE PRECISION ELSE NULL END \
+                 ELSE NULL END"
+            )
+        }
+        (ColType::Integer | ColType::Number | ColType::Reference, ColType::Boolean) => {
+            format!("CASE WHEN {qcol} IS NULL THEN NULL ELSE ({qcol} <> 0) END")
+        }
+        (_, ColType::Boolean) => {
+            format!(
+                "CASE WHEN {qcol} IS NULL OR trim({qcol}::TEXT) = '' THEN NULL \
+                 WHEN lower(trim({qcol}::TEXT)) IN ('true', 't', '1', 'yes', 'y', 'on') THEN TRUE \
+                 WHEN lower(trim({qcol}::TEXT)) IN ('false', 'f', '0', 'no', 'n', 'off') THEN FALSE \
+                 ELSE NULL END"
+            )
+        }
+        (
+            ColType::Number
+            | ColType::Integer
+            | ColType::Boolean
+            | ColType::Reference
+            | ColType::MultiSelect
+            | ColType::Attachment,
+            ColType::Date,
+        ) => "NULL::DATE".to_string(),
+        (_, ColType::Date) => {
+            format!(
+                "CASE WHEN {qcol} IS NOT NULL \
+                 AND trim({qcol}::TEXT) ~ '^[0-9]{{4}}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$' THEN \
+                   CASE WHEN substr(trim({qcol}::TEXT), 1, 4)::INT >= 1 AND (\
+                     substr(trim({qcol}::TEXT), 6, 2)::INT IN (1, 3, 5, 7, 8, 10, 12) \
+                     OR (substr(trim({qcol}::TEXT), 6, 2)::INT IN (4, 6, 9, 11) \
+                         AND substr(trim({qcol}::TEXT), 9, 2)::INT <= 30) \
+                     OR (substr(trim({qcol}::TEXT), 6, 2)::INT = 2 AND (\
+                         substr(trim({qcol}::TEXT), 9, 2)::INT <= 28 \
+                         OR (substr(trim({qcol}::TEXT), 9, 2)::INT = 29 AND (\
+                             (substr(trim({qcol}::TEXT), 1, 4)::INT % 4 = 0 \
+                              AND substr(trim({qcol}::TEXT), 1, 4)::INT % 100 <> 0) \
+                             OR substr(trim({qcol}::TEXT), 1, 4)::INT % 400 = 0))\
+                       ))\
+                   ) THEN trim({qcol}::TEXT)::DATE ELSE NULL END \
+                 ELSE NULL END"
+            )
+        }
+        (_, ColType::MultiSelect) => {
+            format!(
+                "CASE WHEN {qcol} IS NULL OR trim({qcol}::TEXT) = '' \
+                 THEN ARRAY[]::TEXT[] ELSE string_to_array({qcol}::TEXT, ',') END"
+            )
+        }
+        (_, ColType::Attachment | ColType::Formula | ColType::CreatedAt | ColType::UpdatedAt) => {
+            unreachable!()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn using_expr_non_text_to_date_is_null_date() {
+        for ty in [
+            ColType::Number,
+            ColType::Integer,
+            ColType::Boolean,
+            ColType::Reference,
+            ColType::MultiSelect,
+        ] {
+            assert_eq!(
+                build_column_type_using_expr(ty, ColType::Date, "\"estimate_hours\""),
+                "NULL::DATE"
+            );
+        }
+    }
+
+    #[test]
+    fn using_expr_text_to_date_validates_calendar_with_nested_case() {
+        let expr = build_column_type_using_expr(ColType::Text, ColType::Date, "\"due\"");
+        assert!(expr.contains("^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$"));
+        assert!(expr.contains("::DATE ELSE NULL END"));
+        assert!(expr.contains("% 400 = 0"));
+    }
+
+    #[test]
+    fn using_expr_text_to_integer_and_number_guard_casts_with_case() {
+        let int_expr = build_column_type_using_expr(ColType::Text, ColType::Integer, "\"qty\"");
+        assert!(int_expr.contains("^[+-]?[0-9]+$"));
+        assert!(int_expr.contains("-9223372036854775808 AND 9223372036854775807"));
+        assert!(int_expr.contains("ELSE NULL END"));
+
+        let num_expr = build_column_type_using_expr(ColType::Text, ColType::Number, "\"price\"");
+        assert!(num_expr.contains("BETWEEN -1e307 AND 1e307"));
+        assert!(num_expr.contains("::DOUBLE PRECISION ELSE NULL END"));
     }
 }

@@ -2189,3 +2189,357 @@ async fn pg_drop_column_prunes_view_configs_and_handles_formula_refs() {
     })
     .await;
 }
+
+#[tokio::test]
+#[ignore = "Requires TEABLOOM_TEST_ADMIN_URL"]
+async fn pg_column_type_alter_cached_plan_and_safe_conversion() {
+    use chrono::NaiveDate;
+    use teabloom_core::ColumnUpdatePatch;
+
+    with_temp_db("col_alter_plan", |db_url| async move {
+        let core = connect_and_init(&db_url).await;
+
+        let col = |name: &str, display_name: &str, col_type: ColType| NewColumnDef {
+            name: name.into(),
+            display_name: display_name.into(),
+            col_type,
+            is_formula: false,
+            formula_expr: None,
+            options: ColumnOptions::default(),
+            width_px: 140.0,
+        };
+        let def = NewTableDef {
+            name: "alter_plan_tasks".into(),
+            display_name: "Alter Plan Tasks".into(),
+            tree_enabled: true,
+            primary_column_name: Some("title".into()),
+            columns: vec![
+                col("title", "Title", ColType::Text),
+                col("estimate_hours", "Estimate Hours", ColType::Number),
+                col("due_text", "Due Text", ColType::Text),
+                col("count_text", "Count Text", ColType::Text),
+                col("score_text", "Score Text", ColType::Text),
+                col("flag_text", "Flag Text", ColType::Text),
+            ],
+        };
+        core.create_table(&def).await.expect("create table");
+
+        // Insert rows with mixed valid and unparseable values across all target types.
+        let r1 = core
+            .create_row_json(
+                "alter_plan_tasks",
+                &Map::from_iter([
+                    ("title".into(), json!("Row 1")),
+                    ("estimate_hours".into(), json!(2.5)),
+                    ("due_text".into(), json!("2026-04-17")),
+                    ("count_text".into(), json!("42")),
+                    ("score_text".into(), json!("12.75")),
+                    ("flag_text".into(), json!("yes")),
+                ]),
+                None,
+                None,
+            )
+            .await
+            .expect("create r1");
+
+        let r2 = core
+            .create_row_json(
+                "alter_plan_tasks",
+                &Map::from_iter([
+                    ("title".into(), json!("Row 2")),
+                    ("estimate_hours".into(), json!(8.0)),
+                    ("due_text".into(), json!("2026-02-31")), // invalid Gregorian date
+                    ("count_text".into(), json!("not-a-number")),
+                    ("score_text".into(), json!("abc")),
+                    ("flag_text".into(), json!("maybe")),
+                ]),
+                None,
+                None,
+            )
+            .await
+            .expect("create r2");
+
+        let r3 = core
+            .create_row_json(
+                "alter_plan_tasks",
+                &Map::from_iter([
+                    ("title".into(), json!("Row 3")),
+                    ("due_text".into(), json!("2024-02-29")), // valid leap day
+                    ("count_text".into(), json!("#-17")),
+                    ("score_text".into(), json!("1.5e2")),
+                    ("flag_text".into(), json!("off")),
+                ]),
+                None,
+                None,
+            )
+            .await
+            .expect("create r3");
+
+        let r4 = core
+            .create_row_json(
+                "alter_plan_tasks",
+                &Map::from_iter([
+                    ("title".into(), json!("Row 4")),
+                    ("estimate_hours".into(), json!(0.0)),
+                    ("due_text".into(), json!("2025-02-29")), // non-leap year Feb 29
+                    ("count_text".into(), json!("999999999999999999999999")),
+                    ("score_text".into(), json!("1e500")),
+                    ("flag_text".into(), json!("false")),
+                ]),
+                None,
+                None,
+            )
+            .await
+            .expect("create r4");
+
+        // Warm up the same PgStore connection pool with repeated load_table + row writes
+        // (historically this populated sqlx's prepared statement cache and triggered
+        // `cached plan must not change result type` after ALTER COLUMN TYPE).
+        for _ in 0..8 {
+            let (snap, _, _) = core
+                .load_evaluated_snapshot("alter_plan_tasks")
+                .await
+                .expect("warmup load");
+            assert_eq!(snap.total_rows(), 4);
+        }
+        let r1_updated = core
+            .update_row_json(
+                "alter_plan_tasks",
+                r1.id,
+                &Map::from_iter([("estimate_hours".into(), json!(4.5))]),
+                Some(r1.row_version),
+            )
+            .await
+            .expect("warmup update row");
+
+        // 1) Number -> Date on non-null values (e.g. 4.5, 8.0, 0.0): must succeed with zero
+        //    `cached plan` error and clear all unparseable values to NULL.
+        core.update_column(
+            "alter_plan_tasks",
+            "estimate_hours",
+            &ColumnUpdatePatch {
+                col_type: Some(ColType::Date),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("alter estimate_hours Number -> Date");
+
+        let (snap, _, _) = core
+            .load_evaluated_snapshot("alter_plan_tasks")
+            .await
+            .expect("load_table immediately after Number -> Date");
+        for rid in [r1.id, r2.id, r3.id, r4.id] {
+            assert_eq!(
+                snap.cell_value_by_name(rid, "estimate_hours"),
+                &CellValue::Null
+            );
+        }
+
+        // Write a real Date value and create a new row immediately after ALTER to verify
+        // PL/pgSQL audit/notify triggers and subsequent queries stay healthy on the same pool.
+        let r1_after_date = core
+            .update_row_json(
+                "alter_plan_tasks",
+                r1.id,
+                &Map::from_iter([("estimate_hours".into(), json!("2026-05-01"))]),
+                Some(r1_updated.row_version),
+            )
+            .await
+            .expect("update row with Date after Number -> Date");
+        assert_eq!(
+            r1_after_date.values.get("estimate_hours"),
+            Some(&CellValue::Date(
+                NaiveDate::from_ymd_opt(2026, 5, 1).unwrap()
+            ))
+        );
+
+        // 2) Text -> Date (valid date, valid leap day, invalid Gregorian dates -> NULL).
+        core.update_column(
+            "alter_plan_tasks",
+            "due_text",
+            &ColumnUpdatePatch {
+                col_type: Some(ColType::Date),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("alter due_text Text -> Date");
+
+        let (snap, _, _) = core
+            .load_evaluated_snapshot("alter_plan_tasks")
+            .await
+            .expect("load_table immediately after Text -> Date");
+        assert_eq!(
+            snap.cell_value_by_name(r1.id, "due_text"),
+            &CellValue::Date(NaiveDate::from_ymd_opt(2026, 4, 17).unwrap())
+        );
+        assert_eq!(snap.cell_value_by_name(r2.id, "due_text"), &CellValue::Null);
+        assert_eq!(
+            snap.cell_value_by_name(r3.id, "due_text"),
+            &CellValue::Date(NaiveDate::from_ymd_opt(2024, 2, 29).unwrap())
+        );
+        assert_eq!(snap.cell_value_by_name(r4.id, "due_text"), &CellValue::Null);
+
+        // 3) Text -> Integer (valid, #-17, non-numeric, bigint overflow).
+        core.update_column(
+            "alter_plan_tasks",
+            "count_text",
+            &ColumnUpdatePatch {
+                col_type: Some(ColType::Integer),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("alter count_text Text -> Integer");
+
+        let (snap, _, _) = core
+            .load_evaluated_snapshot("alter_plan_tasks")
+            .await
+            .expect("load_table immediately after Text -> Integer");
+        assert_eq!(
+            snap.cell_value_by_name(r1.id, "count_text"),
+            &CellValue::Integer(42)
+        );
+        assert_eq!(
+            snap.cell_value_by_name(r2.id, "count_text"),
+            &CellValue::Null
+        );
+        assert_eq!(
+            snap.cell_value_by_name(r3.id, "count_text"),
+            &CellValue::Integer(-17)
+        );
+        assert_eq!(
+            snap.cell_value_by_name(r4.id, "count_text"),
+            &CellValue::Null
+        );
+
+        // 4) Text -> Number (valid float, scientific notation, invalid text, overflow).
+        core.update_column(
+            "alter_plan_tasks",
+            "score_text",
+            &ColumnUpdatePatch {
+                col_type: Some(ColType::Number),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("alter score_text Text -> Number");
+
+        let (snap, _, _) = core
+            .load_evaluated_snapshot("alter_plan_tasks")
+            .await
+            .expect("load_table immediately after Text -> Number");
+        assert_eq!(
+            snap.cell_value_by_name(r1.id, "score_text"),
+            &CellValue::Number(12.75)
+        );
+        assert_eq!(
+            snap.cell_value_by_name(r2.id, "score_text"),
+            &CellValue::Null
+        );
+        assert_eq!(
+            snap.cell_value_by_name(r3.id, "score_text"),
+            &CellValue::Number(150.0)
+        );
+        assert_eq!(
+            snap.cell_value_by_name(r4.id, "score_text"),
+            &CellValue::Null
+        );
+
+        // 5) Text -> Boolean (yes/off/false valid, "maybe" -> NULL).
+        core.update_column(
+            "alter_plan_tasks",
+            "flag_text",
+            &ColumnUpdatePatch {
+                col_type: Some(ColType::Boolean),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("alter flag_text Text -> Boolean");
+
+        let (snap, _, _) = core
+            .load_evaluated_snapshot("alter_plan_tasks")
+            .await
+            .expect("load_table immediately after Text -> Boolean");
+        assert_eq!(
+            snap.cell_value_by_name(r1.id, "flag_text"),
+            &CellValue::Boolean(true)
+        );
+        assert_eq!(
+            snap.cell_value_by_name(r2.id, "flag_text"),
+            &CellValue::Null
+        );
+        assert_eq!(
+            snap.cell_value_by_name(r3.id, "flag_text"),
+            &CellValue::Boolean(false)
+        );
+        assert_eq!(
+            snap.cell_value_by_name(r4.id, "flag_text"),
+            &CellValue::Boolean(false)
+        );
+
+        // 6) Chained alter on the same column: Date -> Number -> Integer, verifying
+        //    load_table & row write stay clean on the same pool.
+        core.update_column(
+            "alter_plan_tasks",
+            "estimate_hours",
+            &ColumnUpdatePatch {
+                col_type: Some(ColType::Number),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("alter estimate_hours Date -> Number");
+        let (snap, _, _) = core
+            .load_evaluated_snapshot("alter_plan_tasks")
+            .await
+            .expect("load_table after Date -> Number");
+        assert_eq!(
+            snap.cell_value_by_name(r1.id, "estimate_hours"),
+            &CellValue::Null
+        );
+
+        let r1_num = core
+            .update_row_json(
+                "alter_plan_tasks",
+                r1.id,
+                &Map::from_iter([("estimate_hours".into(), json!(6.6))]),
+                Some(r1_after_date.row_version),
+            )
+            .await
+            .expect("update estimate_hours as Number");
+        assert_eq!(
+            r1_num.values.get("estimate_hours"),
+            Some(&CellValue::Number(6.6))
+        );
+
+        core.update_column(
+            "alter_plan_tasks",
+            "estimate_hours",
+            &ColumnUpdatePatch {
+                col_type: Some(ColType::Integer),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("alter estimate_hours Number -> Integer");
+        let (snap, _, _) = core
+            .load_evaluated_snapshot("alter_plan_tasks")
+            .await
+            .expect("load_table after Number -> Integer");
+        assert_eq!(
+            snap.cell_value_by_name(r1.id, "estimate_hours"),
+            &CellValue::Integer(7)
+        );
+
+        // Confirm audit log captured the post-alter row updates cleanly.
+        let history = core
+            .list_row_history("alter_plan_tasks", r1.id, 10, 0)
+            .await
+            .expect("list row history");
+        assert!(history.len() >= 3);
+    })
+    .await;
+}
