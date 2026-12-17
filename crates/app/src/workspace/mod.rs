@@ -239,19 +239,13 @@ struct PreservedViewState {
     structured_filters: Option<FilterGroup>,
     group_by: Option<GroupByConfig>,
     collapsed_groups: HashSet<Option<String>>,
-    sort: Option<SortSpec>,
+    sorts: Vec<SortSpec>,
     expanded_ids: HashSet<RowId>,
 }
 
 impl PreservedViewState {
     fn prune_dropped_column(&mut self, col_name: &str) {
-        if self
-            .sort
-            .as_ref()
-            .is_some_and(|s| s.column_name == col_name)
-        {
-            self.sort = None;
-        }
+        self.sorts.retain(|s| s.column_name != col_name);
         if let Some(group) = &mut self.structured_filters {
             group.rules.retain(|r| r.column != col_name);
             if group.rules.is_empty() {
@@ -308,6 +302,7 @@ pub struct WorkspaceView {
     edit_col_popover: Option<EditColumnForm>,
     batch_edit_popover: Option<BatchEditForm>,
     filter_panel: Option<filter_group::FilterPanelState>,
+    sort_panel_open: bool,
     group_by_panel_open: bool,
     settings_page: Option<SettingsForm>,
     command_palette: Option<CommandPaletteState>,
@@ -849,6 +844,7 @@ impl WorkspaceView {
             edit_col_popover: None,
             batch_edit_popover: None,
             filter_panel: None,
+            sort_panel_open: false,
             group_by_panel_open: false,
             settings_page: None,
             command_palette: None,
@@ -950,6 +946,7 @@ impl WorkspaceView {
             || self.edit_col_popover.is_some()
             || self.batch_edit_popover.is_some()
             || self.filter_panel.is_some()
+            || self.sort_panel_open
             || self.group_by_panel_open
     }
 
@@ -1128,9 +1125,20 @@ impl Render for WorkspaceView {
                 this.toggle_dark_mode(window, cx);
             }))
             .on_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" && this.attachment_lightbox.is_some() {
-                    this.close_attachment_lightbox(cx);
-                    cx.stop_propagation();
+                if ev.keystroke.key == "escape" {
+                    if this.attachment_lightbox.is_some() {
+                        this.close_attachment_lightbox(cx);
+                        cx.stop_propagation();
+                    } else if this.sort_panel_open {
+                        this.close_sort_panel(cx);
+                        cx.stop_propagation();
+                    } else if this.filter_panel.is_some() {
+                        this.close_filter_panel(cx);
+                        cx.stop_propagation();
+                    } else if this.group_by_panel_open {
+                        this.close_group_by_panel(cx);
+                        cx.stop_propagation();
+                    }
                 }
             }))
             .on_mouse_up(
@@ -1160,6 +1168,7 @@ impl Render for WorkspaceView {
                             .child(self.render_toolbar(cx))
                             .children(self.render_view_bar(cx))
                             .children(self.render_filter_panel(cx))
+                            .children(self.render_sort_panel(cx))
                             .children(self.render_group_by_panel(cx))
                             .children(self.render_banner(cx))
                             .children(self.render_active_sheet(cx))
@@ -1217,15 +1226,15 @@ mod tests {
                 aggregations: BTreeMap::from([("hours".to_string(), GroupAggOp::Sum)]),
             }),
             collapsed_groups: HashSet::from([Some("Todo".to_string())]),
-            sort: Some(SortSpec {
+            sorts: vec![SortSpec {
                 column_name: "status".to_string(),
                 direction: SortDirection::Descending,
-            }),
+            }],
             expanded_ids: HashSet::from([1, 2]),
         };
 
         state.prune_dropped_column("status");
-        assert!(state.sort.is_none());
+        assert!(state.sorts.is_empty());
         assert!(state.group_by.is_none());
         assert!(state.collapsed_groups.is_empty());
         let rules = &state.structured_filters.as_ref().unwrap().rules;

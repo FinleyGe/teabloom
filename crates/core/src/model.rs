@@ -1419,6 +1419,30 @@ pub struct SortSpec {
     pub direction: SortDirection,
 }
 
+/// Maximum number of active sort levels supported in a view or query.
+pub const MAX_SORT_SPECS: usize = 8;
+
+/// Normalize a list of sort specifications:
+/// - drop `SortDirection::None` and empty column names,
+/// - deduplicate by `column_name` preserving first occurrence,
+/// - cap at [`MAX_SORT_SPECS`].
+pub fn normalize_sort_specs(specs: impl IntoIterator<Item = SortSpec>) -> Vec<SortSpec> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for spec in specs {
+        if spec.direction == SortDirection::None || spec.column_name.trim().is_empty() {
+            continue;
+        }
+        if seen.insert(spec.column_name.clone()) {
+            out.push(spec);
+            if out.len() >= MAX_SORT_SPECS {
+                break;
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChildDeletePolicy {
@@ -1731,6 +1755,11 @@ pub struct ViewConfig {
     pub filter_query: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort: Option<SortSpec>,
+    /// Multi-column sort rules in priority order (capped at `MAX_SORT_SPECS`).
+    /// When written via `set_sorts`, `sort` is kept synchronized with `sorts.first()`
+    /// for backward compatibility with legacy clients.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sorts: Vec<SortSpec>,
     #[serde(default)]
     pub hidden_columns: Vec<String>,
     #[serde(default)]
@@ -1766,6 +1795,25 @@ pub struct ViewConfig {
 }
 
 impl ViewConfig {
+    /// Resolve the effective multi-column sort list:
+    /// prefers non-empty `sorts` (filtering `SortDirection::None` and deduplicating
+    /// by column name), falling back to legacy single-column `sort`.
+    pub fn effective_sorts(&self) -> Vec<SortSpec> {
+        let from_sorts = normalize_sort_specs(self.sorts.iter().cloned());
+        if !from_sorts.is_empty() {
+            return from_sorts;
+        }
+        normalize_sort_specs(self.sort.iter().cloned())
+    }
+
+    /// Normalize, deduplicate, cap at `MAX_SORT_SPECS`, and write `sorts` while
+    /// keeping legacy `sort` synchronized with `sorts.first()`.
+    pub fn set_sorts(&mut self, sorts: Vec<SortSpec>) {
+        let normalized = normalize_sort_specs(sorts);
+        self.sort = normalized.first().cloned();
+        self.sorts = normalized;
+    }
+
     /// Resolve the effective logical width for `col`: view override (clamped) -> schema default (clamped) -> 160px.
     pub fn resolved_column_width(&self, col: &ColumnSchema) -> f32 {
         self.column_widths
@@ -1781,7 +1829,12 @@ impl ViewConfig {
     pub fn prune_dropped_column(&mut self, col_name: &str) -> bool {
         let mut changed = false;
 
-        if self
+        let prev_sorts = self.sorts.len();
+        self.sorts.retain(|s| s.column_name != col_name);
+        if self.sorts.len() != prev_sorts {
+            self.sort = self.sorts.first().cloned();
+            changed = true;
+        } else if self
             .sort
             .as_ref()
             .is_some_and(|s| s.column_name == col_name)
@@ -1863,6 +1916,7 @@ impl Default for ViewConfig {
         Self {
             filter_query: String::new(),
             sort: None,
+            sorts: Vec::new(),
             hidden_columns: Vec::new(),
             column_order: Vec::new(),
             show_row_numbers: true,
@@ -2126,6 +2180,7 @@ pub struct BatchWriteResult {
 pub struct QueryRowsOptions {
     pub filters: Option<serde_json::Map<String, serde_json::Value>>,
     pub sort: Option<SortSpec>,
+    pub sorts: Option<Vec<SortSpec>>,
     pub limit: usize,
     pub offset: usize,
     pub include_formulas: bool,
@@ -2379,5 +2434,96 @@ mod tests {
 
         // Pruning an unreferenced column is a no-op returning false.
         assert!(!cfg.prune_dropped_column("nonexistent"));
+    }
+
+    #[test]
+    fn view_config_multi_sort_compat_dedup_cap_and_prune() {
+        // 1. Legacy JSON with only `sort` + unknown `extra` key deserializes cleanly.
+        let legacy_json = r#"{
+            "sort": {"column_name": "due_date", "direction": "Ascending"},
+            "future_plugin_ns": {"flag": true}
+        }"#;
+        let legacy: ViewConfig = serde_json::from_str(legacy_json).expect("deserialize legacy");
+        assert!(legacy.sorts.is_empty());
+        assert_eq!(
+            legacy.effective_sorts(),
+            vec![SortSpec {
+                column_name: "due_date".into(),
+                direction: SortDirection::Ascending,
+            }]
+        );
+        assert!(legacy.extra.contains_key("future_plugin_ns"));
+
+        // 2. `sorts` takes precedence over `sort`, filtering `None` and deduping by column name.
+        let mut cfg = legacy.clone();
+        cfg.sorts = vec![
+            SortSpec {
+                column_name: "ignored".into(),
+                direction: SortDirection::None,
+            },
+            SortSpec {
+                column_name: "status".into(),
+                direction: SortDirection::Ascending,
+            },
+            SortSpec {
+                column_name: "status".into(),
+                direction: SortDirection::Descending,
+            },
+            SortSpec {
+                column_name: "priority".into(),
+                direction: SortDirection::Descending,
+            },
+        ];
+        assert_eq!(
+            cfg.effective_sorts(),
+            vec![
+                SortSpec {
+                    column_name: "status".into(),
+                    direction: SortDirection::Ascending,
+                },
+                SortSpec {
+                    column_name: "priority".into(),
+                    direction: SortDirection::Descending,
+                },
+            ]
+        );
+
+        // 3. `set_sorts` caps at MAX_SORT_SPECS (8), dedups, and dual-writes `sort = sorts.first()`.
+        let many: Vec<SortSpec> = (0..12)
+            .map(|i| SortSpec {
+                column_name: format!("col_{i}"),
+                direction: if i % 2 == 0 {
+                    SortDirection::Ascending
+                } else {
+                    SortDirection::Descending
+                },
+            })
+            .collect();
+        cfg.set_sorts(many);
+        assert_eq!(cfg.sorts.len(), MAX_SORT_SPECS);
+        assert_eq!(cfg.sort.as_ref(), cfg.sorts.first());
+
+        // Round-trip preserves `sorts`, `sort`, and `extra`.
+        let serialized = serde_json::to_string(&cfg).expect("serialize");
+        let round_trip: ViewConfig = serde_json::from_str(&serialized).expect("round-trip");
+        assert_eq!(round_trip.sorts.len(), MAX_SORT_SPECS);
+        assert_eq!(round_trip.sort.as_ref(), round_trip.sorts.first());
+        assert!(round_trip.extra.contains_key("future_plugin_ns"));
+
+        // 4. `prune_dropped_column` removes from `sorts` and re-syncs `sort` to new first element.
+        assert!(cfg.prune_dropped_column("col_0"));
+        assert_eq!(cfg.sorts.len(), MAX_SORT_SPECS - 1);
+        assert_eq!(
+            cfg.sort.as_ref().map(|s| s.column_name.as_str()),
+            Some("col_1")
+        );
+
+        // Clearing via `set_sorts(vec![])` clears both `sorts` and `sort`, and omits `sorts` in JSON.
+        cfg.set_sorts(Vec::new());
+        assert!(cfg.sorts.is_empty());
+        assert!(cfg.sort.is_none());
+        let empty_json = serde_json::to_value(&cfg).expect("to_value");
+        assert!(empty_json.get("sorts").is_none());
+        assert!(empty_json.get("sort").is_none());
     }
 }

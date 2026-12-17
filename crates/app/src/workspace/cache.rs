@@ -328,7 +328,7 @@ impl WorkspaceView {
             structured_filters: snap.structured_filters.clone(),
             group_by: snap.group_by.clone(),
             collapsed_groups: snap.collapsed_groups.clone(),
-            sort: snap.sort.clone(),
+            sorts: snap.sorts.clone(),
             expanded_ids: snap.tree.expanded.clone(),
         }
     }
@@ -355,19 +355,20 @@ impl WorkspaceView {
             view_filter,
             view_structured_filters,
             view_group_by,
-            view_sort,
+            view_sorts,
             hidden_columns,
             column_order,
             show_row_numbers,
             freeze_first_column,
             column_widths,
         ) = if let Some(view) = active_view {
+            let eff_sorts = view.config.effective_sorts();
             (
                 view.view_type == ViewType::Grid,
                 view.config.filter_query,
                 view.config.filters,
                 view.config.group_by,
-                view.config.sort,
+                eff_sorts,
                 view.config.hidden_columns,
                 view.config.column_order,
                 view.config.show_row_numbers,
@@ -380,7 +381,7 @@ impl WorkspaceView {
                 String::new(),
                 None,
                 None,
-                None,
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 true,
@@ -395,7 +396,7 @@ impl WorkspaceView {
             snap.structured_filters = prev.structured_filters;
             snap.group_by = prev.group_by;
             snap.collapsed_groups = prev.collapsed_groups;
-            snap.sort = prev.sort;
+            snap.sorts = prev.sorts;
             snap.tree.expanded = prev
                 .expanded_ids
                 .into_iter()
@@ -405,7 +406,7 @@ impl WorkspaceView {
             snap.filter_query = view_filter;
             snap.structured_filters = view_structured_filters;
             snap.group_by = view_group_by;
-            snap.sort = view_sort;
+            snap.sorts = view_sorts;
         }
         snap.rebuild_index();
 
@@ -418,6 +419,7 @@ impl WorkspaceView {
         let is_read_only = self.is_read_only();
         if self.active_table_name != table_name {
             self.filter_panel = None;
+            self.sort_panel_open = false;
             self.group_by_panel_open = false;
         } else if self
             .filter_panel

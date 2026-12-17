@@ -3082,22 +3082,6 @@ impl Locale {
         self.pick("Show empty lanes", "显示空泳道")
     }
 
-    pub fn kanban_sort_btn(self) -> &'static str {
-        self.pick("Sort", "排序")
-    }
-
-    pub fn kanban_sort_default(self) -> &'static str {
-        self.pick("Table default order", "表默认顺序")
-    }
-
-    pub fn kanban_sort_asc_short(self) -> &'static str {
-        self.pick("A→Z / ↑", "升序 ↑")
-    }
-
-    pub fn kanban_sort_desc_short(self) -> &'static str {
-        self.pick("Z→A / ↓", "降序 ↓")
-    }
-
     pub fn kanban_empty_lane(self) -> &'static str {
         self.pick("No cards", "暂无卡片")
     }
@@ -3421,6 +3405,51 @@ impl Locale {
                 Locale::En => format!("Group: {title}"),
                 Locale::ZhCn => format!("分组: {title}"),
             },
+        }
+    }
+
+    pub fn btn_sort(self, count: usize) -> String {
+        if count == 0 {
+            self.pick("Sort", "排序").to_string()
+        } else {
+            match self {
+                Self::En => format!("Sort ({count})"),
+                Self::ZhCn => format!("排序 ({count})"),
+            }
+        }
+    }
+
+    pub fn sort_panel_title(self) -> &'static str {
+        self.pick("Sort", "排序规则")
+    }
+
+    pub fn sort_empty_hint(self) -> &'static str {
+        self.pick(
+            "No sort rules applied. Click \"Add sort\" or click a column header (Shift+Click to add).",
+            "暂无排序规则。点击「添加排序」或点击列头（按住 Shift 点击可追加多列排序）。",
+        )
+    }
+
+    pub fn sort_add_rule(self) -> &'static str {
+        self.pick("Add sort", "添加排序")
+    }
+
+    pub fn sort_clear_all(self) -> &'static str {
+        self.pick("Clear sort", "清空排序")
+    }
+
+    pub fn sort_dir_asc(self) -> &'static str {
+        self.pick("Ascending", "升序")
+    }
+
+    pub fn sort_dir_desc(self) -> &'static str {
+        self.pick("Descending", "降序")
+    }
+
+    pub fn sort_max_reached(self, max: usize) -> String {
+        match self {
+            Self::En => format!("Up to {max} sort rules"),
+            Self::ZhCn => format!("最多支持 {max} 条排序规则"),
         }
     }
 

@@ -911,12 +911,13 @@ impl FormulaEngine {
         )?;
         snapshot.computed = computed;
         // Re-apply sort/filter if sorting or filtering touches formula values.
-        if snapshot
-            .sort
-            .as_ref()
-            .and_then(|s| snapshot.schema.column_by_name(&s.column_name))
-            .is_some_and(|c| c.is_formula)
-            || !snapshot.filter_query.trim().is_empty()
+        if snapshot.sorts.iter().any(|s| {
+            s.direction != crate::model::SortDirection::None
+                && snapshot
+                    .schema
+                    .column_by_name(&s.column_name)
+                    .is_some_and(|c| c.is_formula)
+        }) || !snapshot.filter_query.trim().is_empty()
         {
             snapshot.rebuild_index();
         }
@@ -974,12 +975,13 @@ impl FormulaEngine {
             snapshot.computed.insert(k, v);
         }
 
-        if snapshot
-            .sort
-            .as_ref()
-            .and_then(|s| snapshot.schema.column_by_name(&s.column_name))
-            .is_some_and(|c| c.is_formula)
-            || !snapshot.filter_query.trim().is_empty()
+        if snapshot.sorts.iter().any(|s| {
+            s.direction != crate::model::SortDirection::None
+                && snapshot
+                    .schema
+                    .column_by_name(&s.column_name)
+                    .is_some_and(|c| c.is_formula)
+        }) || !snapshot.filter_query.trim().is_empty()
         {
             snapshot.rebuild_index();
         }

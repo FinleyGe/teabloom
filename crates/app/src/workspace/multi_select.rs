@@ -279,6 +279,18 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
+        if self.sort_panel_open {
+            self.close_sort_panel(cx);
+            return;
+        }
+        if self.filter_panel.is_some() {
+            self.close_filter_panel(cx);
+            return;
+        }
+        if self.group_by_panel_open {
+            self.close_group_by_panel(cx);
+            return;
+        }
         if self.clear_multi_selection(cx) {
             return;
         }
@@ -1123,7 +1135,7 @@ impl WorkspaceView {
             if !sim.is_tree_view() {
                 return;
             }
-            let had_sort = sim.sort.is_some();
+            let had_sort = !sim.sorts.is_empty();
             if had_sort {
                 sim.set_sort(None);
             }

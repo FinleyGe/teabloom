@@ -420,7 +420,7 @@ impl WorkspaceView {
             } else {
                 without_self.get(target_pos - 1).copied()
             };
-            let had_col_sort = snap.sort.is_some();
+            let had_col_sort = !snap.sorts.is_empty();
             (parent_id, after_sibling, had_col_sort)
         };
 

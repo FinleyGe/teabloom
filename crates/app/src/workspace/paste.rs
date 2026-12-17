@@ -21,6 +21,7 @@ impl WorkspaceView {
             && self.edit_col_popover.is_none()
             && self.batch_edit_popover.is_none()
             && self.filter_panel.is_none()
+            && !self.sort_panel_open
             && !self.group_by_panel_open
     }
 

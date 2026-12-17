@@ -1369,6 +1369,7 @@ async fn pg_batch_write_rows_and_enhanced_queries() {
                             .clone(),
                     ),
                     sort: None,
+                    sorts: None,
                     limit: 50,
                     offset: 0,
                     include_formulas: true,

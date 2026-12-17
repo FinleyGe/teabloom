@@ -2656,6 +2656,8 @@ impl TableDelegate for TreeGridDelegate {
                 .child(div().flex_1().min_w_0().child(Input::new(&input).xsmall()))
                 .into_any_element()
         } else {
+            let ws_hdr_click = ws.clone();
+            let col_hdr_click = col_name.clone();
             h_flex()
                 .id(("col-hdr-title", col.id as usize))
                 .flex_1()
@@ -2664,15 +2666,24 @@ impl TableDelegate for TreeGridDelegate {
                 .items_center()
                 .gap(px(6.0))
                 .overflow_hidden()
-                .when(!read_only, |el| {
-                    el.on_click(move |event, window, cx| {
-                        if event.click_count() == 2 {
-                            cx.stop_propagation();
-                            let _ = ws_dbl.update(cx, |ws, cx| {
-                                ws.begin_edit_column_header(col_dbl.clone(), window, cx);
-                            });
-                        }
-                    })
+                .cursor_pointer()
+                .on_click(move |event, window, cx| {
+                    if event.click_count() == 2 && !read_only {
+                        cx.stop_propagation();
+                        let _ = ws_dbl.update(cx, |ws, cx| {
+                            ws.begin_edit_column_header(col_dbl.clone(), window, cx);
+                        });
+                    } else if event.click_count() == 1 {
+                        cx.stop_propagation();
+                        let shift = event.modifiers().shift;
+                        let _ = ws_hdr_click.update(cx, |ws, cx| {
+                            if shift {
+                                ws.toggle_header_multi_sort(col_hdr_click.clone(), window, cx);
+                            } else {
+                                ws.cycle_header_single_sort(col_hdr_click.clone(), window, cx);
+                            }
+                        });
+                    }
                 })
                 .child(Icon::new(icon_name).size(px(12.0)).text_color(icon_color))
                 .child(
@@ -2716,50 +2727,60 @@ impl TableDelegate for TreeGridDelegate {
             None
         };
 
-        let active_sort_dir = self
+        let total_sorts = self.snapshot.sorts.len();
+        let active_sort_match = self
             .snapshot
-            .sort
-            .as_ref()
-            .filter(|s| s.column_name == col.name && s.direction != SortDirection::None)
-            .map(|s| s.direction);
+            .sorts
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.column_name == col.name && s.direction != SortDirection::None)
+            .map(|(idx, s)| (idx + 1, s.direction));
 
-        let sort_indicator = active_sort_dir.map(|dir| {
+        let sort_indicator = active_sort_match.map(|(rank, dir)| {
             let sort_icon = match dir {
                 SortDirection::Ascending => IconName::ArrowUp,
                 SortDirection::Descending => IconName::ArrowDown,
                 SortDirection::None => IconName::ArrowDownUp,
             };
-            let next_spec = match dir {
-                SortDirection::Ascending => Some(SortSpec {
-                    column_name: col_name.clone(),
-                    direction: SortDirection::Descending,
-                }),
-                SortDirection::Descending | SortDirection::None => None,
-            };
             let ws_sort = ws.clone();
+            let col_ind = col_name.clone();
+            let is_multi = total_sorts >= 2;
+            let accent = theme::live_accent(is_dark);
             h_flex()
                 .id(("col-hdr-sort-ind", col.id as usize))
                 .flex_shrink_0()
                 .items_center()
                 .justify_center()
-                .px(px(2.0))
+                .gap(px(1.0))
+                .px(px(3.0))
                 .rounded(px(3.0))
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.secondary.opacity(0.6)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
-                .on_click(move |_, window, cx| {
+                .on_click(move |event, window, cx| {
                     cx.stop_propagation();
+                    let shift = event.modifiers().shift;
                     let _ = ws_sort.update(cx, |ws, cx| {
-                        ws.set_view_sort(next_spec.clone(), window, cx);
+                        if shift || is_multi {
+                            ws.toggle_header_multi_sort(col_ind.clone(), window, cx);
+                        } else {
+                            ws.cycle_header_single_sort(col_ind.clone(), window, cx);
+                        }
                     });
                 })
-                .child(
-                    Icon::new(sort_icon)
-                        .size(px(12.0))
-                        .text_color(theme::live_accent(is_dark)),
-                )
+                .child(Icon::new(sort_icon).size(px(12.0)).text_color(accent))
+                .when(is_multi, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(10.0))
+                            .line_height(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(accent)
+                            .child(format!("{rank}")),
+                    )
+                })
                 .into_any_element()
         });
 
@@ -3206,18 +3227,18 @@ impl TableDelegate for TreeGridDelegate {
             ColumnSort::Descending => SortDirection::Descending,
             ColumnSort::Default => SortDirection::None,
         };
-        let spec = if direction == SortDirection::None {
-            None
+        let sorts = if direction == SortDirection::None {
+            Vec::new()
         } else {
-            Some(SortSpec {
+            vec![SortSpec {
                 column_name: col.name.clone(),
                 direction,
-            })
+            }]
         };
-        self.snapshot.set_sort(spec.clone());
+        self.snapshot.set_sorts(sorts.clone());
         let ws = self.workspace.clone();
         cx.defer_in(window, move |_, window, cx| {
-            let _ = ws.update(cx, |ws, cx| ws.on_grid_sort_changed(spec, window, cx));
+            let _ = ws.update(cx, |ws, cx| ws.on_grid_sorts_changed(sorts, window, cx));
         });
         cx.notify();
     }

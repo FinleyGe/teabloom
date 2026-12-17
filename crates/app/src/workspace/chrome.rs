@@ -18,7 +18,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use teabloom_core::{
-    ChildDeletePolicy, ColType, KanbanViewConfig, SortDirection, SortSpec, ViewType,
+    ChildDeletePolicy, ColType, KanbanViewConfig, ViewType,
     available_gantt_date_columns, available_kanban_group_columns, display_database_target,
     resolve_kanban_card_columns,
 };
@@ -636,12 +636,13 @@ impl WorkspaceView {
         let is_gantt = self
             .active_view()
             .is_some_and(|v| v.view_type == ViewType::Gantt);
-        let active_sort = self.active_view().and_then(|v| v.config.sort.clone());
+        let active_sort_count = self.active_sorts(cx).len();
         let active_kanban_cfg: KanbanViewConfig = self
             .active_view()
             .and_then(|v| v.config.kanban.clone())
             .unwrap_or_default();
         let filter_panel_open = self.filter_panel.is_some();
+        let sort_panel_open = self.sort_panel_open;
         let group_panel_open = self.group_by_panel_open;
         let hidden_cols: HashSet<String> = self
             .active_view()
@@ -748,25 +749,6 @@ impl WorkspaceView {
                             .items_center()
                             .gap_2()
                             .when(is_kanban && !all_cols.is_empty() && !is_blocking, |el| {
-                                let sort_cols = all_cols.clone();
-                                let cur_sort = active_sort.clone();
-                                let ws_sort = ws_weak.clone();
-                                let sort_label = match &cur_sort {
-                                    Some(s) if s.direction != SortDirection::None => {
-                                        let col_disp = sort_cols
-                                            .iter()
-                                            .find(|(n, _)| n == &s.column_name)
-                                            .map(|(_, d)| d.as_str())
-                                            .unwrap_or(s.column_name.as_str());
-                                        let arrow = match s.direction {
-                                            SortDirection::Ascending => "↑",
-                                            SortDirection::Descending => "↓",
-                                            SortDirection::None => "",
-                                        };
-                                        format!("{col_disp} {arrow}")
-                                    }
-                                    _ => locale.kanban_sort_btn().to_string(),
-                                };
                                 let kb_group_cols = select_cols.clone();
                                 let kb_all_cols = all_cols.clone();
                                 let kb_primary = primary_col_name.clone();
@@ -774,83 +756,6 @@ impl WorkspaceView {
                                 let kb_active_cards = active_card_col_names.clone();
                                 let ws_kb = ws_weak.clone();
                                 el.child(
-                                    Button::new("btn-kanban-sort")
-                                        .small()
-                                        .ghost()
-                                        .icon(IconName::ArrowDownUp)
-                                        .label(sort_label)
-                                        .dropdown_menu(move |mut menu, _window, _cx| {
-                                            let ws_clear = ws_sort.clone();
-                                            let is_default = cur_sort
-                                                .as_ref()
-                                                .is_none_or(|s| s.direction == SortDirection::None);
-                                            menu = menu
-                                                .item(
-                                                    PopupMenuItem::new(locale.kanban_sort_default())
-                                                        .checked(is_default)
-                                                        .on_click(move |_, window, cx| {
-                                                            let _ = ws_clear.update(cx, |ws, cx| {
-                                                                ws.set_view_sort(None, window, cx);
-                                                            });
-                                                        }),
-                                                )
-                                                .separator();
-                                            for (col_name, col_title) in &sort_cols {
-                                                let is_asc = cur_sort.as_ref().is_some_and(|s| {
-                                                    s.column_name == *col_name
-                                                        && s.direction == SortDirection::Ascending
-                                                });
-                                                let is_desc = cur_sort.as_ref().is_some_and(|s| {
-                                                    s.column_name == *col_name
-                                                        && s.direction == SortDirection::Descending
-                                                });
-                                                let ws_a = ws_sort.clone();
-                                                let cn_a = col_name.clone();
-                                                menu = menu.item(
-                                                    PopupMenuItem::new(format!(
-                                                        "{col_title} · {}",
-                                                        locale.kanban_sort_asc_short()
-                                                    ))
-                                                    .checked(is_asc)
-                                                    .on_click(move |_, window, cx| {
-                                                        let _ = ws_a.update(cx, |ws, cx| {
-                                                            ws.set_view_sort(
-                                                                Some(SortSpec {
-                                                                    column_name: cn_a.clone(),
-                                                                    direction: SortDirection::Ascending,
-                                                                }),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }),
-                                                );
-                                                let ws_d = ws_sort.clone();
-                                                let cn_d = col_name.clone();
-                                                menu = menu.item(
-                                                    PopupMenuItem::new(format!(
-                                                        "{col_title} · {}",
-                                                        locale.kanban_sort_desc_short()
-                                                    ))
-                                                    .checked(is_desc)
-                                                    .on_click(move |_, window, cx| {
-                                                        let _ = ws_d.update(cx, |ws, cx| {
-                                                            ws.set_view_sort(
-                                                                Some(SortSpec {
-                                                                    column_name: cn_d.clone(),
-                                                                    direction: SortDirection::Descending,
-                                                                }),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }),
-                                                );
-                                            }
-                                            menu
-                                        }),
-                                )
-                                .child(
                                     Button::new("btn-kanban-settings")
                                         .small()
                                         .ghost()
@@ -943,8 +848,10 @@ impl WorkspaceView {
                             })
                             .when(!all_cols.is_empty() && !is_blocking, |el| {
                                 let filter_active = active_filter_count > 0 || filter_panel_open;
+                                let sort_active = active_sort_count > 0 || sort_panel_open;
                                 let group_active = is_grouped || group_panel_open;
                                 let ws_flt = ws_weak.clone();
+                                let ws_srt = ws_weak.clone();
                                 let ws_grp = ws_weak.clone();
                                 el.child(
                                     Button::new("btn-structured-filter")
@@ -958,6 +865,20 @@ impl WorkspaceView {
                                             });
                                         }),
                                 )
+                                .when(!is_gantt, |el| {
+                                    el.child(
+                                        Button::new("btn-multi-sort")
+                                            .small()
+                                            .map(|b| if sort_active { b.primary() } else { b.ghost() })
+                                            .icon(IconName::ArrowDownUp)
+                                            .label(locale.btn_sort(active_sort_count))
+                                            .on_click(move |_, _window, cx| {
+                                                let _ = ws_srt.update(cx, |ws, cx| {
+                                                    ws.toggle_sort_panel(cx);
+                                                });
+                                            }),
+                                    )
+                                })
                                 .when(!is_kanban && !is_gantt, |el| {
                                     el.child(
                                         Button::new("btn-group-by")

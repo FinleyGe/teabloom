@@ -324,22 +324,31 @@ fn collect_flat_filtered_sorted_rows(snapshot: &TableSnapshot) -> Vec<RowId> {
         })
         .collect();
 
-    let sort_spec = snapshot.sort.as_ref();
-    let sort_col = sort_spec.and_then(|s| snapshot.schema.column_by_name(&s.column_name));
+    let active_sorts: Vec<(&crate::model::ColumnSchema, SortDirection)> = snapshot
+        .sorts
+        .iter()
+        .filter(|s| s.direction != SortDirection::None)
+        .filter_map(|s| {
+            snapshot
+                .schema
+                .column_by_name(&s.column_name)
+                .map(|col| (col, s.direction))
+        })
+        .collect();
 
     row_ids.sort_by(|a_id, b_id| {
         let a = &snapshot.rows[a_id];
         let b = &snapshot.rows[b_id];
-        let primary = match (sort_spec, sort_col) {
-            (Some(spec), Some(col)) if spec.direction != SortDirection::None => {
-                let va = snapshot.cell_value(*a_id, col);
-                let vb = snapshot.cell_value(*b_id, col);
-                va.cmp_for_sort(vb, spec.direction)
+        for &(col, direction) in &active_sorts {
+            let va = snapshot.cell_value(*a_id, col);
+            let vb = snapshot.cell_value(*b_id, col);
+            let ord = va.cmp_for_sort(vb, direction);
+            if ord != Ordering::Equal {
+                return ord;
             }
-            _ => Ordering::Equal,
-        };
-        primary
-            .then_with(|| a.sort_order.total_cmp(&b.sort_order))
+        }
+        a.sort_order
+            .total_cmp(&b.sort_order)
             .then_with(|| a.id.cmp(&b.id))
     });
 
@@ -644,5 +653,80 @@ mod tests {
         let len = todo_lane.row_ids.len();
         assert_eq!(todo_lane.row_ids[len - 2], 9102); // Error before Null, both last
         assert_eq!(todo_lane.row_ids[len - 1], 9101); // Null strictly last
+    }
+
+    #[test]
+    fn kanban_lane_supports_multi_column_sort_with_nulls_last() {
+        let mut snap = build_sample_todos_snapshot();
+        for (id, title, due, est) in [
+            (
+                9201,
+                "A",
+                CellValue::Date(chrono::NaiveDate::from_ymd_opt(2026, 6, 1).unwrap()),
+                CellValue::Number(10.0),
+            ),
+            (
+                9202,
+                "B",
+                CellValue::Date(chrono::NaiveDate::from_ymd_opt(2026, 6, 1).unwrap()),
+                CellValue::Number(2.0),
+            ),
+            (
+                9203,
+                "C",
+                CellValue::Date(chrono::NaiveDate::from_ymd_opt(2026, 6, 1).unwrap()),
+                CellValue::Null,
+            ),
+            (
+                9204,
+                "D",
+                CellValue::Date(chrono::NaiveDate::from_ymd_opt(2026, 5, 1).unwrap()),
+                CellValue::Number(99.0),
+            ),
+        ] {
+            snap.upsert_row(RowData {
+                id,
+                parent_id: None,
+                sort_order: id as f64,
+                row_version: 1,
+                values: BTreeMap::from([
+                    ("title".to_string(), CellValue::Text(title.into())),
+                    ("status".to_string(), CellValue::Text("Todo".into())),
+                    ("due_date".to_string(), due),
+                    ("est_hours".to_string(), est),
+                ]),
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            });
+        }
+
+        snap.set_sorts(vec![
+            SortSpec {
+                column_name: "due_date".into(),
+                direction: SortDirection::Ascending,
+            },
+            SortSpec {
+                column_name: "est_hours".into(),
+                direction: SortDirection::Descending,
+            },
+        ]);
+
+        let cfg = KanbanViewConfig {
+            group_by_column: "status".into(),
+            card_columns: vec!["due_date".into(), "est_hours".into()],
+            hide_empty_lanes: false,
+        };
+        let KanbanBoardState::Ready { lanes, .. } = build_kanban_board(&snap, &cfg, &[]) else {
+            panic!("expected Ready board");
+        };
+        let todo_lane = lanes
+            .iter()
+            .find(|l| l.key == KanbanLaneKey::Option("Todo".into()))
+            .expect("Todo lane");
+        let pos = |id: RowId| todo_lane.row_ids.iter().position(|&r| r == id).unwrap();
+        // 9204 (05-01) < 9201 (06-01, 10h) < 9202 (06-01, 2h) < 9203 (06-01, Null)
+        assert!(pos(9204) < pos(9201));
+        assert!(pos(9201) < pos(9202));
+        assert!(pos(9202) < pos(9203));
     }
 }

@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -69,6 +69,7 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
+        self.sort_panel_open = false;
         self.group_by_panel_open = false;
         self.rebuild_filter_panel_inputs(window, cx);
         cx.notify();
@@ -80,10 +81,27 @@ impl WorkspaceView {
         }
     }
 
+    pub fn toggle_sort_panel(&mut self, cx: &mut Context<Self>) {
+        self.sort_panel_open = !self.sort_panel_open;
+        if self.sort_panel_open {
+            self.filter_panel = None;
+            self.group_by_panel_open = false;
+        }
+        cx.notify();
+    }
+
+    pub fn close_sort_panel(&mut self, cx: &mut Context<Self>) {
+        if self.sort_panel_open {
+            self.sort_panel_open = false;
+            cx.notify();
+        }
+    }
+
     pub fn toggle_group_by_panel(&mut self, cx: &mut Context<Self>) {
         self.group_by_panel_open = !self.group_by_panel_open;
         if self.group_by_panel_open {
             self.filter_panel = None;
+            self.sort_panel_open = false;
         }
         cx.notify();
     }
@@ -101,6 +119,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sort_panel_open = false;
         self.group_by_panel_open = false;
         self.add_filter_rule(Some(col_name), window, cx);
     }
@@ -1328,6 +1347,259 @@ impl WorkspaceView {
                         )
                     })
                 })
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn render_sort_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.sort_panel_open {
+            return None;
+        }
+        if self
+            .active_view()
+            .is_some_and(|v| v.view_type == teabloom_core::ViewType::Gantt)
+        {
+            return None;
+        }
+
+        let theme = cx.theme();
+        let locale = current_locale(cx);
+        let ws_weak = cx.entity().downgrade();
+        let schema = self.table_state.read(cx).delegate().snapshot.schema.clone();
+        let all_cols: Vec<(String, String)> = schema
+            .columns
+            .iter()
+            .map(|c| (c.name.clone(), c.display_name.clone()))
+            .collect();
+        let sorts = self.active_sorts(cx);
+        let total_sorts = sorts.len();
+        let used_cols: HashSet<String> = sorts.iter().map(|s| s.column_name.clone()).collect();
+        let can_add = total_sorts < teabloom_core::MAX_SORT_SPECS
+            && all_cols.iter().any(|(n, _)| !used_cols.contains(n));
+
+        let mut rule_rows: Vec<AnyElement> = Vec::with_capacity(total_sorts);
+        for (idx, spec) in sorts.iter().enumerate() {
+            let col_label = all_cols
+                .iter()
+                .find(|(n, _)| n == &spec.column_name)
+                .map(|(_, d)| d.clone())
+                .unwrap_or_else(|| spec.column_name.clone());
+
+            let is_asc = spec.direction == teabloom_core::SortDirection::Ascending;
+            let dir_icon = if is_asc {
+                IconName::ArrowUp
+            } else {
+                IconName::ArrowDown
+            };
+            let dir_label = if is_asc {
+                locale.sort_dir_asc()
+            } else {
+                locale.sort_dir_desc()
+            };
+
+            let cols_for_menu: Vec<(String, String)> = all_cols
+                .iter()
+                .filter(|(n, _)| n == &spec.column_name || !used_cols.contains(n))
+                .cloned()
+                .collect();
+            let cur_col_name = spec.column_name.clone();
+            let ws_col = ws_weak.clone();
+            let ws_dir = ws_weak.clone();
+            let ws_up = ws_weak.clone();
+            let ws_down = ws_weak.clone();
+            let ws_rm = ws_weak.clone();
+
+            rule_rows.push(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.0))
+                            .bg(theme.secondary)
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{}", idx + 1)),
+                    )
+                    .child(
+                        Button::new(("sort-rule-col", idx))
+                            .xsmall()
+                            .outline()
+                            .label(col_label)
+                            .icon(IconName::ChevronDown)
+                            .dropdown_menu(move |mut menu, _window, _cx| {
+                                for (cn, cd) in &cols_for_menu {
+                                    let is_cur = cn == &cur_col_name;
+                                    let ws_pick = ws_col.clone();
+                                    let cn_pick = cn.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(cd.clone())
+                                            .checked(is_cur)
+                                            .on_click(move |_, window, cx| {
+                                                let _ = ws_pick.update(cx, |ws, cx| {
+                                                    ws.update_sort_rule_column(
+                                                        idx,
+                                                        cn_pick.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    );
+                                }
+                                menu
+                            }),
+                    )
+                    .child(
+                        Button::new(("sort-rule-dir", idx))
+                            .xsmall()
+                            .outline()
+                            .icon(dir_icon)
+                            .label(dir_label)
+                            .on_click(move |_, window, cx| {
+                                let _ = ws_dir.update(cx, |ws, cx| {
+                                    ws.toggle_sort_rule_direction(idx, window, cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new(("sort-rule-up", idx))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::ArrowUp)
+                            .disabled(idx == 0)
+                            .on_click(move |_, window, cx| {
+                                let _ = ws_up.update(cx, |ws, cx| {
+                                    ws.move_sort_rule_up(idx, window, cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new(("sort-rule-down", idx))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::ArrowDown)
+                            .disabled(idx + 1 >= total_sorts)
+                            .on_click(move |_, window, cx| {
+                                let _ = ws_down.update(cx, |ws, cx| {
+                                    ws.move_sort_rule_down(idx, window, cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new(("sort-rule-rm", idx))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Trash)
+                            .on_click(move |_, window, cx| {
+                                let _ = ws_rm.update(cx, |ws, cx| {
+                                    ws.remove_sort_rule(idx, window, cx);
+                                });
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let ws_add = ws_weak.clone();
+        let ws_clear = ws_weak.clone();
+        let ws_close = ws_weak.clone();
+
+        Some(
+            v_flex()
+                .w_full()
+                .px_3()
+                .py_2()
+                .gap_2()
+                .bg(theme.sidebar)
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child(locale.sort_panel_title()),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .when(total_sorts > 0, |el| {
+                                    el.child(
+                                        Button::new("sort-panel-clear")
+                                            .xsmall()
+                                            .ghost()
+                                            .label(locale.sort_clear_all())
+                                            .on_click(move |_, window, cx| {
+                                                let _ = ws_clear.update(cx, |ws, cx| {
+                                                    ws.clear_all_sorts(window, cx);
+                                                });
+                                            }),
+                                    )
+                                })
+                                .child(
+                                    Button::new("sort-panel-close")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Close)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = ws_close.update(cx, |ws, cx| {
+                                                ws.close_sort_panel(cx);
+                                            });
+                                        }),
+                                ),
+                        ),
+                )
+                .when(rule_rows.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(locale.sort_empty_hint()),
+                    )
+                })
+                .children(rule_rows)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("sort-panel-add")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Plus)
+                                .label(locale.sort_add_rule())
+                                .disabled(!can_add)
+                                .on_click(move |_, window, cx| {
+                                    let _ = ws_add.update(cx, |ws, cx| {
+                                        ws.add_sort_rule(window, cx);
+                                    });
+                                }),
+                        )
+                        .when(total_sorts >= teabloom_core::MAX_SORT_SPECS, |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(locale.sort_max_reached(teabloom_core::MAX_SORT_SPECS)),
+                            )
+                        }),
+                )
                 .into_any_element(),
         )
     }

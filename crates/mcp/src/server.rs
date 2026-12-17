@@ -492,9 +492,14 @@ impl TeabloomMcpServer {
         Parameters(params): Parameters<QueryRowsParams>,
     ) -> Result<CallToolResult, McpError> {
         let sort = params.sort.map(SortParam::into_sort_spec).transpose()?;
+        let sorts = params
+            .sorts
+            .map(crate::params::parse_sort_params)
+            .transpose()?;
         let options = QueryRowsOptions {
             filters: params.filters,
             sort,
+            sorts,
             limit: params.limit.unwrap_or(100),
             offset: params.offset.unwrap_or(0),
             include_formulas: params.include_formulas,
@@ -1188,5 +1193,82 @@ mod tests {
         }))
         .unwrap();
         assert!(bad_key.into_view_config().is_err());
+    }
+
+    #[test]
+    fn mcp_view_config_multi_sort_compat_clear_and_validation() {
+        use crate::params::{McpViewConfigParam, SortParam, parse_sort_params};
+
+        // 1. Legacy single `sort` sets both `sort` and `sorts`, preserving `extra`.
+        let mut cfg: ViewConfig = serde_json::from_value(json!({
+            "filter_query": "ops",
+            "future_ns": { "v": 1 }
+        }))
+        .unwrap();
+        let legacy_patch: McpViewConfigParam = serde_json::from_value(json!({
+            "sort": { "column": "status", "direction": "asc" }
+        }))
+        .unwrap();
+        legacy_patch.apply_to(&mut cfg).unwrap();
+        assert_eq!(cfg.sorts.len(), 1);
+        assert_eq!(cfg.sorts[0].column_name, "status");
+        assert_eq!(cfg.sort.as_ref(), cfg.sorts.first());
+        assert!(cfg.extra.contains_key("future_ns"));
+
+        // 2. `sorts` overwrites with multi-level order and dual-writes `sort`.
+        let multi_patch: McpViewConfigParam = serde_json::from_value(json!({
+            "sorts": [
+                { "column": "priority", "direction": "desc" },
+                { "column": "due_date", "direction": "asc" }
+            ]
+        }))
+        .unwrap();
+        multi_patch.apply_to(&mut cfg).unwrap();
+        assert_eq!(cfg.sorts.len(), 2);
+        assert_eq!(cfg.sorts[0].column_name, "priority");
+        assert_eq!(cfg.sorts[1].column_name, "due_date");
+        assert_eq!(
+            cfg.sort.as_ref().map(|s| s.column_name.as_str()),
+            Some("priority")
+        );
+        assert_eq!(cfg.filter_query, "ops");
+        assert!(cfg.extra.contains_key("future_ns"));
+
+        // 3. `sorts: []` clears all sorts.
+        let empty_sorts_patch: McpViewConfigParam = serde_json::from_value(json!({
+            "sorts": []
+        }))
+        .unwrap();
+        empty_sorts_patch.apply_to(&mut cfg).unwrap();
+        assert!(cfg.sorts.is_empty());
+        assert!(cfg.sort.is_none());
+
+        // 4. `clear_sort: true` clears all sorts.
+        cfg.set_sorts(vec![teabloom_core::SortSpec {
+            column_name: "title".into(),
+            direction: teabloom_core::SortDirection::Ascending,
+        }]);
+        let clear_patch: McpViewConfigParam = serde_json::from_value(json!({
+            "clear_sort": true
+        }))
+        .unwrap();
+        clear_patch.apply_to(&mut cfg).unwrap();
+        assert!(cfg.sorts.is_empty());
+        assert!(cfg.sort.is_none());
+
+        // 5. Rejects > 8 sort rules and invalid direction.
+        let too_many: Vec<SortParam> = (0..9)
+            .map(|i| SortParam {
+                column: format!("c{i}"),
+                direction: Some("asc".into()),
+            })
+            .collect();
+        assert!(parse_sort_params(too_many).is_err());
+
+        let bad_dir = vec![SortParam {
+            column: "title".into(),
+            direction: Some("sideways".into()),
+        }];
+        assert!(parse_sort_params(bad_dir).is_err());
     }
 }

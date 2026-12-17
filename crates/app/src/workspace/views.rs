@@ -3,10 +3,53 @@ use std::time::Duration;
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::{Context, EntityInputHandler as _, KeyDownEvent, Window};
 use teabloom_core::{
-    CoreError, GanttScale, GanttViewConfig, KanbanViewConfig, SortSpec, ViewConfig, ViewDef,
-    ViewType, available_gantt_date_columns, available_kanban_group_columns,
-    default_kanban_card_columns,
+    CoreError, GanttScale, GanttViewConfig, KanbanViewConfig, MAX_SORT_SPECS, SortDirection,
+    SortSpec, ViewConfig, ViewDef, ViewType, available_gantt_date_columns,
+    available_kanban_group_columns, default_kanban_card_columns, normalize_sort_specs,
 };
+
+/// Single-column header click state transition:
+/// if currently sorted ONLY by `col_name`, cycle `Asc -> Desc -> Clear`;
+/// otherwise replace with `[col_name ASC]`.
+pub(crate) fn cycle_single_sort(current: &[SortSpec], col_name: &str) -> Vec<SortSpec> {
+    if current.len() == 1 && current[0].column_name == col_name {
+        match current[0].direction {
+            SortDirection::Ascending => vec![SortSpec {
+                column_name: col_name.to_string(),
+                direction: SortDirection::Descending,
+            }],
+            SortDirection::Descending | SortDirection::None => Vec::new(),
+        }
+    } else {
+        vec![SortSpec {
+            column_name: col_name.to_string(),
+            direction: SortDirection::Ascending,
+        }]
+    }
+}
+
+/// `Shift+Click` multi-column header state transition:
+/// if `col_name` is already in `current`, cycle `Asc -> Desc -> Remove`;
+/// otherwise append `col_name ASC` if under `MAX_SORT_SPECS`.
+pub(crate) fn toggle_multi_sort(current: &[SortSpec], col_name: &str) -> Vec<SortSpec> {
+    let mut next = current.to_vec();
+    if let Some(pos) = next.iter().position(|s| s.column_name == col_name) {
+        match next[pos].direction {
+            SortDirection::Ascending => {
+                next[pos].direction = SortDirection::Descending;
+            }
+            SortDirection::Descending | SortDirection::None => {
+                next.remove(pos);
+            }
+        }
+    } else if next.len() < MAX_SORT_SPECS {
+        next.push(SortSpec {
+            column_name: col_name.to_string(),
+            direction: SortDirection::Ascending,
+        });
+    }
+    next
+}
 
 use crate::sheets::{
     ActiveSheet, ViewForm, ViewFormMode, default_view_name, resolve_default_gantt_columns,
@@ -107,6 +150,7 @@ impl WorkspaceView {
             return;
         };
         let flat = matches!(view.view_type, ViewType::Grid | ViewType::Kanban);
+        let effective_sorts = view.config.effective_sorts();
         let is_read_only = self.is_read_only();
         self.table_state.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
@@ -116,7 +160,7 @@ impl WorkspaceView {
                 .snapshot
                 .set_structured_filters(view.config.filters);
             delegate.snapshot.set_group_by(view.config.group_by);
-            delegate.snapshot.set_sort(view.config.sort);
+            delegate.snapshot.set_sorts(effective_sorts);
             delegate.set_view_projection(
                 &view.config.hidden_columns,
                 &view.config.column_order,
@@ -326,6 +370,7 @@ impl WorkspaceView {
             return;
         }
         self.cancel_active_edit(window, cx);
+        self.sort_panel_open = false;
         self.active_view_id_by_table
             .insert(self.active_table_name.clone(), view_id);
         self.sync_filter_input_from_active_view(window, cx);
@@ -922,34 +967,185 @@ impl WorkspaceView {
         }
     }
 
+    pub fn active_sorts(&self, cx: &App) -> Vec<SortSpec> {
+        self.table_state
+            .read(cx)
+            .delegate()
+            .snapshot
+            .active_sorts()
+            .to_vec()
+    }
+
+    pub fn set_view_sorts(
+        &mut self,
+        sorts: Vec<SortSpec>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = normalize_sort_specs(sorts);
+        self.table_state.update(cx, |table, cx| {
+            table.delegate_mut().snapshot.set_sorts(normalized.clone());
+            table.refresh(cx);
+        });
+        if let Some(view) = self.active_view_mut() {
+            view.config.set_sorts(normalized);
+        }
+        if !self.is_read_only() {
+            self.schedule_active_view_save(window, cx);
+        }
+        cx.notify();
+    }
+
     pub fn set_view_sort(
         &mut self,
         spec: Option<SortSpec>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.table_state.update(cx, |table, cx| {
-            table.delegate_mut().snapshot.set_sort(spec.clone());
-            table.refresh(cx);
-        });
-        if let Some(view) = self.active_view_mut() {
-            view.config.sort = spec;
-        }
-        self.schedule_active_view_save(window, cx);
-        cx.notify();
+        self.set_view_sorts(spec.into_iter().collect(), window, cx);
     }
 
-    pub fn on_grid_sort_changed(
+    pub fn on_grid_sorts_changed(
         &mut self,
-        spec: Option<SortSpec>,
+        sorts: Vec<SortSpec>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(view) = self.active_view_mut() {
-            view.config.sort = spec;
+            view.config.set_sorts(sorts);
         }
-        self.schedule_active_view_save(window, cx);
+        if !self.is_read_only() {
+            self.schedule_active_view_save(window, cx);
+        }
         cx.notify();
+    }
+
+    pub fn cycle_header_single_sort(
+        &mut self,
+        col_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.active_sorts(cx);
+        let next = cycle_single_sort(&current, &col_name);
+        self.set_view_sorts(next, window, cx);
+    }
+
+    pub fn toggle_header_multi_sort(
+        &mut self,
+        col_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.active_sorts(cx);
+        let next = toggle_multi_sort(&current, &col_name);
+        self.set_view_sorts(next, window, cx);
+    }
+
+    pub fn add_sort_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut current = self.active_sorts(cx);
+        if current.len() >= MAX_SORT_SPECS {
+            return;
+        }
+        let used: HashSet<String> = current.iter().map(|s| s.column_name.clone()).collect();
+        let next_col = self
+            .table_state
+            .read(cx)
+            .delegate()
+            .snapshot
+            .schema
+            .columns
+            .iter()
+            .find(|c| !used.contains(&c.name))
+            .map(|c| c.name.clone());
+        if let Some(col_name) = next_col {
+            current.push(SortSpec {
+                column_name: col_name,
+                direction: SortDirection::Ascending,
+            });
+            self.set_view_sorts(current, window, cx);
+        }
+    }
+
+    pub fn update_sort_rule_column(
+        &mut self,
+        index: usize,
+        col_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut current = self.active_sorts(cx);
+        if index >= current.len() {
+            return;
+        }
+        if current
+            .iter()
+            .enumerate()
+            .any(|(i, s)| i != index && s.column_name == col_name)
+        {
+            return;
+        }
+        current[index].column_name = col_name;
+        self.set_view_sorts(current, window, cx);
+    }
+
+    pub fn toggle_sort_rule_direction(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut current = self.active_sorts(cx);
+        if let Some(spec) = current.get_mut(index) {
+            spec.direction = match spec.direction {
+                SortDirection::Ascending => SortDirection::Descending,
+                SortDirection::Descending | SortDirection::None => SortDirection::Ascending,
+            };
+            self.set_view_sorts(current, window, cx);
+        }
+    }
+
+    pub fn move_sort_rule_up(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut current = self.active_sorts(cx);
+        if index > 0 && index < current.len() {
+            current.swap(index - 1, index);
+            self.set_view_sorts(current, window, cx);
+        }
+    }
+
+    pub fn move_sort_rule_down(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut current = self.active_sorts(cx);
+        if index + 1 < current.len() {
+            current.swap(index, index + 1);
+            self.set_view_sorts(current, window, cx);
+        }
+    }
+
+    pub fn remove_sort_rule(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut current = self.active_sorts(cx);
+        if index < current.len() {
+            current.remove(index);
+            self.set_view_sorts(current, window, cx);
+        }
+    }
+
+    pub fn clear_all_sorts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_view_sorts(Vec::new(), window, cx);
     }
 
     pub fn toggle_column_visibility(
@@ -1209,5 +1405,93 @@ impl WorkspaceView {
         if let Some(vid) = fallback_id {
             self.select_view(vid, window, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod sort_interaction_tests {
+    use super::*;
+
+    #[test]
+    fn cycle_single_sort_transitions_asc_desc_clear_and_replaces_multi() {
+        let s1 = cycle_single_sort(&[], "status");
+        assert_eq!(
+            s1,
+            vec![SortSpec {
+                column_name: "status".into(),
+                direction: SortDirection::Ascending,
+            }]
+        );
+        let s2 = cycle_single_sort(&s1, "status");
+        assert_eq!(
+            s2,
+            vec![SortSpec {
+                column_name: "status".into(),
+                direction: SortDirection::Descending,
+            }]
+        );
+        let s3 = cycle_single_sort(&s2, "status");
+        assert!(s3.is_empty());
+
+        // Clicking a column while multi-sort is active resets to single-column Asc.
+        let multi = vec![
+            SortSpec {
+                column_name: "status".into(),
+                direction: SortDirection::Ascending,
+            },
+            SortSpec {
+                column_name: "due_date".into(),
+                direction: SortDirection::Descending,
+            },
+        ];
+        assert_eq!(
+            cycle_single_sort(&multi, "status"),
+            vec![SortSpec {
+                column_name: "status".into(),
+                direction: SortDirection::Ascending,
+            }]
+        );
+    }
+
+    #[test]
+    fn toggle_multi_sort_appends_flips_removes_and_respects_max() {
+        let s1 = toggle_multi_sort(&[], "status");
+        let s2 = toggle_multi_sort(&s1, "due_date");
+        assert_eq!(
+            s2,
+            vec![
+                SortSpec {
+                    column_name: "status".into(),
+                    direction: SortDirection::Ascending,
+                },
+                SortSpec {
+                    column_name: "due_date".into(),
+                    direction: SortDirection::Ascending,
+                },
+            ]
+        );
+        // Flip primary column Asc -> Desc in place.
+        let s3 = toggle_multi_sort(&s2, "status");
+        assert_eq!(s3[0].direction, SortDirection::Descending);
+        assert_eq!(s3[1].column_name, "due_date");
+        // Removing primary promotes secondary to rank 1.
+        let s4 = toggle_multi_sort(&s3, "status");
+        assert_eq!(
+            s4,
+            vec![SortSpec {
+                column_name: "due_date".into(),
+                direction: SortDirection::Ascending,
+            }]
+        );
+
+        // Cap at MAX_SORT_SPECS (8).
+        let mut full = Vec::new();
+        for i in 0..MAX_SORT_SPECS {
+            full = toggle_multi_sort(&full, &format!("c{i}"));
+        }
+        assert_eq!(full.len(), MAX_SORT_SPECS);
+        let capped = toggle_multi_sort(&full, "extra_col");
+        assert_eq!(capped.len(), MAX_SORT_SPECS);
+        assert!(capped.iter().all(|s| s.column_name != "extra_col"));
     }
 }

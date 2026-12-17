@@ -303,7 +303,11 @@ impl WorkspaceView {
 
         let (had_col_sort, is_grouped, is_tree) = {
             let snap = &self.table_state.read(cx).delegate().snapshot;
-            (snap.sort.is_some(), snap.is_grouped(), snap.is_tree_view())
+            (
+                !snap.sorts.is_empty(),
+                snap.is_grouped(),
+                snap.is_tree_view(),
+            )
         };
         if is_grouped {
             return;
@@ -322,10 +326,7 @@ impl WorkspaceView {
         }
 
         if had_col_sort {
-            self.table_state.update(cx, |table, cx| {
-                table.delegate_mut().snapshot.set_sort(None);
-                table.refresh(cx);
-            });
+            self.set_view_sorts(Vec::new(), window, cx);
             self.banner = Some(BannerMessage {
                 kind: BannerKind::Info,
                 text: current_locale(cx)

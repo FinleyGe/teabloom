@@ -538,6 +538,7 @@ impl CoreService {
         let options = QueryRowsOptions {
             filters: filters.cloned(),
             sort,
+            sorts: None,
             limit,
             offset,
             include_formulas,
@@ -572,10 +573,18 @@ impl CoreService {
             validate_structured_filters(&schema, filter_map)?;
         }
 
-        let effective_sort = options
-            .sort
-            .clone()
-            .or_else(|| view.as_ref().and_then(|v| v.config.sort.clone()));
+        let effective_sorts: Vec<SortSpec> = match &options.sorts {
+            Some(sorts) if !sorts.is_empty() => {
+                crate::model::normalize_sort_specs(sorts.iter().cloned())
+            }
+            _ => match &options.sort {
+                Some(sort) => crate::model::normalize_sort_specs([sort.clone()]),
+                None => view
+                    .as_ref()
+                    .map(|v| v.config.effective_sorts())
+                    .unwrap_or_default(),
+            },
+        };
 
         let projected_columns =
             resolve_projected_columns(&schema, options.columns.as_deref(), view.as_ref())?;
@@ -585,7 +594,7 @@ impl CoreService {
             options.include_formulas,
             projected_columns.as_ref(),
             options.filters.as_ref(),
-            effective_sort.as_ref(),
+            &effective_sorts,
             view.as_ref().map(|v| v.config.filter_query.as_str()),
             view.as_ref().and_then(|v| v.config.filters.as_ref()),
         );
@@ -608,8 +617,8 @@ impl CoreService {
                 snapshot.set_structured_filters(v.config.filters.clone());
             }
         }
-        if effective_sort.is_some() {
-            snapshot.set_sort(effective_sort);
+        if !effective_sorts.is_empty() {
+            snapshot.set_sorts(effective_sorts);
         }
         snapshot.expand_all();
 
@@ -682,7 +691,7 @@ impl CoreService {
             options.include_formulas,
             projected_columns.as_ref(),
             None,
-            None,
+            &[],
             None,
             None,
         );
@@ -1082,7 +1091,7 @@ fn should_evaluate_formulas(
     include_formulas: bool,
     projected_columns: Option<&HashSet<String>>,
     filters: Option<&serde_json::Map<String, serde_json::Value>>,
-    sort: Option<&SortSpec>,
+    sorts: &[SortSpec],
     view_filter_query: Option<&str>,
     view_structured_filters: Option<&crate::model::FilterGroup>,
 ) -> bool {
@@ -1103,9 +1112,10 @@ fn should_evaluate_formulas(
     {
         return true;
     }
-    if let Some(s) = sort
-        && formula_cols.contains(s.column_name.as_str())
-    {
+    if sorts.iter().any(|s| {
+        s.direction != crate::model::SortDirection::None
+            && formula_cols.contains(s.column_name.as_str())
+    }) {
         return true;
     }
     if let Some(fmap) = filters
@@ -1472,7 +1482,28 @@ mod tests {
             true,
             projected.as_ref(),
             None,
+            &[],
             None,
+            None,
+        ));
+
+        // Secondary sort on a formula column MUST trigger formula evaluation.
+        let secondary_formula_sorts = vec![
+            SortSpec {
+                column_name: "status".into(),
+                direction: crate::model::SortDirection::Ascending,
+            },
+            SortSpec {
+                column_name: "progress".into(),
+                direction: crate::model::SortDirection::Descending,
+            },
+        ];
+        assert!(should_evaluate_formulas(
+            &snap.schema,
+            false,
+            projected.as_ref(),
+            None,
+            &secondary_formula_sorts,
             None,
             None,
         ));
@@ -1492,7 +1523,7 @@ mod tests {
             false,
             projected.as_ref(),
             None,
-            None,
+            &[],
             None,
             Some(&formula_filter),
         ));

@@ -218,6 +218,13 @@ pub(crate) struct SortParam {
 
 impl SortParam {
     pub(crate) fn into_sort_spec(self) -> Result<SortSpec, McpError> {
+        let col = self.column.trim();
+        if col.is_empty() {
+            return Err(McpError::invalid_params(
+                "sort column name must not be empty",
+                None,
+            ));
+        }
         let direction = match self
             .direction
             .as_deref()
@@ -235,10 +242,28 @@ impl SortParam {
             }
         };
         Ok(SortSpec {
-            column_name: self.column,
+            column_name: col.to_string(),
             direction,
         })
     }
+}
+
+pub(crate) fn parse_sort_params(params: Vec<SortParam>) -> Result<Vec<SortSpec>, McpError> {
+    if params.len() > teabloom_core::MAX_SORT_SPECS {
+        return Err(McpError::invalid_params(
+            format!(
+                "at most {} sort rules are allowed (got {})",
+                teabloom_core::MAX_SORT_SPECS,
+                params.len()
+            ),
+            None,
+        ));
+    }
+    let mut specs = Vec::with_capacity(params.len());
+    for p in params {
+        specs.push(p.into_sort_spec()?);
+    }
+    Ok(teabloom_core::normalize_sort_specs(specs))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -254,6 +279,10 @@ pub(crate) struct QueryRowsParams {
     /// Optional sibling sort specification (overrides `view_id` sort when both are set).
     #[serde(default)]
     pub(crate) sort: Option<SortParam>,
+    /// Optional multi-column sort specifications in priority order (up to 8 rules;
+    /// takes precedence over `sort` and `view_id` when non-empty).
+    #[serde(default)]
+    pub(crate) sorts: Option<Vec<SortParam>>,
     /// Maximum rows to return (default 100, capped at 500).
     #[serde(default)]
     pub(crate) limit: Option<usize>,
@@ -648,9 +677,13 @@ pub(crate) struct McpViewConfigParam {
     /// Optional search / filter query string applied to the view.
     #[serde(default)]
     pub(crate) filter_query: Option<String>,
-    /// Optional default sort column and direction.
+    /// Optional default sort column and direction (single-column legacy field).
     #[serde(default)]
     pub(crate) sort: Option<SortParam>,
+    /// Optional multi-column sort specifications in priority order (up to 8 rules;
+    /// passing `[]` clears all sorts).
+    #[serde(default)]
+    pub(crate) sorts: Option<Vec<SortParam>>,
     /// Set to `true` to clear an existing saved sort on `update_view`.
     #[serde(default)]
     pub(crate) clear_sort: Option<bool>,
@@ -698,10 +731,12 @@ impl McpViewConfigParam {
             base.filter_query = q;
         }
         if self.clear_sort == Some(true) {
-            base.sort = None;
+            base.set_sorts(Vec::new());
         }
-        if let Some(sort_param) = self.sort {
-            base.sort = Some(sort_param.into_sort_spec()?);
+        if let Some(sorts_param) = self.sorts {
+            base.set_sorts(parse_sort_params(sorts_param)?);
+        } else if let Some(sort_param) = self.sort {
+            base.set_sorts(vec![sort_param.into_sort_spec()?]);
         }
         if let Some(hidden) = self.hidden_columns {
             base.hidden_columns = hidden;

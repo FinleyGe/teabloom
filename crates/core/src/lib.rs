@@ -74,12 +74,14 @@ pub use model::{
     BatchWriteResult, CellValue, ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema,
     ColumnUpdatePatch, ConditionalStyleRule, FilterCombinator, FilterGroup, FilterOp, FilterRule,
     FormulaError, GanttScale, GanttViewConfig, GetTreeOptions, GroupAggOp, GroupByConfig,
-    KanbanViewConfig, MAX_BATCH_ROW_OPS, MAX_COLUMN_WIDTH_PX, MIN_COLUMN_WIDTH_PX, NewColumnDef,
+    KanbanViewConfig, MAX_BATCH_ROW_OPS, MAX_COLUMN_WIDTH_PX, MAX_SORT_SPECS,
+    MIN_COLUMN_WIDTH_PX, NewColumnDef,
     NewTableDef, PageLayout, QueryRowsOptions, RollbackResult, RowAuditEntry, RowData, RowId,
     SelectOption, SortDirection, SortSpec, StyleConditionOp, StyleTarget, TableSchema,
     TableSummary, TimestampFilterRange, ViewConfig, ViewDef, ViewType, WidgetLink, WidgetLinkKind,
     build_default_row_values, clamp_column_width, display_url_text, is_safe_url,
-    parse_timestamp_filter_range, sanitize_column_widths, validate_and_normalize_url,
+    normalize_sort_specs, parse_timestamp_filter_range, sanitize_column_widths,
+    validate_and_normalize_url,
     validate_attachments,
 };
 pub use pg::{PgStore, validate_batch_ops_structure};

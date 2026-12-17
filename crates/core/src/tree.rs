@@ -74,7 +74,7 @@ pub struct TableSnapshot {
     pub rows: HashMap<RowId, RowData>,
     pub computed: HashMap<(RowId, ColId), CellValue>,
     pub tree: TreeIndex,
-    pub sort: Option<SortSpec>,
+    pub sorts: Vec<SortSpec>,
     pub filter_query: String,
     pub structured_filters: Option<FilterGroup>,
     pub group_by: Option<GroupByConfig>,
@@ -130,7 +130,7 @@ impl TableSnapshot {
                 expanded,
                 visible_rows: Vec::new(),
             },
-            sort: None,
+            sorts: Vec::new(),
             filter_query: String::new(),
             structured_filters: None,
             group_by: None,
@@ -394,8 +394,16 @@ impl TableSnapshot {
     }
 
     pub fn set_sort(&mut self, sort: Option<SortSpec>) {
-        self.sort = sort;
+        self.set_sorts(sort.into_iter().collect());
+    }
+
+    pub fn set_sorts(&mut self, sorts: Vec<SortSpec>) {
+        self.sorts = crate::model::normalize_sort_specs(sorts);
         self.rebuild_index();
+    }
+
+    pub fn active_sorts(&self) -> &[SortSpec] {
+        &self.sorts
     }
 
     pub fn set_filter(&mut self, query: impl Into<String>) {
@@ -879,13 +887,7 @@ impl TableSnapshot {
                 row.values.remove(col_name);
             }
         }
-        if self
-            .sort
-            .as_ref()
-            .is_some_and(|s| s.column_name == col_name)
-        {
-            self.sort = None;
-        }
+        self.sorts.retain(|s| s.column_name != col_name);
         if let Some(group) = &mut self.structured_filters {
             group.rules.retain(|r| r.column != col_name);
             if group.rules.is_empty() {
@@ -998,40 +1000,48 @@ impl TableSnapshot {
                 .push(id);
         }
 
-        let sort_spec = self.sort.clone();
-        let sort_col = sort_spec
-            .as_ref()
-            .and_then(|s| self.schema.column_by_name(&s.column_name))
-            .cloned();
-        let active_sort = match (&sort_spec, &sort_col) {
-            (Some(spec), Some(col)) if spec.direction != SortDirection::None => {
-                Some((col, spec.direction))
-            }
-            _ => None,
-        };
-        let subtree_extrema = match active_sort {
-            Some((col, direction)) if tree_view => Some(compute_subtree_sort_extrema(
-                self,
-                &children_by_parent,
-                col,
-                direction,
-            )),
-            _ => None,
-        };
+        let active_sorts: Vec<(ColumnSchema, SortDirection)> = self
+            .sorts
+            .iter()
+            .filter(|s| s.direction != SortDirection::None)
+            .filter_map(|s| {
+                self.schema
+                    .column_by_name(&s.column_name)
+                    .cloned()
+                    .map(|col| (col, s.direction))
+            })
+            .collect();
+        let subtree_extrema: Vec<Option<HashMap<RowId, Option<&CellValue>>>> = active_sorts
+            .iter()
+            .map(|(col, direction)| {
+                if tree_view {
+                    Some(compute_subtree_sort_extrema(
+                        self,
+                        &children_by_parent,
+                        col,
+                        *direction,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
         for siblings in children_by_parent.values_mut() {
             siblings.sort_by(|a_id, b_id| {
                 let a = &self.rows[a_id];
                 let b = &self.rows[b_id];
-                let primary = match active_sort {
-                    Some((col, direction)) => {
-                        let va = effective_sort_value(self, *a_id, col, subtree_extrema.as_ref());
-                        let vb = effective_sort_value(self, *b_id, col, subtree_extrema.as_ref());
-                        va.cmp_for_sort(vb, direction)
+                for (level_idx, (col, direction)) in active_sorts.iter().enumerate() {
+                    let va =
+                        effective_sort_value(self, *a_id, col, subtree_extrema[level_idx].as_ref());
+                    let vb =
+                        effective_sort_value(self, *b_id, col, subtree_extrema[level_idx].as_ref());
+                    let ord = va.cmp_for_sort(vb, *direction);
+                    if ord != Ordering::Equal {
+                        return ord;
                     }
-                    None => Ordering::Equal,
-                };
-                primary
-                    .then_with(|| a.sort_order.total_cmp(&b.sort_order))
+                }
+                a.sort_order
+                    .total_cmp(&b.sort_order)
                     .then_with(|| a.id.cmp(&b.id))
             });
         }
@@ -1881,10 +1891,10 @@ mod tests {
             .insert("status".to_string(), CellValue::Text("Done".to_string()));
 
         let mut snap = TableSnapshot::new(schema, vec![r1, r2]);
-        snap.sort = Some(SortSpec {
+        snap.sorts = vec![SortSpec {
             column_name: "status".to_string(),
             direction: SortDirection::Ascending,
-        });
+        }];
         snap.structured_filters = Some(FilterGroup {
             combinator: FilterCombinator::And,
             rules: vec![FilterRule {
@@ -1906,7 +1916,7 @@ mod tests {
         // 1. Dropping `status` clears sort, structured_filters, group_by, and restores all rows.
         snap.drop_column_local("status").expect("drop status");
         assert!(snap.schema.column_by_name("status").is_none());
-        assert!(snap.sort.is_none());
+        assert!(snap.sorts.is_empty());
         assert!(snap.structured_filters.is_none());
         assert!(snap.group_by.is_none());
         assert!(snap.collapsed_groups.is_empty());
@@ -2178,5 +2188,92 @@ mod tests {
             .unwrap_or_default();
         // Valid High (99) -> Valid Low (10) -> Error -> Null
         assert_eq!(root_ids, vec![4, 1, 2, 3]);
+    }
+
+    #[test]
+    fn multi_column_sort_tree_flat_groupby_dropped_col_and_tiebreakers() {
+        let mut r1 = make_date_row(1, None, 1000.0, "Alpha", Some("2026-05-02"));
+        r1.values
+            .insert("status".into(), CellValue::Text("Todo".into()));
+        let mut r2 = make_date_row(2, None, 2000.0, "Beta", Some("2026-05-01"));
+        r2.values
+            .insert("status".into(), CellValue::Text("Todo".into()));
+        let mut r3 = make_date_row(3, None, 3000.0, "Gamma", None);
+        r3.values
+            .insert("status".into(), CellValue::Text("Todo".into()));
+        let mut r4 = make_date_row(4, None, 4000.0, "Delta", Some("2026-05-03"));
+        r4.values
+            .insert("status".into(), CellValue::Text("Done".into()));
+        // Parent with null status & null due_date, whose child gives status="Todo" and due_date=2026-04-30
+        let mut p5 = make_date_row(5, None, 5000.0, "Parent Fallback", None);
+        p5.values.insert("status".into(), CellValue::Null);
+        let mut c51 = make_date_row(51, Some(5), 1000.0, "Child Early", Some("2026-04-30"));
+        c51.values
+            .insert("status".into(), CellValue::Text("Todo".into()));
+        // Error row on score_formula + tiebreaker rows
+        let mut r6 = make_date_row(6, None, 6000.0, "Tie A", Some("2026-05-01"));
+        r6.values
+            .insert("status".into(), CellValue::Text("Todo".into()));
+
+        let mut snap = TableSnapshot::new(date_schema(true), vec![r1, r2, r3, r4, p5, c51, r6]);
+        snap.expand_all();
+
+        // Include a nonexistent/dropped column at level 0 — must be silently skipped.
+        snap.set_sorts(vec![
+            SortSpec {
+                column_name: "deleted_col".into(),
+                direction: SortDirection::Ascending,
+            },
+            SortSpec {
+                column_name: "status".into(),
+                direction: SortDirection::Ascending,
+            },
+            SortSpec {
+                column_name: "due_date".into(),
+                direction: SortDirection::Ascending,
+            },
+        ]);
+
+        // TreeGrid root order:
+        // "Done" (r4) comes before "Todo" alphabetically.
+        // Within "Todo":
+        //   p5 (fallback status="Todo", fallback due_date=2026-04-30) ->
+        //   r2 (2026-05-01, sort_order 2000) ->
+        //   r6 (2026-05-01, sort_order 6000) ->
+        //   r1 (2026-05-02) ->
+        //   r3 (Null due_date, NULLS LAST)
+        let root_ids: Vec<RowId> = snap
+            .tree
+            .children_by_parent
+            .get(&None)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(root_ids, vec![4, 5, 2, 6, 1, 3]);
+
+        // Flat Grid: p5 has own status=Null so it sorts strictly last; c51 is first among "Todo".
+        snap.set_flat_mode(true);
+        let flat_ids: Vec<RowId> = snap.tree.visible_rows.iter().map(|r| r.row_id).collect();
+        assert_eq!(flat_ids, vec![4, 51, 2, 6, 1, 3, 5]);
+
+        // Group By `status` with multi-sort `due_date ASC, title DESC`:
+        // Within "Todo" group: c51 (04-30), r6 ("Tie A" > "Beta" on 05-01), r2 ("Beta" on 05-01), r1 (05-02), r3 (Null)
+        snap.set_flat_mode(false);
+        snap.set_sorts(vec![
+            SortSpec {
+                column_name: "due_date".into(),
+                direction: SortDirection::Ascending,
+            },
+            SortSpec {
+                column_name: "title".into(),
+                direction: SortDirection::Descending,
+            },
+        ]);
+        snap.set_group_by(Some(GroupByConfig {
+            column: "status".into(),
+            aggregations: BTreeMap::new(),
+        }));
+        let grouped_ids: Vec<RowId> = snap.tree.visible_rows.iter().map(|r| r.row_id).collect();
+        // Option order in date_schema: Todo, Done, then ungrouped (Null)
+        assert_eq!(grouped_ids, vec![51, 6, 2, 1, 3, 4, 5]);
     }
 }
