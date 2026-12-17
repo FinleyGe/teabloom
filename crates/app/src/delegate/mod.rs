@@ -2716,6 +2716,53 @@ impl TableDelegate for TreeGridDelegate {
             None
         };
 
+        let active_sort_dir = self
+            .snapshot
+            .sort
+            .as_ref()
+            .filter(|s| s.column_name == col.name && s.direction != SortDirection::None)
+            .map(|s| s.direction);
+
+        let sort_indicator = active_sort_dir.map(|dir| {
+            let sort_icon = match dir {
+                SortDirection::Ascending => IconName::ArrowUp,
+                SortDirection::Descending => IconName::ArrowDown,
+                SortDirection::None => IconName::ArrowDownUp,
+            };
+            let next_spec = match dir {
+                SortDirection::Ascending => Some(SortSpec {
+                    column_name: col_name.clone(),
+                    direction: SortDirection::Descending,
+                }),
+                SortDirection::Descending | SortDirection::None => None,
+            };
+            let ws_sort = ws.clone();
+            h_flex()
+                .id(("col-hdr-sort-ind", col.id as usize))
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .px(px(2.0))
+                .rounded(px(3.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.secondary.opacity(0.6)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    let _ = ws_sort.update(cx, |ws, cx| {
+                        ws.set_view_sort(next_spec.clone(), window, cx);
+                    });
+                })
+                .child(
+                    Icon::new(sort_icon)
+                        .size(px(12.0))
+                        .text_color(theme::live_accent(is_dark)),
+                )
+                .into_any_element()
+        });
+
         let col_ctx_name = col.name.clone();
         let is_primary = self.is_primary_data_col(col_ix);
         let table_ent = cx.entity();
@@ -2736,7 +2783,9 @@ impl TableDelegate for TreeGridDelegate {
                 )
             })
             .child(title_slot)
-            .when(!is_editing_header, |row| row.children(edit_popover_anchor))
+            .when(!is_editing_header, |row| {
+                row.children(sort_indicator).children(edit_popover_anchor)
+            })
             .into_any_element()
     }
 

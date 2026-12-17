@@ -1347,6 +1347,28 @@ impl CellValue {
             (a, b) => a.display_string().cmp(&b.display_string()),
         }
     }
+
+    /// Returns `true` when the cell value is missing or an evaluation error
+    /// (`Null` or `Error`), which always sorts last regardless of direction.
+    pub fn is_sort_missing(&self) -> bool {
+        matches!(self, Self::Null | Self::Error(_))
+    }
+
+    /// Compare two cell values in the given `SortDirection` with strict
+    /// `NULLS LAST` semantics: both `Null` and `Error(_)` always sort after
+    /// valid values in both `Ascending` and `Descending` order.
+    pub fn cmp_for_sort(&self, other: &Self, direction: SortDirection) -> Ordering {
+        match direction {
+            SortDirection::None => Ordering::Equal,
+            SortDirection::Ascending => self.cmp_value(other),
+            SortDirection::Descending => match (self.is_sort_missing(), other.is_sort_missing()) {
+                (true, true) => self.cmp_value(other),
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => self.cmp_value(other).reverse(),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -334,12 +334,7 @@ fn collect_flat_filtered_sorted_rows(snapshot: &TableSnapshot) -> Vec<RowId> {
             (Some(spec), Some(col)) if spec.direction != SortDirection::None => {
                 let va = snapshot.cell_value(*a_id, col);
                 let vb = snapshot.cell_value(*b_id, col);
-                let ord = va.cmp_value(vb);
-                match spec.direction {
-                    SortDirection::Ascending => ord,
-                    SortDirection::Descending => ord.reverse(),
-                    SortDirection::None => Ordering::Equal,
-                }
+                va.cmp_for_sort(vb, spec.direction)
             }
             _ => Ordering::Equal,
         };
@@ -589,5 +584,65 @@ mod tests {
         );
 
         let _ = ColumnOptions::default();
+    }
+
+    #[test]
+    fn build_kanban_board_descending_sort_keeps_nulls_and_errors_last() {
+        let mut snap = build_sample_todos_snapshot();
+        // Keep tree mode (flat_mode = false) so kanban exercises collect_flat_filtered_sorted_rows.
+        snap.set_flat_mode(false);
+        let mut rows_to_insert = Vec::new();
+        for (id, title, due) in [
+            (9101, "Null Due", CellValue::Null),
+            (
+                9102,
+                "Err Due",
+                CellValue::Error(crate::model::FormulaError::Runtime("bad".into())),
+            ),
+            (
+                9103,
+                "Late Due",
+                CellValue::Date(chrono::NaiveDate::from_ymd_opt(2099, 12, 31).unwrap()),
+            ),
+        ] {
+            rows_to_insert.push(RowData {
+                id,
+                parent_id: None,
+                sort_order: id as f64,
+                row_version: 1,
+                values: BTreeMap::from([
+                    ("title".to_string(), CellValue::Text(title.into())),
+                    ("status".to_string(), CellValue::Text("Todo".into())),
+                    ("due_date".to_string(), due),
+                ]),
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            });
+        }
+        for r in rows_to_insert {
+            snap.upsert_row(r);
+        }
+
+        snap.set_sort(Some(SortSpec {
+            column_name: "due_date".to_string(),
+            direction: SortDirection::Descending,
+        }));
+
+        let cfg = KanbanViewConfig {
+            group_by_column: "status".to_string(),
+            card_columns: vec!["due_date".to_string()],
+            hide_empty_lanes: false,
+        };
+        let KanbanBoardState::Ready { lanes, .. } = build_kanban_board(&snap, &cfg, &[]) else {
+            panic!("expected Ready board");
+        };
+        let todo_lane = lanes
+            .iter()
+            .find(|l| l.key == KanbanLaneKey::Option("Todo".into()))
+            .expect("Todo lane");
+        assert_eq!(todo_lane.row_ids.first().copied(), Some(9103));
+        let len = todo_lane.row_ids.len();
+        assert_eq!(todo_lane.row_ids[len - 2], 9102); // Error before Null, both last
+        assert_eq!(todo_lane.row_ids[len - 1], 9101); // Null strictly last
     }
 }

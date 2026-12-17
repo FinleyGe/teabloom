@@ -1003,40 +1003,39 @@ impl TableSnapshot {
             .as_ref()
             .and_then(|s| self.schema.column_by_name(&s.column_name))
             .cloned();
+        let active_sort = match (&sort_spec, &sort_col) {
+            (Some(spec), Some(col)) if spec.direction != SortDirection::None => {
+                Some((col, spec.direction))
+            }
+            _ => None,
+        };
+        let subtree_extrema = match active_sort {
+            Some((col, direction)) if tree_view => Some(compute_subtree_sort_extrema(
+                self,
+                &children_by_parent,
+                col,
+                direction,
+            )),
+            _ => None,
+        };
         for siblings in children_by_parent.values_mut() {
             siblings.sort_by(|a_id, b_id| {
                 let a = &self.rows[a_id];
                 let b = &self.rows[b_id];
-                let primary = match (&sort_spec, &sort_col) {
-                    (Some(spec), Some(col)) if spec.direction != SortDirection::None => {
-                        let va = if col.is_formula {
-                            self.computed
-                                .get(&(*a_id, col.id))
-                                .unwrap_or(&CellValue::Null)
-                        } else {
-                            a.get(&col.name)
-                        };
-                        let vb = if col.is_formula {
-                            self.computed
-                                .get(&(*b_id, col.id))
-                                .unwrap_or(&CellValue::Null)
-                        } else {
-                            b.get(&col.name)
-                        };
-                        let ord = va.cmp_value(vb);
-                        match spec.direction {
-                            SortDirection::Ascending => ord,
-                            SortDirection::Descending => ord.reverse(),
-                            SortDirection::None => Ordering::Equal,
-                        }
+                let primary = match active_sort {
+                    Some((col, direction)) => {
+                        let va = effective_sort_value(self, *a_id, col, subtree_extrema.as_ref());
+                        let vb = effective_sort_value(self, *b_id, col, subtree_extrema.as_ref());
+                        va.cmp_for_sort(vb, direction)
                     }
-                    _ => Ordering::Equal,
+                    None => Ordering::Equal,
                 };
                 primary
                     .then_with(|| a.sort_order.total_cmp(&b.sort_order))
                     .then_with(|| a.id.cmp(&b.id))
             });
         }
+        drop(subtree_extrema);
 
         self.tree.children_by_parent = children_by_parent;
         self.rebuild_visible_rows();
@@ -1382,6 +1381,98 @@ impl TableSnapshot {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubtreeVisit {
+    Visiting,
+    Visited,
+}
+
+/// Precompute for each row the extremum valid `CellValue` across its subtree
+/// (including itself) in O(N) time using an iterative post-order traversal
+/// with cycle protection.
+///
+/// In `Ascending` order this picks the minimum valid value; in `Descending`
+/// order it picks the maximum valid value (both correspond to `Ordering::Less`
+/// under `CellValue::cmp_for_sort`).
+fn compute_subtree_sort_extrema<'a>(
+    snapshot: &'a TableSnapshot,
+    children_by_parent: &HashMap<Option<RowId>, Vec<RowId>>,
+    col: &ColumnSchema,
+    direction: SortDirection,
+) -> HashMap<RowId, Option<&'a CellValue>> {
+    let mut extrema: HashMap<RowId, Option<&'a CellValue>> =
+        HashMap::with_capacity(snapshot.rows.len());
+    let mut state: HashMap<RowId, SubtreeVisit> = HashMap::with_capacity(snapshot.rows.len());
+    let mut stack: Vec<(RowId, bool)> = Vec::new();
+
+    for &start_id in snapshot.rows.keys() {
+        if state.contains_key(&start_id) {
+            continue;
+        }
+        stack.push((start_id, false));
+        while let Some((id, expanded)) = stack.pop() {
+            if !expanded {
+                if state.contains_key(&id) {
+                    continue;
+                }
+                state.insert(id, SubtreeVisit::Visiting);
+                stack.push((id, true));
+                if let Some(children) = children_by_parent.get(&Some(id)) {
+                    for &cid in children {
+                        if !state.contains_key(&cid) {
+                            stack.push((cid, false));
+                        }
+                    }
+                }
+            } else {
+                state.insert(id, SubtreeVisit::Visited);
+                let own = snapshot.cell_value(id, col);
+                let mut best: Option<&'a CellValue> = (!own.is_sort_missing()).then_some(own);
+                if let Some(children) = children_by_parent.get(&Some(id)) {
+                    for &cid in children {
+                        if let Some(Some(child_best)) = extrema.get(&cid) {
+                            best = match best {
+                                None => Some(*child_best),
+                                Some(curr)
+                                    if child_best.cmp_for_sort(curr, direction)
+                                        == Ordering::Less =>
+                                {
+                                    Some(*child_best)
+                                }
+                                Some(curr) => Some(curr),
+                            };
+                        }
+                    }
+                }
+                extrema.insert(id, best);
+            }
+        }
+    }
+    extrema
+}
+
+/// Resolve the effective sort key for `row_id` on `col`:
+/// 1. If the row has its own valid (non-Null, non-Error) value, always use it.
+/// 2. Otherwise in TreeGrid mode, fall back to the precomputed descendant extremum.
+/// 3. Otherwise keep the row's own missing value (`Null` / `Error`) so it sorts strictly last.
+fn effective_sort_value<'a>(
+    snapshot: &'a TableSnapshot,
+    row_id: RowId,
+    col: &ColumnSchema,
+    subtree_extrema: Option<&HashMap<RowId, Option<&'a CellValue>>>,
+) -> &'a CellValue {
+    let own = snapshot.cell_value(row_id, col);
+    if !own.is_sort_missing() {
+        return own;
+    }
+    if let Some(extrema) = subtree_extrema
+        && let Some(Some(fallback)) = extrema.get(&row_id)
+    {
+        return fallback;
+    }
+    own
 }
 
 #[cfg(test)]
@@ -1843,5 +1934,249 @@ mod tests {
         // 4. Dropping the last remaining column is rejected with ConstraintViolation.
         let err = snap.drop_column_local("double_pts").unwrap_err();
         assert!(matches!(err, CoreError::ConstraintViolation(_)));
+    }
+
+    fn date_schema(tree_enabled: bool) -> TableSchema {
+        TableSchema {
+            id: 1,
+            name: "tasks".to_string(),
+            display_name: "Tasks".to_string(),
+            tree_enabled,
+            primary_col_id: Some(1),
+            columns: vec![
+                ColumnSchema {
+                    id: 1,
+                    table_id: 1,
+                    name: "title".to_string(),
+                    display_name: "Title".to_string(),
+                    col_type: ColType::Text,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 1,
+                    options: ColumnOptions::default(),
+                    width_px: 240.0,
+                    position: 0,
+                },
+                ColumnSchema {
+                    id: 2,
+                    table_id: 1,
+                    name: "due_date".to_string(),
+                    display_name: "Due Date".to_string(),
+                    col_type: ColType::Date,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 1,
+                    options: ColumnOptions::default(),
+                    width_px: 120.0,
+                    position: 1,
+                },
+                ColumnSchema {
+                    id: 3,
+                    table_id: 1,
+                    name: "status".to_string(),
+                    display_name: "Status".to_string(),
+                    col_type: ColType::SingleSelect,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 1,
+                    options: ColumnOptions {
+                        choices: vec![crate::model::SelectOption::new("Todo", None)],
+                        ..Default::default()
+                    },
+                    width_px: 100.0,
+                    position: 2,
+                },
+                ColumnSchema {
+                    id: 4,
+                    table_id: 1,
+                    name: "score_formula".to_string(),
+                    display_name: "Score".to_string(),
+                    col_type: ColType::Formula,
+                    is_formula: true,
+                    formula_expr: Some("1".to_string()),
+                    formula_version: 1,
+                    options: ColumnOptions::default(),
+                    width_px: 100.0,
+                    position: 3,
+                },
+            ],
+        }
+    }
+
+    fn make_date_row(
+        id: RowId,
+        parent_id: Option<RowId>,
+        sort_order: f64,
+        title: &str,
+        due: Option<&str>,
+    ) -> RowData {
+        let mut values = BTreeMap::new();
+        values.insert("title".to_string(), CellValue::Text(title.to_string()));
+        values.insert(
+            "due_date".to_string(),
+            match due {
+                Some(d) => CellValue::Date(chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").unwrap()),
+                None => CellValue::Null,
+            },
+        );
+        values.insert("status".to_string(), CellValue::Text("Todo".to_string()));
+        RowData {
+            id,
+            parent_id,
+            sort_order,
+            row_version: 1,
+            values,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn tree_sort_date_asc_null_parent_uses_min_descendant_and_keeps_nulls_last() {
+        // Mirrors the reported screenshot scenario:
+        // - 3 roots with 2026-12-17
+        // - Null parent "FastGPT-Plugin" with child 2026-12-16 -> must sort BEFORE 2026-12-17
+        // - Null parent "Multi SSO" with child 2026-12-18 -> must sort AFTER 2026-12-17
+        // - All-null parent + child -> must sort strictly LAST
+        let rows = vec![
+            make_date_row(1, None, 1000.0, "FastGPT advisories", Some("2026-12-17")),
+            make_date_row(2, None, 2000.0, "Plugin Log", Some("2026-12-17")),
+            make_date_row(3, None, 3000.0, "npm sdk release", Some("2026-12-17")),
+            make_date_row(4, None, 4000.0, "FastGPT-Plugin", None),
+            make_date_row(5, Some(4), 1000.0, "Compat Opt", Some("2026-12-16")),
+            make_date_row(6, None, 5000.0, "Multi SSO", None),
+            make_date_row(7, Some(6), 1000.0, "Phase 1", Some("2026-12-18")),
+            make_date_row(8, None, 6000.0, "Unscheduled Parent", None),
+            make_date_row(9, Some(8), 1000.0, "Unscheduled Child", None),
+        ];
+        let mut snap = TableSnapshot::new(date_schema(true), rows);
+        snap.set_sort(Some(SortSpec {
+            column_name: "due_date".to_string(),
+            direction: SortDirection::Ascending,
+        }));
+
+        let ids: Vec<RowId> = snap.tree.visible_rows.iter().map(|r| r.row_id).collect();
+        assert_eq!(ids, vec![4, 5, 1, 2, 3, 6, 7, 8, 9]);
+
+        // Descending: Multi SSO (2026-12-18) -> 12-17 roots -> FastGPT-Plugin (2026-12-16) -> Unscheduled (NULLS LAST)
+        snap.set_sort(Some(SortSpec {
+            column_name: "due_date".to_string(),
+            direction: SortDirection::Descending,
+        }));
+        let desc_ids: Vec<RowId> = snap.tree.visible_rows.iter().map(|r| r.row_id).collect();
+        assert_eq!(desc_ids, vec![6, 7, 1, 2, 3, 4, 5, 8, 9]);
+    }
+
+    #[test]
+    fn tree_sort_parent_own_value_takes_priority_over_descendants() {
+        // Parent 1 has own value 2026-12-20, even though child 2 has earlier 2026-12-10.
+        // Parent 3 has own value 2026-12-15.
+        // In Ascending order, Parent 3 (12-15) must come before Parent 1 (12-20).
+        let rows = vec![
+            make_date_row(1, None, 1000.0, "Parent Own Late", Some("2026-12-20")),
+            make_date_row(2, Some(1), 1000.0, "Child Early", Some("2026-12-10")),
+            make_date_row(3, None, 2000.0, "Parent Mid", Some("2026-12-15")),
+        ];
+        let mut snap = TableSnapshot::new(date_schema(true), rows);
+        snap.set_sort(Some(SortSpec {
+            column_name: "due_date".to_string(),
+            direction: SortDirection::Ascending,
+        }));
+        let asc_ids: Vec<RowId> = snap.tree.visible_rows.iter().map(|r| r.row_id).collect();
+        assert_eq!(asc_ids, vec![3, 1, 2]);
+
+        // In Descending order, Parent 1 (12-20) comes before Parent 3 (12-15).
+        snap.set_sort(Some(SortSpec {
+            column_name: "due_date".to_string(),
+            direction: SortDirection::Descending,
+        }));
+        let desc_ids: Vec<RowId> = snap.tree.visible_rows.iter().map(|r| r.row_id).collect();
+        assert_eq!(desc_ids, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn tree_sort_multilevel_nesting_and_flat_and_group_by_nulls_last() {
+        // Root 10 (Null) -> Child 11 (Null) -> Grandchild 12 (2026-12-05)
+        // Root 20 (Null) -> Child 21 (2026-12-20) -> Grandchild 22 (2026-12-01)
+        //   Root 20 is Null so its subtree min = 2026-12-01, subtree max = 2026-12-20!
+        // Root 30 (2026-12-10)
+        // Root 40 (Null)
+        let rows = vec![
+            make_date_row(10, None, 1000.0, "Deep Null Root", None),
+            make_date_row(11, Some(10), 1000.0, "Deep Null Mid", None),
+            make_date_row(12, Some(11), 1000.0, "Deep Leaf", Some("2026-12-05")),
+            make_date_row(20, None, 2000.0, "Mixed Root", None),
+            make_date_row(21, Some(20), 1000.0, "Mixed Mid", Some("2026-12-20")),
+            make_date_row(22, Some(21), 1000.0, "Mixed Leaf", Some("2026-12-01")),
+            make_date_row(30, None, 3000.0, "Direct Root", Some("2026-12-10")),
+            make_date_row(40, None, 4000.0, "All Null", None),
+        ];
+        let mut snap = TableSnapshot::new(date_schema(true), rows);
+
+        // TreeGrid Ascending: 20 (min 12-01) -> 10 (min 12-05) -> 30 (12-10) -> 40 (Null)
+        snap.set_sort(Some(SortSpec {
+            column_name: "due_date".to_string(),
+            direction: SortDirection::Ascending,
+        }));
+        let asc_ids: Vec<RowId> = snap.tree.visible_rows.iter().map(|r| r.row_id).collect();
+        assert_eq!(asc_ids, vec![20, 21, 22, 10, 11, 12, 30, 40]);
+
+        // TreeGrid Descending: 20 (max 12-20) -> 30 (12-10) -> 10 (max 12-05) -> 40 (Null)
+        snap.set_sort(Some(SortSpec {
+            column_name: "due_date".to_string(),
+            direction: SortDirection::Descending,
+        }));
+        let desc_ids: Vec<RowId> = snap.tree.visible_rows.iter().map(|r| r.row_id).collect();
+        assert_eq!(desc_ids, vec![20, 21, 22, 30, 10, 11, 12, 40]);
+
+        // Flat mode Descending: each row uses only its own value; Nulls strictly last.
+        snap.set_flat_mode(true);
+        let flat_desc: Vec<RowId> = snap.tree.visible_rows.iter().map(|r| r.row_id).collect();
+        assert_eq!(flat_desc, vec![21, 30, 12, 22, 10, 11, 20, 40]);
+
+        // Group By Descending: within group, Nulls strictly last.
+        snap.set_flat_mode(false);
+        snap.set_group_by(Some(GroupByConfig {
+            column: "status".to_string(),
+            aggregations: BTreeMap::new(),
+        }));
+        let grouped_desc: Vec<RowId> = snap.tree.visible_rows.iter().map(|r| r.row_id).collect();
+        assert_eq!(grouped_desc, vec![21, 30, 12, 22, 10, 11, 20, 40]);
+    }
+
+    #[test]
+    fn sort_descending_keeps_formula_errors_and_nulls_last_and_handles_cycles() {
+        let rows = vec![
+            make_date_row(1, None, 1000.0, "Valid Low", None),
+            make_date_row(2, None, 2000.0, "Error Row", None),
+            make_date_row(3, None, 3000.0, "Null Row", None),
+            make_date_row(4, None, 4000.0, "Valid High", None),
+            // Dirty cycle: 5 -> 6 -> 5 (must not hang or panic)
+            make_date_row(5, Some(6), 5000.0, "Cycle A", None),
+            make_date_row(6, Some(5), 6000.0, "Cycle B", None),
+        ];
+        let mut snap = TableSnapshot::new(date_schema(true), rows);
+        snap.computed.insert((1, 4), CellValue::Number(10.0));
+        snap.computed.insert(
+            (2, 4),
+            CellValue::Error(crate::model::FormulaError::Runtime("div/0".to_string())),
+        );
+        snap.computed.insert((3, 4), CellValue::Null);
+        snap.computed.insert((4, 4), CellValue::Number(99.0));
+        snap.computed.insert((5, 4), CellValue::Null);
+        snap.computed.insert((6, 4), CellValue::Number(50.0));
+
+        snap.set_sort(Some(SortSpec {
+            column_name: "score_formula".to_string(),
+            direction: SortDirection::Descending,
+        }));
+        let root_ids: Vec<RowId> = snap
+            .tree
+            .children_by_parent
+            .get(&None)
+            .cloned()
+            .unwrap_or_default();
+        // Valid High (99) -> Valid Low (10) -> Error -> Null
+        assert_eq!(root_ids, vec![4, 1, 2, 3]);
     }
 }
