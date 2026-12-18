@@ -304,6 +304,9 @@ impl WorkspaceView {
         if self.settings_page.is_some() {
             return;
         }
+        if !self.guard_view_unlocked(cx) {
+            return;
+        }
         self.filter_input.update(cx, |inp, cx| {
             inp.focus(window, cx);
             inp.select_all(window, cx);
@@ -311,6 +314,9 @@ impl WorkspaceView {
     }
 
     pub fn set_filter_query(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_view_unlocked(cx) {
+            return;
+        }
         self.suppress_filter_sync = true;
         self.filter_input.update(cx, |inp, cx| {
             inp.set_value(&query, window, cx);

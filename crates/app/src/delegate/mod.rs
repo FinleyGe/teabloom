@@ -165,6 +165,7 @@ pub struct TreeGridDelegate {
     freeze_first_column: bool,
     column_widths: BTreeMap<String, f32>,
     read_only: bool,
+    view_locked: bool,
     show_add_column: bool,
     workspace: WeakEntity<WorkspaceView>,
 }
@@ -199,6 +200,7 @@ impl TreeGridDelegate {
             freeze_first_column: true,
             column_widths: BTreeMap::new(),
             read_only: false,
+            view_locked: false,
             show_add_column: false,
             workspace,
         };
@@ -261,6 +263,7 @@ impl TreeGridDelegate {
         self.rebuild_visible_columns();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn set_view_projection(
         &mut self,
         hidden_columns: &[String],
@@ -269,6 +272,7 @@ impl TreeGridDelegate {
         freeze_first_column: bool,
         column_widths: &BTreeMap<String, f32>,
         read_only: bool,
+        view_locked: bool,
     ) {
         self.hidden_columns = hidden_columns.iter().cloned().collect();
         self.column_order = column_order.to_vec();
@@ -276,6 +280,7 @@ impl TreeGridDelegate {
         self.freeze_first_column = freeze_first_column;
         self.column_widths = sanitize_column_widths(column_widths);
         self.read_only = read_only;
+        self.view_locked = view_locked;
         self.rebuild_visible_columns();
     }
 
@@ -1998,7 +2003,8 @@ impl TreeGridDelegate {
     ) -> PopupMenu {
         let locale = current_locale(cx);
         let read_only = self.read_only;
-        let can_hide = self.visible_col_indices.len() > 1;
+        let view_locked = self.view_locked;
+        let can_hide = !view_locked && self.visible_col_indices.len() > 1;
         let can_delete = !read_only && self.snapshot.schema.columns.len() > 1;
         let has_custom_width = self.column_widths.contains_key(&col_name);
         let ws = self.workspace.clone();
@@ -2064,6 +2070,7 @@ impl TreeGridDelegate {
             .item(
                 PopupMenuItem::new(locale.col_menu_filter_by())
                     .icon(IconName::SlidersHorizontal)
+                    .disabled(view_locked)
                     .on_click(move |_, window, cx| {
                         let _ = ws_filter.update(cx, |ws, cx| {
                             ws.open_filter_for_column(col_filter.clone(), window, cx);
@@ -2073,6 +2080,7 @@ impl TreeGridDelegate {
             .item(
                 PopupMenuItem::new(locale.col_menu_sort_asc())
                     .icon(IconName::SortAscending)
+                    .disabled(view_locked)
                     .on_click(move |_, window, cx| {
                         let _ = ws_asc.update(cx, |ws, cx| {
                             ws.set_view_sort(
@@ -2089,6 +2097,7 @@ impl TreeGridDelegate {
             .item(
                 PopupMenuItem::new(locale.col_menu_sort_desc())
                     .icon(IconName::SortDescending)
+                    .disabled(view_locked)
                     .on_click(move |_, window, cx| {
                         let _ = ws_desc.update(cx, |ws, cx| {
                             ws.set_view_sort(
@@ -2102,13 +2111,15 @@ impl TreeGridDelegate {
                         });
                     }),
             )
-            .item(PopupMenuItem::new(locale.col_menu_clear_sort()).on_click(
-                move |_, window, cx| {
-                    let _ = ws_clear.update(cx, |ws, cx| {
-                        ws.set_view_sort(None, window, cx);
-                    });
-                },
-            ))
+            .item(
+                PopupMenuItem::new(locale.col_menu_clear_sort())
+                    .disabled(view_locked)
+                    .on_click(move |_, window, cx| {
+                        let _ = ws_clear.update(cx, |ws, cx| {
+                            ws.set_view_sort(None, window, cx);
+                        });
+                    }),
+            )
             .separator();
 
         if is_primary {
@@ -2120,6 +2131,7 @@ impl TreeGridDelegate {
             menu = menu.item(
                 PopupMenuItem::new(freeze_label)
                     .icon(IconName::PanelLeft)
+                    .disabled(view_locked)
                     .on_click(move |_, window, cx| {
                         let _ = ws_freeze.update(cx, |ws, cx| {
                             ws.toggle_freeze_first_column(window, cx);
@@ -2131,7 +2143,7 @@ impl TreeGridDelegate {
         menu.item(
             PopupMenuItem::new(locale.col_menu_reset_width())
                 .icon(IconName::RefreshCw)
-                .disabled(!has_custom_width)
+                .disabled(!has_custom_width || view_locked)
                 .on_click(move |_, window, cx| {
                     let _ = ws_reset_width.update(cx, |ws, cx| {
                         ws.reset_column_width(col_reset_width.clone(), window, cx);
@@ -2454,7 +2466,7 @@ impl TableDelegate for TreeGridDelegate {
             .width(px(resolved_width))
             .min_width(px(MIN_COLUMN_WIDTH_PX))
             .max_width(px(MAX_COLUMN_WIDTH_PX))
-            .resizable(true)
+            .resizable(!self.view_locked)
             .movable(false);
 
         if self.freeze_first_column && self.is_primary_data_col(col_ix) {

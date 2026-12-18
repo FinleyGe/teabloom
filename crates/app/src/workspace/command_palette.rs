@@ -147,6 +147,7 @@ impl WorkspaceView {
             has_active_table: !self.active_table_name.is_empty(),
             is_tree_view,
             is_kanban_view,
+            is_view_locked: self.is_active_view_locked(),
             can_undo: self.undo.can_undo(&self.active_table_name),
             can_redo: self.undo.can_redo(&self.active_table_name),
             is_macos: cfg!(target_os = "macos"),
@@ -503,6 +504,10 @@ impl WorkspaceView {
                 self.toggle_freeze_first_column(window, cx);
                 self.focus_grid(window, cx);
             }
+            PaletteActionId::ToggleLockView => {
+                self.toggle_active_view_lock(window, cx);
+                self.focus_grid(window, cx);
+            }
             PaletteActionId::FocusFilter => self.focus_filter_input(window, cx),
             PaletteActionId::OpenSettings => {
                 self.open_settings_page(SettingsSection::General, window, cx);
@@ -551,7 +556,9 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let locale = current_locale(cx);
+        let view_locked = self.is_active_view_locked();
         let mut cleared_filter = false;
+        let mut blocked_by_lock = false;
 
         let vis_ix = self.table_state.update(cx, |table, cx| {
             let snap = &mut table.delegate_mut().snapshot;
@@ -567,6 +574,27 @@ impl WorkspaceView {
             let currently_visible = snap.display_index_of_row(row_id).is_some();
 
             if has_filter && (hint_hidden_by_filter || !currently_visible) {
+                if view_locked {
+                    // Try expanding ancestors/groups first; if the row is truly hidden by a filter,
+                    // do not clear the locked view's filters.
+                    if snap.is_grouped() && !currently_visible {
+                        snap.expand_all();
+                    } else if snap.is_tree_view() {
+                        let ancestors = snap.ancestor_chain(row_id);
+                        for anc_id in ancestors {
+                            snap.set_expanded(anc_id, true);
+                        }
+                    }
+                    let pos = snap.display_index_of_row(row_id);
+                    table.refresh(cx);
+                    if let Some(ix) = pos {
+                        table.set_selected_row(ix, cx);
+                        table.scroll_to_row(ix, cx);
+                        return Some(ix);
+                    }
+                    blocked_by_lock = true;
+                    return None;
+                }
                 snap.set_filter("");
                 snap.set_structured_filters(None);
                 snap.set_foreign_key_filter(None);
@@ -591,6 +619,11 @@ impl WorkspaceView {
                     .as_ref()
                     .is_some_and(|fg| teabloom_core::count_active_filter_rules(&snap.schema, fg) > 0);
             if pos.is_none() && still_filtered {
+                if view_locked {
+                    table.refresh(cx);
+                    blocked_by_lock = true;
+                    return None;
+                }
                 snap.set_filter("");
                 snap.set_structured_filters(None);
                 snap.set_foreign_key_filter(None);
@@ -613,6 +646,15 @@ impl WorkspaceView {
             }
             pos
         });
+
+        if blocked_by_lock {
+            self.banner = Some(BannerMessage {
+                kind: BannerKind::Info,
+                text: locale.banner_view_locked_jump_filter().to_string(),
+            });
+            cx.notify();
+            return;
+        }
 
         if cleared_filter {
             self.suppress_filter_sync = true;
@@ -994,6 +1036,13 @@ fn palette_item_icon(cmd: &PaletteCommand, ws: &WorkspaceView, _cx: &App) -> Ico
             PaletteActionId::ToggleInventoryAlertPanel => IconName::TriangleAlert,
             PaletteActionId::ToggleRowNumbers => IconName::Hash,
             PaletteActionId::ToggleFreezeFirstColumn => IconName::PanelLeft,
+            PaletteActionId::ToggleLockView => {
+                if ws.is_active_view_locked() {
+                    IconName::LockOpen
+                } else {
+                    IconName::Lock
+                }
+            }
             PaletteActionId::FocusFilter => IconName::Search,
             PaletteActionId::OpenSettings => IconName::Settings,
             PaletteActionId::ManageWorkspaces => IconName::Database,

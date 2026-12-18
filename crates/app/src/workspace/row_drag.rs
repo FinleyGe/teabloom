@@ -326,6 +326,16 @@ impl WorkspaceView {
         }
 
         if had_col_sort {
+            if self.is_active_view_locked() {
+                self.banner = Some(BannerMessage {
+                    kind: BannerKind::Info,
+                    text: current_locale(cx)
+                        .banner_view_locked_sort_drag()
+                        .to_string(),
+                });
+                cx.notify();
+                return;
+            }
             self.set_view_sorts(Vec::new(), window, cx);
             self.banner = Some(BannerMessage {
                 kind: BannerKind::Info,

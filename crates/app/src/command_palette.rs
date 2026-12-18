@@ -43,6 +43,7 @@ pub enum PaletteActionId {
     ToggleInventoryAlertPanel,
     ToggleRowNumbers,
     ToggleFreezeFirstColumn,
+    ToggleLockView,
     FocusFilter,
     OpenSettings,
     ManageWorkspaces,
@@ -60,6 +61,7 @@ pub enum PaletteDisabledReason {
     Loading,
     NoActiveTable,
     NotTreeView,
+    ViewLocked,
     Unavailable,
 }
 
@@ -106,6 +108,7 @@ pub struct PaletteActionContext {
     pub has_active_table: bool,
     pub is_tree_view: bool,
     pub is_kanban_view: bool,
+    pub is_view_locked: bool,
     pub can_undo: bool,
     pub can_redo: bool,
     pub is_macos: bool,
@@ -374,6 +377,12 @@ const ACTION_SPECS: &[ActionSpec] = &[
         shortcut_other: None,
     },
     ActionSpec {
+        id: PaletteActionId::ToggleLockView,
+        aliases: "lock unlock view protect config settings 锁定 解锁 视图 保护 配置",
+        shortcut_macos: None,
+        shortcut_other: None,
+    },
+    ActionSpec {
         id: PaletteActionId::FocusFilter,
         aliases: "focus filter search find toolbar 过滤 筛选 搜索",
         shortcut_macos: Some("⌘F"),
@@ -456,6 +465,7 @@ pub fn action_title(id: PaletteActionId, locale: Locale) -> &'static str {
         PaletteActionId::ToggleFreezeFirstColumn => {
             locale.palette_act_toggle_freeze_first_column()
         }
+        PaletteActionId::ToggleLockView => locale.palette_act_lock_view(),
         PaletteActionId::FocusFilter => locale.palette_act_focus_filter(),
         PaletteActionId::OpenSettings => locale.palette_act_open_settings(),
         PaletteActionId::ManageWorkspaces => locale.palette_act_manage_workspaces(),
@@ -493,14 +503,22 @@ pub fn action_disabled_reason(
                 None
             }
         }
-        PaletteActionId::ExportData
-        | PaletteActionId::RefreshTable
-        | PaletteActionId::ToggleRowNumbers
-        | PaletteActionId::FocusFilter => {
+        PaletteActionId::ExportData | PaletteActionId::RefreshTable => {
             if ctx.is_blocking_grid {
                 Some(PaletteDisabledReason::Loading)
             } else if !ctx.has_active_table {
                 Some(PaletteDisabledReason::NoActiveTable)
+            } else {
+                None
+            }
+        }
+        PaletteActionId::ToggleRowNumbers | PaletteActionId::FocusFilter => {
+            if ctx.is_blocking_grid {
+                Some(PaletteDisabledReason::Loading)
+            } else if !ctx.has_active_table {
+                Some(PaletteDisabledReason::NoActiveTable)
+            } else if ctx.is_view_locked {
+                Some(PaletteDisabledReason::ViewLocked)
             } else {
                 None
             }
@@ -512,6 +530,19 @@ pub fn action_disabled_reason(
                 Some(PaletteDisabledReason::NoActiveTable)
             } else if ctx.is_kanban_view {
                 Some(PaletteDisabledReason::Unavailable)
+            } else if ctx.is_view_locked {
+                Some(PaletteDisabledReason::ViewLocked)
+            } else {
+                None
+            }
+        }
+        PaletteActionId::ToggleLockView => {
+            if ctx.is_blocking_grid {
+                Some(PaletteDisabledReason::Loading)
+            } else if ctx.is_read_only {
+                Some(PaletteDisabledReason::ReadOnly)
+            } else if !ctx.has_active_table {
+                Some(PaletteDisabledReason::NoActiveTable)
             } else {
                 None
             }
@@ -592,7 +623,15 @@ pub fn filter_static_items(
         if spec.id == PaletteActionId::ToggleFreezeFirstColumn && action_ctx.is_kanban_view {
             continue;
         }
-        let title = action_title(spec.id, locale);
+        let title = if spec.id == PaletteActionId::ToggleLockView {
+            if action_ctx.is_view_locked {
+                locale.palette_act_unlock_view()
+            } else {
+                locale.palette_act_lock_view()
+            }
+        } else {
+            action_title(spec.id, locale)
+        };
         let disabled_reason = action_disabled_reason(spec.id, action_ctx);
         let score = if is_empty {
             // Keep default list clean: skip unavailable tree-only / secondary theme/locale variants?
@@ -620,6 +659,9 @@ pub fn filter_static_items(
             PaletteDisabledReason::Loading => locale.palette_disabled_loading().to_string(),
             PaletteDisabledReason::NoActiveTable => locale.palette_disabled_no_table().to_string(),
             PaletteDisabledReason::NotTreeView => locale.palette_disabled_not_tree().to_string(),
+            PaletteDisabledReason::ViewLocked => {
+                locale.palette_disabled_view_locked().to_string()
+            }
             PaletteDisabledReason::Unavailable => locale.palette_disabled_unavailable().to_string(),
         });
 
@@ -1166,6 +1208,7 @@ mod tests {
             has_active_table: true,
             is_tree_view: true,
             is_kanban_view: false,
+            is_view_locked: false,
             can_undo: true,
             can_redo: false,
             is_macos: false,
@@ -1238,6 +1281,7 @@ mod tests {
             has_active_table: true,
             is_tree_view: false,
             is_kanban_view: false,
+            is_view_locked: false,
             can_undo: true,
             can_redo: true,
             is_macos: true,
@@ -1359,6 +1403,7 @@ mod tests {
             has_active_table: true,
             is_tree_view: true,
             is_kanban_view: false,
+            is_view_locked: false,
             can_undo: false,
             can_redo: false,
             is_macos: true,
@@ -1401,6 +1446,7 @@ mod tests {
             has_active_table: true,
             is_tree_view: true,
             is_kanban_view: false,
+            is_view_locked: false,
             can_undo: false,
             can_redo: false,
             is_macos: false,
@@ -1424,6 +1470,7 @@ mod tests {
             has_active_table: true,
             is_tree_view: true,
             is_kanban_view: false,
+            is_view_locked: false,
             can_undo: false,
             can_redo: false,
             is_macos: false,
@@ -1436,6 +1483,7 @@ mod tests {
 
         let kanban_ctx = PaletteActionContext {
             is_kanban_view: true,
+            is_view_locked: false,
             ..grid_ctx
         };
         let kanban_hits =
@@ -1454,6 +1502,7 @@ mod tests {
             has_active_table: false,
             is_tree_view: false,
             is_kanban_view: false,
+            is_view_locked: false,
             can_undo: false,
             can_redo: false,
             is_macos: false,
@@ -1508,5 +1557,63 @@ mod tests {
         let all = filter_workspace_items("", Locale::En, &workspaces, Some("default"));
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].badge.as_deref(), Some("Current"));
+    }
+
+    #[test]
+    fn lock_view_action_toggles_title_and_disables_view_config_actions() {
+        let unlocked_ctx = PaletteActionContext {
+            is_read_only: false,
+            is_blocking_grid: false,
+            has_active_table: true,
+            is_tree_view: true,
+            is_kanban_view: false,
+            is_view_locked: false,
+            can_undo: false,
+            can_redo: false,
+            is_macos: false,
+        };
+        let unlocked_hits =
+            filter_static_items("锁定", Locale::ZhCn, unlocked_ctx, &[], "todos", &[], None);
+        let lock_item = unlocked_hits
+            .iter()
+            .find(|i| i.command == PaletteCommand::Action(PaletteActionId::ToggleLockView))
+            .expect("lock action present");
+        assert_eq!(lock_item.title, Locale::ZhCn.palette_act_lock_view());
+        assert!(lock_item.disabled_reason.is_none());
+
+        let locked_ctx = PaletteActionContext {
+            is_view_locked: true,
+            ..unlocked_ctx
+        };
+        let locked_hits =
+            filter_static_items("unlock", Locale::En, locked_ctx, &[], "todos", &[], None);
+        let unlock_item = locked_hits
+            .iter()
+            .find(|i| i.command == PaletteCommand::Action(PaletteActionId::ToggleLockView))
+            .expect("unlock action present");
+        assert_eq!(unlock_item.title, Locale::En.palette_act_unlock_view());
+        assert!(unlock_item.disabled_reason.is_none());
+
+        assert_eq!(
+            action_disabled_reason(PaletteActionId::ToggleFreezeFirstColumn, locked_ctx),
+            Some(PaletteDisabledReason::ViewLocked)
+        );
+        assert_eq!(
+            action_disabled_reason(PaletteActionId::ToggleRowNumbers, locked_ctx),
+            Some(PaletteDisabledReason::ViewLocked)
+        );
+        assert_eq!(
+            action_disabled_reason(PaletteActionId::FocusFilter, locked_ctx),
+            Some(PaletteDisabledReason::ViewLocked)
+        );
+
+        let ro_ctx = PaletteActionContext {
+            is_read_only: true,
+            ..locked_ctx
+        };
+        assert_eq!(
+            action_disabled_reason(PaletteActionId::ToggleLockView, ro_ctx),
+            Some(PaletteDisabledReason::ReadOnly)
+        );
     }
 }

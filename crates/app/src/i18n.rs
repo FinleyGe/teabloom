@@ -359,6 +359,70 @@ impl Locale {
         self.pick("Delete view", "删除视图")
     }
 
+    pub fn menu_lock_view(self) -> &'static str {
+        self.pick("Lock view", "锁定视图")
+    }
+
+    pub fn menu_unlock_view(self) -> &'static str {
+        self.pick("Unlock view", "解锁视图")
+    }
+
+    pub fn menu_toggle_lock_view(self) -> &'static str {
+        self.pick("Lock / Unlock View", "锁定 / 解锁视图")
+    }
+
+    pub fn btn_lock_view(self) -> &'static str {
+        self.pick("Lock", "锁定")
+    }
+
+    pub fn btn_view_locked(self) -> &'static str {
+        self.pick("Locked", "已锁定")
+    }
+
+    pub fn tooltip_view_locked(self) -> &'static str {
+        self.pick(
+            "View is locked. Unlock to edit view settings.",
+            "视图已锁定，请先解锁",
+        )
+    }
+
+    pub fn tooltip_lock_view(self) -> &'static str {
+        self.pick("Lock view settings", "锁定视图配置")
+    }
+
+    pub fn tooltip_unlock_view(self) -> &'static str {
+        self.pick(
+            "View is locked. Click to unlock.",
+            "视图已锁定，点击解锁",
+        )
+    }
+
+    pub fn banner_view_locked_sort_drag(self) -> &'static str {
+        self.pick(
+            "View is locked. Unlock to drag rows and clear active sorting.",
+            "视图已锁定，请先解锁后再拖拽调整手动顺序",
+        )
+    }
+
+    pub fn banner_view_locked_jump_filter(self) -> &'static str {
+        self.pick(
+            "View is locked. Unlock before clearing filters to reveal this row.",
+            "视图已锁定，请先解锁后再清除筛选定位该行",
+        )
+    }
+
+    pub fn palette_act_lock_view(self) -> &'static str {
+        self.pick("Lock View", "锁定视图")
+    }
+
+    pub fn palette_act_unlock_view(self) -> &'static str {
+        self.pick("Unlock View", "解锁视图")
+    }
+
+    pub fn palette_disabled_view_locked(self) -> &'static str {
+        self.pick("View locked", "视图已锁定")
+    }
+
     pub fn row_count_compact(self, visible: usize, total: usize) -> String {
         if visible == total {
             format_usize(total)
@@ -5214,5 +5278,61 @@ mod tests {
             Locale::En.settings_plugins_rescanned(2),
             Locale::ZhCn.settings_plugins_rescanned(2)
         );
+    }
+
+    #[test]
+    fn lock_view_labels_are_localized_in_en_and_zh() {
+        let pairs: Vec<(&str, &str)> = vec![
+            (Locale::En.menu_lock_view(), Locale::ZhCn.menu_lock_view()),
+            (Locale::En.menu_unlock_view(), Locale::ZhCn.menu_unlock_view()),
+            (
+                Locale::En.menu_toggle_lock_view(),
+                Locale::ZhCn.menu_toggle_lock_view(),
+            ),
+            (Locale::En.btn_lock_view(), Locale::ZhCn.btn_lock_view()),
+            (Locale::En.btn_view_locked(), Locale::ZhCn.btn_view_locked()),
+            (
+                Locale::En.tooltip_view_locked(),
+                Locale::ZhCn.tooltip_view_locked(),
+            ),
+            (
+                Locale::En.tooltip_lock_view(),
+                Locale::ZhCn.tooltip_lock_view(),
+            ),
+            (
+                Locale::En.tooltip_unlock_view(),
+                Locale::ZhCn.tooltip_unlock_view(),
+            ),
+            (
+                Locale::En.banner_view_locked_sort_drag(),
+                Locale::ZhCn.banner_view_locked_sort_drag(),
+            ),
+            (
+                Locale::En.banner_view_locked_jump_filter(),
+                Locale::ZhCn.banner_view_locked_jump_filter(),
+            ),
+            (
+                Locale::En.palette_act_lock_view(),
+                Locale::ZhCn.palette_act_lock_view(),
+            ),
+            (
+                Locale::En.palette_act_unlock_view(),
+                Locale::ZhCn.palette_act_unlock_view(),
+            ),
+            (
+                Locale::En.palette_disabled_view_locked(),
+                Locale::ZhCn.palette_disabled_view_locked(),
+            ),
+        ];
+        for (en, zh) in pairs {
+            assert!(!en.is_empty());
+            assert!(!zh.is_empty());
+            assert_ne!(en, zh);
+        }
+        assert_eq!(
+            Locale::En.tooltip_view_locked(),
+            "View is locked. Unlock to edit view settings."
+        );
+        assert_eq!(Locale::ZhCn.tooltip_view_locked(), "视图已锁定，请先解锁");
     }
 }

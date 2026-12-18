@@ -723,6 +723,9 @@ pub(crate) struct McpViewConfigParam {
     /// Set to `true` to clear existing Group By configuration on `update_view`.
     #[serde(default)]
     pub(crate) clear_group_by: Option<bool>,
+    /// Optional view lock toggle: when `true`, view settings cannot be modified and the view cannot be deleted until unlocked (`locked: false`).
+    #[serde(default)]
+    pub(crate) locked: Option<bool>,
 }
 
 impl McpViewConfigParam {
@@ -825,6 +828,9 @@ impl McpViewConfigParam {
         }
         if let Some(group_by_param) = self.group_by {
             base.group_by = Some(group_by_param.into_group_by_config()?);
+        }
+        if let Some(locked) = self.locked {
+            base.locked = locked;
         }
         Ok(())
     }

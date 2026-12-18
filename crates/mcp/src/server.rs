@@ -336,7 +336,7 @@ impl TeabloomMcpServer {
 
     #[tool(
         name = "list_views",
-        description = "List all saved views (TreeGrid / Grid) for a table including their filter_query, structured filters, group_by, default sort, hidden_columns, and column_order."
+        description = "List all saved views (TreeGrid / Grid / Kanban / Gantt) for a table including their filter_query, structured filters, group_by, default sort, hidden_columns, column_order, and locked status."
     )]
     async fn list_views(
         &self,
@@ -355,7 +355,7 @@ impl TeabloomMcpServer {
 
     #[tool(
         name = "create_view",
-        description = "Create a new saved view (`tree_grid`, `grid`, or `kanban`) on a table with optional filter_query, structured filters, group_by, default sort, hidden_columns, column_order, and kanban settings."
+        description = "Create a new saved view (`tree_grid`, `grid`, `kanban`, or `gantt`) on a table with optional filter_query, structured filters, group_by, default sort, hidden_columns, column_order, locked, kanban, and gantt settings."
     )]
     async fn create_view(
         &self,
@@ -394,7 +394,7 @@ impl TeabloomMcpServer {
 
     #[tool(
         name = "update_view",
-        description = "Partially update a saved view's name, view_type (`tree_grid` | `grid` | `kanban` | `gantt`), or configuration (filter_query, structured filters, group_by, sort, hidden_columns, column_order, kanban, gantt) while preserving untouched namespaces."
+        description = "Partially update a saved view's name, view_type (`tree_grid` | `grid` | `kanban` | `gantt`), or configuration (filter_query, structured filters, group_by, sort, hidden_columns, column_order, locked, kanban, gantt) while preserving untouched namespaces. Locked views reject updates unless `config.locked` is set to `false`."
     )]
     async fn update_view(
         &self,
@@ -412,9 +412,26 @@ impl TeabloomMcpServer {
             .map_err(map_core_error)?;
         let effective_type = view_type.unwrap_or(existing.view_type);
         let config_updated = params.config.is_some();
-        let mut merged_config = existing.config;
+        let mut merged_config = existing.config.clone();
         if let Some(patch) = params.config {
             patch.apply_to(&mut merged_config)?;
+        }
+        if existing.config.locked && merged_config.locked {
+            let name_changed = params
+                .name
+                .as_deref()
+                .is_some_and(|n| n.trim() != existing.name);
+            let type_changed = view_type.is_some_and(|vt| vt != existing.view_type);
+            let config_changed = merged_config != existing.config;
+            if name_changed || type_changed || config_changed {
+                return Err(McpError::invalid_params(
+                    format!(
+                        "View '{}' is locked; unlock it (set config.locked=false) before modifying its settings.",
+                        existing.name
+                    ),
+                    None,
+                ));
+            }
         }
         let needs_kanban_validation = effective_type == ViewType::Kanban
             && (view_type == Some(ViewType::Kanban) || config_updated);
@@ -1270,5 +1287,118 @@ mod tests {
             direction: Some("sideways".into()),
         }];
         assert!(parse_sort_params(bad_dir).is_err());
+    }
+
+    #[test]
+    fn mcp_view_config_locked_patch_and_preserve() {
+        use crate::params::McpViewConfigParam;
+
+        let mut cfg = teabloom_core::ViewConfig::default();
+        assert!(!cfg.locked);
+
+        let lock_patch: McpViewConfigParam = serde_json::from_value(json!({
+            "locked": true
+        }))
+        .unwrap();
+        lock_patch.apply_to(&mut cfg).unwrap();
+        assert!(cfg.locked);
+
+        // Omitting `locked` preserves existing lock state.
+        let keep_patch: McpViewConfigParam = serde_json::from_value(json!({
+            "filter_query": "alpha"
+        }))
+        .unwrap();
+        keep_patch.apply_to(&mut cfg).unwrap();
+        assert!(cfg.locked);
+        assert_eq!(cfg.filter_query, "alpha");
+
+        // Passing `locked: false` unlocks.
+        let unlock_patch: McpViewConfigParam = serde_json::from_value(json!({
+            "locked": false
+        }))
+        .unwrap();
+        unlock_patch.apply_to(&mut cfg).unwrap();
+        assert!(!cfg.locked);
+    }
+
+    #[tokio::test]
+    async fn mcp_view_lock_end_to_end_lifecycle() {
+        use teabloom_core::{CoreService, FormulaEngine, InMemoryStore};
+
+        let store = InMemoryStore::with_sample_tables();
+        let core = std::sync::Arc::new(CoreService::from_store(store, FormulaEngine::new()));
+        let server = TeabloomMcpServer::new(core);
+
+        // Create locked view via MCP.
+        let create_params: crate::params::CreateViewParams = serde_json::from_value(json!({
+            "table": "todos",
+            "name": "Locked MCP View",
+            "view_type": "grid",
+            "config": { "locked": true, "filter_query": "v1" }
+        }))
+        .unwrap();
+        let created_res = server
+            .create_view(Parameters(create_params))
+            .await
+            .expect("create_view");
+        let created_json: serde_json::Value =
+            serde_json::from_str(created_res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        let view_id = created_json["id"].as_i64().unwrap();
+        assert_eq!(created_json["config"]["locked"], json!(true));
+
+        // `list_views` exposes `locked`.
+        let list_params: crate::params::ListViewsParams =
+            serde_json::from_value(json!({ "table": "todos" })).unwrap();
+        let list_res = server
+            .list_views(Parameters(list_params))
+            .await
+            .expect("list_views");
+        let list_json: serde_json::Value =
+            serde_json::from_str(list_res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        let listed = list_json["views"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == json!(view_id))
+            .expect("created view in list");
+        assert_eq!(listed["config"]["locked"], json!(true));
+
+        // `delete_view` on locked view fails.
+        let del_params: crate::params::DeleteViewParams =
+            serde_json::from_value(json!({ "view_id": view_id })).unwrap();
+        assert!(server.delete_view(Parameters(del_params)).await.is_err());
+
+        // `update_view` without `locked: false` fails.
+        let bad_update: crate::params::UpdateViewParams = serde_json::from_value(json!({
+            "view_id": view_id,
+            "name": "Should Fail"
+        }))
+        .unwrap();
+        assert!(server.update_view(Parameters(bad_update)).await.is_err());
+
+        // `update_view` with `locked: false` unlocks and updates in one call.
+        let unlock_update: crate::params::UpdateViewParams = serde_json::from_value(json!({
+            "view_id": view_id,
+            "name": "Unlocked MCP View",
+            "config": { "locked": false, "filter_query": "v2" }
+        }))
+        .unwrap();
+        let updated_res = server
+            .update_view(Parameters(unlock_update))
+            .await
+            .expect("unlock update_view");
+        let updated_json: serde_json::Value =
+            serde_json::from_str(updated_res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(updated_json["name"], json!("Unlocked MCP View"));
+        assert_eq!(updated_json["config"]["locked"], json!(false));
+        assert_eq!(updated_json["config"]["filter_query"], json!("v2"));
+
+        // `delete_view` now succeeds.
+        let del_params2: crate::params::DeleteViewParams =
+            serde_json::from_value(json!({ "view_id": view_id })).unwrap();
+        server
+            .delete_view(Parameters(del_params2))
+            .await
+            .expect("delete unlocked view");
     }
 }

@@ -1862,6 +1862,9 @@ pub struct ViewConfig {
     /// Single-select Group By & subtotal aggregation configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_by: Option<GroupByConfig>,
+    /// Whether this view's presentation/layout configuration is locked against accidental edits.
+    #[serde(default)]
+    pub locked: bool,
     /// Unknown/parallel top-level view config namespaces preserved across read/write round-trips
     /// so concurrent or future view types never overwrite each other.
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -2000,6 +2003,7 @@ impl Default for ViewConfig {
             gantt: None,
             filters: None,
             group_by: None,
+            locked: false,
             extra: BTreeMap::new(),
         }
     }
@@ -2599,5 +2603,42 @@ mod tests {
         let empty_json = serde_json::to_value(&cfg).expect("to_value");
         assert!(empty_json.get("sorts").is_none());
         assert!(empty_json.get("sort").is_none());
+    }
+
+    #[test]
+    fn view_config_locked_backward_compat_roundtrip_and_prune() {
+        // Legacy JSON without `locked` defaults to `false` and preserves `extra`.
+        let legacy: ViewConfig = serde_json::from_str(
+            r#"{
+                "filter_query": "urgent",
+                "hidden_columns": ["notes"],
+                "future_ns": { "flag": 1 }
+            }"#,
+        )
+        .expect("parse legacy view config");
+        assert!(!legacy.locked);
+        assert_eq!(legacy.filter_query, "urgent");
+        assert!(legacy.extra.contains_key("future_ns"));
+
+        // Round-trip with `locked: true` preserves `locked` and `extra`.
+        let mut locked_cfg = legacy;
+        locked_cfg.locked = true;
+        locked_cfg.set_sorts(vec![SortSpec {
+            column_name: "notes".into(),
+            direction: SortDirection::Ascending,
+        }]);
+        let serialized = serde_json::to_value(&locked_cfg).expect("serialize");
+        assert_eq!(serialized.get("locked"), Some(&serde_json::Value::Bool(true)));
+        let restored: ViewConfig = serde_json::from_value(serialized).expect("deserialize");
+        assert!(restored.locked);
+        assert!(restored.extra.contains_key("future_ns"));
+
+        // `prune_dropped_column` still cleans dropped column references on locked views
+        // and preserves `locked == true`.
+        let mut pruned = restored;
+        assert!(pruned.prune_dropped_column("notes"));
+        assert!(pruned.locked);
+        assert!(pruned.hidden_columns.is_empty());
+        assert!(pruned.sorts.is_empty());
     }
 }

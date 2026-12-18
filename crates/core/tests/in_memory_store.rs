@@ -826,3 +826,70 @@ async fn single_select_choice_order_persists_and_drives_query_rows_sort() {
         vec!["ItemLow", "ItemHigh", "ItemMed", "ItemNull"]
     );
 }
+
+#[tokio::test]
+async fn in_memory_view_lock_enforces_update_and_delete_protection() {
+    let core = make_core();
+    core.seed_sample_tables().await.expect("seed samples");
+    let views = core.list_views("todos").await.expect("list views");
+    let default_view = &views[0];
+    assert!(!default_view.config.locked);
+
+    // Create a second view with locked = true.
+    let locked_cfg = ViewConfig {
+        locked: true,
+        filter_query: "sprint".into(),
+        ..Default::default()
+    };
+    let created = core
+        .create_view("todos", "Locked View", ViewType::Grid, &locked_cfg)
+        .await
+        .expect("create locked view");
+    assert!(created.config.locked);
+
+    // Deleting a locked view is rejected with CoreError::ConstraintViolation.
+    let del_err = core
+        .delete_view(created.id)
+        .await
+        .expect_err("locked view delete must fail");
+    assert!(matches!(del_err, CoreError::ConstraintViolation(_)));
+
+    // Updating name / view_type / config without unlocking is rejected.
+    let rename_err = core
+        .update_view(created.id, Some("Renamed"), None, None)
+        .await
+        .expect_err("locked rename must fail");
+    assert!(matches!(rename_err, CoreError::ConstraintViolation(_)));
+
+    let type_err = core
+        .update_view(created.id, None, Some(ViewType::TreeGrid), None)
+        .await
+        .expect_err("locked type switch must fail");
+    assert!(matches!(type_err, CoreError::ConstraintViolation(_)));
+
+    let mut still_locked = created.config.clone();
+    still_locked.filter_query = "changed".into();
+    let cfg_err = core
+        .update_view(created.id, None, None, Some(&still_locked))
+        .await
+        .expect_err("locked config update must fail");
+    assert!(matches!(cfg_err, CoreError::ConstraintViolation(_)));
+
+    // Unlocking (locked = false) allows applying other changes in the same call.
+    let mut unlocked = created.config.clone();
+    unlocked.locked = false;
+    unlocked.filter_query = "unlocked-query".into();
+    let updated = core
+        .update_view(created.id, Some("Unlocked View"), Some(ViewType::TreeGrid), Some(&unlocked))
+        .await
+        .expect("unlock + update must succeed");
+    assert!(!updated.config.locked);
+    assert_eq!(updated.name, "Unlocked View");
+    assert_eq!(updated.view_type, ViewType::TreeGrid);
+    assert_eq!(updated.config.filter_query, "unlocked-query");
+
+    // Once unlocked, deleting succeeds.
+    core.delete_view(created.id)
+        .await
+        .expect("delete unlocked view must succeed");
+}

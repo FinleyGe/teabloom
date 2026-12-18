@@ -502,6 +502,7 @@ impl Render for TreeGridPanel {
                     hidden_columns: &view.config.hidden_columns,
                     selected_row_id,
                     is_read_only,
+                    is_view_locked: view.config.locked,
                     active_filter_non_empty,
                     quick_add_lane: qa_lane,
                     quick_add_input: qa_input,
@@ -528,6 +529,7 @@ impl Render for TreeGridPanel {
                     config: &gantt_cfg,
                     selected_row_id,
                     is_read_only,
+                    is_view_locked: view.config.locked,
                 };
                 render_gantt_view(&gantt_ctx, cx)
             } else {

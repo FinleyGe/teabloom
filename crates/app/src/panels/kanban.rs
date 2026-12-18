@@ -78,6 +78,7 @@ pub(crate) struct KanbanRenderContext<'a> {
     pub hidden_columns: &'a [String],
     pub selected_row_id: Option<RowId>,
     pub is_read_only: bool,
+    pub is_view_locked: bool,
     pub active_filter_non_empty: bool,
     pub quick_add_lane: Option<&'a KanbanLaneKey>,
     pub quick_add_input: Option<&'a Entity<InputState>>,
@@ -233,6 +234,7 @@ pub(crate) fn render_kanban_board(
                                 .viewport_from_layout(),
                         ),
                 );
+            let is_view_locked = ctx.is_view_locked;
             if ctx.suppress_context_menu {
                 board_el.into_any_element()
             } else {
@@ -245,6 +247,7 @@ pub(crate) fn render_kanban_board(
                             hide_empty,
                             has_collapsed,
                             read_only,
+                            is_view_locked,
                             current_locale(cx),
                         )
                     })
@@ -380,6 +383,7 @@ fn render_lane(
                     .overflow_hidden()
                     .child(compact_title),
             );
+        let is_view_locked = ctx.is_view_locked;
         return if ctx.suppress_context_menu {
             collapsed_el.into_any_element()
         } else {
@@ -394,6 +398,7 @@ fn render_lane(
                         has_collapsed,
                         hide_empty,
                         read_only,
+                        is_view_locked,
                         current_locale(cx),
                     )
                 })
@@ -608,6 +613,7 @@ fn render_lane(
         .child(header)
         .child(cards_container)
         .when_some(footer, |el, f| el.child(f));
+    let is_view_locked = ctx.is_view_locked;
     if ctx.suppress_context_menu {
         lane_el.into_any_element()
     } else {
@@ -622,6 +628,7 @@ fn render_lane(
                     has_collapsed,
                     hide_empty,
                     read_only,
+                    is_view_locked,
                     current_locale(cx),
                 )
             })
@@ -1247,6 +1254,7 @@ fn build_lane_context_menu(
     has_collapsed_lanes: bool,
     hide_empty_lanes: bool,
     read_only: bool,
+    is_view_locked: bool,
     locale: Locale,
 ) -> PopupMenu {
     let panel_add = panel_weak.clone();
@@ -1301,7 +1309,7 @@ fn build_lane_context_menu(
     .item(
         PopupMenuItem::new(empty_label)
             .icon(empty_icon)
-            .disabled(read_only)
+            .disabled(read_only || is_view_locked)
             .on_click(move |_, window, cx| {
                 let _ = ws_hide_empty.update(cx, |ws, cx| {
                     ws.toggle_kanban_hide_empty_lanes(window, cx);
@@ -1310,6 +1318,7 @@ fn build_lane_context_menu(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_board_canvas_context_menu(
     menu: PopupMenu,
     ws_weak: &WeakEntity<WorkspaceView>,
@@ -1317,6 +1326,7 @@ fn build_board_canvas_context_menu(
     hide_empty_lanes: bool,
     has_collapsed_lanes: bool,
     read_only: bool,
+    is_view_locked: bool,
     locale: Locale,
 ) -> PopupMenu {
     let panel_expand_all = panel_weak.clone();
@@ -1342,7 +1352,7 @@ fn build_board_canvas_context_menu(
     .item(
         PopupMenuItem::new(empty_label)
             .icon(empty_icon)
-            .disabled(read_only)
+            .disabled(read_only || is_view_locked)
             .on_click(move |_, window, cx| {
                 let _ = ws_hide_empty.update(cx, |ws, cx| {
                     ws.toggle_kanban_hide_empty_lanes(window, cx);
@@ -1419,7 +1429,8 @@ fn render_all_lanes_hidden(
                             Button::new("kanban-show-empty-lanes")
                                 .small()
                                 .primary()
-                                .disabled(is_read_only)
+                                .disabled(is_read_only || ctx.is_view_locked)
+                                .when(ctx.is_view_locked, |b| b.tooltip(locale.tooltip_view_locked()))
                                 .label(locale.kanban_show_empty_lanes())
                                 .on_click(move |_, window, cx| {
                                     let _ = ws_show.update(cx, |ws, cx| {
@@ -1432,6 +1443,10 @@ fn render_all_lanes_hidden(
                                 Button::new("kanban-clear-search")
                                     .small()
                                     .ghost()
+                                    .disabled(ctx.is_view_locked)
+                                    .when(ctx.is_view_locked, |b| {
+                                        b.tooltip(locale.tooltip_view_locked())
+                                    })
                                     .label(locale.kanban_clear_filter())
                                     .on_click(move |_, window, cx| {
                                         let _ = ws_clear.update(cx, |ws, cx| {
@@ -1443,6 +1458,7 @@ fn render_all_lanes_hidden(
                 ),
         );
 
+    let is_view_locked = ctx.is_view_locked;
     if ctx.suppress_context_menu {
         empty_el.into_any_element()
     } else {
@@ -1455,6 +1471,7 @@ fn render_all_lanes_hidden(
                     hide_empty,
                     has_collapsed,
                     is_read_only,
+                    is_view_locked,
                     current_locale(cx),
                 )
             })

@@ -7,9 +7,10 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::Input,
-    menu::{DropdownMenu as _, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     skeleton::Skeleton,
     spinner::Spinner,
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -652,6 +653,8 @@ impl WorkspaceView {
         let is_read_only = self.is_read_only();
         let is_blocking = self.loading_phase.is_blocking_grid();
         let write_disabled = is_read_only || is_blocking;
+        let is_view_locked = self.is_active_view_locked();
+        let has_active_view = self.active_view().is_some();
         let can_undo = self.undo.can_undo(&self.active_table_name);
         let can_redo = self.undo.can_redo(&self.active_table_name);
         let phase_badge = self.loading_phase.short_label(locale);
@@ -736,13 +739,24 @@ impl WorkspaceView {
                     .flex_shrink(1.0)
                     .items_center()
                     .gap_2()
-                    .child(
+                    .child({
+                        let locked_tip = locale.tooltip_view_locked();
                         div()
+                            .id("toolbar-filter-input-wrap")
                             .w(px(168.0))
                             .min_w(px(88.0))
                             .flex_shrink(1.0)
-                            .child(Input::new(&self.filter_input).small().disabled(is_blocking)),
-                    )
+                            .when(is_view_locked, |el| {
+                                el.tooltip(move |window, cx| {
+                                    Tooltip::new(locked_tip).build(window, cx)
+                                })
+                            })
+                            .child(
+                                Input::new(&self.filter_input)
+                                    .small()
+                                    .disabled(is_blocking || is_view_locked),
+                            )
+                    })
                     .child(
                         h_flex()
                             .flex_shrink_0()
@@ -759,7 +773,10 @@ impl WorkspaceView {
                                     Button::new("btn-kanban-settings")
                                         .small()
                                         .ghost()
-                                        .disabled(write_disabled)
+                                        .disabled(write_disabled || is_view_locked)
+                                        .when(is_view_locked, |b| {
+                                            b.tooltip(locale.tooltip_view_locked())
+                                        })
                                         .icon(IconName::SlidersHorizontal)
                                         .label(locale.kanban_settings_btn())
                                         .dropdown_menu(move |mut menu, _window, _cx| {
@@ -856,6 +873,10 @@ impl WorkspaceView {
                                 el.child(
                                     Button::new("btn-structured-filter")
                                         .small()
+                                        .disabled(is_view_locked)
+                                        .when(is_view_locked, |b| {
+                                            b.tooltip(locale.tooltip_view_locked())
+                                        })
                                         .map(|b| if filter_active { b.primary() } else { b.ghost() })
                                         .icon(IconName::SlidersHorizontal)
                                         .label(locale.btn_filter(active_filter_count))
@@ -869,6 +890,10 @@ impl WorkspaceView {
                                     el.child(
                                         Button::new("btn-multi-sort")
                                             .small()
+                                            .disabled(is_view_locked)
+                                            .when(is_view_locked, |b| {
+                                                b.tooltip(locale.tooltip_view_locked())
+                                            })
                                             .map(|b| if sort_active { b.primary() } else { b.ghost() })
                                             .icon(IconName::ArrowDownUp)
                                             .label(locale.btn_sort(active_sort_count))
@@ -883,6 +908,10 @@ impl WorkspaceView {
                                     el.child(
                                         Button::new("btn-group-by")
                                             .small()
+                                            .disabled(is_view_locked)
+                                            .when(is_view_locked, |b| {
+                                                b.tooltip(locale.tooltip_view_locked())
+                                            })
                                             .map(|b| {
                                                 if group_active {
                                                     b.primary()
@@ -918,6 +947,10 @@ impl WorkspaceView {
                                     Button::new("btn-fields-visibility")
                                         .small()
                                         .ghost()
+                                        .disabled(is_view_locked)
+                                        .when(is_view_locked, |b| {
+                                            b.tooltip(locale.tooltip_view_locked())
+                                        })
                                         .icon(if hidden_count > 0 {
                                             IconName::EyeOff
                                         } else {
@@ -994,6 +1027,41 @@ impl WorkspaceView {
                                                 }),
                                             );
                                             menu
+                                        }),
+                                )
+                            })
+                            .when(has_active_view && !is_blocking, |el| {
+                                let ws_lock = ws_weak.clone();
+                                el.child(
+                                    Button::new("btn-lock-view")
+                                        .small()
+                                        .disabled(write_disabled)
+                                        .map(|b| {
+                                            if is_view_locked {
+                                                b.primary()
+                                            } else {
+                                                b.ghost()
+                                            }
+                                        })
+                                        .icon(if is_view_locked {
+                                            IconName::Lock
+                                        } else {
+                                            IconName::LockOpen
+                                        })
+                                        .label(if is_view_locked {
+                                            locale.btn_view_locked()
+                                        } else {
+                                            locale.btn_lock_view()
+                                        })
+                                        .tooltip(if is_view_locked {
+                                            locale.tooltip_unlock_view()
+                                        } else {
+                                            locale.tooltip_lock_view()
+                                        })
+                                        .on_click(move |_, window, cx| {
+                                            let _ = ws_lock.update(cx, |ws, cx| {
+                                                ws.toggle_active_view_lock(window, cx);
+                                            });
                                         }),
                                 )
                             })
@@ -1214,6 +1282,7 @@ impl WorkspaceView {
                 .children(views.iter().map(|v| {
                     let vid = v.id;
                     let is_active = active_vid == Some(vid);
+                    let is_locked = v.config.locked;
                     let vtype = v.view_type;
                     let icon = match vtype {
                         ViewType::TreeGrid => IconName::ListTree,
@@ -1226,7 +1295,13 @@ impl WorkspaceView {
                     } else {
                         v.name.clone()
                     };
+                    let ws_ctx = ws_weak.clone();
                     let ws_m = ws_weak.clone();
+                    let lock_icon_color = if is_active {
+                        theme::live_accent(theme.is_dark())
+                    } else {
+                        theme.muted_foreground
+                    };
                     h_flex()
                         .id(("view-pill", vid as usize))
                         .px_2()
@@ -1251,6 +1326,21 @@ impl WorkspaceView {
                             } else {
                                 s.bg(theme.secondary.opacity(0.6))
                             }
+                        })
+                        .context_menu(move |menu, _window, cx| {
+                            build_view_pill_menu(
+                                menu,
+                                &ws_ctx,
+                                vid,
+                                vtype,
+                                is_locked,
+                                write_disabled,
+                                tree_enabled,
+                                has_select_col,
+                                has_date_col,
+                                can_delete,
+                                current_locale(cx),
+                            )
                         })
                         .child(
                             h_flex()
@@ -1280,7 +1370,14 @@ impl WorkspaceView {
                                             theme.muted_foreground
                                         })
                                         .child(view_label),
-                                ),
+                                )
+                                .when(is_locked, |el| {
+                                    el.child(
+                                        Icon::new(IconName::Lock)
+                                            .size(px(12.0))
+                                            .text_color(lock_icon_color),
+                                    )
+                                }),
                         )
                         .when(is_active, |el| {
                             el.child(
@@ -1290,219 +1387,20 @@ impl WorkspaceView {
                                     .compact()
                                     .disabled(write_disabled)
                                     .icon(IconName::Ellipsis)
-                                    .dropdown_menu(move |mut menu, _window, _cx| {
-                                        let ws_r = ws_m.clone();
-                                        menu = menu.item(
-                                            PopupMenuItem::new(locale.menu_rename_view())
-                                                .icon(IconName::Settings2)
-                                                .on_click(move |_, window, cx| {
-                                                    let _ = ws_r.update(cx, |ws, cx| {
-                                                        ws.open_rename_view_sheet(vid, window, cx);
-                                                    });
-                                                }),
-                                        );
-                                        match vtype {
-                                            ViewType::TreeGrid => {
-                                                let ws_t = ws_m.clone();
-                                                menu = menu.item(
-                                                    PopupMenuItem::new(locale.menu_switch_flat())
-                                                        .on_click(move |_, window, cx| {
-                                                            let _ = ws_t.update(cx, |ws, cx| {
-                                                                ws.switch_view_to_type(
-                                                                    vid,
-                                                                    ViewType::Grid,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            });
-                                                        }),
-                                                );
-                                                if has_select_col {
-                                                    let ws_k = ws_m.clone();
-                                                    menu = menu.item(
-                                                        PopupMenuItem::new(
-                                                            locale.menu_switch_kanban(),
-                                                        )
-                                                        .icon(IconName::Kanban)
-                                                        .on_click(move |_, window, cx| {
-                                                            let _ = ws_k.update(cx, |ws, cx| {
-                                                                ws.switch_view_to_type(
-                                                                    vid,
-                                                                    ViewType::Kanban,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            });
-                                                        }),
-                                                    );
-                                                }
-                                                if has_date_col {
-                                                    let ws_g = ws_m.clone();
-                                                    menu = menu.item(
-                                                        PopupMenuItem::new(
-                                                            locale.menu_switch_gantt(),
-                                                        )
-                                                        .icon(IconName::Calendar)
-                                                        .on_click(move |_, window, cx| {
-                                                            let _ = ws_g.update(cx, |ws, cx| {
-                                                                ws.switch_view_to_type(
-                                                                    vid,
-                                                                    ViewType::Gantt,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            });
-                                                        }),
-                                                    );
-                                                }
-                                            }
-                                            ViewType::Grid => {
-                                                if tree_enabled {
-                                                    let ws_t = ws_m.clone();
-                                                    menu = menu.item(
-                                                        PopupMenuItem::new(
-                                                            locale.menu_switch_tree(),
-                                                        )
-                                                        .on_click(move |_, window, cx| {
-                                                            let _ = ws_t.update(cx, |ws, cx| {
-                                                                ws.switch_view_to_type(
-                                                                    vid,
-                                                                    ViewType::TreeGrid,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            });
-                                                        }),
-                                                    );
-                                                }
-                                                if has_select_col {
-                                                    let ws_k = ws_m.clone();
-                                                    menu = menu.item(
-                                                        PopupMenuItem::new(
-                                                            locale.menu_switch_kanban(),
-                                                        )
-                                                        .icon(IconName::Kanban)
-                                                        .on_click(move |_, window, cx| {
-                                                            let _ = ws_k.update(cx, |ws, cx| {
-                                                                ws.switch_view_to_type(
-                                                                    vid,
-                                                                    ViewType::Kanban,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            });
-                                                        }),
-                                                    );
-                                                }
-                                                if has_date_col {
-                                                    let ws_g = ws_m.clone();
-                                                    menu = menu.item(
-                                                        PopupMenuItem::new(
-                                                            locale.menu_switch_gantt(),
-                                                        )
-                                                        .icon(IconName::Calendar)
-                                                        .on_click(move |_, window, cx| {
-                                                            let _ = ws_g.update(cx, |ws, cx| {
-                                                                ws.switch_view_to_type(
-                                                                    vid,
-                                                                    ViewType::Gantt,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            });
-                                                        }),
-                                                    );
-                                                }
-                                            }
-                                            ViewType::Kanban => {
-                                                let ws_t = ws_m.clone();
-                                                let (label, target) = if tree_enabled {
-                                                    (locale.menu_switch_tree(), ViewType::TreeGrid)
-                                                } else {
-                                                    (locale.menu_switch_flat(), ViewType::Grid)
-                                                };
-                                                menu = menu.item(
-                                                    PopupMenuItem::new(label).on_click(
-                                                        move |_, window, cx| {
-                                                            let _ = ws_t.update(cx, |ws, cx| {
-                                                                ws.switch_view_to_type(
-                                                                    vid, target, window, cx,
-                                                                );
-                                                            });
-                                                        },
-                                                    ),
-                                                );
-                                                if has_date_col {
-                                                    let ws_g = ws_m.clone();
-                                                    menu = menu.item(
-                                                        PopupMenuItem::new(
-                                                            locale.menu_switch_gantt(),
-                                                        )
-                                                        .icon(IconName::Calendar)
-                                                        .on_click(move |_, window, cx| {
-                                                            let _ = ws_g.update(cx, |ws, cx| {
-                                                                ws.switch_view_to_type(
-                                                                    vid,
-                                                                    ViewType::Gantt,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            });
-                                                        }),
-                                                    );
-                                                }
-                                            }
-                                            ViewType::Gantt => {
-                                                let ws_t = ws_m.clone();
-                                                let (label, target) = if tree_enabled {
-                                                    (locale.menu_switch_tree(), ViewType::TreeGrid)
-                                                } else {
-                                                    (locale.menu_switch_flat(), ViewType::Grid)
-                                                };
-                                                menu = menu.item(
-                                                    PopupMenuItem::new(label).on_click(
-                                                        move |_, window, cx| {
-                                                            let _ = ws_t.update(cx, |ws, cx| {
-                                                                ws.switch_view_to_type(
-                                                                    vid, target, window, cx,
-                                                                );
-                                                            });
-                                                        },
-                                                    ),
-                                                );
-                                                if has_select_col {
-                                                    let ws_k = ws_m.clone();
-                                                    menu = menu.item(
-                                                        PopupMenuItem::new(
-                                                            locale.menu_switch_kanban(),
-                                                        )
-                                                        .icon(IconName::Kanban)
-                                                        .on_click(move |_, window, cx| {
-                                                            let _ = ws_k.update(cx, |ws, cx| {
-                                                                ws.switch_view_to_type(
-                                                                    vid,
-                                                                    ViewType::Kanban,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            });
-                                                        }),
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        let ws_d = ws_m.clone();
-                                        menu = menu.separator().item(
-                                            PopupMenuItem::new(locale.menu_delete_view())
-                                                .icon(IconName::Trash)
-                                                .disabled(!can_delete)
-                                                .on_click(move |_, window, cx| {
-                                                    let _ = ws_d.update(cx, |ws, cx| {
-                                                        ws.delete_view(vid, window, cx);
-                                                    });
-                                                }),
-                                        );
-                                        menu
+                                    .dropdown_menu(move |menu, _window, _cx| {
+                                        build_view_pill_menu(
+                                            menu,
+                                            &ws_m,
+                                            vid,
+                                            vtype,
+                                            is_locked,
+                                            write_disabled,
+                                            tree_enabled,
+                                            has_select_col,
+                                            has_date_col,
+                                            can_delete,
+                                            locale,
+                                        )
                                     }),
                             )
                         })
@@ -2644,4 +2542,205 @@ impl WorkspaceView {
                     ),
             )
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_view_pill_menu(
+    mut menu: PopupMenu,
+    ws: &gpui_kit::WeakEntity<WorkspaceView>,
+    vid: i64,
+    vtype: ViewType,
+    is_locked: bool,
+    write_disabled: bool,
+    tree_enabled: bool,
+    has_select_col: bool,
+    has_date_col: bool,
+    can_delete: bool,
+    locale: crate::i18n::Locale,
+) -> PopupMenu {
+    let ws_lock = ws.clone();
+    let (lock_label, lock_icon) = if is_locked {
+        (locale.menu_unlock_view(), IconName::LockOpen)
+    } else {
+        (locale.menu_lock_view(), IconName::Lock)
+    };
+    let config_disabled = write_disabled || is_locked;
+
+    menu = menu
+        .item(
+            PopupMenuItem::new(lock_label)
+                .icon(lock_icon)
+                .disabled(write_disabled)
+                .on_click(move |_, window, cx| {
+                    let _ = ws_lock.update(cx, |ws, cx| {
+                        ws.toggle_view_lock(vid, window, cx);
+                    });
+                }),
+        )
+        .separator();
+
+    let ws_r = ws.clone();
+    menu = menu.item(
+        PopupMenuItem::new(locale.menu_rename_view())
+            .icon(IconName::Settings2)
+            .disabled(config_disabled)
+            .on_click(move |_, window, cx| {
+                let _ = ws_r.update(cx, |ws, cx| {
+                    ws.open_rename_view_sheet(vid, window, cx);
+                });
+            }),
+    );
+
+    match vtype {
+        ViewType::TreeGrid => {
+            let ws_t = ws.clone();
+            menu = menu.item(
+                PopupMenuItem::new(locale.menu_switch_flat())
+                    .disabled(config_disabled)
+                    .on_click(move |_, window, cx| {
+                        let _ = ws_t.update(cx, |ws, cx| {
+                            ws.switch_view_to_type(vid, ViewType::Grid, window, cx);
+                        });
+                    }),
+            );
+            if has_select_col {
+                let ws_k = ws.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(locale.menu_switch_kanban())
+                        .icon(IconName::Kanban)
+                        .disabled(config_disabled)
+                        .on_click(move |_, window, cx| {
+                            let _ = ws_k.update(cx, |ws, cx| {
+                                ws.switch_view_to_type(vid, ViewType::Kanban, window, cx);
+                            });
+                        }),
+                );
+            }
+            if has_date_col {
+                let ws_g = ws.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(locale.menu_switch_gantt())
+                        .icon(IconName::Calendar)
+                        .disabled(config_disabled)
+                        .on_click(move |_, window, cx| {
+                            let _ = ws_g.update(cx, |ws, cx| {
+                                ws.switch_view_to_type(vid, ViewType::Gantt, window, cx);
+                            });
+                        }),
+                );
+            }
+        }
+        ViewType::Grid => {
+            if tree_enabled {
+                let ws_t = ws.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(locale.menu_switch_tree())
+                        .disabled(config_disabled)
+                        .on_click(move |_, window, cx| {
+                            let _ = ws_t.update(cx, |ws, cx| {
+                                ws.switch_view_to_type(vid, ViewType::TreeGrid, window, cx);
+                            });
+                        }),
+                );
+            }
+            if has_select_col {
+                let ws_k = ws.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(locale.menu_switch_kanban())
+                        .icon(IconName::Kanban)
+                        .disabled(config_disabled)
+                        .on_click(move |_, window, cx| {
+                            let _ = ws_k.update(cx, |ws, cx| {
+                                ws.switch_view_to_type(vid, ViewType::Kanban, window, cx);
+                            });
+                        }),
+                );
+            }
+            if has_date_col {
+                let ws_g = ws.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(locale.menu_switch_gantt())
+                        .icon(IconName::Calendar)
+                        .disabled(config_disabled)
+                        .on_click(move |_, window, cx| {
+                            let _ = ws_g.update(cx, |ws, cx| {
+                                ws.switch_view_to_type(vid, ViewType::Gantt, window, cx);
+                            });
+                        }),
+                );
+            }
+        }
+        ViewType::Kanban => {
+            let ws_t = ws.clone();
+            let (label, target) = if tree_enabled {
+                (locale.menu_switch_tree(), ViewType::TreeGrid)
+            } else {
+                (locale.menu_switch_flat(), ViewType::Grid)
+            };
+            menu = menu.item(
+                PopupMenuItem::new(label)
+                    .disabled(config_disabled)
+                    .on_click(move |_, window, cx| {
+                        let _ = ws_t.update(cx, |ws, cx| {
+                            ws.switch_view_to_type(vid, target, window, cx);
+                        });
+                    }),
+            );
+            if has_date_col {
+                let ws_g = ws.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(locale.menu_switch_gantt())
+                        .icon(IconName::Calendar)
+                        .disabled(config_disabled)
+                        .on_click(move |_, window, cx| {
+                            let _ = ws_g.update(cx, |ws, cx| {
+                                ws.switch_view_to_type(vid, ViewType::Gantt, window, cx);
+                            });
+                        }),
+                );
+            }
+        }
+        ViewType::Gantt => {
+            let ws_t = ws.clone();
+            let (label, target) = if tree_enabled {
+                (locale.menu_switch_tree(), ViewType::TreeGrid)
+            } else {
+                (locale.menu_switch_flat(), ViewType::Grid)
+            };
+            menu = menu.item(
+                PopupMenuItem::new(label)
+                    .disabled(config_disabled)
+                    .on_click(move |_, window, cx| {
+                        let _ = ws_t.update(cx, |ws, cx| {
+                            ws.switch_view_to_type(vid, target, window, cx);
+                        });
+                    }),
+            );
+            if has_select_col {
+                let ws_k = ws.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(locale.menu_switch_kanban())
+                        .icon(IconName::Kanban)
+                        .disabled(config_disabled)
+                        .on_click(move |_, window, cx| {
+                            let _ = ws_k.update(cx, |ws, cx| {
+                                ws.switch_view_to_type(vid, ViewType::Kanban, window, cx);
+                            });
+                        }),
+                );
+            }
+        }
+    }
+
+    let ws_d = ws.clone();
+    menu.separator().item(
+        PopupMenuItem::new(locale.menu_delete_view())
+            .icon(IconName::Trash)
+            .disabled(config_disabled || !can_delete)
+            .on_click(move |_, window, cx| {
+                let _ = ws_d.update(cx, |ws, cx| {
+                    ws.delete_view(vid, window, cx);
+                });
+            }),
+    )
 }

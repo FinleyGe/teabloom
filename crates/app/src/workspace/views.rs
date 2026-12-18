@@ -74,6 +74,82 @@ impl WorkspaceView {
         self.active_view_for(&self.active_table_name)
     }
 
+    pub fn is_active_view_locked(&self) -> bool {
+        self.active_view().is_some_and(|v| v.config.locked)
+    }
+
+    pub fn is_view_locked(&self, view_id: i64) -> bool {
+        self.views_for_active_table()
+            .iter()
+            .find(|v| v.id == view_id)
+            .is_some_and(|v| v.config.locked)
+    }
+
+    pub(super) fn show_view_locked_banner(&mut self, cx: &mut Context<Self>) {
+        self.banner = Some(BannerMessage {
+            kind: BannerKind::Info,
+            text: current_locale(cx).tooltip_view_locked().to_string(),
+        });
+        cx.notify();
+    }
+
+    pub(super) fn guard_view_unlocked(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.is_active_view_locked() {
+            self.show_view_locked_banner(cx);
+            return false;
+        }
+        true
+    }
+
+    pub fn toggle_active_view_lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(vid) = self.active_view().map(|v| v.id) else {
+            return;
+        };
+        self.toggle_view_lock(vid, window, cx);
+    }
+
+    pub fn toggle_view_lock(&mut self, view_id: i64, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) || self.active_table_name.is_empty() {
+            return;
+        }
+        let active_table = self.active_table_name.clone();
+        let next_view = if let Some(views) = self.views_by_table.get_mut(&active_table)
+            && let Some(v) = views.iter_mut().find(|v| v.id == view_id)
+        {
+            v.config.locked = !v.config.locked;
+            Some(v.clone())
+        } else {
+            None
+        };
+        let Some(updated) = next_view else {
+            return;
+        };
+        let is_active = self.active_view().is_some_and(|v| v.id == view_id);
+        if is_active {
+            if updated.config.locked {
+                self.filter_panel = None;
+                self.sort_panel_open = false;
+                self.group_by_panel_open = false;
+            }
+            self.apply_active_view_to_grid(cx);
+        }
+        // Cancel any pending debounced save so an older unlocked snapshot cannot overwrite this toggle.
+        self.view_save_seq = self.view_save_seq.wrapping_add(1);
+        if let Some(core) = self.active_core() {
+            drop(self.tokio.spawn(async move {
+                let _ = core
+                    .update_view(
+                        updated.id,
+                        Some(&updated.name),
+                        Some(updated.view_type),
+                        Some(&updated.config),
+                    )
+                    .await;
+            }));
+        }
+        cx.notify();
+    }
+
     pub(super) fn active_view_mut(&mut self) -> Option<&mut ViewDef> {
         let active_table = self.active_table_name.clone();
         let active_id = self.active_view_id_by_table.get(&active_table).copied();
@@ -125,12 +201,16 @@ impl WorkspaceView {
                 view.config.freeze_first_column,
                 &view.config.column_widths,
                 is_read_only,
+                view.config.locked,
             );
             table.refresh(cx);
         });
     }
 
     pub fn toggle_row_numbers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_view_unlocked(cx) {
+            return;
+        }
         let Some(view) = self.active_view_mut() else {
             return;
         };
@@ -141,6 +221,9 @@ impl WorkspaceView {
     }
 
     pub fn toggle_freeze_first_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_view_unlocked(cx) {
+            return;
+        }
         let Some(view) = self.active_view_mut() else {
             return;
         };
@@ -159,6 +242,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.guard_view_unlocked(cx) {
+            return;
+        }
         let Some(view) = self.active_view_mut() else {
             return;
         };
@@ -171,6 +257,9 @@ impl WorkspaceView {
     }
 
     pub fn reset_all_column_widths(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_view_unlocked(cx) {
+            return;
+        }
         let Some(view) = self.active_view_mut() else {
             return;
         };
@@ -189,9 +278,10 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .active_view()
-            .is_none_or(|v| matches!(v.view_type, ViewType::Kanban | ViewType::Gantt))
+        if self.is_active_view_locked()
+            || self
+                .active_view()
+                .is_none_or(|v| matches!(v.view_type, ViewType::Kanban | ViewType::Gantt))
         {
             return;
         }
@@ -330,6 +420,10 @@ impl WorkspaceView {
         self.sort_panel_open = false;
         self.active_view_id_by_table
             .insert(self.active_table_name.clone(), view_id);
+        if self.is_active_view_locked() {
+            self.filter_panel = None;
+            self.group_by_panel_open = false;
+        }
         self.sync_filter_input_from_active_view(window, cx);
         self.apply_active_view_to_grid(cx);
         if self.filter_panel.is_some() {
@@ -404,6 +498,10 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if !self.guard_writable(cx) || self.active_table_name.is_empty() {
+            return;
+        }
+        if self.is_view_locked(view_id) {
+            self.show_view_locked_banner(cx);
             return;
         }
         self.cancel_active_edit(window, cx);
@@ -579,6 +677,10 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if !self.guard_writable(cx) || self.active_table_name.is_empty() {
+            return;
+        }
+        if self.is_view_locked(view_id) {
+            self.show_view_locked_banner(cx);
             return;
         }
         let (first_select_col, first_date_col, second_date_col) = {
@@ -873,6 +975,10 @@ impl WorkspaceView {
         if !self.guard_writable(cx) || self.active_table_name.is_empty() {
             return;
         }
+        if self.is_view_locked(view_id) {
+            self.show_view_locked_banner(cx);
+            return;
+        }
         let active_table = self.active_table_name.clone();
         if self.views_for_active_table().len() <= 1 {
             self.set_warning_banner("A table must keep at least one view.".to_string(), cx);
@@ -939,6 +1045,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.guard_view_unlocked(cx) {
+            return;
+        }
         let normalized = normalize_sort_specs(sorts);
         self.table_state.update(cx, |table, cx| {
             table.delegate_mut().snapshot.set_sorts(normalized.clone());
@@ -1074,6 +1183,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.guard_view_unlocked(cx) {
+            return;
+        }
         let total_cols = self
             .table_state
             .read(cx)
@@ -1108,6 +1220,9 @@ impl WorkspaceView {
     }
 
     pub fn show_all_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_view_unlocked(cx) {
+            return;
+        }
         if let Some(view) = self.active_view_mut() {
             view.config.hidden_columns.clear();
         }
@@ -1122,7 +1237,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.guard_writable(cx) {
+        if !self.guard_writable(cx) || !self.guard_view_unlocked(cx) {
             return;
         }
         let Some(view) = self.active_view_mut() else {
@@ -1147,7 +1262,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.guard_writable(cx) {
+        if !self.guard_writable(cx) || !self.guard_view_unlocked(cx) {
             return;
         }
         let schema = self.table_state.read(cx).delegate().snapshot.schema.clone();
@@ -1176,7 +1291,7 @@ impl WorkspaceView {
     }
 
     pub fn reset_kanban_card_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.guard_writable(cx) {
+        if !self.guard_writable(cx) || !self.guard_view_unlocked(cx) {
             return;
         }
         let Some(view) = self.active_view_mut() else {
@@ -1190,7 +1305,7 @@ impl WorkspaceView {
     }
 
     pub fn toggle_kanban_hide_empty_lanes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.guard_writable(cx) {
+        if !self.guard_writable(cx) || !self.guard_view_unlocked(cx) {
             return;
         }
         let Some(view) = self.active_view_mut() else {
@@ -1206,6 +1321,9 @@ impl WorkspaceView {
     }
 
     pub fn clear_active_view_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_view_unlocked(cx) {
+            return;
+        }
         if let Some(view) = self.active_view_mut() {
             view.config.filter_query.clear();
         }
@@ -1221,7 +1339,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.guard_writable(cx) {
+        if !self.guard_writable(cx) || !self.guard_view_unlocked(cx) {
             return;
         }
         let Some(view) = self.active_view_mut() else {
@@ -1248,7 +1366,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.guard_writable(cx) {
+        if !self.guard_writable(cx) || !self.guard_view_unlocked(cx) {
             return;
         }
         let Some(view) = self.active_view_mut() else {
@@ -1273,7 +1391,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.guard_writable(cx) {
+        if !self.guard_writable(cx) || !self.guard_view_unlocked(cx) {
             return;
         }
         let Some(view) = self.active_view_mut() else {
@@ -1298,6 +1416,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.guard_view_unlocked(cx) {
+            return;
+        }
         let Some(view) = self.active_view_mut() else {
             return;
         };

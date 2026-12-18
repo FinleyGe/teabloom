@@ -132,6 +132,7 @@ pub(crate) struct GanttRenderContext<'a> {
     pub config: &'a GanttViewConfig,
     pub selected_row_id: Option<RowId>,
     pub is_read_only: bool,
+    pub is_view_locked: bool,
 }
 
 fn compute_shift_wheel_scroll_x(current_x: f32, max_x: f32, delta_y: f32) -> Option<f32> {
@@ -189,6 +190,7 @@ pub(crate) fn render_gantt_view(
             &available_date_cols,
             &ctx.ws_weak,
             ctx.is_read_only,
+            ctx.is_view_locked,
             locale,
             &theme,
             is_dark,
@@ -490,6 +492,7 @@ fn render_gantt_toolbar(
     let color_cols_menu = color_cols.to_vec();
     let cur_color_name = color_col.map(|c| c.name.clone());
     let is_ro = ctx.is_read_only;
+    let is_locked = ctx.is_view_locked;
 
     h_flex()
         .w_full()
@@ -510,7 +513,8 @@ fn render_gantt_toolbar(
                     Button::new("btn-gantt-start-col")
                         .xsmall()
                         .ghost()
-                        .disabled(is_ro)
+                        .disabled(is_ro || is_locked)
+                        .when(is_locked, |b| b.tooltip(locale.tooltip_view_locked()))
                         .icon(IconName::Calendar)
                         .label(format!(
                             "{} {}",
@@ -540,7 +544,8 @@ fn render_gantt_toolbar(
                     Button::new("btn-gantt-end-col")
                         .xsmall()
                         .ghost()
-                        .disabled(is_ro)
+                        .disabled(is_ro || is_locked)
+                        .when(is_locked, |b| b.tooltip(locale.tooltip_view_locked()))
                         .label(format!(
                             "{} {}",
                             locale.gantt_end_col_label(),
@@ -586,7 +591,8 @@ fn render_gantt_toolbar(
                         Button::new("btn-gantt-color-col")
                             .xsmall()
                             .ghost()
-                            .disabled(is_ro)
+                            .disabled(is_ro || is_locked)
+                            .when(is_locked, |b| b.tooltip(locale.tooltip_view_locked()))
                             .icon(IconName::Tags)
                             .label(format!(
                                 "{} {}",
@@ -663,13 +669,19 @@ fn render_gantt_toolbar(
                             .map(|(sc, label, id)| {
                                 let active = sc == scale;
                                 let ws = ws_scale.clone();
+                                let locked_tip = locale.tooltip_view_locked();
                                 div()
                                     .id(id)
                                     .px_2()
                                     .py(px(2.0))
                                     .rounded(px(4.0))
                                     .text_xs()
-                                    .cursor_pointer()
+                                    .when(!is_locked, |el| el.cursor_pointer())
+                                    .when(is_locked, |el| {
+                                        el.opacity(0.55).tooltip(move |window, cx| {
+                                            Tooltip::new(locked_tip).build(window, cx)
+                                        })
+                                    })
                                     .bg(if active {
                                         theme.background
                                     } else {
@@ -685,10 +697,12 @@ fn render_gantt_toolbar(
                                     } else {
                                         gpui_kit::FontWeight::NORMAL
                                     })
-                                    .on_click(move |_, window, cx| {
-                                        let _ = ws.update(cx, |ws, cx| {
-                                            ws.set_gantt_scale(sc, window, cx);
-                                        });
+                                    .when(!is_locked, |el| {
+                                        el.on_click(move |_, window, cx| {
+                                            let _ = ws.update(cx, |ws, cx| {
+                                                ws.set_gantt_scale(sc, window, cx);
+                                            });
+                                        })
                                     })
                                     .child(label)
                             }),
@@ -1342,11 +1356,13 @@ pub(crate) fn finish_gantt_drag(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_missing_start_column(
     configured_name: &str,
     available_date_cols: &[ColumnSchema],
     ws_weak: &WeakEntity<WorkspaceView>,
     is_read_only: bool,
+    is_view_locked: bool,
     locale: Locale,
     theme: &gpui_kit::component::theme::Theme,
     is_dark: bool,
@@ -1402,7 +1418,10 @@ fn render_missing_start_column(
                             Button::new(("gantt-restore-col", ix))
                                 .small()
                                 .outline()
-                                .disabled(is_read_only)
+                                .disabled(is_read_only || is_view_locked)
+                                .when(is_view_locked, |b| {
+                                    b.tooltip(locale.tooltip_view_locked())
+                                })
                                 .label(col.display_name.clone())
                                 .on_click(move |_, window, cx| {
                                     let _ = ws.update(cx, |ws, cx| {

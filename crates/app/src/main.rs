@@ -67,6 +67,8 @@ assets::icon_assets!(
         ListIndentDecrease,
         ListIndentIncrease,
         ListTree,
+        Lock,
+        LockOpen,
         Moon,
         NotebookPen,
         Paperclip,
@@ -126,7 +128,8 @@ use crate::workspace::{
     ExtendSelectionUp, FocusFilter, IndentRow, MoveRowDown, MoveRowUp, OpenMainWindow,
     OpenSettings, OpenWelcome, OutdentRow, PasteSelection, QuitApp, RedoAction, RefreshTable,
     SelectAllRows, StartEditCell, StartOnboarding, ToggleCommandPalette, ToggleDarkMode,
-    ToggleExpandSelected, ToggleFreezeFirstColumn, ToggleLeftSidebar, ToggleRightDock,
+    ToggleExpandSelected, ToggleFreezeFirstColumn, ToggleLeftSidebar, ToggleLockView,
+    ToggleRightDock,
     ToggleRowNumbers, ToggleRowSelection, UndoAction, WorkspaceView,
 };
 
@@ -253,6 +256,7 @@ pub fn build_app_menus(locale: Locale) -> Vec<Menu> {
             MenuItem::action(locale.menu_toggle_right_dock(), ToggleRightDock),
             MenuItem::action(locale.menu_row_numbers(), ToggleRowNumbers),
             MenuItem::action(locale.menu_freeze_first_column(), ToggleFreezeFirstColumn),
+            MenuItem::action(locale.menu_toggle_lock_view(), ToggleLockView),
             MenuItem::action(locale.menu_toggle_dark_mode(), ToggleDarkMode),
             MenuItem::separator(),
             MenuItem::action(locale.expand_all(), ExpandAllRows),

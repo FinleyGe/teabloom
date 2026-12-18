@@ -69,6 +69,9 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
+        if !self.guard_view_unlocked(cx) {
+            return;
+        }
         self.sort_panel_open = false;
         self.group_by_panel_open = false;
         self.rebuild_filter_panel_inputs(window, cx);
@@ -82,11 +85,17 @@ impl WorkspaceView {
     }
 
     pub fn toggle_sort_panel(&mut self, cx: &mut Context<Self>) {
-        self.sort_panel_open = !self.sort_panel_open;
         if self.sort_panel_open {
-            self.filter_panel = None;
-            self.group_by_panel_open = false;
+            self.sort_panel_open = false;
+            cx.notify();
+            return;
         }
+        if !self.guard_view_unlocked(cx) {
+            return;
+        }
+        self.sort_panel_open = true;
+        self.filter_panel = None;
+        self.group_by_panel_open = false;
         cx.notify();
     }
 
@@ -98,11 +107,17 @@ impl WorkspaceView {
     }
 
     pub fn toggle_group_by_panel(&mut self, cx: &mut Context<Self>) {
-        self.group_by_panel_open = !self.group_by_panel_open;
         if self.group_by_panel_open {
-            self.filter_panel = None;
-            self.sort_panel_open = false;
+            self.group_by_panel_open = false;
+            cx.notify();
+            return;
         }
+        if !self.guard_view_unlocked(cx) {
+            return;
+        }
+        self.group_by_panel_open = true;
+        self.filter_panel = None;
+        self.sort_panel_open = false;
         cx.notify();
     }
 
@@ -119,6 +134,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.guard_view_unlocked(cx) {
+            return;
+        }
         self.sort_panel_open = false;
         self.group_by_panel_open = false;
         self.add_filter_rule(Some(col_name), window, cx);
@@ -237,6 +255,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.guard_view_unlocked(cx) {
+            return;
+        }
         let normalized = next_filters.filter(|fg| !fg.rules.is_empty());
         if let Some(view) = self.active_view_mut() {
             view.config.filters = normalized.clone();
@@ -436,6 +457,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.guard_view_unlocked(cx) {
+            return;
+        }
         let next_group = col_name.map(|column| {
             let existing_aggs = self
                 .active_view()
@@ -465,6 +489,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.guard_view_unlocked(cx) {
+            return;
+        }
         let Some(mut gb) = self
             .active_view()
             .and_then(|v| v.config.group_by.clone())

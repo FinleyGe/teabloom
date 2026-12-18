@@ -450,12 +450,34 @@ impl CoreService {
         view_type: Option<ViewType>,
         config: Option<&ViewConfig>,
     ) -> Result<ViewDef> {
+        let existing = self.store.get_view(view_id).await?;
+        if existing.config.locked {
+            let next_locked = config.map(|c| c.locked).unwrap_or(true);
+            if next_locked {
+                let name_changed = name.is_some_and(|n| n.trim() != existing.name);
+                let type_changed = view_type.is_some_and(|vt| vt != existing.view_type);
+                let config_changed = config.is_some_and(|c| c != &existing.config);
+                if name_changed || type_changed || config_changed {
+                    return Err(CoreError::ConstraintViolation(format!(
+                        "View '{}' is locked; unlock it (set locked=false) before modifying its settings.",
+                        existing.name
+                    )));
+                }
+            }
+        }
         self.store
             .update_view(view_id, name, view_type, config)
             .await
     }
 
     pub async fn delete_view(&self, view_id: i64) -> Result<()> {
+        let existing = self.store.get_view(view_id).await?;
+        if existing.config.locked {
+            return Err(CoreError::ConstraintViolation(format!(
+                "View '{}' is locked; unlock it before deleting.",
+                existing.name
+            )));
+        }
         self.store.delete_view(view_id).await
     }
 

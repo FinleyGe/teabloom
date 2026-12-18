@@ -417,6 +417,9 @@ impl WorkspaceView {
 
         let existing_ids: HashSet<RowId> = snap.rows.keys().copied().collect();
         let is_read_only = self.is_read_only();
+        let is_view_locked = self
+            .active_view_for(&table_name)
+            .is_some_and(|v| v.config.locked);
         if self.active_table_name != table_name {
             self.filter_panel = None;
             self.sort_panel_open = false;
@@ -453,6 +456,7 @@ impl WorkspaceView {
                 freeze_first_column,
                 &column_widths,
                 is_read_only,
+                is_view_locked,
             );
             table.refresh(cx);
         });

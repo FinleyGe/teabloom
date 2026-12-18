@@ -109,6 +109,7 @@ gpui_kit::actions!(
         CollapseAllRows,
         ToggleRowNumbers,
         ToggleFreezeFirstColumn,
+        ToggleLockView,
         ToggleDarkMode
     ]
 );
@@ -600,6 +601,10 @@ impl WorkspaceView {
             |this, state, event, window, cx| {
                 if matches!(event, InputEvent::Change) {
                     if this.suppress_filter_sync {
+                        return;
+                    }
+                    if this.is_active_view_locked() {
+                        this.sync_filter_input_from_active_view(window, cx);
                         return;
                     }
                     let q = state.read(cx).value().to_string();
@@ -1121,6 +1126,9 @@ impl Render for WorkspaceView {
             }))
             .on_action(cx.listener(|this, _: &ToggleFreezeFirstColumn, window, cx| {
                 this.toggle_freeze_first_column(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleLockView, window, cx| {
+                this.toggle_active_view_lock(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleDarkMode, window, cx| {
                 this.toggle_dark_mode(window, cx);

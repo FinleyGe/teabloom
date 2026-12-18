@@ -619,3 +619,51 @@ async fn sqlite_concurrent_dual_connections_do_not_deadlock_or_corrupt() {
         .unwrap();
     assert_eq!(mcp_audit.len(), 25);
 }
+
+#[tokio::test]
+async fn sqlite_view_lock_persists_across_reconnect_and_guards_mutations() {
+    let tmp = TempDb::new("view_lock");
+    let view_id = {
+        let store = SqliteStore::connect(&tmp.url).await.expect("connect");
+        let core = CoreService::from_store(store, FormulaEngine::new());
+        core.seed_sample_tables().await.expect("seed");
+        let cfg = ViewConfig {
+            locked: true,
+            freeze_first_column: false,
+            ..Default::default()
+        };
+        let v = core
+            .create_view("todos", "Pinned Sprint", ViewType::Grid, &cfg)
+            .await
+            .expect("create locked view");
+        assert!(v.config.locked);
+        v.id
+    };
+
+    // Reconnect and verify `locked` persisted across restart.
+    let store2 = SqliteStore::connect(&tmp.url).await.expect("reconnect");
+    let core2 = CoreService::from_store(store2, FormulaEngine::new());
+    let loaded = core2.get_view(view_id).await.expect("get view");
+    assert!(loaded.config.locked);
+    assert!(!loaded.config.freeze_first_column);
+
+    assert!(matches!(
+        core2.delete_view(view_id).await,
+        Err(CoreError::ConstraintViolation(_))
+    ));
+    assert!(matches!(
+        core2.update_view(view_id, Some("Nope"), None, None).await,
+        Err(CoreError::ConstraintViolation(_))
+    ));
+
+    let mut unlock_cfg = loaded.config.clone();
+    unlock_cfg.locked = false;
+    let unlocked = core2
+        .update_view(view_id, Some("Editable Sprint"), None, Some(&unlock_cfg))
+        .await
+        .expect("unlock view");
+    assert!(!unlocked.config.locked);
+    assert_eq!(unlocked.name, "Editable Sprint");
+
+    core2.delete_view(view_id).await.expect("delete unlocked");
+}
