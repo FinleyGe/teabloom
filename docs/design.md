@@ -277,12 +277,12 @@ pub struct VisibleRow {
 
 - **`TreeGridDelegate` 实现 `TableDelegate`**：
   - `rows_count(&self, _cx)` 返回 `snapshot.tree.visible_rows.len()`。
-  - `columns_count` / `column(col_ix, _cx)` 由 `TableSchema` 与当前视图配置生成，支持 `.sortable()`、`.fixed_left()`、`.resizable(true)`、`.movable(true)`。
+  - `columns_count` / `column(col_ix, _cx)` 由 `TableSchema` 与当前视图配置生成，支持 `.fixed_left()`、`.resizable(true)`（`TableState` 设为 `.sortable(false)`，禁用左键点击列头触发排序防误触，排序统一由列头右键菜单与工具栏「排序」面板控制，列头仅保留只读排序方向与优先级角标 `↑`/`↓`/`↑1`/`↓2`）。
   - `render_td(row_ix, col_ix, window, cx)`：
     - **第 0 列（主列）**：绘制 `depth * 16px` 缩进、展开/折叠三角图标（点击仅切换 `expanded` 并重算 `visible_rows`，不访问数据库），随后渲染单元格内容。
     - **公式列**：只读渲染计算值（错误态显示红色 badge `#ERR` / `#TIMEOUT`，悬浮展示详细报错）。
     - **普通列**：当 `cx.entity().read(cx).selected_cell() == Some((row_ix, col_ix))` 且 `active_edit` 命中该格时，渲染对应类型的内联编辑器，否则渲染轻量静态展示元素。
-  - `perform_sort(col_ix, sort, window, cx)`：仅在每个 `parent_id` 兄弟分组内做同级排序并重建 `visible_rows`，保持父子层级不被打散。
+  - `perform_sort(col_ix, sort, window, cx)`：显式空操作（禁止表头左键点击触发排序）；通过列头右键菜单或工具栏「排序」面板变更排序时，仅在每个 `parent_id` 兄弟分组内做同级排序并重建 `visible_rows`，保持父子层级不被打散。
   - `cell_label(row_ix, col_ix, _cx)`：返回纯文本以支持无障碍与复制。
 
 - **单元格内联编辑状态机**：

@@ -3429,8 +3429,8 @@ impl Locale {
 
     pub fn sort_empty_hint(self) -> &'static str {
         self.pick(
-            "No sort rules applied. Click \"Add sort\" or click a column header (Shift+Click to add).",
-            "暂无排序规则。点击「添加排序」或点击列头（按住 Shift 点击可追加多列排序）。",
+            "No sort rules applied. Click \"Add sort\" or right-click a column header to sort.",
+            "暂无排序规则。点击「添加排序」或右键点击列头进行排序。",
         )
     }
 

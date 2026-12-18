@@ -8,49 +8,6 @@ use teabloom_core::{
     available_kanban_group_columns, default_kanban_card_columns, normalize_sort_specs,
 };
 
-/// Single-column header click state transition:
-/// if currently sorted ONLY by `col_name`, cycle `Asc -> Desc -> Clear`;
-/// otherwise replace with `[col_name ASC]`.
-pub(crate) fn cycle_single_sort(current: &[SortSpec], col_name: &str) -> Vec<SortSpec> {
-    if current.len() == 1 && current[0].column_name == col_name {
-        match current[0].direction {
-            SortDirection::Ascending => vec![SortSpec {
-                column_name: col_name.to_string(),
-                direction: SortDirection::Descending,
-            }],
-            SortDirection::Descending | SortDirection::None => Vec::new(),
-        }
-    } else {
-        vec![SortSpec {
-            column_name: col_name.to_string(),
-            direction: SortDirection::Ascending,
-        }]
-    }
-}
-
-/// `Shift+Click` multi-column header state transition:
-/// if `col_name` is already in `current`, cycle `Asc -> Desc -> Remove`;
-/// otherwise append `col_name ASC` if under `MAX_SORT_SPECS`.
-pub(crate) fn toggle_multi_sort(current: &[SortSpec], col_name: &str) -> Vec<SortSpec> {
-    let mut next = current.to_vec();
-    if let Some(pos) = next.iter().position(|s| s.column_name == col_name) {
-        match next[pos].direction {
-            SortDirection::Ascending => {
-                next[pos].direction = SortDirection::Descending;
-            }
-            SortDirection::Descending | SortDirection::None => {
-                next.remove(pos);
-            }
-        }
-    } else if next.len() < MAX_SORT_SPECS {
-        next.push(SortSpec {
-            column_name: col_name.to_string(),
-            direction: SortDirection::Ascending,
-        });
-    }
-    next
-}
-
 use crate::sheets::{
     ActiveSheet, ViewForm, ViewFormMode, default_view_name, resolve_default_gantt_columns,
     resolve_default_kanban_group, validate_view_form_inputs,
@@ -1005,43 +962,6 @@ impl WorkspaceView {
         self.set_view_sorts(spec.into_iter().collect(), window, cx);
     }
 
-    pub fn on_grid_sorts_changed(
-        &mut self,
-        sorts: Vec<SortSpec>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(view) = self.active_view_mut() {
-            view.config.set_sorts(sorts);
-        }
-        if !self.is_read_only() {
-            self.schedule_active_view_save(window, cx);
-        }
-        cx.notify();
-    }
-
-    pub fn cycle_header_single_sort(
-        &mut self,
-        col_name: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let current = self.active_sorts(cx);
-        let next = cycle_single_sort(&current, &col_name);
-        self.set_view_sorts(next, window, cx);
-    }
-
-    pub fn toggle_header_multi_sort(
-        &mut self,
-        col_name: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let current = self.active_sorts(cx);
-        let next = toggle_multi_sort(&current, &col_name);
-        self.set_view_sorts(next, window, cx);
-    }
-
     pub fn add_sort_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut current = self.active_sorts(cx);
         if current.len() >= MAX_SORT_SPECS {
@@ -1411,87 +1331,57 @@ impl WorkspaceView {
 #[cfg(test)]
 mod sort_interaction_tests {
     use super::*;
+    use crate::i18n::Locale;
 
     #[test]
-    fn cycle_single_sort_transitions_asc_desc_clear_and_replaces_multi() {
-        let s1 = cycle_single_sort(&[], "status");
-        assert_eq!(
-            s1,
-            vec![SortSpec {
-                column_name: "status".into(),
-                direction: SortDirection::Ascending,
-            }]
+    fn sort_empty_hint_guides_right_click_and_toolbar_without_header_left_click() {
+        let en = Locale::En.sort_empty_hint();
+        assert!(
+            en.contains("right-click"),
+            "EN sort_empty_hint should mention right-click: {en}"
         );
-        let s2 = cycle_single_sort(&s1, "status");
-        assert_eq!(
-            s2,
-            vec![SortSpec {
-                column_name: "status".into(),
-                direction: SortDirection::Descending,
-            }]
+        assert!(
+            !en.contains("Shift+Click") && !en.contains("or click a column header"),
+            "EN sort_empty_hint must not advertise header left-click sorting: {en}"
         );
-        let s3 = cycle_single_sort(&s2, "status");
-        assert!(s3.is_empty());
 
-        // Clicking a column while multi-sort is active resets to single-column Asc.
-        let multi = vec![
-            SortSpec {
-                column_name: "status".into(),
-                direction: SortDirection::Ascending,
-            },
-            SortSpec {
-                column_name: "due_date".into(),
-                direction: SortDirection::Descending,
-            },
-        ];
-        assert_eq!(
-            cycle_single_sort(&multi, "status"),
-            vec![SortSpec {
-                column_name: "status".into(),
-                direction: SortDirection::Ascending,
-            }]
+        let zh = Locale::ZhCn.sort_empty_hint();
+        assert!(
+            zh.contains("右键"),
+            "zh-CN sort_empty_hint should mention 右键: {zh}"
+        );
+        assert!(
+            !zh.contains("Shift") && !zh.contains("或点击列头"),
+            "zh-CN sort_empty_hint must not advertise header left-click sorting: {zh}"
         );
     }
 
     #[test]
-    fn toggle_multi_sort_appends_flips_removes_and_respects_max() {
-        let s1 = toggle_multi_sort(&[], "status");
-        let s2 = toggle_multi_sort(&s1, "due_date");
-        assert_eq!(
-            s2,
-            vec![
-                SortSpec {
-                    column_name: "status".into(),
-                    direction: SortDirection::Ascending,
-                },
-                SortSpec {
-                    column_name: "due_date".into(),
-                    direction: SortDirection::Ascending,
-                },
-            ]
-        );
-        // Flip primary column Asc -> Desc in place.
-        let s3 = toggle_multi_sort(&s2, "status");
-        assert_eq!(s3[0].direction, SortDirection::Descending);
-        assert_eq!(s3[1].column_name, "due_date");
-        // Removing primary promotes secondary to rank 1.
-        let s4 = toggle_multi_sort(&s3, "status");
-        assert_eq!(
-            s4,
-            vec![SortSpec {
-                column_name: "due_date".into(),
+    fn normalize_sort_specs_dedups_filters_none_and_caps_max() {
+        let mut specs = vec![
+            SortSpec {
+                column_name: "status".into(),
+                direction: SortDirection::None,
+            },
+            SortSpec {
+                column_name: "priority".into(),
                 direction: SortDirection::Ascending,
-            }]
-        );
-
-        // Cap at MAX_SORT_SPECS (8).
-        let mut full = Vec::new();
+            },
+            SortSpec {
+                column_name: "priority".into(),
+                direction: SortDirection::Descending,
+            },
+        ];
         for i in 0..MAX_SORT_SPECS {
-            full = toggle_multi_sort(&full, &format!("c{i}"));
+            specs.push(SortSpec {
+                column_name: format!("col_{i}"),
+                direction: SortDirection::Descending,
+            });
         }
-        assert_eq!(full.len(), MAX_SORT_SPECS);
-        let capped = toggle_multi_sort(&full, "extra_col");
-        assert_eq!(capped.len(), MAX_SORT_SPECS);
-        assert!(capped.iter().all(|s| s.column_name != "extra_col"));
+        let normalized = normalize_sort_specs(specs);
+        assert_eq!(normalized.len(), MAX_SORT_SPECS);
+        assert_eq!(normalized[0].column_name, "priority");
+        assert_eq!(normalized[0].direction, SortDirection::Ascending);
+        assert!(normalized.iter().all(|s| s.column_name != "status"));
     }
 }

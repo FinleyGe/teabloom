@@ -545,7 +545,7 @@ impl WorkspaceView {
                 .row_header(false)
                 .select_on_modifier_click(false)
                 .col_resizable(true)
-                .sortable(true)
+                .sortable(false)
         });
 
         let selection = cx.new(|cx| {
