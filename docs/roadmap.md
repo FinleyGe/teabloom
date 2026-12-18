@@ -16,6 +16,8 @@ P0 全部 4 项已完成并合入主线，详见实施记录 [docs/plans/mcp-and
 
 个人工作流迁移上 Teabloom 后，优先按实际高频摩擦排序拉取：
 
+- [x] **应用内 Changelog（更新日志）**（P0，`p0-in-app-changelog`）
+  - 已交付：零 DB Migration 与零新增依赖，落地仓库根目录规范 `CHANGELOG.md`（Keep a Changelog 1.1.0，完整回填 `## [Unreleased]` 与 `## [0.1.0] - 2026-12-07`）；`crates/core/src/changelog.rs` 通过 `include_str!` 编译期嵌入 `EMBEDDED_CHANGELOG` 并提供结构化解析器 `parse_changelog`（复用 `parse_markdown_inlines` 解析行内 `**bold**` / `*italic*` / `` `code` ``，附嵌入式解析非空单测）；`crates/app` 新增 `workspace/changelog.rs` 居中 Changelog Modal（宽 `680px`、最大高 `720px`、固定头底 + 纵向滚动正文、`StyledText` 行内富文本排版、经 `is_safe_url` 安全打开 GitHub Releases），双分支挂载于 `WorkspaceView::render` 的 Settings 与主工作区顶层，独立 `FocusHandle` + `key_context("TeabloomChangelogModal")` 实现 `Esc`/遮罩/关闭按钮隔离关闭并恢复焦点（在 Settings 上按 `Esc` 不连带关闭 Settings）且屏蔽底层快捷键透传；覆盖 4 处离线/只读/全状态可用入口（`Settings → General` 更新卡片、`Cmd/Ctrl+K` 命令面板中英文模糊搜索、原生 `Teabloom` 菜单、侧边栏顶部可点击版本号 `v{version}` + 双语 Tooltip）与完整 Dark/Light 主题及 EN/`zh-CN` 双语。
 - [x] **复制视图功能（Duplicate View）**（P0，`p0-duplicate-view`）
   - 已交付：零 DB Migration 与零新增依赖，全链路打通视图一键复制：`crates/core` 新增 `ViewConfig::cloned_for_duplicate()`（完整深拷贝 `filter_query`/`sort`/`sorts`/`filters`/`group_by`/`hidden_columns`/`column_order`/`column_widths`/`freeze_first_column`/`show_row_numbers`/`kanban`/`gantt` 及 `extra` 未知键透传，并将新建副本默认重置为 `locked = false`、保持源视图不变）与纯函数 `duplicate_view_name()`（按 EN `Copy` / `zh-CN` `副本` 后缀自动大小写去重递增 `<原名> 副本` → `<原名> 副本 2`）；`crates/app` 复用 `CoreService::create_view` 持久化（无 `core.store()` 直调，兼容 PG / SQLite / `DemoInMemory`），在视图标签右键菜单及激活视图 `…` 下拉菜单新增「复制视图 / Duplicate View」（`IconName::Copy`，全视图类型与锁定态均可用，离线/只读态禁用）并在 `Cmd/Ctrl+K` 全局命令面板新增「复制当前视图 / Duplicate Current View」（中英文模糊搜索 + `guard_writable` 护栏），创建成功后自动切换至新副本视图并弹出温和 Info 提示。
 - [x] **视图锁定功能（Lock View）**（P0，`p0-lock-view`）

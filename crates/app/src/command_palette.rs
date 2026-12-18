@@ -52,6 +52,7 @@ pub enum PaletteActionId {
     OpenWelcome,
     StartOnboarding,
     CheckForUpdates,
+    OpenChangelog,
     Undo,
     Redo,
 }
@@ -432,6 +433,12 @@ const ACTION_SPECS: &[ActionSpec] = &[
         shortcut_other: None,
     },
     ActionSpec {
+        id: PaletteActionId::OpenChangelog,
+        aliases: "changelog release notes what's new whats new history version 更新日志 版本历史 新功能 变更记录",
+        shortcut_macos: None,
+        shortcut_other: None,
+    },
+    ActionSpec {
         id: PaletteActionId::Undo,
         aliases: "undo revert 撤销",
         shortcut_macos: Some("⌘Z"),
@@ -481,6 +488,7 @@ pub fn action_title(id: PaletteActionId, locale: Locale) -> &'static str {
         PaletteActionId::OpenWelcome => locale.palette_act_open_welcome(),
         PaletteActionId::StartOnboarding => locale.palette_act_start_onboarding(),
         PaletteActionId::CheckForUpdates => locale.palette_act_check_updates(),
+        PaletteActionId::OpenChangelog => locale.palette_act_open_changelog(),
         PaletteActionId::Undo => locale.palette_act_undo(),
         PaletteActionId::Redo => locale.palette_act_redo(),
     }
@@ -609,7 +617,8 @@ pub fn action_disabled_reason(
         | PaletteActionId::NewWorkspace
         | PaletteActionId::OpenWelcome
         | PaletteActionId::StartOnboarding
-        | PaletteActionId::CheckForUpdates => None,
+        | PaletteActionId::CheckForUpdates
+        | PaletteActionId::OpenChangelog => None,
     }
 }
 
@@ -1697,5 +1706,43 @@ mod tests {
             ),
             Some(PaletteDisabledReason::NoActiveTable)
         );
+    }
+
+    #[test]
+    fn open_changelog_action_is_searchable_bilingually_and_always_enabled() {
+        let offline_loading_ctx = PaletteActionContext {
+            is_read_only: true,
+            is_blocking_grid: true,
+            has_active_table: false,
+            is_tree_view: false,
+            is_kanban_view: false,
+            is_view_locked: true,
+            can_undo: false,
+            can_redo: false,
+            is_macos: false,
+        };
+
+        assert_eq!(
+            action_disabled_reason(PaletteActionId::OpenChangelog, offline_loading_ctx),
+            None
+        );
+
+        for (query, locale) in [
+            ("changelog", Locale::En),
+            ("release notes", Locale::En),
+            ("what's new", Locale::En),
+            ("更新日志", Locale::ZhCn),
+            ("版本历史", Locale::ZhCn),
+            ("新功能", Locale::ZhCn),
+        ] {
+            let hits =
+                filter_static_items(query, locale, offline_loading_ctx, &[], "", &[], None);
+            let item = hits
+                .iter()
+                .find(|i| i.command == PaletteCommand::Action(PaletteActionId::OpenChangelog))
+                .unwrap_or_else(|| panic!("expected OpenChangelog hit for query `{query}`"));
+            assert_eq!(item.title, locale.palette_act_open_changelog());
+            assert!(item.disabled_reason.is_none());
+        }
     }
 }

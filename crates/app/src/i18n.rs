@@ -169,6 +169,10 @@ impl Locale {
         self.pick("Check for Updates…", "检查更新…")
     }
 
+    pub fn menu_changelog(self) -> &'static str {
+        self.pick("Changelog", "查看更新日志")
+    }
+
     pub fn menu_quit(self) -> &'static str {
         self.pick("Quit Teabloom", "退出 Teabloom")
     }
@@ -4856,6 +4860,70 @@ impl Locale {
             Locale::ZhCn => format!("开关插件面板：{name}"),
         }
     }
+
+    // -----------------------------------------------------------------------
+    // In-App Changelog (P0)
+    // -----------------------------------------------------------------------
+
+    pub fn btn_view_changelog(self) -> &'static str {
+        self.pick("View Changelog", "查看更新日志")
+    }
+
+    pub fn palette_act_open_changelog(self) -> &'static str {
+        self.pick("View Changelog", "查看更新日志")
+    }
+
+    pub fn sidebar_version_changelog_tooltip(self) -> &'static str {
+        self.pick("View Changelog", "查看更新日志")
+    }
+
+    pub fn changelog_title(self) -> &'static str {
+        self.pick("Changelog", "更新日志")
+    }
+
+    pub fn changelog_unreleased(self) -> &'static str {
+        self.pick("Unreleased", "未发布")
+    }
+
+    pub fn changelog_unreleased_badge(self) -> &'static str {
+        self.pick("In Development", "开发中")
+    }
+
+    pub fn changelog_category_added(self) -> &'static str {
+        self.pick("Added", "新增")
+    }
+
+    pub fn changelog_category_changed(self) -> &'static str {
+        self.pick("Changed", "变更")
+    }
+
+    pub fn changelog_category_fixed(self) -> &'static str {
+        self.pick("Fixed", "修复")
+    }
+
+    pub fn changelog_category_deprecated(self) -> &'static str {
+        self.pick("Deprecated", "已弃用")
+    }
+
+    pub fn changelog_category_removed(self) -> &'static str {
+        self.pick("Removed", "已移除")
+    }
+
+    pub fn changelog_category_security(self) -> &'static str {
+        self.pick("Security", "安全")
+    }
+
+    pub fn changelog_category_other(self) -> &'static str {
+        self.pick("Other", "其他")
+    }
+
+    pub fn changelog_github_releases(self) -> &'static str {
+        self.pick("GitHub Releases", "GitHub Releases")
+    }
+
+    pub fn changelog_empty(self) -> &'static str {
+        self.pick("No changelog entries found.", "暂无更新日志内容。")
+    }
 }
 
 #[cfg(test)]
@@ -5394,5 +5462,53 @@ mod tests {
         assert!(en_err.contains("boom"));
         assert!(zh_err.contains("boom"));
         assert_ne!(en_err, zh_err);
+    }
+
+    #[test]
+    fn changelog_labels_are_localized_in_en_and_zh() {
+        let pairs: Vec<(&str, &str)> = vec![
+            (Locale::En.menu_changelog(), Locale::ZhCn.menu_changelog()),
+            (
+                Locale::En.btn_view_changelog(),
+                Locale::ZhCn.btn_view_changelog(),
+            ),
+            (
+                Locale::En.palette_act_open_changelog(),
+                Locale::ZhCn.palette_act_open_changelog(),
+            ),
+            (
+                Locale::En.sidebar_version_changelog_tooltip(),
+                Locale::ZhCn.sidebar_version_changelog_tooltip(),
+            ),
+            (Locale::En.changelog_title(), Locale::ZhCn.changelog_title()),
+            (
+                Locale::En.changelog_unreleased(),
+                Locale::ZhCn.changelog_unreleased(),
+            ),
+            (
+                Locale::En.changelog_unreleased_badge(),
+                Locale::ZhCn.changelog_unreleased_badge(),
+            ),
+            (
+                Locale::En.changelog_category_added(),
+                Locale::ZhCn.changelog_category_added(),
+            ),
+            (
+                Locale::En.changelog_category_changed(),
+                Locale::ZhCn.changelog_category_changed(),
+            ),
+            (
+                Locale::En.changelog_category_fixed(),
+                Locale::ZhCn.changelog_category_fixed(),
+            ),
+            (Locale::En.changelog_empty(), Locale::ZhCn.changelog_empty()),
+        ];
+        for (en, zh) in pairs {
+            assert!(!en.is_empty());
+            assert!(!zh.is_empty());
+            assert_ne!(en, zh);
+        }
+        assert_eq!(Locale::En.changelog_github_releases(), "GitHub Releases");
+        assert_eq!(Locale::ZhCn.changelog_github_releases(), "GitHub Releases");
     }
 }

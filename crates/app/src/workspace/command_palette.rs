@@ -74,7 +74,7 @@ impl WorkspaceView {
     }
 
     pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_sheet.is_some() {
+        if self.active_sheet.is_some() || self.changelog_modal.is_some() {
             return;
         }
         // Safely exit any active inline edit and close popovers/pickers before opening.
@@ -383,6 +383,7 @@ impl WorkspaceView {
                     | PaletteActionId::OpenWelcome
                     | PaletteActionId::StartOnboarding
                     | PaletteActionId::CheckForUpdates
+                    | PaletteActionId::OpenChangelog
             )
         );
         if exits_settings && self.settings_page.is_some() {
@@ -522,6 +523,7 @@ impl WorkspaceView {
             PaletteActionId::OpenWelcome => self.open_welcome_screen(window, cx),
             PaletteActionId::StartOnboarding => self.start_onboarding(window, cx),
             PaletteActionId::CheckForUpdates => self.open_updater_and_check(window, cx),
+            PaletteActionId::OpenChangelog => self.open_changelog_modal(window, cx),
             PaletteActionId::Undo => {
                 self.perform_undo(window, cx);
                 self.focus_grid(window, cx);
@@ -1052,6 +1054,7 @@ fn palette_item_icon(cmd: &PaletteCommand, ws: &WorkspaceView, _cx: &App) -> Ico
             PaletteActionId::OpenWelcome => IconName::Leaf,
             PaletteActionId::StartOnboarding => IconName::ListChecks,
             PaletteActionId::CheckForUpdates => IconName::Download,
+            PaletteActionId::OpenChangelog => IconName::FileText,
             PaletteActionId::Undo => IconName::Undo2,
             PaletteActionId::Redo => IconName::Redo2,
         },

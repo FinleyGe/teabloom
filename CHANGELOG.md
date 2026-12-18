@@ -1,0 +1,45 @@
+# Changelog
+
+All notable changes to Teabloom are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- **In-App Changelog**: Embedded `CHANGELOG.md` viewer accessible offline from **Settings → General**, Command Palette (`Cmd/Ctrl+K`), the `Teabloom` menu, and the sidebar version badge.
+- **Duplicate View & Lock View**: One-click view duplication with localized copy naming, plus view-level configuration locking across desktop UI and MCP (`locked` in `ViewConfig`).
+- **Multi-Column Sort & Custom SingleSelect Order**: Up to 8 chained sort rules with a unified toolbar Sort panel, column context menus, and custom option order sorting (with inline option reordering) for `SingleSelect` columns.
+- **Structured Filters & Group By Subtotals**: Field-level `AND`/`OR` filter rules across all column types, single-level `SingleSelect` grouping, and column-aligned `Count`/`Sum`/`Avg` group header subtotals.
+- **Kanban & Gantt Views**: Multi-view workspace support with drag-and-drop Kanban lanes (including context menus and lane collapse) and interactive Gantt timeline scheduling with day/week/month zoom.
+- **Date Picker & Practical Column Types**: Unified calendar popover for `Date` inputs, safe `URL` link columns, read-only system timestamp columns (`created_at` / `updated_at`), and `Attachment` columns with optional S3-compatible object storage.
+- **TreeGrid Productivity**: Active parent subtree highlighting, drag-and-drop row reordering with hover quick-add child button, freeze-first-column toggle, persisted column widths, Excel-style fill handle, multi-row selection & batch operations, and direct TSV/Excel paste.
+- **CSV / JSON Import & Export**: RFC 4180 CSV (with UTF-8 BOM) and JSON export/import with column mapping, hierarchy restoration, and single-transaction Undo/Redo.
+- **Command Palette (`Cmd/Ctrl+K`) & Conditional Styling**: Fuzzy search across actions, workspaces, tables, views, and rows; searchable select dropdowns with custom option colors and row/cell conditional style rules.
+- **Local SQLite & Multi-Workspace Profiles**: Out-of-the-box single-file `SQLite` backend alongside PostgreSQL, multi-workspace profile switching with operator audit attribution, Welcome screen with bilingual starter templates, and 4-step interactive onboarding.
+- **Built-in Dock Widgets & Plugin Host**: Pluggable Chart, Markdown Notes, and Inventory Alert dock panels, plus a read-only `gpui-shell` QuickJS plugin host (`Settings → Plugins`).
+- **MCP & Skills Suite**: 22 `teabloom-mcp` tools (`stdio` and Streamable HTTP), row-level audit history & single-row rollback, recursive `descendants` QuickJS formula rollup primitive, and 5 portable Agent Skills.
+- **Dual-Platform Releases & In-App Updater**: Automated macOS (`arm64`) and Linux (`x86_64`) release bundles with SHA-256 verification and non-intrusive in-app update checks.
+- **Appearance & Localization**: Light, Dark, and System theme switching plus English and Simplified Chinese (`zh-CN`) localization.
+
+### Changed
+- Replaced the inline top view creation form with a centered modal and moved the multi-select action bar to the bottom of the workspace.
+- Disabled accidental left-click column header sorting in favor of the unified Sort panel and column header context menu.
+- Abstracted storage behind `WorkspaceStore` and `InMemoryStore` so Demo, SQLite, and PostgreSQL backends share one `CoreService` domain boundary.
+
+### Fixed
+- Reopened the main window on macOS Dock click and canceled realtime listeners cleanly on window close.
+- Disabled PostgreSQL prepared statement caching for dynamic DDL and hardened column type `USING` casts and popover error handling.
+- Improved TreeGrid sorting with subtree extrema fallback for null parents and strict `NULLS LAST` ordering.
+- Fixed column deletion wiring (`drop_column`) to prune dangling filter, sort, and group-by references across views.
+- Fixed Group By paste coordinate mapping and flattened scroll containers for Kanban horizontal scrolling and Command Palette keyboard auto-scroll.
+- Serialized per-row optimistic cell writes to prevent rapid-toggle self-conflicts.
+
+## [0.1.0] - 2026-12-07
+
+### Added
+- Initial 3-crate Rust workspace (`teabloom-core`, `teabloom-app`, `teabloom-mcp`) with PostgreSQL `teabloom_meta` / `teabloom_data` schema isolation and transactional DDL.
+- Virtual-scrolling TreeGrid with row-level optimistic locking, atomic `adjust_numeric`, sandboxed QuickJS formula engine, and cross-table `reference` columns.
+- `LISTEN/NOTIFY` 16ms coalesced realtime sync, credential-safe local disk SWR cache, skeleton loading states, and offline read-only fallback.
+- Initial `teabloom-mcp` server (`stdio` + Streamable HTTP with Bearer auth) and PostgreSQL integration test suite.

@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod changelog;
 pub mod config;
 pub mod error;
 pub mod filter;
@@ -24,6 +25,10 @@ pub mod widgets;
 pub use cache::{
     CACHE_SCHEMA_VERSION, CachedManifest, CachedTableSnapshot, DiskCache,
     cache_key_for_database_url,
+};
+pub use changelog::{
+    ChangelogCategory, ChangelogRelease, ChangelogSection, EMBEDDED_CHANGELOG,
+    GITHUB_RELEASES_URL, embedded_changelog_releases, parse_changelog,
 };
 pub use config::{
     ConfigSource, TeabloomConfig, UpdatePreferences, WorkspaceKind, WorkspaceProfile,

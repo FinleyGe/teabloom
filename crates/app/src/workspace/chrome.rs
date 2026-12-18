@@ -277,10 +277,15 @@ impl WorkspaceView {
                                     ),
                             )
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!("v{}", teabloom_core::current_app_version())),
+                                Button::new("btn-sidebar-changelog")
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .label(format!("v{}", teabloom_core::current_app_version()))
+                                    .tooltip(locale.sidebar_version_changelog_tooltip())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_changelog_modal(window, cx);
+                                    })),
                             ),
                     )
                     .child(

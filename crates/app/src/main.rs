@@ -125,12 +125,12 @@ use crate::runtime::TokioBridge;
 use crate::workspace::{
     AddChildRow, AddSiblingRow, CancelEditCell, CheckForUpdates, CloseSettings, CollapseAllRows,
     CopySelection, DeleteSelectedRow, DuplicateSelectedRows, ExpandAllRows, ExtendSelectionDown,
-    ExtendSelectionUp, FocusFilter, IndentRow, MoveRowDown, MoveRowUp, OpenMainWindow,
-    OpenSettings, OpenWelcome, OutdentRow, PasteSelection, QuitApp, RedoAction, RefreshTable,
-    SelectAllRows, StartEditCell, StartOnboarding, ToggleCommandPalette, ToggleDarkMode,
-    ToggleExpandSelected, ToggleFreezeFirstColumn, ToggleLeftSidebar, ToggleLockView,
-    ToggleRightDock,
-    ToggleRowNumbers, ToggleRowSelection, UndoAction, WorkspaceView,
+    ExtendSelectionUp, FocusFilter, IndentRow, MoveRowDown, MoveRowUp, OpenChangelog,
+    OpenMainWindow, OpenSettings, OpenWelcome, OutdentRow, PasteSelection, QuitApp, RedoAction,
+    RefreshTable, SelectAllRows, StartEditCell, StartOnboarding, ToggleCommandPalette,
+    ToggleDarkMode, ToggleExpandSelected, ToggleFreezeFirstColumn, ToggleLeftSidebar,
+    ToggleLockView, ToggleRightDock, ToggleRowNumbers, ToggleRowSelection, UndoAction,
+    WorkspaceView,
 };
 
 #[derive(Debug, Default)]
@@ -235,6 +235,7 @@ pub fn build_app_menus(locale: Locale) -> Vec<Menu> {
             MenuItem::action(locale.menu_welcome_templates(), OpenWelcome),
             MenuItem::action(locale.menu_quick_start_guide(), StartOnboarding),
             MenuItem::action(locale.menu_check_updates(), CheckForUpdates),
+            MenuItem::action(locale.menu_changelog(), OpenChangelog),
             MenuItem::separator(),
             MenuItem::action(locale.menu_quit(), QuitApp),
         ]),

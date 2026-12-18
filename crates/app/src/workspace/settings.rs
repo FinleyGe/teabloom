@@ -30,6 +30,7 @@ use crate::theme;
 
 use super::{
     BackendKind, BannerKind, BannerMessage, CheckForUpdates, CloseSettings, DbBackend,
+    OpenChangelog,
     LoadingPhase, OpenSettings, ToggleCommandPalette, UndoManager, UpdaterPhase, WorkspaceView,
     download_percentage,
 };
@@ -772,6 +773,9 @@ impl WorkspaceView {
             }))
             .on_action(cx.listener(|this, _: &CheckForUpdates, window, cx| {
                 this.open_updater_and_check(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenChangelog, window, cx| {
+                this.open_changelog_modal(window, cx);
             }))
             .size_full()
             .bg(theme.background)
@@ -1763,6 +1767,16 @@ impl WorkspaceView {
                                     .items_center()
                                     .gap_2()
                                     .child(primary_action)
+                                    .child(
+                                        Button::new("btn-settings-view-changelog")
+                                            .small()
+                                            .ghost()
+                                            .icon(IconName::FileText)
+                                            .label(locale.btn_view_changelog())
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_changelog_modal(window, cx);
+                                            })),
+                                    )
                                     .child(
                                         Button::new("btn-settings-update-open-github")
                                             .small()

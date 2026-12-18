@@ -1,5 +1,6 @@
 mod attachments;
 mod cache;
+mod changelog;
 mod chrome;
 mod command_palette;
 mod connection;
@@ -82,6 +83,7 @@ gpui_kit::actions!(
         StartOnboarding,
         ToggleCommandPalette,
         CheckForUpdates,
+        OpenChangelog,
         ToggleLeftSidebar,
         ToggleRightDock,
         UndoAction,
@@ -308,6 +310,7 @@ pub struct WorkspaceView {
     group_by_panel_open: bool,
     settings_page: Option<SettingsForm>,
     command_palette: Option<CommandPaletteState>,
+    changelog_modal: Option<changelog::ChangelogModalState>,
     welcome_state: Option<WelcomeState>,
     onboarding_state: Option<OnboardingState>,
     welcome_dismissed: bool,
@@ -854,6 +857,7 @@ impl WorkspaceView {
             group_by_panel_open: false,
             settings_page: None,
             command_palette: None,
+            changelog_modal: None,
             welcome_state: None,
             onboarding_state: None,
             welcome_dismissed: TeabloomConfig::load_welcome_dismissed(),
@@ -1079,6 +1083,7 @@ impl Render for WorkspaceView {
                 .size_full()
                 .child(self.render_settings_page(settings, cx))
                 .children(self.render_command_palette(cx))
+                .children(self.render_changelog_modal(cx))
                 .into_any_element();
         }
 
@@ -1102,6 +1107,9 @@ impl Render for WorkspaceView {
             }))
             .on_action(cx.listener(|this, _: &CheckForUpdates, window, cx| {
                 this.open_updater_and_check(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenChangelog, window, cx| {
+                this.open_changelog_modal(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleLeftSidebar, window, cx| {
                 this.toggle_left_sidebar(window, cx);
@@ -1197,6 +1205,7 @@ impl Render for WorkspaceView {
             .children(self.render_view_form_modal(cx))
             .children(self.render_welcome_overlay(cx))
             .children(self.render_command_palette(cx))
+            .children(self.render_changelog_modal(cx))
             .into_any_element()
     }
 }
