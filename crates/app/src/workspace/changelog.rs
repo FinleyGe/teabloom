@@ -128,9 +128,9 @@ fn render_changelog_inlines(
 impl WorkspaceView {
     pub fn open_changelog_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Always close command palette when opening changelog.
-        if self.command_palette.is_some() {
-            self.command_palette = None;
-        }
+        // If the palette was open, window.focused(cx) still points to the destroyed
+        // CommandPaletteState::input FocusHandle — do not capture that dangling handle.
+        let closed_palette = self.command_palette.take().is_some();
 
         if let Some(modal) = &self.changelog_modal {
             modal.focus_handle.focus(window, cx);
@@ -138,7 +138,11 @@ impl WorkspaceView {
             return;
         }
 
-        let previous_focus = window.focused(cx);
+        let previous_focus = if closed_palette {
+            None
+        } else {
+            window.focused(cx)
+        };
         let focus_handle = cx.focus_handle();
         let releases = embedded_changelog_releases();
         focus_handle.focus(window, cx);

@@ -390,6 +390,14 @@ impl WorkspaceView {
             self.settings_page = None;
         }
 
+        // Move focus away from the destroyed palette input before dispatching the command so
+        // overlays like the Changelog modal do not capture a dangling FocusHandle.
+        if self.settings_page.is_some() {
+            window.focus(&self.focus_handle, cx);
+        } else {
+            self.focus_grid(window, cx);
+        }
+
         match item.command {
             PaletteCommand::Action(action) => self.run_palette_action(action, window, cx),
             PaletteCommand::SwitchWorkspace { workspace_id } => {
