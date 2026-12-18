@@ -1000,25 +1000,25 @@ impl TableSnapshot {
                 .push(id);
         }
 
-        let active_sorts: Vec<(ColumnSchema, SortDirection)> = self
-            .sorts
-            .iter()
-            .filter(|s| s.direction != SortDirection::None)
-            .filter_map(|s| {
-                self.schema
-                    .column_by_name(&s.column_name)
-                    .cloned()
-                    .map(|col| (col, s.direction))
-            })
-            .collect();
+        let active_sorts: Vec<(&ColumnSchema, crate::model::ColumnSortKey<'_>, SortDirection)> =
+            self.sorts
+                .iter()
+                .filter(|s| s.direction != SortDirection::None)
+                .filter_map(|s| {
+                    self.schema.column_by_name(&s.column_name).map(|col| {
+                        (col, crate::model::ColumnSortKey::for_column(col), s.direction)
+                    })
+                })
+                .collect();
         let subtree_extrema: Vec<Option<HashMap<RowId, Option<&CellValue>>>> = active_sorts
             .iter()
-            .map(|(col, direction)| {
+            .map(|(col, sort_key, direction)| {
                 if tree_view {
                     Some(compute_subtree_sort_extrema(
                         self,
                         &children_by_parent,
                         col,
+                        sort_key,
                         *direction,
                     ))
                 } else {
@@ -1030,12 +1030,12 @@ impl TableSnapshot {
             siblings.sort_by(|a_id, b_id| {
                 let a = &self.rows[a_id];
                 let b = &self.rows[b_id];
-                for (level_idx, (col, direction)) in active_sorts.iter().enumerate() {
+                for (level_idx, (col, sort_key, direction)) in active_sorts.iter().enumerate() {
                     let va =
                         effective_sort_value(self, *a_id, col, subtree_extrema[level_idx].as_ref());
                     let vb =
                         effective_sort_value(self, *b_id, col, subtree_extrema[level_idx].as_ref());
-                    let ord = va.cmp_for_sort(vb, *direction);
+                    let ord = sort_key.compare(va, vb, *direction);
                     if ord != Ordering::Equal {
                         return ord;
                     }
@@ -1046,6 +1046,7 @@ impl TableSnapshot {
             });
         }
         drop(subtree_extrema);
+        drop(active_sorts);
 
         self.tree.children_by_parent = children_by_parent;
         self.rebuild_visible_rows();
@@ -1405,11 +1406,12 @@ enum SubtreeVisit {
 ///
 /// In `Ascending` order this picks the minimum valid value; in `Descending`
 /// order it picks the maximum valid value (both correspond to `Ordering::Less`
-/// under `CellValue::cmp_for_sort`).
+/// under `ColumnSortKey::compare`).
 fn compute_subtree_sort_extrema<'a>(
     snapshot: &'a TableSnapshot,
     children_by_parent: &HashMap<Option<RowId>, Vec<RowId>>,
     col: &ColumnSchema,
+    sort_key: &crate::model::ColumnSortKey<'_>,
     direction: SortDirection,
 ) -> HashMap<RowId, Option<&'a CellValue>> {
     let mut extrema: HashMap<RowId, Option<&'a CellValue>> =
@@ -1446,7 +1448,7 @@ fn compute_subtree_sort_extrema<'a>(
                             best = match best {
                                 None => Some(*child_best),
                                 Some(curr)
-                                    if child_best.cmp_for_sort(curr, direction)
+                                    if sort_key.compare(child_best, curr, direction)
                                         == Ordering::Less =>
                                 {
                                     Some(*child_best)
@@ -2235,25 +2237,26 @@ mod tests {
         ]);
 
         // TreeGrid root order:
-        // "Done" (r4) comes before "Todo" alphabetically.
+        // Option order in date_schema for `status` is ["Todo", "Done"], so "Todo" precedes "Done".
         // Within "Todo":
         //   p5 (fallback status="Todo", fallback due_date=2026-04-30) ->
         //   r2 (2026-05-01, sort_order 2000) ->
         //   r6 (2026-05-01, sort_order 6000) ->
         //   r1 (2026-05-02) ->
         //   r3 (Null due_date, NULLS LAST)
+        // Followed by "Done": r4.
         let root_ids: Vec<RowId> = snap
             .tree
             .children_by_parent
             .get(&None)
             .cloned()
             .unwrap_or_default();
-        assert_eq!(root_ids, vec![4, 5, 2, 6, 1, 3]);
+        assert_eq!(root_ids, vec![5, 2, 6, 1, 3, 4]);
 
         // Flat Grid: p5 has own status=Null so it sorts strictly last; c51 is first among "Todo".
         snap.set_flat_mode(true);
         let flat_ids: Vec<RowId> = snap.tree.visible_rows.iter().map(|r| r.row_id).collect();
-        assert_eq!(flat_ids, vec![4, 51, 2, 6, 1, 3, 5]);
+        assert_eq!(flat_ids, vec![51, 2, 6, 1, 3, 4, 5]);
 
         // Group By `status` with multi-sort `due_date ASC, title DESC`:
         // Within "Todo" group: c51 (04-30), r6 ("Tie A" > "Beta" on 05-01), r2 ("Beta" on 05-01), r1 (05-02), r3 (Null)
@@ -2275,5 +2278,329 @@ mod tests {
         let grouped_ids: Vec<RowId> = snap.tree.visible_rows.iter().map(|r| r.row_id).collect();
         // Option order in date_schema: Todo, Done, then ungrouped (Null)
         assert_eq!(grouped_ids, vec![51, 6, 2, 1, 3, 4, 5]);
+    }
+
+    fn priority_select_schema(tree_enabled: bool) -> TableSchema {
+        use crate::model::SelectOption;
+        TableSchema {
+            id: 20,
+            name: "issues".to_string(),
+            display_name: "Issues".to_string(),
+            tree_enabled,
+            primary_col_id: Some(1),
+            columns: vec![
+                ColumnSchema {
+                    id: 1,
+                    table_id: 20,
+                    name: "title".to_string(),
+                    display_name: "Title".to_string(),
+                    col_type: ColType::Text,
+                    position: 0,
+                    width_px: 200.0,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 0,
+                    options: ColumnOptions::default(),
+                },
+                ColumnSchema {
+                    id: 2,
+                    table_id: 20,
+                    name: "priority".to_string(),
+                    display_name: "Priority".to_string(),
+                    col_type: ColType::SingleSelect,
+                    position: 1,
+                    width_px: 120.0,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 0,
+                    options: ColumnOptions {
+                        // Deliberately non-alphabetical: High (0) -> Medium (1) -> Low (2)
+                        choices: vec![
+                            SelectOption::new("High", Some("red")),
+                            SelectOption::new("Medium", Some("amber")),
+                            SelectOption::new("Low", Some("blue")),
+                        ],
+                        ..Default::default()
+                    },
+                },
+                ColumnSchema {
+                    id: 3,
+                    table_id: 20,
+                    name: "status".to_string(),
+                    display_name: "Status".to_string(),
+                    col_type: ColType::SingleSelect,
+                    position: 2,
+                    width_px: 120.0,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 0,
+                    options: ColumnOptions {
+                        choices: vec![
+                            SelectOption::new("Todo", Some("slate")),
+                            SelectOption::new("Done", Some("green")),
+                        ],
+                        ..Default::default()
+                    },
+                },
+                ColumnSchema {
+                    id: 4,
+                    table_id: 20,
+                    name: "score".to_string(),
+                    display_name: "Score".to_string(),
+                    col_type: ColType::Integer,
+                    position: 3,
+                    width_px: 80.0,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 0,
+                    options: ColumnOptions::default(),
+                },
+            ],
+        }
+    }
+
+    fn make_issue_row(
+        id: RowId,
+        parent_id: Option<RowId>,
+        sort_order: f64,
+        title: &str,
+        priority: CellValue,
+        status: CellValue,
+        score: Option<i64>,
+    ) -> RowData {
+        let mut values = BTreeMap::new();
+        values.insert("title".to_string(), CellValue::Text(title.to_string()));
+        values.insert("priority".to_string(), priority);
+        values.insert("status".to_string(), status);
+        values.insert(
+            "score".to_string(),
+            score.map(CellValue::Integer).unwrap_or(CellValue::Null),
+        );
+        RowData {
+            id,
+            parent_id,
+            sort_order,
+            row_version: 1,
+            values,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn single_select_sort_follows_custom_choice_order_with_orphans_and_nulls_last() {
+        let rows = vec![
+            make_issue_row(
+                1,
+                None,
+                1000.0,
+                "NullRow",
+                CellValue::Null,
+                CellValue::Text("Todo".into()),
+                Some(1),
+            ),
+            make_issue_row(
+                2,
+                None,
+                2000.0,
+                "LowRow",
+                CellValue::Text("Low".into()),
+                CellValue::Text("Todo".into()),
+                Some(2),
+            ),
+            make_issue_row(
+                3,
+                None,
+                3000.0,
+                "OrphanZ",
+                CellValue::Text("ZetaLegacy".into()),
+                CellValue::Text("Todo".into()),
+                Some(3),
+            ),
+            make_issue_row(
+                4,
+                None,
+                4000.0,
+                "HighRow",
+                CellValue::Text("High".into()),
+                CellValue::Text("Todo".into()),
+                Some(4),
+            ),
+            make_issue_row(
+                5,
+                None,
+                5000.0,
+                "ErrRow",
+                CellValue::Error(crate::model::FormulaError::Runtime("boom".into())),
+                CellValue::Text("Todo".into()),
+                Some(5),
+            ),
+            make_issue_row(
+                6,
+                None,
+                6000.0,
+                "OrphanA",
+                CellValue::Text("alphaLegacy".into()),
+                CellValue::Text("Todo".into()),
+                Some(6),
+            ),
+            make_issue_row(
+                7,
+                None,
+                7000.0,
+                "MedRow",
+                CellValue::Text("Medium".into()),
+                CellValue::Text("Todo".into()),
+                Some(7),
+            ),
+            make_issue_row(
+                8,
+                None,
+                8000.0,
+                "OrphanACaps",
+                CellValue::Text("AlphaLegacy".into()),
+                CellValue::Text("Todo".into()),
+                Some(8),
+            ),
+        ];
+
+        let mut snap = TableSnapshot::new(priority_select_schema(false), rows);
+
+        // Ascending: High(4) -> Medium(7) -> Low(2) -> Orphan("AlphaLegacy" 8 < "alphaLegacy" 6 < "ZetaLegacy" 3) -> #ERR(5) -> Null(1)
+        snap.set_sort(Some(SortSpec {
+            column_name: "priority".into(),
+            direction: SortDirection::Ascending,
+        }));
+        let asc_ids: Vec<RowId> = snap.tree.visible_rows.iter().map(|r| r.row_id).collect();
+        assert_eq!(asc_ids, vec![4, 7, 2, 8, 6, 3, 5, 1]);
+
+        // Descending: Low(2) -> Medium(7) -> High(4) -> Orphans STILL after defined in stable asc order (8, 6, 3) -> #ERR(5) -> Null(1)
+        snap.set_sort(Some(SortSpec {
+            column_name: "priority".into(),
+            direction: SortDirection::Descending,
+        }));
+        let desc_ids: Vec<RowId> = snap.tree.visible_rows.iter().map(|r| r.row_id).collect();
+        assert_eq!(desc_ids, vec![2, 7, 4, 8, 6, 3, 5, 1]);
+
+        // Reorder choices via update_column_local to ["Low", "High", "Medium"] -> immediate re-sort!
+        snap.set_sort(Some(SortSpec {
+            column_name: "priority".into(),
+            direction: SortDirection::Ascending,
+        }));
+        snap.update_column_local(
+            "priority",
+            &crate::model::ColumnUpdatePatch {
+                display_name: None,
+                col_type: None,
+                options: Some(ColumnOptions {
+                    choices: vec![
+                        crate::model::SelectOption::new("Low", Some("blue")),
+                        crate::model::SelectOption::new("High", Some("red")),
+                        crate::model::SelectOption::new("Medium", Some("amber")),
+                    ],
+                    ..Default::default()
+                }),
+                width_px: None,
+            },
+        )
+        .expect("update priority choices");
+        let reordered_ids: Vec<RowId> = snap.tree.visible_rows.iter().map(|r| r.row_id).collect();
+        assert_eq!(reordered_ids, vec![2, 4, 7, 8, 6, 3, 5, 1]);
+    }
+
+    #[test]
+    fn single_select_sort_tree_subtree_extrema_multi_column_and_group_by() {
+        // Parent 10 (Null priority) has children with "Low" and "High" -> Asc fallback="High"(0), Desc fallback="Low"(2)
+        // Parent 20 (Null priority) has children with "Medium" and orphan "Legacy" -> defined "Medium"(1) beats orphan in both Asc & Desc!
+        // Parent 30 (Null priority) has only orphan "Legacy" -> fallback="Legacy" (after all defined options)
+        // Root 40 has own priority="Medium" and score=10
+        // Root 41 has own priority="Medium" and score=50
+        let rows = vec![
+            make_issue_row(10, None, 1000.0, "P10", CellValue::Null, CellValue::Text("Todo".into()), Some(1)),
+            make_issue_row(11, Some(10), 1000.0, "C11", CellValue::Text("Low".into()), CellValue::Text("Todo".into()), Some(2)),
+            make_issue_row(12, Some(10), 2000.0, "C12", CellValue::Text("High".into()), CellValue::Text("Todo".into()), Some(3)),
+            make_issue_row(20, None, 2000.0, "P20", CellValue::Null, CellValue::Text("Todo".into()), Some(100)),
+            make_issue_row(21, Some(20), 1000.0, "C21", CellValue::Text("Legacy".into()), CellValue::Text("Todo".into()), Some(4)),
+            make_issue_row(22, Some(20), 2000.0, "C22", CellValue::Text("Medium".into()), CellValue::Text("Todo".into()), Some(5)),
+            make_issue_row(30, None, 3000.0, "P30", CellValue::Null, CellValue::Text("Todo".into()), Some(6)),
+            make_issue_row(31, Some(30), 1000.0, "C31", CellValue::Text("Legacy".into()), CellValue::Text("Todo".into()), Some(7)),
+            make_issue_row(40, None, 4000.0, "R40", CellValue::Text("Medium".into()), CellValue::Text("Todo".into()), Some(10)),
+            make_issue_row(41, None, 5000.0, "R41", CellValue::Text("Medium".into()), CellValue::Text("Todo".into()), Some(50)),
+        ];
+
+        let mut snap = TableSnapshot::new(priority_select_schema(true), rows);
+        snap.expand_all();
+
+        // Multi-column sort: priority ASC, score DESC
+        // Expected roots:
+        //   P10 (fallback "High"=0)
+        //   P20 (fallback "Medium"=1, own score=100) -> R41 ("Medium"=1, score=50) -> R40 ("Medium"=1, score=10)
+        //   P30 (fallback "Legacy"=orphan)
+        snap.set_sorts(vec![
+            SortSpec {
+                column_name: "priority".into(),
+                direction: SortDirection::Ascending,
+            },
+            SortSpec {
+                column_name: "score".into(),
+                direction: SortDirection::Descending,
+            },
+        ]);
+        let asc_roots: Vec<RowId> = snap
+            .tree
+            .children_by_parent
+            .get(&None)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(asc_roots, vec![10, 20, 41, 40, 30]);
+        // Inside P10: C12 ("High") before C11 ("Low")
+        assert_eq!(snap.tree.children_by_parent[&Some(10)], vec![12, 11]);
+        // Inside P20: C22 ("Medium") before C21 ("Legacy" orphan)
+        assert_eq!(snap.tree.children_by_parent[&Some(20)], vec![22, 21]);
+
+        // Multi-column sort: priority DESC, score ASC
+        // Expected roots:
+        //   P10 (fallback "Low"=2)
+        //   R40 ("Medium"=1, score=10) -> R41 ("Medium"=1, score=50) -> P20 (fallback "Medium"=1, own score=100)
+        //   P30 (fallback "Legacy"=orphan, STILL after defined options)
+        snap.set_sorts(vec![
+            SortSpec {
+                column_name: "priority".into(),
+                direction: SortDirection::Descending,
+            },
+            SortSpec {
+                column_name: "score".into(),
+                direction: SortDirection::Ascending,
+            },
+        ]);
+        let desc_roots: Vec<RowId> = snap
+            .tree
+            .children_by_parent
+            .get(&None)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(desc_roots, vec![10, 40, 41, 20, 30]);
+        // Inside P10: C11 ("Low") before C12 ("High")
+        assert_eq!(snap.tree.children_by_parent[&Some(10)], vec![11, 12]);
+        // Inside P20: C22 ("Medium") STILL before C21 ("Legacy" orphan)
+        assert_eq!(snap.tree.children_by_parent[&Some(20)], vec![22, 21]);
+
+        // Group By `status` with intra-group sort `priority ASC`:
+        // All rows are in "Todo" group, sorted flat:
+        //   High: C12(12)
+        //   Medium: C22(22), R40(40), R41(41)
+        //   Low: C11(11)
+        //   Orphan "Legacy": C21(21), C31(31)
+        //   Null: P10(10), P20(20), P30(30)
+        snap.set_sorts(vec![SortSpec {
+            column_name: "priority".into(),
+            direction: SortDirection::Ascending,
+        }]);
+        snap.set_group_by(Some(GroupByConfig {
+            column: "status".into(),
+            aggregations: BTreeMap::new(),
+        }));
+        let grouped: Vec<RowId> = snap.tree.visible_rows.iter().map(|r| r.row_id).collect();
+        assert_eq!(grouped, vec![12, 22, 40, 41, 11, 21, 31, 10, 20, 30]);
     }
 }

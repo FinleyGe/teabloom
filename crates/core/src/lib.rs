@@ -72,7 +72,8 @@ pub use memory_store::InMemoryStore;
 pub use model::{
     ALLOWED_URL_SCHEMES, ActorSource, AttachmentItem, AuditContext, BatchOpResult, BatchRowOp,
     BatchWriteResult, CellValue, ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema,
-    ColumnUpdatePatch, ConditionalStyleRule, FilterCombinator, FilterGroup, FilterOp, FilterRule,
+    ColumnSortKey, ColumnUpdatePatch, ConditionalStyleRule, FilterCombinator, FilterGroup,
+    FilterOp, FilterRule,
     FormulaError, GanttScale, GanttViewConfig, GetTreeOptions, GroupAggOp, GroupByConfig,
     KanbanViewConfig, MAX_BATCH_ROW_OPS, MAX_COLUMN_WIDTH_PX, MAX_SORT_SPECS,
     MIN_COLUMN_WIDTH_PX, NewColumnDef,

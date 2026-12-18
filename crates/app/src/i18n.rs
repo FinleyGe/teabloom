@@ -2031,6 +2031,21 @@ impl Locale {
         }
     }
 
+    pub fn option_order_hint(self) -> &'static str {
+        self.pick(
+            "Option order controls sort, group, and Kanban lane order.",
+            "选项顺序即排序、分组与看板泳道顺序。",
+        )
+    }
+
+    pub fn tooltip_move_up(self) -> &'static str {
+        self.pick("Move up", "上移")
+    }
+
+    pub fn tooltip_move_down(self) -> &'static str {
+        self.pick("Move down", "下移")
+    }
+
     pub fn style_bg_label(self) -> &'static str {
         self.pick("Background", "背景色")
     }

@@ -191,6 +191,7 @@ impl WorkspaceView {
 
     pub fn remove_edit_col_choice(&mut self, idx: usize, cx: &mut Context<Self>) {
         if let Some(form) = &mut self.edit_col_popover
+            && !form.submitting
             && idx < form.choices.len()
         {
             form.choices.remove(idx);
@@ -199,6 +200,26 @@ impl WorkspaceView {
             } else {
                 Some(idx.min(form.choices.len() - 1))
             };
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn move_edit_col_choice_up(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.edit_col_popover
+            && !form.submitting
+            && form.move_choice_up(idx)
+        {
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn move_edit_col_choice_down(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.edit_col_popover
+            && !form.submitting
+            && form.move_choice_down(idx)
+        {
             self.table_state.update(cx, |_, cx| cx.notify());
             cx.notify();
         }

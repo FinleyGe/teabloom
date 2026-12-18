@@ -324,25 +324,32 @@ fn collect_flat_filtered_sorted_rows(snapshot: &TableSnapshot) -> Vec<RowId> {
         })
         .collect();
 
-    let active_sorts: Vec<(&crate::model::ColumnSchema, SortDirection)> = snapshot
+    let active_sorts: Vec<(
+        &crate::model::ColumnSchema,
+        crate::model::ColumnSortKey<'_>,
+        SortDirection,
+    )> = snapshot
         .sorts
         .iter()
         .filter(|s| s.direction != SortDirection::None)
         .filter_map(|s| {
-            snapshot
-                .schema
-                .column_by_name(&s.column_name)
-                .map(|col| (col, s.direction))
+            snapshot.schema.column_by_name(&s.column_name).map(|col| {
+                (
+                    col,
+                    crate::model::ColumnSortKey::for_column(col),
+                    s.direction,
+                )
+            })
         })
         .collect();
 
     row_ids.sort_by(|a_id, b_id| {
         let a = &snapshot.rows[a_id];
         let b = &snapshot.rows[b_id];
-        for &(col, direction) in &active_sorts {
+        for (col, sort_key, direction) in &active_sorts {
             let va = snapshot.cell_value(*a_id, col);
             let vb = snapshot.cell_value(*b_id, col);
-            let ord = va.cmp_for_sort(vb, direction);
+            let ord = sort_key.compare(va, vb, *direction);
             if ord != Ordering::Equal {
                 return ord;
             }
@@ -728,5 +735,92 @@ mod tests {
         assert!(pos(9204) < pos(9201));
         assert!(pos(9201) < pos(9202));
         assert!(pos(9202) < pos(9203));
+    }
+
+    #[test]
+    fn kanban_lane_sorts_cards_by_single_select_custom_choice_order() {
+        let mut snap = build_sample_todos_snapshot();
+        // Ensure priority choices are non-alphabetical: High (0) -> Medium (1) -> Low (2)
+        snap.update_column_local(
+            "priority",
+            &crate::model::ColumnUpdatePatch {
+                display_name: None,
+                col_type: None,
+                options: Some(ColumnOptions {
+                    choices: vec![
+                        SelectOption::new("High", Some("red")),
+                        SelectOption::new("Medium", Some("amber")),
+                        SelectOption::new("Low", Some("blue")),
+                    ],
+                    ..Default::default()
+                }),
+                width_px: None,
+            },
+        )
+        .expect("update priority choices");
+
+        for (id, title, prio) in [
+            (9301, "CardNull", CellValue::Null),
+            (9302, "CardLow", CellValue::Text("Low".into())),
+            (9303, "CardOrphan", CellValue::Text("LegacyPrio".into())),
+            (9304, "CardHigh", CellValue::Text("High".into())),
+            (9305, "CardMed", CellValue::Text("Medium".into())),
+        ] {
+            snap.upsert_row(RowData {
+                id,
+                parent_id: None,
+                sort_order: id as f64,
+                row_version: 1,
+                values: BTreeMap::from([
+                    ("title".to_string(), CellValue::Text(title.into())),
+                    ("status".to_string(), CellValue::Text("Done".into())),
+                    ("priority".to_string(), prio),
+                ]),
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            });
+        }
+
+        let cfg = KanbanViewConfig {
+            group_by_column: "status".into(),
+            card_columns: vec!["priority".into()],
+            hide_empty_lanes: false,
+        };
+
+        // Ascending: High (9304) < Medium (9305) < Low (9302) < Orphan (9303) < Null (9301)
+        snap.set_sorts(vec![SortSpec {
+            column_name: "priority".into(),
+            direction: SortDirection::Ascending,
+        }]);
+        let KanbanBoardState::Ready { lanes, .. } = build_kanban_board(&snap, &cfg, &[]) else {
+            panic!("expected Ready board");
+        };
+        let done_lane = lanes
+            .iter()
+            .find(|l| l.key == KanbanLaneKey::Option("Done".into()))
+            .expect("Done lane");
+        let pos = |id: RowId| done_lane.row_ids.iter().position(|&r| r == id).unwrap();
+        assert!(pos(9304) < pos(9305));
+        assert!(pos(9305) < pos(9302));
+        assert!(pos(9302) < pos(9303));
+        assert!(pos(9303) < pos(9301));
+
+        // Descending: Low (9302) < Medium (9305) < High (9304) < Orphan (9303) < Null (9301)
+        snap.set_sorts(vec![SortSpec {
+            column_name: "priority".into(),
+            direction: SortDirection::Descending,
+        }]);
+        let KanbanBoardState::Ready { lanes, .. } = build_kanban_board(&snap, &cfg, &[]) else {
+            panic!("expected Ready board");
+        };
+        let done_lane = lanes
+            .iter()
+            .find(|l| l.key == KanbanLaneKey::Option("Done".into()))
+            .expect("Done lane");
+        let pos = |id: RowId| done_lane.row_ids.iter().position(|&r| r == id).unwrap();
+        assert!(pos(9302) < pos(9305));
+        assert!(pos(9305) < pos(9304));
+        assert!(pos(9304) < pos(9303));
+        assert!(pos(9303) < pos(9301));
     }
 }

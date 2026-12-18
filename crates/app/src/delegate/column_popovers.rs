@@ -706,11 +706,14 @@ pub(super) fn render_edit_col_popover(
         }
         EditColumnTab::Options => {
             let ws_add = ws.clone();
+            let choices_len = choices.len();
             let mut list = v_flex().w_full().gap(px(4.0));
             for (idx, opt) in choices.iter().enumerate() {
                 let is_sel = selected_choice_idx == Some(idx);
                 let (dot, bg, fg) = theme::resolve_option_colors(Some(opt), is_dark);
                 let ws_sel = ws.clone();
+                let ws_up = ws.clone();
+                let ws_down = ws.clone();
                 let ws_rm = ws.clone();
                 list = list.child(
                     h_flex()
@@ -740,6 +743,7 @@ pub(super) fn render_edit_col_popover(
                         }))
                         .child(
                             h_flex()
+                                .min_w_0()
                                 .items_center()
                                 .gap(px(6.0))
                                 .px(px(8.0))
@@ -748,21 +752,68 @@ pub(super) fn render_edit_col_popover(
                                 .bg(bg)
                                 .text_color(fg)
                                 .text_xs()
-                                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot))
-                                .child(opt.value.clone()),
+                                .child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(dot),
+                                )
+                                .child(div().truncate().child(opt.value.clone())),
                         )
                         .child(
-                            Button::new(("ec-choice-rm", idx))
-                                .xsmall()
-                                .ghost()
-                                .compact()
-                                .icon(IconName::Close)
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.stop_propagation();
-                                    let _ =
-                                        ws_rm.update(cx, |ws, cx| ws.remove_edit_col_choice(idx, cx));
-                                    cx.notify();
-                                })),
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(2.0))
+                                .child(
+                                    Button::new(("ec-choice-up", idx))
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .icon(IconName::ArrowUp)
+                                        .tooltip(locale.tooltip_move_up())
+                                        .disabled(submitting || idx == 0)
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let _ = ws_up.update(cx, |ws, cx| {
+                                                ws.move_edit_col_choice_up(idx, cx)
+                                            });
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("ec-choice-down", idx))
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .icon(IconName::ArrowDown)
+                                        .tooltip(locale.tooltip_move_down())
+                                        .disabled(submitting || idx + 1 >= choices_len)
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let _ = ws_down.update(cx, |ws, cx| {
+                                                ws.move_edit_col_choice_down(idx, cx)
+                                            });
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("ec-choice-rm", idx))
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .icon(IconName::Close)
+                                        .disabled(submitting)
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let _ = ws_rm.update(cx, |ws, cx| {
+                                                ws.remove_edit_col_choice(idx, cx)
+                                            });
+                                            cx.notify();
+                                        })),
+                                ),
                         ),
                 );
             }
@@ -859,6 +910,12 @@ pub(super) fn render_edit_col_popover(
                                     cx.notify();
                                 })),
                         ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(locale.option_order_hint()),
                 )
                 .child(list)
                 .children(color_editor)

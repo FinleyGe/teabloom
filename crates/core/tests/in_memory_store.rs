@@ -698,3 +698,131 @@ async fn in_memory_audit_history_and_schema_drift_safe_rollback() {
     assert_eq!(rb_ins.action, "deleted_inserted_row");
     assert_eq!(rb_ins.deleted_row_id, Some(row.id));
 }
+
+#[tokio::test]
+async fn single_select_choice_order_persists_and_drives_query_rows_sort() {
+    use teabloom_core::{SelectOption, SortDirection, SortSpec};
+
+    let core = make_core();
+    let table = NewTableDef {
+        name: "backlog".into(),
+        display_name: "Backlog".into(),
+        tree_enabled: false,
+        primary_column_name: Some("title".into()),
+        columns: vec![
+            NewColumnDef {
+                name: "title".into(),
+                display_name: "Title".into(),
+                col_type: ColType::Text,
+                width_px: 200.0,
+                is_formula: false,
+                formula_expr: None,
+                options: ColumnOptions::default(),
+            },
+            NewColumnDef {
+                name: "priority".into(),
+                display_name: "Priority".into(),
+                col_type: ColType::SingleSelect,
+                width_px: 120.0,
+                is_formula: false,
+                formula_expr: None,
+                options: ColumnOptions {
+                    choices: vec![
+                        SelectOption::new("High", Some("red")),
+                        SelectOption::new("Medium", Some("amber")),
+                        SelectOption::new("Low", Some("blue")),
+                    ],
+                    ..Default::default()
+                },
+            },
+        ],
+    };
+    core.create_table(&table).await.expect("create backlog");
+
+    for (title, prio) in [
+        ("ItemLow", Some("Low")),
+        ("ItemNull", None),
+        ("ItemHigh", Some("High")),
+        ("ItemMed", Some("Medium")),
+    ] {
+        let mut vals = Map::new();
+        vals.insert("title".into(), json!(title));
+        if let Some(p) = prio {
+            vals.insert("priority".into(), json!(p));
+        }
+        core.create_row_json("backlog", &vals, None, None)
+            .await
+            .expect("create row");
+    }
+
+    // Query via CoreService::query_rows_with_options (MCP query_rows path): Asc = High -> Medium -> Low -> Null
+    let res_asc = core
+        .query_rows_with_options(
+            "backlog",
+            &QueryRowsOptions {
+                sorts: Some(vec![SortSpec {
+                    column_name: "priority".into(),
+                    direction: SortDirection::Ascending,
+                }]),
+                limit: 50,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("query asc");
+    let titles_asc: Vec<&str> = res_asc
+        .rows
+        .iter()
+        .map(|r| r.values.get("title").and_then(|v| v.as_str()).unwrap())
+        .collect();
+    assert_eq!(
+        titles_asc,
+        vec!["ItemHigh", "ItemMed", "ItemLow", "ItemNull"]
+    );
+
+    // Persist reordered choices via CoreService::update_column: ["Low", "High", "Medium"]
+    core.update_column(
+        "backlog",
+        "priority",
+        &ColumnUpdatePatch {
+            display_name: None,
+            col_type: None,
+            options: Some(ColumnOptions {
+                choices: vec![
+                    SelectOption::new("Low", Some("blue")),
+                    SelectOption::new("High", Some("red")),
+                    SelectOption::new("Medium", Some("amber")),
+                ],
+                ..Default::default()
+            }),
+            width_px: None,
+        },
+    )
+    .await
+    .expect("update_column");
+
+    // Re-query immediately reflects persisted order: Low -> High -> Medium -> Null
+    let res_reordered = core
+        .query_rows_with_options(
+            "backlog",
+            &QueryRowsOptions {
+                sorts: Some(vec![SortSpec {
+                    column_name: "priority".into(),
+                    direction: SortDirection::Ascending,
+                }]),
+                limit: 50,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("query reordered");
+    let titles_reordered: Vec<&str> = res_reordered
+        .rows
+        .iter()
+        .map(|r| r.values.get("title").and_then(|v| v.as_str()).unwrap())
+        .collect();
+    assert_eq!(
+        titles_reordered,
+        vec!["ItemLow", "ItemHigh", "ItemMed", "ItemNull"]
+    );
+}

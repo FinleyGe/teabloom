@@ -1371,6 +1371,80 @@ impl CellValue {
     }
 }
 
+/// Precomputed per-column comparator for sorting hot paths.
+///
+/// For `ColType::SingleSelect`, prebuilds a `HashMap<&str, usize>` mapping each
+/// defined `SelectOption.value` to its first-occurrence index `0..N`, avoiding
+/// O(N·M) linear scans during sorting:
+/// - Defined options sort by index `0 -> N-1` (Ascending) or `N-1 -> 0` (Descending).
+/// - Legacy/orphan non-missing values not present in `choices` always sort **after**
+///   all defined options regardless of direction, ordered stably ascending by
+///   `to_lowercase()` then original string.
+/// - `Null` and `Error(_)` always sort strictly last (`NULLS LAST`) after orphans.
+/// - All other column types (including `MultiSelect`) delegate directly to
+///   [`CellValue::cmp_for_sort`].
+pub struct ColumnSortKey<'a> {
+    single_select_rank: Option<std::collections::HashMap<&'a str, usize>>,
+}
+
+impl<'a> ColumnSortKey<'a> {
+    pub fn for_column(col: &'a ColumnSchema) -> Self {
+        let single_select_rank = if col.col_type == ColType::SingleSelect {
+            let mut ranks = std::collections::HashMap::with_capacity(col.options.choices.len());
+            for (idx, opt) in col.options.choices.iter().enumerate() {
+                ranks.entry(opt.value.as_str()).or_insert(idx);
+            }
+            Some(ranks)
+        } else {
+            None
+        };
+        Self { single_select_rank }
+    }
+
+    pub fn compare(&self, a: &CellValue, b: &CellValue, direction: SortDirection) -> Ordering {
+        if direction == SortDirection::None {
+            return Ordering::Equal;
+        }
+        let Some(ranks) = &self.single_select_rank else {
+            return a.cmp_for_sort(b, direction);
+        };
+        match (a.is_sort_missing(), b.is_sort_missing()) {
+            (true, true) => return a.cmp_value(b),
+            (true, false) => return Ordering::Greater,
+            (false, true) => return Ordering::Less,
+            (false, false) => {}
+        }
+        let rank_of = |v: &CellValue| -> Option<usize> {
+            match v {
+                CellValue::Text(s) => ranks.get(s.as_str()).copied(),
+                _ => None,
+            }
+        };
+        match (rank_of(a), rank_of(b)) {
+            (Some(ra), Some(rb)) => match direction {
+                SortDirection::Ascending => ra.cmp(&rb),
+                SortDirection::Descending => rb.cmp(&ra),
+                SortDirection::None => Ordering::Equal,
+            },
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => match (a, b) {
+                (CellValue::Text(sa), CellValue::Text(sb)) => sa
+                    .to_lowercase()
+                    .cmp(&sb.to_lowercase())
+                    .then_with(|| sa.cmp(sb)),
+                _ => {
+                    let sa = a.display_string();
+                    let sb = b.display_string();
+                    sa.to_lowercase()
+                        .cmp(&sb.to_lowercase())
+                        .then_with(|| sa.cmp(&sb))
+                }
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RowData {
     pub id: RowId,

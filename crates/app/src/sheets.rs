@@ -855,6 +855,14 @@ impl EditColumnForm {
             .update(cx, |s, cx| s.set_value("", window, cx));
     }
 
+    pub fn move_choice_up(&mut self, idx: usize) -> bool {
+        reorder_choice_up(&mut self.choices, &mut self.selected_choice_idx, idx)
+    }
+
+    pub fn move_choice_down(&mut self, idx: usize) -> bool {
+        reorder_choice_down(&mut self.choices, &mut self.selected_choice_idx, idx)
+    }
+
     pub fn add_style_rule_from_draft(&mut self, window: &mut Window, cx: &mut App) {
         let val = self.draft_rule_value_input.read(cx).value().trim().to_string();
         if self.draft_rule_op.needs_value() && val.is_empty() {
@@ -968,6 +976,48 @@ impl EditColumnForm {
             width_px: None,
         })
     }
+}
+
+/// Move `choices[idx]` one slot earlier and keep `selected_idx` pointing at the
+/// same option item. Returns `true` when the order actually changed.
+pub fn reorder_choice_up(
+    choices: &mut [SelectOption],
+    selected_idx: &mut Option<usize>,
+    idx: usize,
+) -> bool {
+    if idx == 0 || idx >= choices.len() {
+        return false;
+    }
+    choices.swap(idx - 1, idx);
+    if let Some(sel) = *selected_idx {
+        if sel == idx {
+            *selected_idx = Some(idx - 1);
+        } else if sel == idx - 1 {
+            *selected_idx = Some(idx);
+        }
+    }
+    true
+}
+
+/// Move `choices[idx]` one slot later and keep `selected_idx` pointing at the
+/// same option item. Returns `true` when the order actually changed.
+pub fn reorder_choice_down(
+    choices: &mut [SelectOption],
+    selected_idx: &mut Option<usize>,
+    idx: usize,
+) -> bool {
+    if idx + 1 >= choices.len() {
+        return false;
+    }
+    choices.swap(idx, idx + 1);
+    if let Some(sel) = *selected_idx {
+        if sel == idx {
+            *selected_idx = Some(idx + 1);
+        } else if sel == idx + 1 {
+            *selected_idx = Some(idx);
+        }
+    }
+    true
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1800,5 +1850,66 @@ mod tests {
             ),
             Ok("Timeline".to_string())
         );
+    }
+
+    #[test]
+    fn reorder_choice_up_and_down_track_selected_index_and_bounds() {
+        let mut choices = vec![
+            SelectOption::new("High", Some("red")),
+            SelectOption::new("Medium", Some("amber")),
+            SelectOption::new("Low", Some("blue")),
+        ];
+        let mut selected = Some(1); // "Medium"
+
+        // Boundaries are no-ops.
+        assert!(!reorder_choice_up(&mut choices, &mut selected, 0));
+        assert!(!reorder_choice_down(&mut choices, &mut selected, 2));
+        assert!(!reorder_choice_up(&mut choices, &mut selected, 99));
+        assert_eq!(selected, Some(1));
+
+        // Move selected item ("Medium") up: index 1 -> 0, selected follows to 0.
+        assert!(reorder_choice_up(&mut choices, &mut selected, 1));
+        assert_eq!(
+            choices.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(),
+            vec!["Medium", "High", "Low"]
+        );
+        assert_eq!(selected, Some(0));
+
+        // Move neighbor ("High" at 1) up past selected ("Medium" at 0): selected follows "Medium" to 1.
+        assert!(reorder_choice_up(&mut choices, &mut selected, 1));
+        assert_eq!(
+            choices.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(),
+            vec!["High", "Medium", "Low"]
+        );
+        assert_eq!(selected, Some(1));
+
+        // Move selected item ("Medium" at 1) down: index 1 -> 2, selected follows to 2.
+        assert!(reorder_choice_down(&mut choices, &mut selected, 1));
+        assert_eq!(
+            choices.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(),
+            vec!["High", "Low", "Medium"]
+        );
+        assert_eq!(selected, Some(2));
+
+        // Move unrelated pair (0 <-> 1) while selected is 2: selected stays 2.
+        assert!(reorder_choice_down(&mut choices, &mut selected, 0));
+        assert_eq!(
+            choices.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(),
+            vec!["Low", "High", "Medium"]
+        );
+        assert_eq!(selected, Some(2));
+
+        // Move neighbor ("High" at 1) down past selected ("Medium" at 2): selected follows "Medium" to 1.
+        assert!(reorder_choice_down(&mut choices, &mut selected, 1));
+        assert_eq!(
+            choices.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(),
+            vec!["Low", "Medium", "High"]
+        );
+        assert_eq!(selected, Some(1));
+
+        // None selection remains None.
+        let mut none_sel = None;
+        assert!(reorder_choice_up(&mut choices, &mut none_sel, 2));
+        assert_eq!(none_sel, None);
     }
 }
