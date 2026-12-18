@@ -7,10 +7,11 @@ use serde_json::{Map, json};
 use sqlx::Row;
 use teabloom_core::{
     ActorSource, AuditContext, BatchRowOp, CellValue, ChildDeletePolicy, ColType, ColumnOptions,
-    ColumnUpdatePatch, CoreError, CoreService, DataFileFormat, FormulaEngine, GetTreeOptions,
-    NewColumnDef, NewTableDef, PasteTargetMode, QueryRowsOptions, SortOrderPlan, SqliteStore,
+    ColumnUpdatePatch, CoreError, CoreService, DataFileFormat, FilterCombinator, FilterGroup,
+    FilterOp, FilterRule, FormulaEngine, GetTreeOptions, GroupByConfig, NewColumnDef, NewTableDef,
+    PasteTargetMode, QueryRowsOptions, SortDirection, SortOrderPlan, SortSpec, SqliteStore,
     StoreKind, TeabloomConfig, ViewConfig, ViewType, WidgetLink, WidgetLinkKind, auto_map_columns,
-    parse_import_bytes, parse_tsv_clipboard, validate_and_plan_import,
+    duplicate_view_name, parse_import_bytes, parse_tsv_clipboard, validate_and_plan_import,
     validate_and_plan_tsv_paste,
 };
 
@@ -666,4 +667,91 @@ async fn sqlite_view_lock_persists_across_reconnect_and_guards_mutations() {
     assert_eq!(unlocked.name, "Editable Sprint");
 
     core2.delete_view(view_id).await.expect("delete unlocked");
+}
+
+#[tokio::test]
+async fn sqlite_duplicate_view_persists_full_config_and_unlocks_across_reconnect() {
+    let tmp = TempDb::new("duplicate_view");
+    let (source_id, copy_id) = {
+        let store = SqliteStore::connect(&tmp.url).await.expect("connect");
+        let core = CoreService::from_store(store, FormulaEngine::new());
+        core.seed_sample_tables().await.expect("seed");
+
+        let mut column_widths = std::collections::BTreeMap::new();
+        column_widths.insert("title".to_string(), 260.0);
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert("future_flag".to_string(), serde_json::json!(true));
+
+        let mut cfg = ViewConfig {
+            filter_query: "q4".into(),
+            hidden_columns: vec!["notes".into()],
+            show_row_numbers: false,
+            freeze_first_column: false,
+            column_widths,
+            filters: Some(FilterGroup {
+                combinator: FilterCombinator::And,
+                rules: vec![FilterRule {
+                    column: "status".into(),
+                    op: FilterOp::Eq,
+                    value: Some(serde_json::json!("Todo")),
+                    value_end: None,
+                }],
+            }),
+            group_by: Some(GroupByConfig {
+                column: "status".into(),
+                aggregations: std::collections::BTreeMap::new(),
+            }),
+            locked: true,
+            extra,
+            ..Default::default()
+        };
+        cfg.set_sorts(vec![SortSpec {
+            column_name: "title".into(),
+            direction: SortDirection::Ascending,
+        }]);
+
+        let source = core
+            .create_view("todos", "Q4 规划", ViewType::TreeGrid, &cfg)
+            .await
+            .expect("create source view");
+        let existing: Vec<String> = core
+            .list_views("todos")
+            .await
+            .expect("list views")
+            .into_iter()
+            .map(|v| v.name)
+            .collect();
+        let copy_name = duplicate_view_name(&source.name, "副本", &existing);
+        assert_eq!(copy_name, "Q4 规划 副本");
+
+        let copy = core
+            .create_view(
+                "todos",
+                &copy_name,
+                source.view_type,
+                &source.config.cloned_for_duplicate(),
+            )
+            .await
+            .expect("create copy view");
+        (source.id, copy.id)
+    };
+
+    let store2 = SqliteStore::connect(&tmp.url).await.expect("reconnect");
+    let core2 = CoreService::from_store(store2, FormulaEngine::new());
+    let source = core2.get_view(source_id).await.expect("get source");
+    let copy = core2.get_view(copy_id).await.expect("get copy");
+
+    assert!(source.config.locked);
+    assert!(!copy.config.locked);
+    assert_eq!(copy.name, "Q4 规划 副本");
+    assert_eq!(copy.view_type, ViewType::TreeGrid);
+    assert_eq!(copy.config.filter_query, "q4");
+    assert_eq!(copy.config.sorts, source.config.sorts);
+    assert_eq!(copy.config.filters, source.config.filters);
+    assert_eq!(copy.config.group_by, source.config.group_by);
+    assert_eq!(copy.config.hidden_columns, source.config.hidden_columns);
+    assert_eq!(copy.config.column_widths, source.config.column_widths);
+    assert!(!copy.config.show_row_numbers);
+    assert!(!copy.config.freeze_first_column);
+    assert_eq!(copy.config.extra, source.config.extra);
 }

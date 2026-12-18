@@ -971,6 +971,93 @@ impl WorkspaceView {
         }
     }
 
+    pub fn duplicate_active_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(vid) = self.active_view().map(|v| v.id) else {
+            return;
+        };
+        self.duplicate_view(vid, window, cx);
+    }
+
+    pub fn duplicate_view(&mut self, view_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) || self.active_table_name.is_empty() {
+            return;
+        }
+        let Some(source) = self
+            .views_for_active_table()
+            .iter()
+            .find(|v| v.id == view_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.cancel_active_edit(window, cx);
+        self.close_column_popovers(cx);
+        self.close_picker_if_open(window, cx);
+        self.command_palette = None;
+
+        let active_table = self.active_table_name.clone();
+        let existing_names: Vec<String> = self
+            .views_for_active_table()
+            .iter()
+            .map(|v| v.name.clone())
+            .collect();
+        let locale = current_locale(cx);
+        let copy_name = teabloom_core::duplicate_view_name(
+            &source.name,
+            locale.view_copy_suffix(),
+            &existing_names,
+        );
+        let copy_config = source.config.cloned_for_duplicate();
+        let copy_type = source.view_type;
+
+        match &self.db {
+            DbBackend::Connecting { .. } => {}
+            DbBackend::Ready { core, .. } => {
+                let core = core.clone();
+                let target = active_table.clone();
+                let name_c = copy_name.clone();
+                let cfg_c = copy_config.clone();
+                let rx = self.tokio.spawn(async move {
+                    let created = core
+                        .create_view(&target, &name_c, copy_type, &cfg_c)
+                        .await?;
+                    let all = core.list_views(&target).await?;
+                    Ok::<_, CoreError>((created, all))
+                });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let res = rx.await;
+                    let _ = weak.update_in(cx, |this, window, cx| {
+                        match res {
+                            Ok(Ok((created, all))) => {
+                                this.views_by_table.insert(active_table.clone(), all);
+                                if this.active_table_name == active_table {
+                                    this.select_view(created.id, window, cx);
+                                    if this.settings_page.is_none() {
+                                        this.focus_grid(window, cx);
+                                    }
+                                }
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Info,
+                                    text: current_locale(cx).banner_view_duplicated(&created.name),
+                                });
+                            }
+                            Ok(Err(err)) => {
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Error,
+                                    text: current_locale(cx)
+                                        .banner_view_duplicate_failed(&err.to_string()),
+                                });
+                            }
+                            Err(_) => {}
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
     pub fn delete_view(&mut self, view_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         if !self.guard_writable(cx) || self.active_table_name.is_empty() {
             return;

@@ -359,6 +359,32 @@ impl Locale {
         self.pick("Delete view", "删除视图")
     }
 
+    pub fn menu_duplicate_view(self) -> &'static str {
+        self.pick("Duplicate view", "复制视图")
+    }
+
+    pub fn view_copy_suffix(self) -> &'static str {
+        self.pick("Copy", "副本")
+    }
+
+    pub fn palette_act_duplicate_view(self) -> &'static str {
+        self.pick("Duplicate Current View", "复制当前视图")
+    }
+
+    pub fn banner_view_duplicated(self, name: &str) -> String {
+        match self {
+            Locale::En => format!("Duplicated view \"{name}\""),
+            Locale::ZhCn => format!("已复制视图「{name}」"),
+        }
+    }
+
+    pub fn banner_view_duplicate_failed(self, err: &str) -> String {
+        match self {
+            Locale::En => format!("Failed to duplicate view: {err}"),
+            Locale::ZhCn => format!("复制视图失败：{err}"),
+        }
+    }
+
     pub fn menu_lock_view(self) -> &'static str {
         self.pick("Lock view", "锁定视图")
     }
@@ -5334,5 +5360,39 @@ mod tests {
             "View is locked. Unlock to edit view settings."
         );
         assert_eq!(Locale::ZhCn.tooltip_view_locked(), "视图已锁定，请先解锁");
+    }
+
+    #[test]
+    fn duplicate_view_labels_are_localized_in_en_and_zh() {
+        let pairs: Vec<(&str, &str)> = vec![
+            (
+                Locale::En.menu_duplicate_view(),
+                Locale::ZhCn.menu_duplicate_view(),
+            ),
+            (
+                Locale::En.view_copy_suffix(),
+                Locale::ZhCn.view_copy_suffix(),
+            ),
+            (
+                Locale::En.palette_act_duplicate_view(),
+                Locale::ZhCn.palette_act_duplicate_view(),
+            ),
+        ];
+        for (en, zh) in pairs {
+            assert!(!en.is_empty());
+            assert!(!zh.is_empty());
+            assert_ne!(en, zh);
+        }
+        let en_ok = Locale::En.banner_view_duplicated("Sprint Copy");
+        let zh_ok = Locale::ZhCn.banner_view_duplicated("Sprint 副本");
+        assert!(en_ok.contains("Sprint Copy"));
+        assert!(zh_ok.contains("Sprint 副本"));
+        assert_ne!(en_ok, zh_ok);
+
+        let en_err = Locale::En.banner_view_duplicate_failed("boom");
+        let zh_err = Locale::ZhCn.banner_view_duplicate_failed("boom");
+        assert!(en_err.contains("boom"));
+        assert!(zh_err.contains("boom"));
+        assert_ne!(en_err, zh_err);
     }
 }

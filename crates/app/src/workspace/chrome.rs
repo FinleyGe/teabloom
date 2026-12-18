@@ -2591,6 +2591,18 @@ fn build_view_pill_menu(
             }),
     );
 
+    let ws_dup = ws.clone();
+    menu = menu.item(
+        PopupMenuItem::new(locale.menu_duplicate_view())
+            .icon(IconName::Copy)
+            .disabled(write_disabled)
+            .on_click(move |_, window, cx| {
+                let _ = ws_dup.update(cx, |ws, cx| {
+                    ws.duplicate_view(vid, window, cx);
+                });
+            }),
+    );
+
     match vtype {
         ViewType::TreeGrid => {
             let ws_t = ws.clone();

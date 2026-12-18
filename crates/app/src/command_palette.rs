@@ -44,6 +44,7 @@ pub enum PaletteActionId {
     ToggleRowNumbers,
     ToggleFreezeFirstColumn,
     ToggleLockView,
+    DuplicateView,
     FocusFilter,
     OpenSettings,
     ManageWorkspaces,
@@ -383,6 +384,12 @@ const ACTION_SPECS: &[ActionSpec] = &[
         shortcut_other: None,
     },
     ActionSpec {
+        id: PaletteActionId::DuplicateView,
+        aliases: "duplicate clone copy view current 复制 克隆 当前 视图 副本",
+        shortcut_macos: None,
+        shortcut_other: None,
+    },
+    ActionSpec {
         id: PaletteActionId::FocusFilter,
         aliases: "focus filter search find toolbar 过滤 筛选 搜索",
         shortcut_macos: Some("⌘F"),
@@ -466,6 +473,7 @@ pub fn action_title(id: PaletteActionId, locale: Locale) -> &'static str {
             locale.palette_act_toggle_freeze_first_column()
         }
         PaletteActionId::ToggleLockView => locale.palette_act_lock_view(),
+        PaletteActionId::DuplicateView => locale.palette_act_duplicate_view(),
         PaletteActionId::FocusFilter => locale.palette_act_focus_filter(),
         PaletteActionId::OpenSettings => locale.palette_act_open_settings(),
         PaletteActionId::ManageWorkspaces => locale.palette_act_manage_workspaces(),
@@ -536,7 +544,7 @@ pub fn action_disabled_reason(
                 None
             }
         }
-        PaletteActionId::ToggleLockView => {
+        PaletteActionId::ToggleLockView | PaletteActionId::DuplicateView => {
             if ctx.is_blocking_grid {
                 Some(PaletteDisabledReason::Loading)
             } else if ctx.is_read_only {
@@ -1614,6 +1622,80 @@ mod tests {
         assert_eq!(
             action_disabled_reason(PaletteActionId::ToggleLockView, ro_ctx),
             Some(PaletteDisabledReason::ReadOnly)
+        );
+    }
+
+    #[test]
+    fn duplicate_view_action_searchable_and_enabled_when_locked() {
+        let locked_ctx = PaletteActionContext {
+            is_read_only: false,
+            is_blocking_grid: false,
+            has_active_table: true,
+            is_tree_view: true,
+            is_kanban_view: false,
+            is_view_locked: true,
+            can_undo: false,
+            can_redo: false,
+            is_macos: false,
+        };
+
+        // Searchable in Chinese and enabled even when the active view is locked.
+        let zh_hits =
+            filter_static_items("复制视图", Locale::ZhCn, locked_ctx, &[], "todos", &[], None);
+        let zh_item = zh_hits
+            .iter()
+            .find(|i| i.command == PaletteCommand::Action(PaletteActionId::DuplicateView))
+            .expect("duplicate view action present for zh query");
+        assert_eq!(zh_item.title, Locale::ZhCn.palette_act_duplicate_view());
+        assert!(zh_item.disabled_reason.is_none());
+
+        // Searchable in English and enabled even when locked.
+        let en_hits = filter_static_items(
+            "duplicate view",
+            Locale::En,
+            locked_ctx,
+            &[],
+            "todos",
+            &[],
+            None,
+        );
+        let en_item = en_hits
+            .iter()
+            .find(|i| i.command == PaletteCommand::Action(PaletteActionId::DuplicateView))
+            .expect("duplicate view action present for en query");
+        assert_eq!(en_item.title, Locale::En.palette_act_duplicate_view());
+        assert!(en_item.disabled_reason.is_none());
+
+        // Disabled when read-only, loading, or without an active table.
+        assert_eq!(
+            action_disabled_reason(
+                PaletteActionId::DuplicateView,
+                PaletteActionContext {
+                    is_read_only: true,
+                    ..locked_ctx
+                }
+            ),
+            Some(PaletteDisabledReason::ReadOnly)
+        );
+        assert_eq!(
+            action_disabled_reason(
+                PaletteActionId::DuplicateView,
+                PaletteActionContext {
+                    is_blocking_grid: true,
+                    ..locked_ctx
+                }
+            ),
+            Some(PaletteDisabledReason::Loading)
+        );
+        assert_eq!(
+            action_disabled_reason(
+                PaletteActionId::DuplicateView,
+                PaletteActionContext {
+                    has_active_table: false,
+                    ..locked_ctx
+                }
+            ),
+            Some(PaletteDisabledReason::NoActiveTable)
         );
     }
 }

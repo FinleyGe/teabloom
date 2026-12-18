@@ -1901,6 +1901,15 @@ impl ViewConfig {
             .unwrap_or(160.0)
     }
 
+    /// Deep-clone this view configuration for a newly duplicated view, preserving all
+    /// presentation/layout settings and unknown `extra` namespaces while resetting
+    /// `locked` to `false` so the copy is immediately editable.
+    pub fn cloned_for_duplicate(&self) -> Self {
+        let mut copy = self.clone();
+        copy.locked = false;
+        copy
+    }
+
     /// Remove all references to a dropped column from this view configuration.
     /// Returns `true` if any field was modified.
     pub fn prune_dropped_column(&mut self, col_name: &str) -> bool {
@@ -1986,6 +1995,42 @@ impl ViewConfig {
 
         changed
     }
+}
+
+/// Generate a unique name for a duplicated view based on `source_name` and a localized
+/// `copy_suffix` (e.g. `"Copy"` or `"副本"`), deduplicating case-insensitively against
+/// `existing_names` (`"<Name> Copy"`, `"<Name> Copy 2"`, ...).
+pub fn duplicate_view_name(
+    source_name: &str,
+    copy_suffix: &str,
+    existing_names: &[String],
+) -> String {
+    let base_src = source_name.trim();
+    let suffix = match copy_suffix.trim() {
+        "" => "Copy",
+        s => s,
+    };
+    let base_candidate = if base_src.is_empty() {
+        suffix.to_string()
+    } else {
+        format!("{base_src} {suffix}")
+    };
+    if !existing_names
+        .iter()
+        .any(|existing| existing.trim().eq_ignore_ascii_case(&base_candidate))
+    {
+        return base_candidate;
+    }
+    for n in 2usize..=9999 {
+        let candidate = format!("{base_candidate} {n}");
+        if !existing_names
+            .iter()
+            .any(|existing| existing.trim().eq_ignore_ascii_case(&candidate))
+        {
+            return candidate;
+        }
+    }
+    base_candidate
 }
 
 impl Default for ViewConfig {
@@ -2640,5 +2685,125 @@ mod tests {
         assert!(pruned.locked);
         assert!(pruned.hidden_columns.is_empty());
         assert!(pruned.sorts.is_empty());
+    }
+
+    #[test]
+    fn view_config_cloned_for_duplicate_preserves_all_fields_and_resets_locked() {
+        let mut column_widths = BTreeMap::new();
+        column_widths.insert("title".to_string(), 240.0);
+        column_widths.insert("status".to_string(), 140.0);
+
+        let mut aggregations = BTreeMap::new();
+        aggregations.insert("hours".to_string(), GroupAggOp::Sum);
+
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "future_plugin".to_string(),
+            serde_json::json!({ "enabled": true, "density": "compact" }),
+        );
+
+        let mut source = ViewConfig {
+            filter_query: "sprint".into(),
+            sort: None,
+            sorts: Vec::new(),
+            hidden_columns: vec!["notes".into(), "secret".into()],
+            column_order: vec!["title".into(), "status".into(), "hours".into()],
+            show_row_numbers: false,
+            freeze_first_column: false,
+            column_widths,
+            kanban: Some(KanbanViewConfig {
+                group_by_column: "status".into(),
+                card_columns: vec!["hours".into()],
+                hide_empty_lanes: true,
+            }),
+            gantt: Some(GanttViewConfig {
+                start_date_col: "start_date".into(),
+                end_date_col: Some("due_date".into()),
+                color_by_column: Some("status".into()),
+                scale: GanttScale::Month,
+            }),
+            filters: Some(FilterGroup {
+                combinator: FilterCombinator::Or,
+                rules: vec![FilterRule {
+                    column: "status".into(),
+                    op: FilterOp::Eq,
+                    value: Some(serde_json::json!("In Progress")),
+                    value_end: None,
+                }],
+            }),
+            group_by: Some(GroupByConfig {
+                column: "status".into(),
+                aggregations,
+            }),
+            locked: true,
+            extra,
+        };
+        source.set_sorts(vec![
+            SortSpec {
+                column_name: "status".into(),
+                direction: SortDirection::Ascending,
+            },
+            SortSpec {
+                column_name: "hours".into(),
+                direction: SortDirection::Descending,
+            },
+        ]);
+
+        let copy = source.cloned_for_duplicate();
+
+        // Source remains locked and untouched.
+        assert!(source.locked);
+        // Copy is unlocked by default, while every other field is identical.
+        assert!(!copy.locked);
+        assert_eq!(copy.filter_query, source.filter_query);
+        assert_eq!(copy.sort, source.sort);
+        assert_eq!(copy.sorts, source.sorts);
+        assert_eq!(copy.hidden_columns, source.hidden_columns);
+        assert_eq!(copy.column_order, source.column_order);
+        assert_eq!(copy.show_row_numbers, source.show_row_numbers);
+        assert_eq!(copy.freeze_first_column, source.freeze_first_column);
+        assert_eq!(copy.column_widths, source.column_widths);
+        assert_eq!(copy.kanban, source.kanban);
+        assert_eq!(copy.gantt, source.gantt);
+        assert_eq!(copy.filters, source.filters);
+        assert_eq!(copy.group_by, source.group_by);
+        assert_eq!(copy.extra, source.extra);
+    }
+
+    #[test]
+    fn duplicate_view_name_deduplicates_in_en_and_zh_case_insensitively() {
+        let existing_en = vec!["Sprint".to_string(), "Kanban".to_string()];
+        assert_eq!(
+            duplicate_view_name("Sprint", "Copy", &existing_en),
+            "Sprint Copy"
+        );
+
+        let existing_en_dup = vec![
+            "Sprint".to_string(),
+            "sprint copy".to_string(),
+            "Sprint Copy 2".to_string(),
+        ];
+        assert_eq!(
+            duplicate_view_name("  Sprint  ", "Copy", &existing_en_dup),
+            "Sprint Copy 3"
+        );
+
+        let existing_zh = vec!["默认视图".to_string()];
+        assert_eq!(
+            duplicate_view_name("默认视图", "副本", &existing_zh),
+            "默认视图 副本"
+        );
+
+        let existing_zh_dup = vec!["默认视图".to_string(), "默认视图 副本".to_string()];
+        assert_eq!(
+            duplicate_view_name("默认视图", "副本", &existing_zh_dup),
+            "默认视图 副本 2"
+        );
+
+        assert_eq!(duplicate_view_name("   ", "Copy", &[]), "Copy");
+        assert_eq!(
+            duplicate_view_name("", "副本", &["副本".to_string()]),
+            "副本 2"
+        );
     }
 }

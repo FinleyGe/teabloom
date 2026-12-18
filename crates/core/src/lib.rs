@@ -80,8 +80,8 @@ pub use model::{
     NewTableDef, PageLayout, QueryRowsOptions, RollbackResult, RowAuditEntry, RowData, RowId,
     SelectOption, SortDirection, SortSpec, StyleConditionOp, StyleTarget, TableSchema,
     TableSummary, TimestampFilterRange, ViewConfig, ViewDef, ViewType, WidgetLink, WidgetLinkKind,
-    build_default_row_values, clamp_column_width, display_url_text, is_safe_url,
-    normalize_sort_specs, parse_timestamp_filter_range, sanitize_column_widths,
+    build_default_row_values, clamp_column_width, display_url_text, duplicate_view_name,
+    is_safe_url, normalize_sort_specs, parse_timestamp_filter_range, sanitize_column_widths,
     validate_and_normalize_url,
     validate_attachments,
 };

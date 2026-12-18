@@ -3,11 +3,12 @@ use std::collections::BTreeMap;
 use serde_json::{Map, json};
 use teabloom_core::{
     ActorSource, AuditContext, BatchRowOp, CellValue, ChildDeletePolicy, ColType, ColumnOptions,
-    ColumnUpdatePatch, CoreError, CoreService, DataFileFormat, FormulaEngine, GetTreeOptions,
-    InMemoryStore, NewColumnDef, NewTableDef, PasteTargetMode, QueryRowsOptions, SortOrderPlan,
-    StoreKind, ViewConfig, ViewType, WidgetLink, WidgetLinkKind, auto_map_columns,
-    parse_import_bytes, parse_tsv_clipboard, validate_and_plan_import,
-    validate_and_plan_tsv_paste,
+    ColumnUpdatePatch, CoreError, CoreService, DataFileFormat, FilterCombinator, FilterGroup,
+    FilterOp, FilterRule, FormulaEngine, GanttScale, GanttViewConfig, GetTreeOptions, GroupAggOp,
+    GroupByConfig, InMemoryStore, KanbanViewConfig, NewColumnDef, NewTableDef, PasteTargetMode,
+    QueryRowsOptions, SortDirection, SortOrderPlan, SortSpec, StoreKind, ViewConfig, ViewType,
+    WidgetLink, WidgetLinkKind, auto_map_columns, duplicate_view_name, parse_import_bytes,
+    parse_tsv_clipboard, validate_and_plan_import, validate_and_plan_tsv_paste,
 };
 
 fn make_core() -> CoreService {
@@ -892,4 +893,113 @@ async fn in_memory_view_lock_enforces_update_and_delete_protection() {
     core.delete_view(created.id)
         .await
         .expect("delete unlocked view must succeed");
+}
+
+#[tokio::test]
+async fn in_memory_duplicate_view_preserves_full_config_and_unlocks_copy() {
+    let core = make_core();
+    core.seed_sample_tables().await.expect("seed samples");
+
+    let mut column_widths = std::collections::BTreeMap::new();
+    column_widths.insert("title".to_string(), 280.0);
+    let mut aggregations = std::collections::BTreeMap::new();
+    aggregations.insert("est_hours".to_string(), GroupAggOp::Sum);
+    let mut extra = std::collections::BTreeMap::new();
+    extra.insert("custom_ext".to_string(), serde_json::json!({ "v": 42 }));
+
+    let mut source_cfg = ViewConfig {
+        filter_query: "backend".into(),
+        hidden_columns: vec!["notes".into()],
+        column_order: vec!["title".into(), "status".into()],
+        show_row_numbers: false,
+        freeze_first_column: false,
+        column_widths,
+        kanban: Some(KanbanViewConfig {
+            group_by_column: "status".into(),
+            card_columns: vec!["priority".into()],
+            hide_empty_lanes: true,
+        }),
+        gantt: Some(GanttViewConfig {
+            start_date_col: "due_date".into(),
+            end_date_col: None,
+            color_by_column: Some("status".into()),
+            scale: GanttScale::Day,
+        }),
+        filters: Some(FilterGroup {
+            combinator: FilterCombinator::And,
+            rules: vec![FilterRule {
+                column: "status".into(),
+                op: FilterOp::Ne,
+                value: Some(serde_json::json!("Done")),
+                value_end: None,
+            }],
+        }),
+        group_by: Some(GroupByConfig {
+            column: "status".into(),
+            aggregations,
+        }),
+        locked: true,
+        extra,
+        ..Default::default()
+    };
+    source_cfg.set_sorts(vec![SortSpec {
+        column_name: "priority".into(),
+        direction: SortDirection::Descending,
+    }]);
+
+    let source = core
+        .create_view("todos", "Locked Sprint", ViewType::Grid, &source_cfg)
+        .await
+        .expect("create locked source view");
+    assert!(source.config.locked);
+
+    let existing_names: Vec<String> = core
+        .list_views("todos")
+        .await
+        .expect("list views")
+        .into_iter()
+        .map(|v| v.name)
+        .collect();
+    let copy_name = duplicate_view_name(&source.name, "Copy", &existing_names);
+    assert_eq!(copy_name, "Locked Sprint Copy");
+
+    let copy_cfg = source.config.cloned_for_duplicate();
+    let copy = core
+        .create_view("todos", &copy_name, source.view_type, &copy_cfg)
+        .await
+        .expect("create duplicated view");
+
+    assert_ne!(copy.id, source.id);
+    assert_eq!(copy.name, "Locked Sprint Copy");
+    assert_eq!(copy.view_type, source.view_type);
+    assert!(!copy.config.locked);
+    assert_eq!(copy.config.filter_query, source.config.filter_query);
+    assert_eq!(copy.config.sorts, source.config.sorts);
+    assert_eq!(copy.config.sort, source.config.sort);
+    assert_eq!(copy.config.filters, source.config.filters);
+    assert_eq!(copy.config.group_by, source.config.group_by);
+    assert_eq!(copy.config.hidden_columns, source.config.hidden_columns);
+    assert_eq!(copy.config.column_order, source.config.column_order);
+    assert_eq!(copy.config.column_widths, source.config.column_widths);
+    assert_eq!(
+        copy.config.freeze_first_column,
+        source.config.freeze_first_column
+    );
+    assert_eq!(copy.config.show_row_numbers, source.config.show_row_numbers);
+    assert_eq!(copy.config.kanban, source.config.kanban);
+    assert_eq!(copy.config.gantt, source.config.gantt);
+    assert_eq!(copy.config.extra, source.config.extra);
+
+    // Mutating the copy succeeds while the source view stays locked and unchanged.
+    let mut edited_copy_cfg = copy.config.clone();
+    edited_copy_cfg.filter_query = "frontend".into();
+    let updated_copy = core
+        .update_view(copy.id, None, None, Some(&edited_copy_cfg))
+        .await
+        .expect("update unlocked copy");
+    assert_eq!(updated_copy.config.filter_query, "frontend");
+
+    let reloaded_source = core.get_view(source.id).await.expect("get source");
+    assert!(reloaded_source.config.locked);
+    assert_eq!(reloaded_source.config.filter_query, "backend");
 }

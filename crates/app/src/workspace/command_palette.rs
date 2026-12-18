@@ -423,6 +423,7 @@ impl WorkspaceView {
         match action {
             PaletteActionId::NewTable => self.open_create_table_sheet(window, cx),
             PaletteActionId::NewView => self.open_create_view_sheet(window, cx),
+            PaletteActionId::DuplicateView => self.duplicate_active_view(window, cx),
             PaletteActionId::ImportData => self.trigger_import_file_picker(window, cx),
             PaletteActionId::ExportData => self.open_export_sheet(cx),
             PaletteActionId::RefreshTable => {
@@ -1017,6 +1018,7 @@ fn palette_item_icon(cmd: &PaletteCommand, ws: &WorkspaceView, _cx: &App) -> Ico
         PaletteCommand::Action(id) => match id {
             PaletteActionId::NewTable => IconName::Plus,
             PaletteActionId::NewView => IconName::Plus,
+            PaletteActionId::DuplicateView => IconName::Copy,
             PaletteActionId::ImportData => IconName::FileUp,
             PaletteActionId::ExportData => IconName::FileDown,
             PaletteActionId::RefreshTable => IconName::RefreshCw,
