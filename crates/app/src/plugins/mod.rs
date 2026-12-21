@@ -527,9 +527,10 @@ impl ShellPluginHost {
     }
 }
 
-/// Remove any persisted `shell:*` panels from `DockAreaState` whose panel names are not in
-/// `allowed_shell_panels` (e.g. disabled or uninstalled plugins), so `DockArea::load` never fails
-/// or panics on restart and preserves the rest of the user's dock layout.
+/// Remove any persisted `shell:*` panels whose panel names are not in `allowed_shell_panels`
+/// (e.g. disabled or uninstalled plugins) as well as retired built-in panels
+/// (`InventoryAlertPanel`, `MarkdownNotesPanel`) from `DockAreaState`, so `DockArea::load`
+/// never fails or panics on restart and preserves the rest of the user's dock layout.
 pub fn prune_unknown_shell_panels(
     state: &mut DockAreaState,
     allowed_shell_panels: &HashSet<String>,
@@ -576,9 +577,11 @@ fn prune_panel_state(
 ) -> Option<PanelState> {
     match &node.info {
         PanelInfo::Panel(_) => {
-            if node.panel_name.starts_with(PLUGIN_PANEL_PREFIX)
-                && !allowed_shell_panels.contains(&node.panel_name)
-            {
+            let is_missing_shell_panel = node.panel_name.starts_with(PLUGIN_PANEL_PREFIX)
+                && !allowed_shell_panels.contains(&node.panel_name);
+            let is_retired_builtin =
+                crate::panels::RETIRED_BUILTIN_PANELS.contains(&node.panel_name.as_str());
+            if is_missing_shell_panel || is_retired_builtin {
                 *removed_any = true;
                 None
             } else {
@@ -868,6 +871,81 @@ mod tests {
         );
         // Active index was clamped from 2 to 1.
         assert_eq!(right.panel().info, PanelInfo::tabs(1));
+    }
+
+    #[test]
+    fn prune_unknown_shell_panels_also_prunes_retired_builtin_panels() {
+        let mut state = DockAreaState {
+            version: Some(2),
+            center: PanelState {
+                panel_name: "Tabs".to_string(),
+                children: vec![PanelState {
+                    panel_name: "TreeGridPanel".to_string(),
+                    children: Vec::new(),
+                    info: PanelInfo::panel(serde_json::Value::Null),
+                }],
+                info: PanelInfo::tabs(0),
+            },
+            left_dock: None,
+            right_dock: Some(DockState::new(
+                PanelState {
+                    panel_name: "Tabs".to_string(),
+                    children: vec![
+                        PanelState {
+                            panel_name: "DetailCardPanel".to_string(),
+                            children: Vec::new(),
+                            info: PanelInfo::panel(serde_json::Value::Null),
+                        },
+                        PanelState {
+                            panel_name: "InventoryAlertPanel".to_string(),
+                            children: Vec::new(),
+                            info: PanelInfo::panel(serde_json::Value::Null),
+                        },
+                        PanelState {
+                            panel_name: "MarkdownNotesPanel".to_string(),
+                            children: Vec::new(),
+                            info: PanelInfo::panel(serde_json::Value::Null),
+                        },
+                        PanelState {
+                            panel_name: "ChartWidgetPanel".to_string(),
+                            children: Vec::new(),
+                            info: PanelInfo::panel(serde_json::Value::Null),
+                        },
+                    ],
+                    info: PanelInfo::tabs(3),
+                },
+                DockPlacement::Right,
+                px(370.0),
+                true,
+            )),
+            bottom_dock: Some(DockState::new(
+                PanelState {
+                    panel_name: "Tabs".to_string(),
+                    children: vec![PanelState {
+                        panel_name: "InventoryAlertPanel".to_string(),
+                        children: Vec::new(),
+                        info: PanelInfo::panel(serde_json::Value::Null),
+                    }],
+                    info: PanelInfo::tabs(0),
+                },
+                DockPlacement::Bottom,
+                px(240.0),
+                true,
+            )),
+        };
+
+        let removed = prune_unknown_shell_panels(&mut state, &HashSet::new());
+        assert!(removed);
+
+        let right = state.right_dock.expect("right dock preserved");
+        assert_eq!(right.panel().children.len(), 2);
+        assert_eq!(right.panel().children[0].panel_name, "DetailCardPanel");
+        assert_eq!(right.panel().children[1].panel_name, "ChartWidgetPanel");
+        assert_eq!(right.panel().info, PanelInfo::tabs(1));
+        assert!(
+            state.bottom_dock.is_none(),
+            "dock containing only retired panels should collapse cleanly to None"
+        );
     }
 
     #[test]

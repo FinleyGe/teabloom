@@ -500,12 +500,6 @@ impl WorkspaceView {
             PaletteActionId::ToggleChartPanel => {
                 self.toggle_right_panel(crate::panels::PANEL_CHART_WIDGET, window, cx);
             }
-            PaletteActionId::ToggleNotesPanel => {
-                self.toggle_right_panel(crate::panels::PANEL_MARKDOWN_NOTES, window, cx);
-            }
-            PaletteActionId::ToggleInventoryAlertPanel => {
-                self.toggle_right_panel(crate::panels::PANEL_INVENTORY_ALERT, window, cx);
-            }
             PaletteActionId::ToggleRowNumbers => {
                 self.toggle_row_numbers(window, cx);
                 self.focus_grid(window, cx);
@@ -541,19 +535,6 @@ impl WorkspaceView {
                 self.focus_grid(window, cx);
             }
         }
-    }
-
-    /// Public row jump reused by Command Palette and Inventory Alert Widget:
-    /// if the target row is hidden by active view filter, clear filter with a gentle info banner,
-    /// expand all ancestors in tree mode, select, scroll into view, sync DetailCardPanel, and focus grid.
-    pub fn jump_to_row(
-        &mut self,
-        row_id: RowId,
-        hint_hidden_by_filter: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.jump_to_row_from_palette(row_id, hint_hidden_by_filter, window, cx);
     }
 
     /// Gate 1 (2A) row jump: if the target row is hidden by active view filter, clear filter
@@ -1044,8 +1025,6 @@ fn palette_item_icon(cmd: &PaletteCommand, ws: &WorkspaceView, _cx: &App) -> Ico
             PaletteActionId::ToggleLeftSidebar => IconName::PanelLeft,
             PaletteActionId::ToggleRightDock => IconName::PanelRight,
             PaletteActionId::ToggleChartPanel => IconName::ChartColumn,
-            PaletteActionId::ToggleNotesPanel => IconName::NotebookPen,
-            PaletteActionId::ToggleInventoryAlertPanel => IconName::TriangleAlert,
             PaletteActionId::ToggleRowNumbers => IconName::Hash,
             PaletteActionId::ToggleFreezeFirstColumn => IconName::PanelLeft,
             PaletteActionId::ToggleLockView => {

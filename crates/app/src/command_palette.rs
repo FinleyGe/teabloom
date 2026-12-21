@@ -39,11 +39,6 @@ pub enum PaletteActionId {
     ToggleLeftSidebar,
     ToggleRightDock,
     ToggleChartPanel,
-    /// Retained for backward compatibility with persisted layouts and legacy tests;
-    /// removed from default Command Palette entries and status bar.
-    #[allow(dead_code)]
-    ToggleNotesPanel,
-    ToggleInventoryAlertPanel,
     ToggleRowNumbers,
     ToggleFreezeFirstColumn,
     ToggleLockView,
@@ -358,12 +353,6 @@ const ACTION_SPECS: &[ActionSpec] = &[
         shortcut_other: None,
     },
     ActionSpec {
-        id: PaletteActionId::ToggleInventoryAlertPanel,
-        aliases: "toggle inventory alert widget low stock out of stock reorder 库存 预警 缺货 低库存",
-        shortcut_macos: None,
-        shortcut_other: None,
-    },
-    ActionSpec {
         id: PaletteActionId::ToggleRowNumbers,
         aliases: "toggle row numbers line gutter # 行号",
         shortcut_macos: None,
@@ -468,10 +457,6 @@ pub fn action_title(id: PaletteActionId, locale: Locale) -> &'static str {
         PaletteActionId::ToggleLeftSidebar => locale.palette_act_toggle_left_sidebar(),
         PaletteActionId::ToggleRightDock => locale.palette_act_toggle_right_dock(),
         PaletteActionId::ToggleChartPanel => locale.palette_act_toggle_chart_panel(),
-        PaletteActionId::ToggleNotesPanel => locale.palette_act_toggle_notes_panel(),
-        PaletteActionId::ToggleInventoryAlertPanel => {
-            locale.palette_act_toggle_inventory_alert_panel()
-        }
         PaletteActionId::ToggleRowNumbers => locale.palette_act_toggle_row_numbers(),
         PaletteActionId::ToggleFreezeFirstColumn => {
             locale.palette_act_toggle_freeze_first_column()
@@ -607,8 +592,6 @@ pub fn action_disabled_reason(
         | PaletteActionId::ToggleLeftSidebar
         | PaletteActionId::ToggleRightDock
         | PaletteActionId::ToggleChartPanel
-        | PaletteActionId::ToggleNotesPanel
-        | PaletteActionId::ToggleInventoryAlertPanel
         | PaletteActionId::OpenSettings
         | PaletteActionId::ManageWorkspaces
         | PaletteActionId::NewWorkspace

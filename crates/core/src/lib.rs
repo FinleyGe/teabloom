@@ -74,7 +74,7 @@ pub use kanban::{
     available_kanban_group_columns, build_kanban_board, default_kanban_card_columns,
     resolve_kanban_card_columns,
 };
-pub use markdown::strip_markdown_preview;
+pub use markdown::{MarkdownInline, parse_markdown_inlines, strip_markdown_preview};
 pub use memory_store::InMemoryStore;
 pub use model::{
     ALLOWED_URL_SCHEMES, ActorSource, AttachmentItem, AuditContext, BatchOpResult, BatchRowOp,
@@ -139,15 +139,10 @@ pub use updater::{
     validate_update_url, verify_file_sha256,
 };
 pub use widgets::{
-    AlertSeverity, CHART_MAX_BARS, ChartAggregation, ChartBar, ChartMetric, ChartOrientation,
-    ChartWidgetConfig, DEFAULT_INVENTORY_FIXED_THRESHOLD, InventoryAlertConfig,
-    InventoryAlertItem, InventoryAlertSummary, MAX_MARKDOWN_NOTE_BYTES, MarkdownBlock,
-    MarkdownInline, NotesScope, NotesWidgetConfig, ThresholdMode, ThresholdOp,
+    CHART_MAX_BARS, ChartAggregation, ChartBar, ChartMetric, ChartOrientation, ChartWidgetConfig,
     WORKSPACE_WIDGETS_LAYOUT_NAME, WorkspaceWidgetsConfig, available_chart_group_columns,
-    available_chart_value_columns, compute_chart_aggregation, compute_inventory_alerts,
-    default_chart_group_column, default_chart_value_column, detect_default_qty_column,
-    detect_default_threshold_column, format_compact_number, parse_markdown,
-    parse_markdown_inlines, truncate_markdown_bytes,
+    available_chart_value_columns, compute_chart_aggregation, default_chart_group_column,
+    default_chart_value_column, format_compact_number,
 };
 
 #[cfg(test)]

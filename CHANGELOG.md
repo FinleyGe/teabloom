@@ -19,13 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **CSV / JSON Import & Export**: RFC 4180 CSV (with UTF-8 BOM) and JSON export/import with column mapping, hierarchy restoration, and single-transaction Undo/Redo.
 - **Command Palette (`Cmd/Ctrl+K`) & Conditional Styling**: Fuzzy search across actions, workspaces, tables, views, and rows; searchable select dropdowns with custom option colors and row/cell conditional style rules.
 - **Local SQLite & Multi-Workspace Profiles**: Out-of-the-box single-file `SQLite` backend alongside PostgreSQL, multi-workspace profile switching with operator audit attribution, Welcome screen with bilingual starter templates, and 4-step interactive onboarding.
-- **Built-in Dock Widgets & Plugin Host**: Pluggable Chart, Markdown Notes, and Inventory Alert dock panels, plus a read-only `gpui-shell` QuickJS plugin host (`Settings → Plugins`).
+- **Built-in Dock Widget & Plugin Host**: Pluggable general-purpose Chart dock widget (`ChartWidgetPanel`), plus a read-only `gpui-shell` QuickJS plugin host (`Settings → Plugins`).
 - **MCP & Skills Suite**: 22 `teabloom-mcp` tools (`stdio` and Streamable HTTP), row-level audit history & single-row rollback, recursive `descendants` QuickJS formula rollup primitive, and 5 portable Agent Skills.
 - **Dual-Platform Releases & In-App Updater**: Automated macOS (`arm64`) and Linux (`x86_64`) release bundles with SHA-256 verification and non-intrusive in-app update checks.
 - **Appearance & Localization**: Light, Dark, and System theme switching plus English and Simplified Chinese (`zh-CN`) localization.
 
 ### Changed
-- Removed the legacy table/workspace `MarkdownNotesPanel` shortcut from the status bar and default Command Palette in favor of per-column WYSIWYG Markdown `Text` fields (while preserving layout deserialization compatibility).
+- Completely removed the built-in vertical `InventoryAlertPanel` (suited for plugins) and legacy hidden `MarkdownNotesPanel` (superseded by per-column WYSIWYG Markdown `Text` fields), retaining only the general-purpose `ChartWidgetPanel` while silently pruning retired panels from saved Dock layouts and ignoring legacy `__widgets_v1` JSON keys.
 - Replaced the inline top view creation form with a centered modal and moved the multi-select action bar to the bottom of the workspace.
 - Disabled accidental left-click column header sorting in favor of the unified Sort panel and column header context menu.
 - Abstracted storage behind `WorkspaceStore` and `InMemoryStore` so Demo, SQLite, and PostgreSQL backends share one `CoreService` domain boundary.

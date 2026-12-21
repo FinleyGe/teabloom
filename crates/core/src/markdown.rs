@@ -417,9 +417,81 @@ fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
     out
 }
 
+/// Inline Markdown span used by the in-app Changelog viewer and lightweight rich text renderers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarkdownInline {
+    Text(String),
+    Bold(String),
+    Italic(String),
+    Code(String),
+}
+
+/// Parse inline Markdown spans: `` `code` ``, `**bold**`, `*italic*`.
+/// Unclosed delimiters degrade safely to plain text.
+pub fn parse_markdown_inlines(input: &str) -> Vec<MarkdownInline> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+
+    let flush_buf = |buf: &mut String, out: &mut Vec<MarkdownInline>| {
+        if !buf.is_empty() {
+            out.push(MarkdownInline::Text(std::mem::take(buf)));
+        }
+    };
+
+    while i < bytes.len() {
+        // Inline code: `...`
+        if bytes[i] == b'`'
+            && let Some(rel_end) = input[i + 1..].find('`')
+        {
+            let code = &input[i + 1..i + 1 + rel_end];
+            if !code.is_empty() {
+                flush_buf(&mut buf, &mut out);
+                out.push(MarkdownInline::Code(code.to_string()));
+                i += rel_end + 2;
+                continue;
+            }
+        }
+        // Bold: **...**
+        if bytes[i] == b'*'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'*'
+            && let Some(rel_end) = input[i + 2..].find("**")
+        {
+            let bold = &input[i + 2..i + 2 + rel_end];
+            if !bold.is_empty() {
+                flush_buf(&mut buf, &mut out);
+                out.push(MarkdownInline::Bold(bold.to_string()));
+                i += rel_end + 4;
+                continue;
+            }
+        }
+        // Italic: *...*
+        if bytes[i] == b'*'
+            && let Some(rel_end) = input[i + 1..].find('*')
+        {
+            let italic = &input[i + 1..i + 1 + rel_end];
+            if !italic.is_empty() && !italic.starts_with(' ') && !italic.ends_with(' ') {
+                flush_buf(&mut buf, &mut out);
+                out.push(MarkdownInline::Italic(italic.to_string()));
+                i += rel_end + 2;
+                continue;
+            }
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        buf.push(ch);
+        i += ch.len_utf8();
+    }
+
+    flush_buf(&mut buf, &mut out);
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::strip_markdown_preview;
+    use super::{MarkdownInline, parse_markdown_inlines, strip_markdown_preview};
 
     #[test]
     fn strips_headings_inline_formatting_and_links() {
@@ -499,5 +571,17 @@ mod tests {
         assert_eq!(strip_markdown_preview("*foo\\中文", 50), "*foo\\中文");
         assert_eq!(strip_markdown_preview("**hello\\😀", 50), "**hello\\😀");
         assert_eq!(strip_markdown_preview("*末尾\\", 50), "*末尾\\");
+    }
+
+    #[test]
+    fn parse_markdown_inlines_parses_bold_italic_code_and_degrades_unclosed() {
+        let inlines =
+            parse_markdown_inlines("Hello **bold**, *italic*, `code`, and unclosed **raw");
+        assert!(inlines.contains(&MarkdownInline::Bold("bold".to_string())));
+        assert!(inlines.contains(&MarkdownInline::Italic("italic".to_string())));
+        assert!(inlines.contains(&MarkdownInline::Code("code".to_string())));
+        assert!(inlines
+            .iter()
+            .any(|s| matches!(s, MarkdownInline::Text(t) if t.contains("**raw"))));
     }
 }

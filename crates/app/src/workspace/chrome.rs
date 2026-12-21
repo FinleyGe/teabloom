@@ -27,7 +27,7 @@ use teabloom_core::{
 use crate::date_picker::{DatePickerCallbacks, format_iso_date, render_date_picker_popover};
 use crate::i18n::{current_locale, format_i64};
 use crate::panels::{
-    PANEL_CHART_WIDGET, PANEL_DETAIL_CARD, PANEL_INVENTORY_ALERT, PANEL_SUMMARY_BAR,
+    PANEL_CHART_WIDGET, PANEL_DETAIL_CARD, PANEL_SUMMARY_BAR,
 };
 use crate::sheets::SettingsSection;
 use crate::theme;
@@ -2237,7 +2237,6 @@ impl WorkspaceView {
         let detail_visible = self.is_panel_visible(PANEL_DETAIL_CARD, cx);
         let summary_visible = self.is_panel_visible(PANEL_SUMMARY_BAR, cx);
         let chart_visible = self.is_panel_visible(PANEL_CHART_WIDGET, cx);
-        let alert_visible = self.is_panel_visible(PANEL_INVENTORY_ALERT, cx);
         let right_dock_open = self.is_right_dock_open(cx);
         let active_icon_color = theme.primary;
         let inactive_icon_color = theme.muted_foreground;
@@ -2454,26 +2453,6 @@ impl WorkspaceView {
                             .tooltip_placement(Placement::Top)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_right_panel(PANEL_CHART_WIDGET, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("status-toggle-inventory-alert-panel")
-                            .xsmall()
-                            .ghost()
-                            .compact()
-                            .selected(alert_visible)
-                            .toggled(alert_visible)
-                            .icon(Icon::new(IconName::TriangleAlert).size(px(14.0)).text_color(
-                                if alert_visible {
-                                    active_icon_color
-                                } else {
-                                    inactive_icon_color
-                                },
-                            ))
-                            .tooltip(locale.status_toggle_inventory_alert_panel())
-                            .tooltip_placement(Placement::Top)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_right_panel(PANEL_INVENTORY_ALERT, window, cx);
                             })),
                     )
                     .children({

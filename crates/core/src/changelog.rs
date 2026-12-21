@@ -1,4 +1,4 @@
-use crate::widgets::{MarkdownInline, parse_markdown_inlines};
+use crate::markdown::{MarkdownInline, parse_markdown_inlines};
 
 /// Compile-time embedded `CHANGELOG.md` from the repository root.
 pub const EMBEDDED_CHANGELOG: &str = include_str!("../../../CHANGELOG.md");

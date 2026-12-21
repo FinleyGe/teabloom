@@ -1,28 +1,20 @@
 //! Pure domain logic for built-in pluggable Dock widgets:
 //! - Workspace widget configuration persisted under reserved key `"__widgets_v1"`
 //! - Chart aggregation over visible filtered data rows
-//! - Inventory low-stock / out-of-stock alert detection across full table rows
-//! - Lightweight, dependency-free Markdown parser for the Notes widget
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{CellValue, ColType, ColumnSchema, RowData, RowId, SelectOption, TableSchema};
+use crate::model::{CellValue, ColType, ColumnSchema, RowData, SelectOption, TableSchema};
 use crate::tree::{DisplayRow, TableSnapshot};
 
-/// Reserved `teabloom_meta.pages.name` key for widget settings & Markdown notes.
+/// Reserved `teabloom_meta.pages.name` key for widget settings.
 /// Physically isolated from `"default"` so `reset_dock_layout` never wipes widget data.
 pub const WORKSPACE_WIDGETS_LAYOUT_NAME: &str = "__widgets_v1";
 
-/// Maximum size in bytes for a single Markdown note (32 KiB guardrail).
-pub const MAX_MARKDOWN_NOTE_BYTES: usize = 32 * 1024;
-
 /// Maximum top categories shown in a chart before folding the tail into "Other".
 pub const CHART_MAX_BARS: usize = 10;
-
-/// Default fixed threshold for Inventory Alert when no threshold column is detected.
-pub const DEFAULT_INVENTORY_FIXED_THRESHOLD: f64 = 10.0;
 
 // ---------------------------------------------------------------------------
 // Persisted Configuration (`__widgets_v1`)
@@ -57,90 +49,19 @@ pub struct ChartWidgetConfig {
     pub orientation: ChartOrientation,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NotesScope {
-    #[default]
-    Table,
-    Workspace,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct NotesWidgetConfig {
-    #[serde(default)]
-    pub workspace_note: String,
-    #[serde(default)]
-    pub table_notes: BTreeMap<String, String>,
-    #[serde(default)]
-    pub last_scope: NotesScope,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThresholdMode {
-    #[default]
-    Column,
-    Fixed,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThresholdOp {
-    #[default]
-    Lte,
-    Lt,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct InventoryAlertConfig {
-    #[serde(default)]
-    pub qty_column: Option<String>,
-    #[serde(default)]
-    pub threshold_mode: Option<ThresholdMode>,
-    #[serde(default)]
-    pub threshold_column: Option<String>,
-    #[serde(default = "default_fixed_threshold")]
-    pub fixed_threshold: f64,
-    #[serde(default)]
-    pub fixed_op: ThresholdOp,
-    /// When `None`, defaults to `true` for tree-enabled tables and `false` for flat tables.
-    #[serde(default)]
-    pub leaf_only: Option<bool>,
-}
-
-fn default_fixed_threshold() -> f64 {
-    DEFAULT_INVENTORY_FIXED_THRESHOLD
-}
-
-impl Default for InventoryAlertConfig {
-    fn default() -> Self {
-        Self {
-            qty_column: None,
-            threshold_mode: None,
-            threshold_column: None,
-            fixed_threshold: DEFAULT_INVENTORY_FIXED_THRESHOLD,
-            fixed_op: ThresholdOp::Lte,
-            leaf_only: None,
-        }
-    }
-}
-
 fn default_widgets_config_version() -> u32 {
     1
 }
 
 /// Top-level JSONB payload stored in `teabloom_meta.pages` under `"__widgets_v1"`.
-/// Unknown fields are silently ignored by serde for forward compatibility.
+/// Unknown or retired fields (such as legacy `notes`, `inventory_alerts`, or `inventory_alert`)
+/// are silently ignored by serde for backward and forward compatibility.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceWidgetsConfig {
     #[serde(default = "default_widgets_config_version")]
     pub version: u32,
     #[serde(default)]
     pub charts: BTreeMap<String, ChartWidgetConfig>,
-    #[serde(default)]
-    pub notes: NotesWidgetConfig,
-    #[serde(default)]
-    pub inventory_alerts: BTreeMap<String, InventoryAlertConfig>,
 }
 
 impl Default for WorkspaceWidgetsConfig {
@@ -148,56 +69,19 @@ impl Default for WorkspaceWidgetsConfig {
         Self {
             version: 1,
             charts: BTreeMap::new(),
-            notes: NotesWidgetConfig::default(),
-            inventory_alerts: BTreeMap::new(),
         }
     }
 }
 
 impl WorkspaceWidgetsConfig {
-    /// Parse from JSONB value, tolerating missing or unknown fields and falling back to defaults on invalid payloads.
+    /// Parse from JSONB value, tolerating missing, legacy, or unknown fields and falling back
+    /// to defaults on invalid payloads.
     pub fn from_json_value(value: serde_json::Value) -> Self {
         serde_json::from_value(value).unwrap_or_default()
     }
 
     pub fn chart_for(&self, table: &str) -> ChartWidgetConfig {
         self.charts.get(table).cloned().unwrap_or_default()
-    }
-
-    pub fn inventory_alert_for(&self, table: &str) -> InventoryAlertConfig {
-        self.inventory_alerts
-            .get(table)
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    pub fn note_for(&self, scope: NotesScope, table: &str) -> &str {
-        match scope {
-            NotesScope::Workspace => &self.notes.workspace_note,
-            NotesScope::Table => self
-                .notes
-                .table_notes
-                .get(table)
-                .map(String::as_str)
-                .unwrap_or(""),
-        }
-    }
-
-    pub fn set_note(&mut self, scope: NotesScope, table: &str, text: String) {
-        let (clamped, _) = truncate_markdown_bytes(&text, MAX_MARKDOWN_NOTE_BYTES);
-        let owned = clamped.to_string();
-        match scope {
-            NotesScope::Workspace => self.notes.workspace_note = owned,
-            NotesScope::Table => {
-                if !table.is_empty() {
-                    if owned.is_empty() {
-                        self.notes.table_notes.remove(table);
-                    } else {
-                        self.notes.table_notes.insert(table.to_string(), owned);
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -563,601 +447,14 @@ pub fn compute_chart_aggregation(
     })
 }
 
-// ---------------------------------------------------------------------------
-// Inventory Alert Domain Detection
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum AlertSeverity {
-    OutOfStock,
-    LowStock,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct InventoryAlertItem {
-    pub row_id: RowId,
-    pub title: String,
-    pub sku: Option<String>,
-    pub qty: f64,
-    pub threshold: f64,
-    pub deficit: f64,
-    pub severity: AlertSeverity,
-    pub hidden_by_filter: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct InventoryAlertSummary {
-    pub qty_column: String,
-    pub qty_display_name: String,
-    pub threshold_mode: ThresholdMode,
-    pub threshold_column: Option<String>,
-    pub threshold_display_name: Option<String>,
-    pub fixed_threshold: f64,
-    pub fixed_op: ThresholdOp,
-    pub leaf_only: bool,
-    pub items: Vec<InventoryAlertItem>,
-    pub out_of_stock_count: usize,
-    pub low_stock_count: usize,
-    pub hidden_count: usize,
-    pub scanned_rows: usize,
-}
-
-const QTY_KEYWORDS: &[&str] = &["qty", "stock", "count", "quantity", "库存"];
-const THRESHOLD_KEYWORDS: &[&str] = &["min_qty", "min", "threshold", "reorder", "安全库存"];
-
-fn is_numeric_or_formula(col: &ColumnSchema) -> bool {
-    matches!(col.col_type, ColType::Integer | ColType::Number | ColType::Formula)
-}
-
-fn matches_keywords_exact(col: &ColumnSchema, keywords: &[&str]) -> bool {
-    let name = col.name.to_lowercase();
-    let display = col.display_name.to_lowercase();
-    keywords.iter().any(|kw| name == *kw || display == *kw)
-}
-
-fn matches_keywords_contains(col: &ColumnSchema, keywords: &[&str]) -> bool {
-    let name = col.name.to_lowercase();
-    let display = col.display_name.to_lowercase();
-    keywords
-        .iter()
-        .any(|kw| name.contains(kw) || display.contains(kw))
-}
-
-/// Smartly detect the quantity column:
-/// 1. Exact keyword match on physical Integer/Number (`qty`/`stock`/`count`/`quantity`/`库存`)
-/// 2. Substring keyword match on physical Integer/Number (excluding threshold keywords like `min_qty`)
-/// 3. Keyword match on Formula column
-/// 4. Fallback to first physical Integer/Number column, then first Formula column.
-pub fn detect_default_qty_column(schema: &TableSchema) -> Option<&ColumnSchema> {
-    let numeric_cols: Vec<&ColumnSchema> = schema
-        .columns
-        .iter()
-        .filter(|c| is_numeric_or_formula(c))
-        .collect();
-    if numeric_cols.is_empty() {
-        return None;
-    }
-
-    numeric_cols
-        .iter()
-        .copied()
-        .find(|c| !c.is_formula && matches_keywords_exact(c, QTY_KEYWORDS))
-        .or_else(|| {
-            numeric_cols.iter().copied().find(|c| {
-                !c.is_formula
-                    && matches_keywords_contains(c, QTY_KEYWORDS)
-                    && !matches_keywords_contains(c, THRESHOLD_KEYWORDS)
-            })
-        })
-        .or_else(|| {
-            numeric_cols
-                .iter()
-                .copied()
-                .find(|c| matches_keywords_contains(c, QTY_KEYWORDS) && !matches_keywords_contains(c, THRESHOLD_KEYWORDS))
-        })
-        .or_else(|| numeric_cols.iter().copied().find(|c| !c.is_formula))
-        .or_else(|| numeric_cols.first().copied())
-}
-
-/// Smartly detect a threshold column (distinct from `qty_col_name`):
-/// matches `min_qty`/`min`/`threshold`/`reorder`/`安全库存`.
-pub fn detect_default_threshold_column<'a>(
-    schema: &'a TableSchema,
-    qty_col_name: &str,
-) -> Option<&'a ColumnSchema> {
-    let candidates: Vec<&ColumnSchema> = schema
-        .columns
-        .iter()
-        .filter(|c| is_numeric_or_formula(c) && c.name != qty_col_name)
-        .collect();
-
-    candidates
-        .iter()
-        .copied()
-        .find(|c| matches_keywords_exact(c, THRESHOLD_KEYWORDS))
-        .or_else(|| {
-            candidates
-                .iter()
-                .copied()
-                .find(|c| matches_keywords_contains(c, THRESHOLD_KEYWORDS))
-        })
-}
-
-fn row_primary_title(schema: &TableSchema, row: &RowData) -> String {
-    let primary_col = schema
-        .primary_col_id
-        .and_then(|id| schema.columns.iter().find(|c| c.id == id))
-        .or_else(|| schema.columns.iter().find(|c| c.col_type == ColType::Text))
-        .or_else(|| schema.columns.first());
-
-    if let Some(col) = primary_col
-        && let Some(val) = row.values.get(&col.name)
-    {
-        let txt = val.display_string();
-        if !txt.trim().is_empty() {
-            return txt;
-        }
-    }
-    format!("#{}", row.id)
-}
-
-fn row_sku_hint(schema: &TableSchema, row: &RowData) -> Option<String> {
-    let sku_col = schema.columns.iter().find(|c| {
-        c.col_type == ColType::Text
-            && (c.name.eq_ignore_ascii_case("sku")
-                || c.name.eq_ignore_ascii_case("code")
-                || c.display_name.eq_ignore_ascii_case("sku"))
-    })?;
-    let val = row.values.get(&sku_col.name)?;
-    let txt = val.display_string();
-    let trimmed = txt.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-/// Scan ALL rows of `snapshot` (never missing filtered-out items) to detect OutOfStock (`<= 0`)
-/// and LowStock (`0 < val <= threshold` or `< threshold`) items, sorted by severity then deficit.
-pub fn compute_inventory_alerts(
-    snapshot: &TableSnapshot,
-    config: &InventoryAlertConfig,
-) -> Option<InventoryAlertSummary> {
-    let qty_col = config
-        .qty_column
-        .as_deref()
-        .and_then(|name| snapshot.schema.column_by_name(name))
-        .filter(|c| is_numeric_or_formula(c))
-        .or_else(|| detect_default_qty_column(&snapshot.schema))?;
-
-    let detected_threshold_col = detect_default_threshold_column(&snapshot.schema, &qty_col.name);
-
-    let threshold_mode = config.threshold_mode.unwrap_or_else(|| {
-        if detected_threshold_col.is_some() {
-            ThresholdMode::Column
-        } else {
-            ThresholdMode::Fixed
-        }
-    });
-
-    let threshold_col = match threshold_mode {
-        ThresholdMode::Column => config
-            .threshold_column
-            .as_deref()
-            .and_then(|name| snapshot.schema.column_by_name(name))
-            .filter(|c| is_numeric_or_formula(c) && c.name != qty_col.name)
-            .or(detected_threshold_col),
-        ThresholdMode::Fixed => None,
-    };
-
-    let effective_mode = if threshold_mode == ThresholdMode::Column && threshold_col.is_none() {
-        ThresholdMode::Fixed
-    } else {
-        threshold_mode
-    };
-
-    let leaf_only = config.leaf_only.unwrap_or(snapshot.schema.tree_enabled);
-    let has_active_filter = !snapshot.filter_query.trim().is_empty()
-        || snapshot.foreign_key_filter.is_some()
-        || snapshot.structured_filters.as_ref().is_some_and(|fg| {
-            crate::filter::count_active_filter_rules(&snapshot.schema, fg) > 0
-        });
-    let matched_set: HashSet<RowId> = if has_active_filter {
-        snapshot.matched_row_ids.iter().copied().collect()
-    } else {
-        HashSet::new()
-    };
-
-    let mut items = Vec::new();
-    let mut out_of_stock_count = 0usize;
-    let mut low_stock_count = 0usize;
-    let mut hidden_count = 0usize;
-    let mut scanned_rows = 0usize;
-
-    for row in snapshot.rows.values() {
-        if leaf_only && snapshot.schema.tree_enabled {
-            let has_children = snapshot
-                .tree
-                .children_by_parent
-                .get(&Some(row.id))
-                .is_some_and(|c| !c.is_empty());
-            if has_children {
-                continue;
-            }
-        }
-        scanned_rows += 1;
-
-        let Some(qty) = cell_numeric_value(cell_for_row(snapshot, row, qty_col)) else {
-            continue;
-        };
-
-        let (threshold, op) = match effective_mode {
-            ThresholdMode::Column => {
-                let tcol = threshold_col.expect("checked above");
-                match cell_numeric_value(cell_for_row(snapshot, row, tcol)) {
-                    Some(t) => (t, ThresholdOp::Lte),
-                    None => {
-                        // Still flag out-of-stock rows even if threshold column is blank.
-                        if qty <= 0.0 {
-                            (0.0, ThresholdOp::Lte)
-                        } else {
-                            continue;
-                        }
-                    }
-                }
-            }
-            ThresholdMode::Fixed => (config.fixed_threshold, config.fixed_op),
-        };
-
-        let severity = if qty <= 0.0 {
-            Some(AlertSeverity::OutOfStock)
-        } else {
-            let triggered = match op {
-                ThresholdOp::Lte => qty <= threshold,
-                ThresholdOp::Lt => qty < threshold,
-            };
-            if triggered {
-                Some(AlertSeverity::LowStock)
-            } else {
-                None
-            }
-        };
-
-        if let Some(sev) = severity {
-            let deficit = (threshold - qty).max(if qty <= 0.0 { -qty } else { 0.0 });
-            let hidden_by_filter = has_active_filter && !matched_set.contains(&row.id);
-            if hidden_by_filter {
-                hidden_count += 1;
-            }
-            match sev {
-                AlertSeverity::OutOfStock => out_of_stock_count += 1,
-                AlertSeverity::LowStock => low_stock_count += 1,
-            }
-            items.push(InventoryAlertItem {
-                row_id: row.id,
-                title: row_primary_title(&snapshot.schema, row),
-                sku: row_sku_hint(&snapshot.schema, row),
-                qty,
-                threshold,
-                deficit,
-                severity: sev,
-                hidden_by_filter,
-            });
-        }
-    }
-
-    // OutOfStock first, then largest deficit first, then lowest qty, then row_id.
-    items.sort_by(|a, b| {
-        a.severity
-            .cmp(&b.severity)
-            .then_with(|| b.deficit.total_cmp(&a.deficit))
-            .then_with(|| a.qty.total_cmp(&b.qty))
-            .then_with(|| a.row_id.cmp(&b.row_id))
-    });
-
-    Some(InventoryAlertSummary {
-        qty_column: qty_col.name.clone(),
-        qty_display_name: qty_col.display_name.clone(),
-        threshold_mode: effective_mode,
-        threshold_column: threshold_col.map(|c| c.name.clone()),
-        threshold_display_name: threshold_col.map(|c| c.display_name.clone()),
-        fixed_threshold: config.fixed_threshold,
-        fixed_op: config.fixed_op,
-        leaf_only,
-        items,
-        out_of_stock_count,
-        low_stock_count,
-        hidden_count,
-        scanned_rows,
-    })
-}
-
-// ---------------------------------------------------------------------------
-// Lightweight Pure-Rust Markdown Parser
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MarkdownInline {
-    Text(String),
-    Bold(String),
-    Italic(String),
-    Code(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MarkdownBlock {
-    Heading {
-        level: u8,
-        inlines: Vec<MarkdownInline>,
-    },
-    Paragraph(Vec<MarkdownInline>),
-    BulletItem(Vec<MarkdownInline>),
-    OrderedItem {
-        number: String,
-        inlines: Vec<MarkdownInline>,
-    },
-    TaskItem {
-        checked: bool,
-        inlines: Vec<MarkdownInline>,
-    },
-    Blockquote(Vec<MarkdownInline>),
-    CodeBlock {
-        lang: Option<String>,
-        code: String,
-    },
-    HorizontalRule,
-}
-
-/// Safely truncate UTF-8 text to at most `max_bytes` on a valid char boundary.
-/// Returns `(slice, was_truncated)`.
-pub fn truncate_markdown_bytes(input: &str, max_bytes: usize) -> (&str, bool) {
-    if input.len() <= max_bytes {
-        return (input, false);
-    }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    (&input[..end], true)
-}
-
-/// Parse inline Markdown spans: `` `code` ``, `**bold**`, `*italic*`.
-/// Unclosed delimiters degrade safely to plain text.
-pub fn parse_markdown_inlines(input: &str) -> Vec<MarkdownInline> {
-    let mut out = Vec::new();
-    let mut buf = String::new();
-    let bytes = input.as_bytes();
-    let mut i = 0usize;
-
-    let flush_buf = |buf: &mut String, out: &mut Vec<MarkdownInline>| {
-        if !buf.is_empty() {
-            out.push(MarkdownInline::Text(std::mem::take(buf)));
-        }
-    };
-
-    while i < bytes.len() {
-        // Inline code: `...`
-        if bytes[i] == b'`'
-            && let Some(rel_end) = input[i + 1..].find('`')
-        {
-            let code = &input[i + 1..i + 1 + rel_end];
-            if !code.is_empty() {
-                flush_buf(&mut buf, &mut out);
-                out.push(MarkdownInline::Code(code.to_string()));
-                i += rel_end + 2;
-                continue;
-            }
-        }
-        // Bold: **...**
-        if bytes[i] == b'*'
-            && i + 1 < bytes.len()
-            && bytes[i + 1] == b'*'
-            && let Some(rel_end) = input[i + 2..].find("**")
-        {
-            let bold = &input[i + 2..i + 2 + rel_end];
-            if !bold.is_empty() {
-                flush_buf(&mut buf, &mut out);
-                out.push(MarkdownInline::Bold(bold.to_string()));
-                i += rel_end + 4;
-                continue;
-            }
-        }
-        // Italic: *...*
-        if bytes[i] == b'*'
-            && let Some(rel_end) = input[i + 1..].find('*')
-        {
-            let italic = &input[i + 1..i + 1 + rel_end];
-            if !italic.is_empty() && !italic.starts_with(' ') && !italic.ends_with(' ') {
-                flush_buf(&mut buf, &mut out);
-                out.push(MarkdownInline::Italic(italic.to_string()));
-                i += rel_end + 2;
-                continue;
-            }
-        }
-
-        let ch = input[i..].chars().next().unwrap();
-        buf.push(ch);
-        i += ch.len_utf8();
-    }
-
-    flush_buf(&mut buf, &mut out);
-    out
-}
-
-fn is_horizontal_rule(trimmed: &str) -> bool {
-    if trimmed.len() < 3 {
-        return false;
-    }
-    let chars: Vec<char> = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-    chars.len() >= 3 && (chars.iter().all(|&c| c == '-') || chars.iter().all(|&c| c == '*') || chars.iter().all(|&c| c == '_'))
-}
-
-fn parse_ordered_list_prefix(trimmed: &str) -> Option<(&str, &str)> {
-    let dot_pos = trimmed.find(". ")?;
-    let num = &trimmed[..dot_pos];
-    if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
-        Some((num, &trimmed[dot_pos + 2..]))
-    } else {
-        None
-    }
-}
-
-/// Parse lightweight Markdown into blocks.
-/// Supports `#`~`###` headings, paragraphs, bullet/ordered/task lists, blockquotes,
-/// horizontal rules, fenced code blocks, and inline code/bold/italic.
-/// Unknown syntax degrades safely to plain text.
-pub fn parse_markdown(input: &str) -> Vec<MarkdownBlock> {
-    let mut blocks = Vec::new();
-    let mut lines = input.lines().peekable();
-    let mut para_lines: Vec<&str> = Vec::new();
-
-    let flush_para = |para: &mut Vec<&str>, blocks: &mut Vec<MarkdownBlock>| {
-        if !para.is_empty() {
-            let joined = para.join(" ");
-            blocks.push(MarkdownBlock::Paragraph(parse_markdown_inlines(&joined)));
-            para.clear();
-        }
-    };
-
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim();
-
-        // Fenced code block ```lang
-        if let Some(fence_rest) = trimmed.strip_prefix("```") {
-            flush_para(&mut para_lines, &mut blocks);
-            let lang = fence_rest.trim();
-            let lang_opt = if lang.is_empty() {
-                None
-            } else {
-                Some(lang.to_string())
-            };
-            let mut code_lines = Vec::new();
-            for next_line in lines.by_ref() {
-                if next_line.trim().starts_with("```") {
-                    break;
-                }
-                code_lines.push(next_line);
-            }
-            blocks.push(MarkdownBlock::CodeBlock {
-                lang: lang_opt,
-                code: code_lines.join("\n"),
-            });
-            continue;
-        }
-
-        // Blank line terminates paragraph
-        if trimmed.is_empty() {
-            flush_para(&mut para_lines, &mut blocks);
-            continue;
-        }
-
-        // Horizontal rule
-        if is_horizontal_rule(trimmed) {
-            flush_para(&mut para_lines, &mut blocks);
-            blocks.push(MarkdownBlock::HorizontalRule);
-            continue;
-        }
-
-        // Headings # / ## / ###
-        if let Some(rest) = trimmed.strip_prefix("### ") {
-            flush_para(&mut para_lines, &mut blocks);
-            blocks.push(MarkdownBlock::Heading {
-                level: 3,
-                inlines: parse_markdown_inlines(rest.trim()),
-            });
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("## ") {
-            flush_para(&mut para_lines, &mut blocks);
-            blocks.push(MarkdownBlock::Heading {
-                level: 2,
-                inlines: parse_markdown_inlines(rest.trim()),
-            });
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("# ") {
-            flush_para(&mut para_lines, &mut blocks);
-            blocks.push(MarkdownBlock::Heading {
-                level: 1,
-                inlines: parse_markdown_inlines(rest.trim()),
-            });
-            continue;
-        }
-
-        // Blockquote > ...
-        if let Some(rest) = trimmed.strip_prefix("> ") {
-            flush_para(&mut para_lines, &mut blocks);
-            blocks.push(MarkdownBlock::Blockquote(parse_markdown_inlines(rest)));
-            continue;
-        }
-        if trimmed == ">" {
-            flush_para(&mut para_lines, &mut blocks);
-            blocks.push(MarkdownBlock::Blockquote(Vec::new()));
-            continue;
-        }
-
-        // Task list - [ ] / - [x] / - [X]
-        if let Some(rest) = trimmed
-            .strip_prefix("- [ ] ")
-            .or_else(|| trimmed.strip_prefix("* [ ] "))
-        {
-            flush_para(&mut para_lines, &mut blocks);
-            blocks.push(MarkdownBlock::TaskItem {
-                checked: false,
-                inlines: parse_markdown_inlines(rest),
-            });
-            continue;
-        }
-        if let Some(rest) = trimmed
-            .strip_prefix("- [x] ")
-            .or_else(|| trimmed.strip_prefix("- [X] "))
-            .or_else(|| trimmed.strip_prefix("* [x] "))
-            .or_else(|| trimmed.strip_prefix("* [X] "))
-        {
-            flush_para(&mut para_lines, &mut blocks);
-            blocks.push(MarkdownBlock::TaskItem {
-                checked: true,
-                inlines: parse_markdown_inlines(rest),
-            });
-            continue;
-        }
-
-        // Bullet list - / *
-        if let Some(rest) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-        {
-            flush_para(&mut para_lines, &mut blocks);
-            blocks.push(MarkdownBlock::BulletItem(parse_markdown_inlines(rest)));
-            continue;
-        }
-
-        // Ordered list 1. ...
-        if let Some((num, rest)) = parse_ordered_list_prefix(trimmed) {
-            flush_para(&mut para_lines, &mut blocks);
-            blocks.push(MarkdownBlock::OrderedItem {
-                number: num.to_string(),
-                inlines: parse_markdown_inlines(rest),
-            });
-            continue;
-        }
-
-        para_lines.push(trimmed);
-    }
-
-    flush_para(&mut para_lines, &mut blocks);
-    blocks
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{FilterCombinator, FilterGroup, FilterOp, FilterRule, FormulaError, GroupByConfig};
-    use crate::seed::{build_sample_inventory_snapshot, build_sample_todos_snapshot};
+    use crate::model::{FormulaError, GroupByConfig};
+    use crate::seed::build_sample_todos_snapshot;
 
     #[test]
-    fn widgets_config_tolerates_unknown_fields_and_roundtrips() {
+    fn widgets_config_tolerates_legacy_notes_and_inventory_alert_keys_and_roundtrips() {
         let raw = serde_json::json!({
             "version": 1,
             "unknown_future_key": { "foo": 123 },
@@ -1184,17 +481,27 @@ mod tests {
                     "fixed_op": "lt",
                     "leaf_only": true
                 }
+            },
+            "inventory_alert": {
+                "legacy_singular": true
             }
         });
 
+        // Deserializing legacy `__widgets_v1` JSON with retired keys must succeed cleanly.
         let cfg = WorkspaceWidgetsConfig::from_json_value(raw);
         assert_eq!(cfg.version, 1);
+        assert_eq!(cfg.chart_for("todos").group_column.as_deref(), Some("status"));
         assert_eq!(cfg.chart_for("todos").metric, ChartMetric::Sum);
+        assert_eq!(cfg.chart_for("todos").value_column.as_deref(), Some("estimate_hours"));
         assert_eq!(cfg.chart_for("todos").orientation, ChartOrientation::Vertical);
-        assert_eq!(cfg.note_for(NotesScope::Workspace, ""), "# SOP\n- [x] Ready");
-        assert_eq!(cfg.note_for(NotesScope::Table, "inventory"), "Check warehouse A");
-        assert_eq!(cfg.notes.last_scope, NotesScope::Workspace);
-        assert_eq!(cfg.inventory_alert_for("inventory").fixed_op, ThresholdOp::Lt);
+
+        // Saving updated chart config serializes cleanly without legacy keys.
+        let serialized = serde_json::to_value(&cfg).expect("serialize WorkspaceWidgetsConfig");
+        assert!(serialized.get("notes").is_none());
+        assert!(serialized.get("inventory_alerts").is_none());
+        assert!(serialized.get("inventory_alert").is_none());
+        let roundtrip = WorkspaceWidgetsConfig::from_json_value(serialized);
+        assert_eq!(roundtrip, cfg);
     }
 
     #[test]
@@ -1277,94 +584,5 @@ mod tests {
         assert_eq!(agg.bars.last().unwrap().label, "Other");
         // Sorted descending among top 10
         assert!(agg.bars[0].value >= agg.bars[1].value);
-    }
-
-    #[test]
-    fn inventory_alert_detects_columns_filters_leaves_and_flags_hidden() {
-        let mut snap = build_sample_inventory_snapshot();
-        let cfg = InventoryAlertConfig::default();
-
-        let summary = compute_inventory_alerts(&snap, &cfg).unwrap();
-        assert_eq!(summary.qty_column, "qty");
-        assert_eq!(summary.threshold_mode, ThresholdMode::Column);
-        assert_eq!(summary.threshold_column.as_deref(), Some("min_qty"));
-        assert!(summary.leaf_only);
-        assert!(!summary.items.is_empty());
-        // Out-of-stock items must come before low-stock items
-        if let Some(first_low) = summary
-            .items
-            .iter()
-            .position(|i| i.severity == AlertSeverity::LowStock)
-        {
-            assert!(summary.items[..first_low]
-                .iter()
-                .all(|i| i.severity == AlertSeverity::OutOfStock));
-        }
-
-        // Apply a restrictive filter that hides alert rows; alert widget must still detect them and mark hidden_by_filter!
-        snap.set_structured_filters(Some(FilterGroup {
-            combinator: FilterCombinator::And,
-            rules: vec![FilterRule {
-                column: "name".to_string(),
-                op: FilterOp::Contains,
-                value: Some(serde_json::json!("NON_EXISTENT_XYZ")),
-                value_end: None,
-            }],
-        }));
-        let filtered_summary = compute_inventory_alerts(&snap, &cfg).unwrap();
-        assert_eq!(filtered_summary.items.len(), summary.items.len());
-        assert_eq!(filtered_summary.hidden_count, filtered_summary.items.len());
-        assert!(filtered_summary.items.iter().all(|i| i.hidden_by_filter));
-    }
-
-    #[test]
-    fn markdown_parser_handles_headings_lists_tasks_code_and_inlines() {
-        let md = "\
-# Heading 1
-## Heading 2
-### Heading 3
-
-Paragraph with **bold**, *italic*, and `inline_code`.
-
-- Bullet one
-- [ ] Open task
-- [x] Done task
-1. First ordered
-> Quoted line
----
-```rust
-fn main() {}
-```
-Unclosed **bold degrades safely
-";
-        let blocks = parse_markdown(md);
-        assert!(matches!(blocks[0], MarkdownBlock::Heading { level: 1, .. }));
-        assert!(matches!(blocks[1], MarkdownBlock::Heading { level: 2, .. }));
-        assert!(matches!(blocks[2], MarkdownBlock::Heading { level: 3, .. }));
-        assert!(matches!(blocks[3], MarkdownBlock::Paragraph(_)));
-        if let MarkdownBlock::Paragraph(inlines) = &blocks[3] {
-            assert!(inlines.contains(&MarkdownInline::Bold("bold".to_string())));
-            assert!(inlines.contains(&MarkdownInline::Italic("italic".to_string())));
-            assert!(inlines.contains(&MarkdownInline::Code("inline_code".to_string())));
-        }
-        assert!(matches!(blocks[4], MarkdownBlock::BulletItem(_)));
-        assert!(matches!(blocks[5], MarkdownBlock::TaskItem { checked: false, .. }));
-        assert!(matches!(blocks[6], MarkdownBlock::TaskItem { checked: true, .. }));
-        assert!(matches!(blocks[7], MarkdownBlock::OrderedItem { .. }));
-        assert!(matches!(blocks[8], MarkdownBlock::Blockquote(_)));
-        assert!(matches!(blocks[9], MarkdownBlock::HorizontalRule));
-        assert!(matches!(blocks[10], MarkdownBlock::CodeBlock { ref lang, .. } if lang.as_deref() == Some("rust")));
-        assert!(matches!(blocks[11], MarkdownBlock::Paragraph(_)));
-    }
-
-    #[test]
-    fn truncate_markdown_bytes_respects_utf8_boundaries() {
-        let s = "你好世界"; // 12 bytes
-        let (cut, truncated) = truncate_markdown_bytes(s, 7);
-        assert!(truncated);
-        assert_eq!(cut, "你好");
-        let (full, truncated2) = truncate_markdown_bytes(s, 12);
-        assert!(!truncated2);
-        assert_eq!(full, s);
     }
 }

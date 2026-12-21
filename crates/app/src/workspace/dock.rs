@@ -12,9 +12,7 @@ use gpui_kit::{App, Context, Focusable, Window, px};
 use crate::i18n::current_locale;
 use crate::panels::{
     ChartWidgetFactory, ChartWidgetPanel, DetailCardPanel, DetailCardWidgetFactory,
-    InventoryAlertPanel, InventoryAlertWidgetFactory, MarkdownNotesPanel,
-    MarkdownNotesWidgetFactory, PANEL_CHART_WIDGET, PANEL_DETAIL_CARD, PANEL_INVENTORY_ALERT,
-    PANEL_MARKDOWN_NOTES, PANEL_SUMMARY_BAR, PANEL_TREE_GRID, SummaryBarPanel,
+    PANEL_CHART_WIDGET, PANEL_DETAIL_CARD, PANEL_SUMMARY_BAR, PANEL_TREE_GRID, SummaryBarPanel,
     SummaryBarWidgetFactory, TreeGridWidgetFactory,
 };
 use crate::widgets::WidgetFactory;
@@ -400,16 +398,6 @@ impl WorkspaceView {
                                     area.remove_panel(entity, window, cx);
                                 }
                             }
-                            PANEL_MARKDOWN_NOTES => {
-                                if let Ok(entity) = view.downcast::<MarkdownNotesPanel>() {
-                                    area.remove_panel(entity, window, cx);
-                                }
-                            }
-                            PANEL_INVENTORY_ALERT => {
-                                if let Ok(entity) = view.downcast::<InventoryAlertPanel>() {
-                                    area.remove_panel(entity, window, cx);
-                                }
-                            }
                             _ => {}
                         }
                     }
@@ -436,10 +424,7 @@ impl WorkspaceView {
 
         // Panel was previously closed — recreate and dock it on the right.
         let host = self.widget_host_context(cx);
-        let is_opt_in_widget = matches!(
-            panel_name,
-            PANEL_CHART_WIDGET | PANEL_MARKDOWN_NOTES | PANEL_INVENTORY_ALERT
-        );
+        let is_opt_in_widget = matches!(panel_name, PANEL_CHART_WIDGET);
         let new_panel = match panel_name {
             PANEL_DETAIL_CARD => DetailCardWidgetFactory.create_panel(
                 PANEL_DETAIL_CARD.to_string(),
@@ -457,20 +442,6 @@ impl WorkspaceView {
             ),
             PANEL_CHART_WIDGET => ChartWidgetFactory.create_panel(
                 PANEL_CHART_WIDGET.to_string(),
-                serde_json::Value::Null,
-                host,
-                window,
-                cx,
-            ),
-            PANEL_MARKDOWN_NOTES => MarkdownNotesWidgetFactory.create_panel(
-                PANEL_MARKDOWN_NOTES.to_string(),
-                serde_json::Value::Null,
-                host,
-                window,
-                cx,
-            ),
-            PANEL_INVENTORY_ALERT => InventoryAlertWidgetFactory.create_panel(
-                PANEL_INVENTORY_ALERT.to_string(),
                 serde_json::Value::Null,
                 host,
                 window,
@@ -529,10 +500,6 @@ impl WorkspaceView {
         &self.widgets_config
     }
 
-    pub fn widgets_save_status(&self) -> WidgetsSaveStatus {
-        self.widgets_save_status
-    }
-
     pub fn update_chart_config(
         &mut self,
         table: String,
@@ -548,89 +515,38 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    pub fn update_notes_config(
-        &mut self,
-        f: impl FnOnce(&mut NotesWidgetConfig),
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        f(&mut self.widgets_config.notes);
-        self.schedule_widgets_config_save(window, cx);
-        cx.notify();
-    }
-
-    pub fn update_inventory_alert_config(
-        &mut self,
-        table: String,
-        cfg: InventoryAlertConfig,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if table.is_empty() {
-            return;
-        }
-        self.widgets_config.inventory_alerts.insert(table, cfg);
-        self.schedule_widgets_config_save(window, cx);
-        cx.notify();
-    }
-
     pub(super) fn schedule_widgets_config_save(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.is_read_only() {
-            self.widgets_save_status = WidgetsSaveStatus::ReadOnly;
             return;
         }
         self.widgets_save_seq = self.widgets_save_seq.wrapping_add(1);
         let seq = self.widgets_save_seq;
-        self.widgets_save_status = WidgetsSaveStatus::Saving;
 
         let task = cx.spawn_in(window, async move |weak, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(LAYOUT_SAVE_DEBOUNCE_MS))
                 .await;
-            let _ = weak.update(cx, |this, cx| {
+            let _ = weak.update(cx, |this, _cx| {
                 if this.widgets_save_seq != seq || this.is_read_only() {
                     return;
                 }
                 let Ok(json) = serde_json::to_value(&this.widgets_config) else {
                     return;
                 };
-                match &this.db {
-                    DbBackend::Ready { core, .. } => {
-                        let core = core.clone();
-                        let rx = this.tokio.spawn(async move {
-                            core.save_page_layout(WORKSPACE_WIDGETS_LAYOUT_NAME, &json)
-                                .await
-                        });
-                        cx.spawn(async move |weak2, cx| {
-                            let res = rx.await;
-                            let _ = weak2.update(cx, |this2, cx| {
-                                if this2.widgets_save_seq != seq {
-                                    return;
-                                }
-                                match res {
-                                    Ok(Ok(_)) => {
-                                        this2.widgets_save_status = WidgetsSaveStatus::Saved;
-                                    }
-                                    Ok(Err(err)) => {
-                                        tracing::warn!("Failed to persist widget config: {err}");
-                                        this2.widgets_save_status = WidgetsSaveStatus::Idle;
-                                    }
-                                    Err(_) => {
-                                        this2.widgets_save_status = WidgetsSaveStatus::Idle;
-                                    }
-                                }
-                                cx.notify();
-                            });
-                        })
-                        .detach();
-                    }
-                    DbBackend::Connecting { .. } => {
-                        this.widgets_save_status = WidgetsSaveStatus::ReadOnly;
-                    }
+                if let DbBackend::Ready { core, .. } = &this.db {
+                    let core = core.clone();
+                    this.tokio.spawn_detached(async move {
+                        if let Err(err) = core
+                            .save_page_layout(WORKSPACE_WIDGETS_LAYOUT_NAME, &json)
+                            .await
+                        {
+                            tracing::warn!("Failed to persist widget config: {err}");
+                        }
+                    });
                 }
             });
         });
@@ -770,7 +686,7 @@ pub(super) fn right_dock_contains_focus(area: &DockArea, window: &Window, cx: &A
 #[cfg(test)]
 mod tests {
     use gpui_kit::TestAppContext;
-    use teabloom_core::NotesScope;
+    use gpui_kit::component::dock::{DockState, PanelInfo, PanelState};
 
     use super::*;
     use crate::i18n::I18n;
@@ -793,9 +709,6 @@ mod tests {
 
         window_handle
             .update(cx, |ws, window, cx| {
-                // Persist a non-default notes scope so we also verify lazy sync after open.
-                ws.widgets_config.notes.last_scope = NotesScope::Workspace;
-
                 // Close panels that are already open in the default layout so that toggling
                 // them back on actually constructs fresh panel instances via `WidgetFactory::create_panel`
                 // while `&mut WorkspaceView` is actively borrowed.
@@ -810,12 +723,8 @@ mod tests {
                 }
 
                 // Open every built-in right-side panel synchronously inside `&mut WorkspaceView`.
-                // Previously `MarkdownNotesPanel::new` called `ws.read(cx)` here and panicked
-                // with a GPUI reentrant entity borrow error.
                 let all_right_panels = [
-                    PANEL_MARKDOWN_NOTES,
                     PANEL_CHART_WIDGET,
-                    PANEL_INVENTORY_ALERT,
                     PANEL_DETAIL_CARD,
                     PANEL_SUMMARY_BAR,
                 ];
@@ -827,51 +736,23 @@ mod tests {
                     );
                 }
 
-                // Select Markdown Notes (it was moved to a background tab by later panels),
-                // then close it and reopen a fresh instance inside `&mut WorkspaceView`.
-                ws.toggle_right_panel(PANEL_MARKDOWN_NOTES, window, cx);
-                assert!(ws.is_panel_visible(PANEL_MARKDOWN_NOTES, cx));
-                ws.toggle_right_panel(PANEL_MARKDOWN_NOTES, window, cx);
-                assert!(!ws.is_panel_visible(PANEL_MARKDOWN_NOTES, cx));
-                ws.toggle_right_panel(PANEL_MARKDOWN_NOTES, window, cx);
-                assert!(ws.is_panel_visible(PANEL_MARKDOWN_NOTES, cx));
+                // Close Chart and reopen a fresh instance inside `&mut WorkspaceView`.
+                ws.toggle_right_panel(PANEL_CHART_WIDGET, window, cx);
+                assert!(!ws.is_panel_visible(PANEL_CHART_WIDGET, cx));
+                ws.toggle_right_panel(PANEL_CHART_WIDGET, window, cx);
+                assert!(ws.is_panel_visible(PANEL_CHART_WIDGET, cx));
             })
             .expect("toggling all right panels inside WorkspaceView update must not panic");
 
         cx.run_until_parked();
-
-        // Render the window outside `&mut WorkspaceView` and confirm `MarkdownNotesPanel`
-        // lazily restored `NotesScope::Workspace`.
-        let notes_panel = window_handle
-            .read_with(cx, |ws, cx| {
-                let loc = find_panel_by_name(ws.dock_area.read(cx), PANEL_MARKDOWN_NOTES, cx)
-                    .expect("MarkdownNotesPanel should exist in dock_area");
-                ws.dock_area
-                    .read(cx)
-                    .panel(loc.panel_id)
-                    .expect("panel view should exist")
-                    .view()
-                    .downcast::<MarkdownNotesPanel>()
-                    .expect("panel should downcast to MarkdownNotesPanel")
-            })
-            .expect("reading dock_area should succeed");
-
         cx.update_window(window_handle.into(), |_, window, cx| {
             gpui_kit::test::TestWindowExt::render_frame(window, cx);
         })
         .expect("render_frame should succeed");
-
-        cx.read(|cx| {
-            assert_eq!(
-                notes_panel.read(cx).scope(),
-                NotesScope::Workspace,
-                "MarkdownNotesPanel should lazily sync last_scope on first render"
-            );
-        });
     }
 
     #[gpui_kit::test]
-    fn markdown_notes_palette_open_scope_edit_preview_and_reopen_lifecycle(
+    fn restore_legacy_dock_layout_prunes_retired_panels_and_preserves_chart_widget(
         cx: &mut TestAppContext,
     ) {
         cx.update(|cx| {
@@ -883,141 +764,84 @@ mod tests {
 
         let tokio = TokioBridge::new();
         let window_handle = cx.add_window(move |window, cx| WorkspaceView::new(tokio, window, cx));
+        cx.run_until_parked();
 
-        // Open Markdown Notes via the Command Palette (`Cmd/Ctrl+K`) action path.
+        // Simulate a legacy persisted Dock layout JSON containing retired InventoryAlertPanel
+        // and MarkdownNotesPanel tabs alongside DetailCardPanel and ChartWidgetPanel.
+        let legacy_state = DockAreaState {
+            version: Some(DOCK_LAYOUT_VERSION),
+            center: PanelState {
+                panel_name: "Tabs".to_string(),
+                children: vec![PanelState {
+                    panel_name: PANEL_TREE_GRID.to_string(),
+                    children: Vec::new(),
+                    info: PanelInfo::panel(serde_json::Value::Null),
+                }],
+                info: PanelInfo::tabs(0),
+            },
+            left_dock: None,
+            right_dock: Some(DockState::new(
+                PanelState {
+                    panel_name: "Tabs".to_string(),
+                    children: vec![
+                        PanelState {
+                            panel_name: PANEL_DETAIL_CARD.to_string(),
+                            children: Vec::new(),
+                            info: PanelInfo::panel(serde_json::Value::Null),
+                        },
+                        PanelState {
+                            panel_name: "InventoryAlertPanel".to_string(),
+                            children: Vec::new(),
+                            info: PanelInfo::panel(serde_json::Value::Null),
+                        },
+                        PanelState {
+                            panel_name: "MarkdownNotesPanel".to_string(),
+                            children: Vec::new(),
+                            info: PanelInfo::panel(serde_json::Value::Null),
+                        },
+                        PanelState {
+                            panel_name: PANEL_CHART_WIDGET.to_string(),
+                            children: Vec::new(),
+                            info: PanelInfo::panel(serde_json::Value::Null),
+                        },
+                    ],
+                    info: PanelInfo::tabs(3),
+                },
+                DockPlacement::Right,
+                px(380.0),
+                true,
+            )),
+            bottom_dock: None,
+        };
+        let legacy_json = serde_json::to_value(&legacy_state).expect("serialize legacy layout");
+
         window_handle
             .update(cx, |ws, window, cx| {
-                ws.run_palette_action(
-                    crate::command_palette::PaletteActionId::ToggleNotesPanel,
-                    window,
-                    cx,
+                ws.restore_saved_layout(legacy_json, window, cx);
+                assert!(
+                    find_panel_by_name(ws.dock_area.read(cx), PANEL_DETAIL_CARD, cx).is_some(),
+                    "DetailCardPanel must be preserved from legacy dock layout"
                 );
-                assert!(ws.is_panel_visible(PANEL_MARKDOWN_NOTES, cx));
+                assert!(
+                    ws.is_panel_visible(PANEL_CHART_WIDGET, cx),
+                    "ChartWidgetPanel must be preserved and remain active after pruning retired tabs"
+                );
+                assert!(
+                    find_panel_by_name(ws.dock_area.read(cx), "InventoryAlertPanel", cx).is_none(),
+                    "InventoryAlertPanel must be pruned"
+                );
+                assert!(
+                    find_panel_by_name(ws.dock_area.read(cx), "MarkdownNotesPanel", cx).is_none(),
+                    "MarkdownNotesPanel must be pruned"
+                );
             })
-            .expect("opening Markdown Notes from command palette must not panic");
+            .expect("restoring legacy dock layout with retired panels must not panic");
 
         cx.run_until_parked();
         cx.update_window(window_handle.into(), |_, window, cx| {
             gpui_kit::test::TestWindowExt::render_frame(window, cx);
         })
-        .expect("initial render after palette open should succeed");
-
-        let notes_panel = window_handle
-            .read_with(cx, |ws, cx| {
-                let loc = find_panel_by_name(ws.dock_area.read(cx), PANEL_MARKDOWN_NOTES, cx)
-                    .expect("MarkdownNotesPanel should exist");
-                ws.dock_area
-                    .read(cx)
-                    .panel(loc.panel_id)
-                    .expect("panel view should exist")
-                    .view()
-                    .downcast::<MarkdownNotesPanel>()
-                    .expect("panel should downcast to MarkdownNotesPanel")
-            })
-            .expect("panel lookup should succeed");
-
-        // Switch scope Table -> Workspace -> Table, edit markdown via the Textarea entity
-        // (matching real user input outside `MarkdownNotesPanel::update`), switch to Preview, and render.
-        let editor = cx.read(|cx| notes_panel.read(cx).editor_for_test());
-        cx.update_window(window_handle.into(), |_, window, cx| {
-            notes_panel.update(cx, |panel, cx| {
-                panel.set_scope_for_test(NotesScope::Workspace, window, cx);
-                panel.set_preview_mode_for_test(false, cx);
-            });
-            editor.update(cx, |s, cx| {
-                gpui_kit::EntityInputHandler::replace_text_in_range(
-                    s,
-                    None,
-                    "# Workspace Note\n- item 1",
-                    window,
-                    cx,
-                );
-            });
-        })
-        .expect("workspace note edit should succeed");
-        cx.run_until_parked();
-
-        cx.update_window(window_handle.into(), |_, window, cx| {
-            notes_panel.update(cx, |panel, cx| {
-                panel.set_preview_mode_for_test(true, cx);
-            });
-            gpui_kit::test::TestWindowExt::render_frame(window, cx);
-            notes_panel.update(cx, |panel, cx| {
-                panel.set_scope_for_test(NotesScope::Table, window, cx);
-                panel.set_preview_mode_for_test(false, cx);
-            });
-            editor.update(cx, |s, cx| {
-                gpui_kit::EntityInputHandler::replace_text_in_range(
-                    s,
-                    None,
-                    "**Table Note**",
-                    window,
-                    cx,
-                );
-            });
-        })
-        .expect("table note edit should succeed");
-        cx.run_until_parked();
-
-        cx.update_window(window_handle.into(), |_, window, cx| {
-            notes_panel.update(cx, |panel, cx| {
-                panel.set_preview_mode_for_test(true, cx);
-            });
-            gpui_kit::test::TestWindowExt::render_frame(window, cx);
-        })
-        .expect("preview render should succeed");
-
-        cx.read(|cx| {
-            let p = notes_panel.read(cx);
-            assert_eq!(p.scope(), NotesScope::Table);
-            assert!(p.is_preview_for_test());
-            assert_eq!(p.synced_text_for_test(), "**Table Note**");
-        });
-
-        // Close and reopen Markdown Notes via Command Palette and verify persisted note & scope.
-        window_handle
-            .update(cx, |ws, window, cx| {
-                ws.run_palette_action(
-                    crate::command_palette::PaletteActionId::ToggleNotesPanel,
-                    window,
-                    cx,
-                );
-                assert!(!ws.is_panel_visible(PANEL_MARKDOWN_NOTES, cx));
-                ws.run_palette_action(
-                    crate::command_palette::PaletteActionId::ToggleNotesPanel,
-                    window,
-                    cx,
-                );
-                assert!(ws.is_panel_visible(PANEL_MARKDOWN_NOTES, cx));
-            })
-            .expect("closing and reopening Markdown Notes via command palette must not panic");
-
-        cx.run_until_parked();
-        cx.update_window(window_handle.into(), |_, window, cx| {
-            gpui_kit::test::TestWindowExt::render_frame(window, cx);
-        })
-        .expect("reopen render_frame should succeed");
-
-        let reopened_panel = window_handle
-            .read_with(cx, |ws, cx| {
-                let loc = find_panel_by_name(ws.dock_area.read(cx), PANEL_MARKDOWN_NOTES, cx)
-                    .expect("reopened MarkdownNotesPanel should exist");
-                ws.dock_area
-                    .read(cx)
-                    .panel(loc.panel_id)
-                    .expect("reopened panel view should exist")
-                    .view()
-                    .downcast::<MarkdownNotesPanel>()
-                    .expect("reopened panel should downcast to MarkdownNotesPanel")
-            })
-            .expect("reopened panel lookup should succeed");
-
-        cx.read(|cx| {
-            let p = reopened_panel.read(cx);
-            assert_eq!(p.scope(), NotesScope::Table);
-            assert_eq!(p.synced_text_for_test(), "**Table Note**");
-            assert!(p.is_preview_for_test());
-        });
+        .expect("render_frame after restoring pruned legacy dock layout should succeed");
     }
 
     #[gpui_kit::test]
@@ -1278,7 +1102,7 @@ mod tests {
             })
             .expect("undo restored previous markdown value");
 
-        // 6. Legacy ToggleNotesPanel is removed from default Command Palette entries.
+        // 6. Command Palette retains ToggleChartPanel and excludes retired Notes / Inventory Alert entries.
         let default_items = crate::command_palette::filter_static_items(
             "",
             crate::i18n::Locale::En,
@@ -1299,13 +1123,19 @@ mod tests {
             None,
         );
         assert!(
-            !default_items.iter().any(|item| matches!(
+            default_items.iter().any(|item| matches!(
                 item.command,
                 crate::command_palette::PaletteCommand::Action(
-                    crate::command_palette::PaletteActionId::ToggleNotesPanel
+                    crate::command_palette::PaletteActionId::ToggleChartPanel
                 )
             )),
-            "legacy ToggleNotesPanel must not appear in default Command Palette entries"
+            "ToggleChartPanel must remain available in Command Palette"
+        );
+        assert!(
+            !default_items
+                .iter()
+                .any(|item| item.title.contains("Notes") || item.title.contains("Inventory Alert")),
+            "retired Notes and Inventory Alert widgets must not appear in Command Palette"
         );
     }
 }

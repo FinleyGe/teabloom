@@ -3825,36 +3825,12 @@ impl Locale {
         self.pick("Chart", "图表")
     }
 
-    pub fn panel_notes_title(self) -> &'static str {
-        self.pick("Notes", "备注")
-    }
-
-    pub fn panel_inventory_alert_title(self) -> &'static str {
-        self.pick("Inventory Alerts", "库存预警")
-    }
-
     pub fn status_toggle_chart_panel(self) -> &'static str {
         self.pick("Toggle Chart Widget", "切换图表小组件")
     }
 
-    pub fn status_toggle_notes_panel(self) -> &'static str {
-        self.pick("Toggle Markdown Notes Widget", "切换 Markdown 备注小组件")
-    }
-
-    pub fn status_toggle_inventory_alert_panel(self) -> &'static str {
-        self.pick("Toggle Inventory Alert Widget", "切换库存预警小组件")
-    }
-
     pub fn palette_act_toggle_chart_panel(self) -> &'static str {
         self.pick("Toggle Chart Widget", "切换图表小组件")
-    }
-
-    pub fn palette_act_toggle_notes_panel(self) -> &'static str {
-        self.pick("Toggle Markdown Notes Widget", "切换 Markdown 备注小组件")
-    }
-
-    pub fn palette_act_toggle_inventory_alert_panel(self) -> &'static str {
-        self.pick("Toggle Inventory Alert Widget", "切换库存预警小组件")
     }
 
     pub fn chart_group_by(self) -> &'static str {
@@ -3919,138 +3895,6 @@ impl Locale {
                 Locale::ZhCn => format!("共 {rows} 条可见行"),
             }
         }
-    }
-
-    pub fn notes_scope_table(self) -> &'static str {
-        self.pick("Current Table", "当前表")
-    }
-
-    pub fn notes_scope_workspace(self) -> &'static str {
-        self.pick("Workspace", "工作区")
-    }
-
-    pub fn notes_mode_preview(self) -> &'static str {
-        self.pick("Preview", "预览")
-    }
-
-    pub fn notes_mode_edit(self) -> &'static str {
-        self.pick("Edit", "编辑")
-    }
-
-    pub fn notes_placeholder_table(self, table: &str) -> String {
-        let trimmed = table.trim();
-        if trimmed.is_empty() {
-            return match self {
-                Locale::En => "Markdown notes for this table…".to_string(),
-                Locale::ZhCn => "编写当前表 Markdown 备注…".to_string(),
-            };
-        }
-        let display = truncate_display_width(trimmed, 16);
-        match self {
-            Locale::En => format!("Markdown notes for `{display}`…"),
-            Locale::ZhCn => format!("编写「{display}」Markdown 备注…"),
-        }
-    }
-
-    pub fn notes_placeholder_workspace(self) -> &'static str {
-        self.pick(
-            "Markdown notes for workspace…",
-            "编写工作区 Markdown 备注…",
-        )
-    }
-
-    pub fn notes_empty_preview(self) -> &'static str {
-        self.pick(
-            "No notes yet. Switch to Edit to write Markdown.",
-            "暂无备注内容，点击「编辑」开始编写 Markdown。",
-        )
-    }
-
-    pub fn notes_status_saving(self) -> &'static str {
-        self.pick("Saving…", "保存中…")
-    }
-
-    pub fn notes_status_saved(self) -> &'static str {
-        self.pick("Saved", "已保存")
-    }
-
-    pub fn notes_status_read_only(self) -> &'static str {
-        self.pick("Read-only", "只读")
-    }
-
-    pub fn notes_read_only_hint(self) -> &'static str {
-        self.pick(
-            "Offline read-only mode: notes cannot be saved until reconnected.",
-            "离线只读状态：暂不可保存备注，恢复连接后可继续编辑。",
-        )
-    }
-
-    pub fn notes_size_limit_banner(self) -> &'static str {
-        self.pick(
-            "Note reached the 32 KiB size limit.",
-            "备注内容已达到 32 KiB 上限。",
-        )
-    }
-
-    pub fn alert_qty_col(self) -> &'static str {
-        self.pick("Qty", "数量列")
-    }
-
-    pub fn alert_threshold_mode_column(self) -> &'static str {
-        self.pick("Threshold Col", "对比阈值列")
-    }
-
-    pub fn alert_threshold_mode_fixed(self) -> &'static str {
-        self.pick("Fixed", "固定阈值")
-    }
-
-    pub fn alert_threshold_col(self) -> &'static str {
-        self.pick("Min", "阈值列")
-    }
-
-    pub fn alert_leaf_only(self) -> &'static str {
-        self.pick("Leaf rows only", "仅统计叶子行")
-    }
-
-    pub fn alert_out_of_stock(self) -> &'static str {
-        self.pick("Out of Stock", "缺货")
-    }
-
-    pub fn alert_low_stock(self) -> &'static str {
-        self.pick("Low Stock", "低库存")
-    }
-
-    pub fn alert_healthy_title(self) -> &'static str {
-        self.pick("All stock levels healthy", "库存水位正常")
-    }
-
-    pub fn alert_healthy_hint(self, scanned: usize) -> String {
-        match self {
-            Locale::En => format!("Scanned {scanned} rows — no out-of-stock or low-stock items."),
-            Locale::ZhCn => format!("已扫描 {scanned} 行 — 暂无缺货或低库存项。"),
-        }
-    }
-
-    pub fn alert_no_numeric_col(self) -> &'static str {
-        self.pick(
-            "This table has no numeric quantity column to monitor.",
-            "当前表没有可监控的数值数量列。",
-        )
-    }
-
-    pub fn alert_hidden_by_filter_badge(self) -> &'static str {
-        self.pick("Hidden by filter", "被筛选隐藏")
-    }
-
-    pub fn alert_hidden_summary(self, hidden: usize) -> String {
-        match self {
-            Locale::En => format!("{hidden} alert item(s) hidden by active filter — click to jump."),
-            Locale::ZhCn => format!("有 {hidden} 条预警项被当前筛选隐藏，点击可自动清除筛选并跳转。"),
-        }
-    }
-
-    pub fn alert_jump_tooltip(self) -> &'static str {
-        self.pick("Click to select and scroll to row", "点击跳转并选中该行")
     }
 
     // -----------------------------------------------------------------------
@@ -4986,27 +4830,6 @@ impl Locale {
     }
 }
 
-fn truncate_display_width(s: &str, max_width: usize) -> String {
-    let char_width = |c: char| if c.is_ascii() { 1 } else { 2 };
-    let total_width: usize = s.chars().map(char_width).sum();
-    if total_width <= max_width {
-        return s.to_string();
-    }
-    let budget = max_width.saturating_sub(1);
-    let mut used = 0usize;
-    let mut out = String::new();
-    for ch in s.chars() {
-        let w = char_width(ch);
-        if used + w > budget {
-            break;
-        }
-        out.push(ch);
-        used += w;
-    }
-    out.push('…');
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5172,41 +4995,15 @@ mod tests {
     fn built_in_widget_labels_are_localized_in_en_and_zh() {
         let pairs: Vec<(&str, &str)> = vec![
             (Locale::En.panel_chart_title(), Locale::ZhCn.panel_chart_title()),
-            (Locale::En.panel_notes_title(), Locale::ZhCn.panel_notes_title()),
-            (
-                Locale::En.panel_inventory_alert_title(),
-                Locale::ZhCn.panel_inventory_alert_title(),
-            ),
             (
                 Locale::En.status_toggle_chart_panel(),
                 Locale::ZhCn.status_toggle_chart_panel(),
-            ),
-            (
-                Locale::En.status_toggle_notes_panel(),
-                Locale::ZhCn.status_toggle_notes_panel(),
-            ),
-            (
-                Locale::En.status_toggle_inventory_alert_panel(),
-                Locale::ZhCn.status_toggle_inventory_alert_panel(),
             ),
             (Locale::En.chart_metric_count(), Locale::ZhCn.chart_metric_count()),
             (Locale::En.chart_metric_sum(), Locale::ZhCn.chart_metric_sum()),
             (Locale::En.chart_metric_avg(), Locale::ZhCn.chart_metric_avg()),
             (Locale::En.chart_uncategorized(), Locale::ZhCn.chart_uncategorized()),
             (Locale::En.chart_other(), Locale::ZhCn.chart_other()),
-            (Locale::En.notes_scope_table(), Locale::ZhCn.notes_scope_table()),
-            (
-                Locale::En.notes_scope_workspace(),
-                Locale::ZhCn.notes_scope_workspace(),
-            ),
-            (Locale::En.notes_mode_preview(), Locale::ZhCn.notes_mode_preview()),
-            (Locale::En.notes_mode_edit(), Locale::ZhCn.notes_mode_edit()),
-            (
-                Locale::En.alert_out_of_stock(),
-                Locale::ZhCn.alert_out_of_stock(),
-            ),
-            (Locale::En.alert_low_stock(), Locale::ZhCn.alert_low_stock()),
-            (Locale::En.alert_leaf_only(), Locale::ZhCn.alert_leaf_only()),
         ];
         for (en, zh) in pairs {
             assert!(!en.is_empty());
@@ -5591,43 +5388,6 @@ mod tests {
         }
         assert_eq!(Locale::En.changelog_github_releases(), "GitHub Releases");
         assert_eq!(Locale::ZhCn.changelog_github_releases(), "GitHub Releases");
-    }
-
-    #[test]
-    fn notes_placeholder_truncates_long_table_names_cleanly() {
-        assert_eq!(
-            Locale::En.notes_placeholder_table("inventory_bench"),
-            "Markdown notes for `inventory_bench`…"
-        );
-        assert_eq!(
-            Locale::ZhCn.notes_placeholder_table("inventory_bench"),
-            "编写「inventory_bench」Markdown 备注…"
-        );
-
-        let long_ascii_en =
-            Locale::En.notes_placeholder_table("very_long_inventory_benchmark_table");
-        assert_eq!(long_ascii_en, "Markdown notes for `very_long_inven…`…");
-
-        let long_cjk_zh = Locale::ZhCn.notes_placeholder_table("超长中文表名测试示例数据表");
-        assert_eq!(long_cjk_zh, "编写「超长中文表名测…」Markdown 备注…");
-
-        assert_eq!(
-            Locale::En.notes_placeholder_table("   "),
-            "Markdown notes for this table…"
-        );
-        assert_eq!(
-            Locale::ZhCn.notes_placeholder_table(""),
-            "编写当前表 Markdown 备注…"
-        );
-
-        assert_eq!(
-            Locale::En.notes_placeholder_workspace(),
-            "Markdown notes for workspace…"
-        );
-        assert_eq!(
-            Locale::ZhCn.notes_placeholder_workspace(),
-            "编写工作区 Markdown 备注…"
-        );
     }
 
     #[test]

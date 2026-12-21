@@ -1,9 +1,7 @@
 mod chart_widget;
 mod detail_card;
 mod gantt;
-mod inventory_alert;
 mod kanban;
-mod markdown_notes;
 mod summary_bar;
 mod tree_grid;
 
@@ -16,8 +14,6 @@ use crate::widgets::{DockHostRegistry, WidgetFactory};
 
 pub use chart_widget::{ChartWidgetFactory, ChartWidgetPanel};
 pub use detail_card::{DetailCardPanel, DetailCardWidgetFactory};
-pub use inventory_alert::{InventoryAlertPanel, InventoryAlertWidgetFactory};
-pub use markdown_notes::{MarkdownNotesPanel, MarkdownNotesWidgetFactory};
 pub use summary_bar::{SummaryBarPanel, SummaryBarWidgetFactory};
 pub use tree_grid::TreeGridWidgetFactory;
 
@@ -25,8 +21,10 @@ pub const PANEL_TREE_GRID: &str = "TreeGridPanel";
 pub const PANEL_DETAIL_CARD: &str = "DetailCardPanel";
 pub const PANEL_SUMMARY_BAR: &str = "SummaryBarPanel";
 pub const PANEL_CHART_WIDGET: &str = "ChartWidgetPanel";
-pub const PANEL_MARKDOWN_NOTES: &str = "MarkdownNotesPanel";
-pub const PANEL_INVENTORY_ALERT: &str = "InventoryAlertPanel";
+
+/// Retired built-in panel names kept solely so persisted legacy Dock layouts can
+/// silently prune them on load without panicking or resetting the user's layout.
+pub const RETIRED_BUILTIN_PANELS: &[&str] = &["InventoryAlertPanel", "MarkdownNotesPanel"];
 
 // ---------------------------------------------------------------------------
 // Global Panel Registration for DockArea::load deserialization
@@ -39,8 +37,6 @@ pub fn register_builtin_panels(cx: &mut App) {
         Arc::new(DetailCardWidgetFactory),
         Arc::new(SummaryBarWidgetFactory),
         Arc::new(ChartWidgetFactory),
-        Arc::new(MarkdownNotesWidgetFactory),
-        Arc::new(InventoryAlertWidgetFactory),
     ];
 
     for factory in factories {
