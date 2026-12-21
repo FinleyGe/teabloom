@@ -183,17 +183,25 @@ impl TeabloomMcpServer {
 
     #[tool(
         name = "update_column",
-        description = "Partially update an existing column's display_name, col_type, select choices, reference options, unit, stepper, or width_px."
+        description = "Partially update an existing column's display_name, col_type, select choices, reference options, unit, stepper, markdown, or width_px."
     )]
     async fn update_column(
         &self,
         Parameters(params): Parameters<UpdateColumnParams>,
     ) -> Result<CallToolResult, McpError> {
+        let col_type = params
+            .col_type
+            .as_deref()
+            .map(ColType::parse)
+            .transpose()
+            .map_err(map_core_error)?;
+
         let has_option_changes = params.choices.is_some()
             || params.ref_table.is_some()
             || params.ref_display_col.is_some()
             || params.unit.is_some()
-            || params.stepper.is_some();
+            || params.stepper.is_some()
+            || params.markdown.is_some();
 
         let merged_options = if has_option_changes {
             let schema = self
@@ -207,6 +215,7 @@ impl TeabloomMcpServer {
                     column: params.column.clone(),
                 })
             })?;
+            let next_type = col_type.unwrap_or(existing.col_type);
             let mut opts = existing.options.clone();
             if let Some(choices) = params.choices {
                 opts.choices = choices
@@ -241,17 +250,15 @@ impl TeabloomMcpServer {
             if let Some(stepper) = params.stepper {
                 opts.stepper = stepper;
             }
+            if let Some(markdown) = params.markdown {
+                opts.markdown = markdown;
+            } else if next_type != ColType::Text {
+                opts.markdown = false;
+            }
             Some(opts)
         } else {
             None
         };
-
-        let col_type = params
-            .col_type
-            .as_deref()
-            .map(ColType::parse)
-            .transpose()
-            .map_err(map_core_error)?;
 
         let patch = ColumnUpdatePatch {
             display_name: params.display_name,
@@ -1400,5 +1407,128 @@ mod tests {
             .delete_view(Parameters(del_params2))
             .await
             .expect("delete unlocked view");
+    }
+
+    #[tokio::test]
+    async fn mcp_markdown_column_option_end_to_end_lifecycle() {
+        use teabloom_core::{CoreService, FormulaEngine, InMemoryStore};
+
+        let store = InMemoryStore::with_sample_tables();
+        let core = std::sync::Arc::new(CoreService::from_store(store, FormulaEngine::new()));
+        let server = TeabloomMcpServer::new(core);
+
+        // 1. `add_column` with `col_type: "text", markdown: true` succeeds.
+        let add_params: crate::params::AddColumnParams = serde_json::from_value(json!({
+            "table": "todos",
+            "column": {
+                "name": "notes_md",
+                "display_name": "Notes",
+                "col_type": "text",
+                "markdown": true
+            }
+        }))
+        .unwrap();
+        let add_res = server
+            .add_column(Parameters(add_params))
+            .await
+            .expect("add markdown text column");
+        let add_json: serde_json::Value =
+            serde_json::from_str(add_res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(add_json["options"]["markdown"], json!(true));
+
+        // 2. `describe_table` exposes `options.markdown: true` and omits it on non-markdown columns.
+        let desc_params: crate::params::DescribeTableParams =
+            serde_json::from_value(json!({ "table": "todos" })).unwrap();
+        let desc_res = server
+            .describe_table(Parameters(desc_params))
+            .await
+            .expect("describe_table");
+        let desc_json: serde_json::Value =
+            serde_json::from_str(desc_res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        let cols = desc_json["columns"].as_array().unwrap();
+        let notes_col = cols.iter().find(|c| c["name"] == "notes_md").unwrap();
+        assert_eq!(notes_col["options"]["markdown"], json!(true));
+        let title_col = cols.iter().find(|c| c["name"] == "title").unwrap();
+        assert!(title_col["options"].get("markdown").is_none());
+
+        // 3. `add_column` with `markdown: true` on non-text column fails.
+        let bad_add: crate::params::AddColumnParams = serde_json::from_value(json!({
+            "table": "todos",
+            "column": {
+                "name": "bad_int",
+                "col_type": "integer",
+                "markdown": true
+            }
+        }))
+        .unwrap();
+        assert!(server.add_column(Parameters(bad_add)).await.is_err());
+
+        // 4. `update_column` enabling `markdown: true` on a non-text column fails.
+        let bad_upd: crate::params::UpdateColumnParams = serde_json::from_value(json!({
+            "table": "todos",
+            "column": "estimate_hours",
+            "markdown": true
+        }))
+        .unwrap();
+        assert!(server.update_column(Parameters(bad_upd)).await.is_err());
+
+        // 5. `update_column` toggling `markdown` on a `text` column succeeds.
+        let enable_title: crate::params::UpdateColumnParams = serde_json::from_value(json!({
+            "table": "todos",
+            "column": "title",
+            "markdown": true
+        }))
+        .unwrap();
+        let upd_res = server
+            .update_column(Parameters(enable_title))
+            .await
+            .expect("enable markdown on title");
+        let upd_json: serde_json::Value =
+            serde_json::from_str(upd_res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(upd_json["options"]["markdown"], json!(true));
+
+        // 6. `update_column` converting `text` (markdown:true) -> `single_select` with `choices`
+        // (and without `markdown: true`) auto-clears `markdown` and succeeds.
+        let convert_with_opts: crate::params::UpdateColumnParams = serde_json::from_value(json!({
+            "table": "todos",
+            "column": "notes_md",
+            "col_type": "single_select",
+            "choices": [{ "value": "Draft" }, { "value": "Published" }]
+        }))
+        .unwrap();
+        let conv_res = server
+            .update_column(Parameters(convert_with_opts))
+            .await
+            .expect("convert markdown text to single_select");
+        let conv_json: serde_json::Value =
+            serde_json::from_str(conv_res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(conv_json["col_type"], json!("single_select"));
+        assert!(conv_json["options"].get("markdown").is_none());
+
+        // 7. `update_column` converting `text` -> `url` while explicitly passing `markdown: true` fails.
+        let bad_convert: crate::params::UpdateColumnParams = serde_json::from_value(json!({
+            "table": "todos",
+            "column": "title",
+            "col_type": "url",
+            "markdown": true
+        }))
+        .unwrap();
+        assert!(server.update_column(Parameters(bad_convert)).await.is_err());
+
+        // 8. `update_column` converting `text` (markdown:true) -> `url` (no options) auto-clears `markdown`.
+        let clean_convert: crate::params::UpdateColumnParams = serde_json::from_value(json!({
+            "table": "todos",
+            "column": "title",
+            "col_type": "url"
+        }))
+        .unwrap();
+        let clean_res = server
+            .update_column(Parameters(clean_convert))
+            .await
+            .expect("convert title to url");
+        let clean_json: serde_json::Value =
+            serde_json::from_str(clean_res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(clean_json["col_type"], json!("url"));
+        assert!(clean_json["options"].get("markdown").is_none());
     }
 }

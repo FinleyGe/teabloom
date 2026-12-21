@@ -8,6 +8,7 @@ use crate::filter::{
 use crate::model::{
     CellValue, ChildDeletePolicy, ColId, ColType, ColumnSchema, ColumnUpdatePatch, FilterGroup,
     GroupAggOp, GroupByConfig, RowData, RowId, SortDirection, SortSpec, TableSchema,
+    resolve_updated_column_options,
 };
 
 pub const SORT_ORDER_STEP: f64 = 1000.0;
@@ -760,62 +761,69 @@ impl TableSnapshot {
 
         let is_formula = self.schema.columns[pos].is_formula;
         let old_type = self.schema.columns[pos].col_type;
+        let next_type = patch.col_type.unwrap_or(old_type);
 
-        if let Some(ref dn) = patch.display_name {
-            let trimmed = dn.trim();
-            if trimmed.is_empty() {
-                return Err(CoreError::InvalidValue {
-                    column: "display_name".to_string(),
-                    expected: "non-empty string".to_string(),
-                    detail: "column display name cannot be empty".to_string(),
-                });
+        let next_display = match &patch.display_name {
+            Some(dn) => {
+                let trimmed = dn.trim();
+                if trimmed.is_empty() {
+                    return Err(CoreError::InvalidValue {
+                        column: "display_name".to_string(),
+                        expected: "non-empty string".to_string(),
+                        detail: "column display name cannot be empty".to_string(),
+                    });
+                }
+                Some(trimmed.to_string())
             }
-            self.schema.columns[pos].display_name = trimmed.to_string();
-        }
+            None => None,
+        };
 
-        if let Some(next_ty) = patch.col_type
-            && next_ty != old_type
-        {
-            if is_formula || old_type.is_virtual() || next_ty.is_virtual() {
+        let next_opts = resolve_updated_column_options(
+            col_name,
+            &self.schema.columns[pos].options,
+            next_type,
+            patch.options.as_ref(),
+        )?;
+
+        if next_type != old_type {
+            if is_formula || old_type.is_virtual() || next_type.is_virtual() {
                 return Err(CoreError::ConstraintViolation(
                     "cannot convert between physical, formula, and system timestamp column types"
                         .to_string(),
                 ));
             }
-            if old_type == ColType::Attachment && next_ty != ColType::Text {
+            if old_type == ColType::Attachment && next_type != ColType::Text {
                 return Err(CoreError::ConstraintViolation(
                     "attachment columns can only be converted to text (filename list)".to_string(),
                 ));
             }
-            if old_type != ColType::Attachment && next_ty == ColType::Attachment {
+            if old_type != ColType::Attachment && next_type == ColType::Attachment {
                 return Err(CoreError::ConstraintViolation(
                     "cannot convert an existing column into an attachment column".to_string(),
                 ));
             }
-            self.schema.columns[pos].col_type = next_ty;
+            self.schema.columns[pos].col_type = next_type;
             let lossless_text_swap = matches!(
-                (old_type, next_ty),
+                (old_type, next_type),
                 (ColType::Text, ColType::Url) | (ColType::Url, ColType::Text)
             );
             if !lossless_text_swap {
-                let opts = patch
-                    .options
-                    .clone()
-                    .unwrap_or_else(|| self.schema.columns[pos].options.clone());
                 for row in self.rows.values_mut() {
                     if let Some(val) = row.values.get(col_name) {
                         let raw = val.display_string();
-                        let converted = CellValue::parse_from_input(col_name, next_ty, &raw, &opts)
-                            .unwrap_or(CellValue::Null);
+                        let converted =
+                            CellValue::parse_from_input(col_name, next_type, &raw, &next_opts)
+                                .unwrap_or(CellValue::Null);
                         row.values.insert(col_name.to_string(), converted);
                     }
                 }
             }
         }
 
-        if let Some(ref opts) = patch.options {
-            self.schema.columns[pos].options = opts.clone();
+        if let Some(dn) = next_display {
+            self.schema.columns[pos].display_name = dn;
         }
+        self.schema.columns[pos].options = next_opts;
         if let Some(width) = patch.width_px {
             self.schema.columns[pos].width_px = width.clamp(60.0, 1200.0);
         }

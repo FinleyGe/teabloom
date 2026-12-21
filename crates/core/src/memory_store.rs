@@ -17,6 +17,7 @@ use crate::model::{
     ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch,
     NewColumnDef, NewTableDef, PageLayout, RollbackResult, RowAuditEntry, RowData, RowId,
     TableSchema, TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink,
+    resolve_updated_column_options, validate_column_options,
 };
 use crate::pg::validate_batch_ops_structure;
 use crate::seed::{
@@ -326,6 +327,12 @@ impl WorkspaceStore for InMemoryStore {
         };
 
         let next_type = patch.col_type.unwrap_or(cur_type);
+        let next_opts = resolve_updated_column_options(
+            col_name,
+            &tbl.schema.columns[pos].options,
+            next_type,
+            patch.options.as_ref(),
+        )?;
         if next_type != cur_type {
             if is_formula || cur_type.is_virtual() || next_type.is_virtual() {
                 return Err(CoreError::ConstraintViolation(
@@ -348,15 +355,12 @@ impl WorkspaceStore for InMemoryStore {
                 (ColType::Text, ColType::Url) | (ColType::Url, ColType::Text)
             );
             if !lossless_text_swap {
-                let opts = patch
-                    .options
-                    .clone()
-                    .unwrap_or_else(|| tbl.schema.columns[pos].options.clone());
                 for row in tbl.rows.values_mut() {
                     if let Some(val) = row.values.get(col_name) {
                         let raw = val.display_string();
-                        let converted = CellValue::parse_from_input(col_name, next_type, &raw, &opts)
-                            .unwrap_or(CellValue::Null);
+                        let converted =
+                            CellValue::parse_from_input(col_name, next_type, &raw, &next_opts)
+                                .unwrap_or(CellValue::Null);
                         row.values.insert(col_name.to_string(), converted);
                     }
                 }
@@ -365,9 +369,7 @@ impl WorkspaceStore for InMemoryStore {
         }
 
         tbl.schema.columns[pos].display_name = next_display;
-        if let Some(ref opts) = patch.options {
-            tbl.schema.columns[pos].options = opts.clone();
-        }
+        tbl.schema.columns[pos].options = next_opts;
         if let Some(width) = patch.width_px {
             tbl.schema.columns[pos].width_px = width.clamp(60.0, 1200.0);
         }
@@ -1659,6 +1661,12 @@ fn create_table_inner(st: &mut MemState, def: &NewTableDef) -> Result<TableSchem
     let mut seen_cols = HashSet::new();
     for col in &def.columns {
         validate_column_name_for_type(&col.name, col.col_type)?;
+        let effective_type = if col.is_formula || col.col_type == ColType::Formula {
+            ColType::Formula
+        } else {
+            col.col_type
+        };
+        validate_column_options(&col.name, effective_type, &col.options)?;
         if !seen_cols.insert(&col.name) {
             return Err(CoreError::ConstraintViolation(format!(
                 "duplicate column `{}` in table `{}`",
@@ -1758,6 +1766,7 @@ fn add_column_inner(
             detail: "use upsert_formula_column to add or update formula columns".to_string(),
         });
     }
+    validate_column_options(&def.name, def.col_type, &def.options)?;
 
     if !st.tables.contains_key(table_name) {
         return Err(CoreError::UnknownTable(table_name.to_string()));

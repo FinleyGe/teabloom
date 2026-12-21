@@ -28,6 +28,7 @@ use crate::memory_store::{
 use crate::model::{
     ActorSource, AuditContext, BatchOpResult, BatchRowOp, BatchWriteResult, CellValue,
     ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch,
+    resolve_updated_column_options, validate_column_options,
     NewColumnDef, NewTableDef, PageLayout, RollbackResult, RowAuditEntry, RowData, RowId,
     TableSchema, TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink, WidgetLinkKind,
 };
@@ -334,6 +335,7 @@ impl WorkspaceStore for SqliteStore {
         } else {
             def.col_type
         };
+        validate_column_options(&def.name, col_type, &def.options)?;
         let width_px = if def.width_px > 0.0 {
             def.width_px
         } else {
@@ -412,10 +414,12 @@ impl WorkspaceStore for SqliteStore {
         };
 
         let next_type = patch.col_type.unwrap_or(existing.col_type);
-        let next_options = patch
-            .options
-            .clone()
-            .unwrap_or_else(|| existing.options.clone());
+        let next_options = resolve_updated_column_options(
+            col_name,
+            &existing.options,
+            next_type,
+            patch.options.as_ref(),
+        )?;
         let next_width = patch
             .width_px
             .map(|w| w.clamp(60.0, 1200.0))
@@ -2141,6 +2145,12 @@ async fn create_table_tx(
     let mut seen_cols = HashSet::new();
     for col in &def.columns {
         validate_column_name_for_type(&col.name, col.col_type)?;
+        let effective_type = if col.is_formula || col.col_type == ColType::Formula {
+            ColType::Formula
+        } else {
+            col.col_type
+        };
+        validate_column_options(&col.name, effective_type, &col.options)?;
         if !seen_cols.insert(&col.name) {
             return Err(CoreError::ConstraintViolation(format!(
                 "duplicate column `{}` in table `{}`",

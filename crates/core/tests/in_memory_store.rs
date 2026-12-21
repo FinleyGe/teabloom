@@ -1003,3 +1003,113 @@ async fn in_memory_duplicate_view_preserves_full_config_and_unlocks_copy() {
     assert!(reloaded_source.config.locked);
     assert_eq!(reloaded_source.config.filter_query, "backend");
 }
+
+#[tokio::test]
+async fn in_memory_store_markdown_column_option_lifecycle() {
+    let store = InMemoryStore::with_sample_tables();
+    let core = CoreService::from_store(store, FormulaEngine::new());
+
+    // 1. Add a markdown-enabled Text column.
+    let md_col = core
+        .add_column(
+            "todos",
+            &NewColumnDef {
+                name: "body_md".into(),
+                display_name: "Body".into(),
+                col_type: ColType::Text,
+                is_formula: false,
+                formula_expr: None,
+                options: ColumnOptions {
+                    markdown: true,
+                    ..Default::default()
+                },
+                width_px: 260.0,
+            },
+        )
+        .await
+        .expect("add markdown text column");
+    assert!(md_col.options.markdown);
+
+    let schema = core.describe_table("todos").await.expect("describe todos");
+    assert!(schema.column_by_name("body_md").unwrap().options.markdown);
+
+    // 2. Reject adding markdown:true on non-Text column.
+    let bad_add = core
+        .add_column(
+            "todos",
+            &NewColumnDef {
+                name: "bad_num".into(),
+                display_name: "Bad Num".into(),
+                col_type: ColType::Integer,
+                is_formula: false,
+                formula_expr: None,
+                options: ColumnOptions {
+                    markdown: true,
+                    ..Default::default()
+                },
+                width_px: 120.0,
+            },
+        )
+        .await
+        .expect_err("integer column with markdown:true must fail");
+    assert!(matches!(bad_add, CoreError::InvalidValue { .. }));
+
+    // 3. Reject create_table with markdown:true on non-Text column.
+    let bad_table = core
+        .create_table(&NewTableDef {
+            name: "bad_md_tbl".into(),
+            display_name: "Bad".into(),
+            tree_enabled: false,
+            primary_column_name: None,
+            columns: vec![NewColumnDef {
+                name: "flag".into(),
+                display_name: "Flag".into(),
+                col_type: ColType::Boolean,
+                is_formula: false,
+                formula_expr: None,
+                options: ColumnOptions {
+                    markdown: true,
+                    ..Default::default()
+                },
+                width_px: 120.0,
+            }],
+        })
+        .await
+        .expect_err("create_table with boolean markdown:true must fail");
+    assert!(matches!(bad_table, CoreError::InvalidValue { .. }));
+
+    // 4. Reject update_column explicitly enabling markdown on non-Text column.
+    let bad_update = core
+        .update_column(
+            "todos",
+            "estimate_hours",
+            &ColumnUpdatePatch {
+                options: Some(ColumnOptions {
+                    markdown: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("enabling markdown on numeric column must fail");
+    assert!(matches!(bad_update, CoreError::InvalidValue { .. }));
+
+    // 5. Converting Text (markdown:true) -> Url automatically clears markdown to false.
+    let converted = core
+        .update_column(
+            "todos",
+            "body_md",
+            &ColumnUpdatePatch {
+                col_type: Some(ColType::Url),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("convert markdown text column to url");
+    assert_eq!(converted.col_type, ColType::Url);
+    assert!(!converted.options.markdown);
+
+    let reloaded = core.describe_table("todos").await.expect("re-describe todos");
+    assert!(!reloaded.column_by_name("body_md").unwrap().options.markdown);
+}

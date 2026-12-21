@@ -755,3 +755,110 @@ async fn sqlite_duplicate_view_persists_full_config_and_unlocks_across_reconnect
     assert!(!copy.config.freeze_first_column);
     assert_eq!(copy.config.extra, source.config.extra);
 }
+
+#[tokio::test]
+async fn sqlite_store_markdown_column_option_persists_across_reconnect() {
+    let tmp = TempDb::new("markdown_col_opts");
+    {
+        let store = SqliteStore::connect(&tmp.url).await.expect("connect");
+        let core = CoreService::from_store(store, FormulaEngine::new());
+        core.seed_sample_tables().await.expect("seed");
+
+        // Add markdown-enabled Text column.
+        let added = core
+            .add_column(
+                "todos",
+                &NewColumnDef {
+                    name: "spec_md".into(),
+                    display_name: "Spec".into(),
+                    col_type: ColType::Text,
+                    is_formula: false,
+                    formula_expr: None,
+                    options: ColumnOptions {
+                        markdown: true,
+                        ..Default::default()
+                    },
+                    width_px: 280.0,
+                },
+            )
+            .await
+            .expect("add markdown text column");
+        assert!(added.options.markdown);
+
+        // Non-Text column with markdown:true is rejected.
+        let bad = core
+            .add_column(
+                "todos",
+                &NewColumnDef {
+                    name: "bad_date".into(),
+                    display_name: "Bad Date".into(),
+                    col_type: ColType::Date,
+                    is_formula: false,
+                    formula_expr: None,
+                    options: ColumnOptions {
+                        markdown: true,
+                        ..Default::default()
+                    },
+                    width_px: 140.0,
+                },
+            )
+            .await
+            .expect_err("date column with markdown:true must fail");
+        assert!(matches!(bad, CoreError::InvalidValue { .. }));
+
+        // Also enable markdown on an existing Text column (`title`) via update_column.
+        let existing_title = core
+            .describe_table("todos")
+            .await
+            .expect("describe")
+            .column_by_name("title")
+            .unwrap()
+            .clone();
+        let mut opts = existing_title.options;
+        opts.markdown = true;
+        let updated = core
+            .update_column(
+                "todos",
+                "title",
+                &ColumnUpdatePatch {
+                    options: Some(opts),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("enable markdown on title");
+        assert!(updated.options.markdown);
+    }
+
+    // Reconnect and verify persistence + auto-clear on type conversion.
+    {
+        let store2 = SqliteStore::connect(&tmp.url).await.expect("reconnect");
+        let core2 = CoreService::from_store(store2, FormulaEngine::new());
+        let schema = core2.describe_table("todos").await.expect("describe after reconnect");
+        assert!(schema.column_by_name("spec_md").unwrap().options.markdown);
+        assert!(schema.column_by_name("title").unwrap().options.markdown);
+
+        // Convert `spec_md` from Text -> Url; markdown must auto-clear to false and persist.
+        let converted = core2
+            .update_column(
+                "todos",
+                "spec_md",
+                &ColumnUpdatePatch {
+                    col_type: Some(ColType::Url),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("convert spec_md to url");
+        assert_eq!(converted.col_type, ColType::Url);
+        assert!(!converted.options.markdown);
+    }
+
+    let store3 = SqliteStore::connect(&tmp.url).await.expect("reconnect 3");
+    let core3 = CoreService::from_store(store3, FormulaEngine::new());
+    let schema3 = core3.describe_table("todos").await.expect("describe 3");
+    let spec_col = schema3.column_by_name("spec_md").unwrap();
+    assert_eq!(spec_col.col_type, ColType::Url);
+    assert!(!spec_col.options.markdown);
+    assert!(schema3.column_by_name("title").unwrap().options.markdown);
+}

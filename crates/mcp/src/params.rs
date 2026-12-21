@@ -63,6 +63,9 @@ pub(crate) struct McpColumnDefParam {
     /// Show inline `- / +` atomic stepper buttons on numeric/integer cells.
     #[serde(default)]
     pub(crate) stepper: bool,
+    /// Render and edit `text` column cells as WYSIWYG Markdown (only allowed when `col_type` is `"text"`).
+    #[serde(default)]
+    pub(crate) markdown: bool,
     /// Optional initial column width in pixels (defaults to 160).
     #[serde(default)]
     pub(crate) width_px: Option<f32>,
@@ -96,6 +99,7 @@ impl McpColumnDefParam {
                 ref_display_col: self.ref_display_col,
                 unit: self.unit,
                 stepper: self.stepper,
+                markdown: self.markdown,
                 ..Default::default()
             },
             width_px: self.width_px.unwrap_or(160.0),
@@ -155,6 +159,9 @@ pub(crate) struct UpdateColumnParams {
     /// Optional toggle for inline `- / +` stepper buttons on numeric/integer cells.
     #[serde(default)]
     pub(crate) stepper: Option<bool>,
+    /// Optional toggle for WYSIWYG Markdown rendering/editing (only allowed on `text` columns).
+    #[serde(default)]
+    pub(crate) markdown: Option<bool>,
     /// Optional column width in pixels.
     #[serde(default)]
     pub(crate) width_px: Option<f32>,

@@ -19,7 +19,7 @@ use crate::model::{
     ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch,
     MAX_BATCH_ROW_OPS, NewColumnDef, NewTableDef, PageLayout, RollbackResult, RowAuditEntry,
     RowData, RowId, TableSchema, TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink,
-    WidgetLinkKind,
+    WidgetLinkKind, resolve_updated_column_options, validate_column_options,
 };
 use crate::seed::{
     SeedRowSpec, inventory_table_def, sample_inventory_rows, sample_suppliers_rows,
@@ -116,6 +116,12 @@ impl PgStore {
         }
         for col in &def.columns {
             validate_column_name_for_type(&col.name, col.col_type)?;
+            let effective_type = if col.is_formula || col.col_type == ColType::Formula {
+                ColType::Formula
+            } else {
+                col.col_type
+            };
+            validate_column_options(&col.name, effective_type, &col.options)?;
         }
 
         let mut tx = self.pool.begin().await?;
@@ -771,6 +777,7 @@ impl PgStore {
                 detail: "use upsert_formula_column to add or update formula columns".to_string(),
             });
         }
+        validate_column_options(&def.name, def.col_type, &def.options)?;
 
         let mut tx = self.pool.begin().await?;
 
@@ -1133,6 +1140,12 @@ impl PgStore {
         };
 
         let next_type = patch.col_type.unwrap_or(cur_type);
+        let next_opts = resolve_updated_column_options(
+            col_name,
+            &cur_opts,
+            next_type,
+            patch.options.as_ref(),
+        )?;
         if next_type != cur_type {
             if is_formula || cur_type.is_virtual() || next_type.is_virtual() {
                 return Err(CoreError::ConstraintViolation(
@@ -1163,7 +1176,6 @@ impl PgStore {
             }
         }
 
-        let next_opts = patch.options.clone().unwrap_or(cur_opts);
         let next_width = patch.width_px.unwrap_or(cur_width).clamp(60.0, 1200.0);
         let opts_json = serde_json::to_value(&next_opts)?;
 

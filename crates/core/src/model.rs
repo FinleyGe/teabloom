@@ -598,9 +598,60 @@ pub struct ColumnOptions {
     /// Render inline `- / +` atomic stepper buttons on numeric/integer cells.
     #[serde(default, skip_serializing_if = "is_false")]
     pub stepper: bool,
+    /// Render and edit this `ColType::Text` column as WYSIWYG Markdown.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub markdown: bool,
     /// Conditional styling rules evaluated against this column's values.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub style_rules: Vec<ConditionalStyleRule>,
+}
+
+/// Validate `ColumnOptions` invariants for a column of `col_type`.
+///
+/// Currently enforces that `options.markdown` may only be `true` on `ColType::Text` columns.
+pub fn validate_column_options(
+    column_name: &str,
+    col_type: ColType,
+    options: &ColumnOptions,
+) -> Result<()> {
+    if options.markdown && col_type != ColType::Text {
+        return Err(CoreError::InvalidValue {
+            column: column_name.to_string(),
+            expected: "markdown option is only allowed on text columns".to_string(),
+            detail: format!(
+                "cannot enable `markdown` on `{}` column `{column_name}`",
+                col_type.as_str()
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Compute and validate the effective `ColumnOptions` for an `update_column` operation:
+///
+/// - When `patch_options` is `Some(opts)`, validates `opts` against `next_type` (rejecting
+///   explicit `markdown: true` on non-`Text` columns with `CoreError::InvalidValue`).
+/// - When `patch_options` is `None`, inherits `cur_opts` and automatically clears
+///   `markdown = false` if `next_type != ColType::Text` (e.g., converting `Text` to another type).
+pub fn resolve_updated_column_options(
+    column_name: &str,
+    cur_opts: &ColumnOptions,
+    next_type: ColType,
+    patch_options: Option<&ColumnOptions>,
+) -> Result<ColumnOptions> {
+    match patch_options {
+        Some(opts) => {
+            validate_column_options(column_name, next_type, opts)?;
+            Ok(opts.clone())
+        }
+        None => {
+            let mut next = cur_opts.clone();
+            if next_type != ColType::Text {
+                next.markdown = false;
+            }
+            Ok(next)
+        }
+    }
 }
 
 /// Build default initial physical cell values for a newly created row using each column's

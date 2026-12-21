@@ -8,6 +8,7 @@ pub mod gantt;
 pub mod ident;
 pub mod import_export;
 pub mod kanban;
+pub mod markdown;
 pub mod memory_store;
 pub mod model;
 pub mod pg;
@@ -73,6 +74,7 @@ pub use kanban::{
     available_kanban_group_columns, build_kanban_board, default_kanban_card_columns,
     resolve_kanban_card_columns,
 };
+pub use markdown::strip_markdown_preview;
 pub use memory_store::InMemoryStore;
 pub use model::{
     ALLOWED_URL_SCHEMES, ActorSource, AttachmentItem, AuditContext, BatchOpResult, BatchRowOp,
@@ -86,9 +88,9 @@ pub use model::{
     SelectOption, SortDirection, SortSpec, StyleConditionOp, StyleTarget, TableSchema,
     TableSummary, TimestampFilterRange, ViewConfig, ViewDef, ViewType, WidgetLink, WidgetLinkKind,
     build_default_row_values, clamp_column_width, display_url_text, duplicate_view_name,
-    is_safe_url, normalize_sort_specs, parse_timestamp_filter_range, sanitize_column_widths,
-    validate_and_normalize_url,
-    validate_attachments,
+    is_safe_url, normalize_sort_specs, parse_timestamp_filter_range, resolve_updated_column_options,
+    sanitize_column_widths, validate_and_normalize_url, validate_attachments,
+    validate_column_options,
 };
 pub use pg::{PgStore, validate_batch_ops_structure};
 pub use realtime::{
@@ -581,5 +583,100 @@ mod tests {
         assert!(!history.is_empty());
         assert_eq!(history[0].actor_source, ActorSource::Desktop);
         assert_eq!(history[0].actor_detail.as_deref(), Some("Finley (desktop)"));
+    }
+
+    #[test]
+    fn column_options_markdown_serde_and_validation() {
+        // Backward compatibility: legacy JSON without `markdown` defaults to false.
+        let legacy: ColumnOptions = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.markdown);
+
+        // `markdown: false` is omitted from serialized JSON (`skip_serializing_if = "is_false"`).
+        let serialized_default = serde_json::to_value(&legacy).unwrap();
+        assert!(serialized_default.get("markdown").is_none());
+
+        // `markdown: true` round-trips cleanly.
+        let md_opts = ColumnOptions {
+            markdown: true,
+            ..Default::default()
+        };
+        let serialized_md = serde_json::to_value(&md_opts).unwrap();
+        assert_eq!(serialized_md.get("markdown"), Some(&serde_json::json!(true)));
+        let roundtrip: ColumnOptions = serde_json::from_value(serialized_md).unwrap();
+        assert!(roundtrip.markdown);
+
+        // Domain validation: only ColType::Text allows `markdown: true`.
+        assert!(validate_column_options("notes", ColType::Text, &md_opts).is_ok());
+        for non_text in [
+            ColType::Url,
+            ColType::Number,
+            ColType::Integer,
+            ColType::Boolean,
+            ColType::Date,
+            ColType::CreatedAt,
+            ColType::UpdatedAt,
+            ColType::SingleSelect,
+            ColType::MultiSelect,
+            ColType::Attachment,
+            ColType::Reference,
+            ColType::Formula,
+        ] {
+            let err = validate_column_options("col", non_text, &md_opts)
+                .expect_err("non-Text markdown must fail");
+            assert!(
+                matches!(err, CoreError::InvalidValue { .. }),
+                "expected CoreError::InvalidValue for {non_text:?}, got {err:?}"
+            );
+            // `markdown: false` is always allowed.
+            assert!(validate_column_options("col", non_text, &legacy).is_ok());
+        }
+
+        // `resolve_updated_column_options`: converting Text -> non-Text without explicit options clears markdown.
+        let cleared = resolve_updated_column_options("notes", &md_opts, ColType::Url, None).unwrap();
+        assert!(!cleared.markdown);
+
+        // Explicit `markdown: true` on non-Text fails with InvalidValue.
+        let err = resolve_updated_column_options("notes", &legacy, ColType::Integer, Some(&md_opts))
+            .expect_err("explicit markdown:true on Integer must fail");
+        assert!(matches!(err, CoreError::InvalidValue { .. }));
+
+        // `TableSnapshot::update_column_local` enforces the same invariants.
+        let mut snap = build_sample_todos_snapshot();
+        let updated = snap
+            .update_column_local(
+                "title",
+                &ColumnUpdatePatch {
+                    options: Some(md_opts.clone()),
+                    ..Default::default()
+                },
+            )
+            .expect("enable markdown on Text column");
+        assert!(updated.options.markdown);
+
+        // Converting Text (markdown: true) -> Url clears markdown automatically.
+        let converted = snap
+            .update_column_local(
+                "title",
+                &ColumnUpdatePatch {
+                    col_type: Some(ColType::Url),
+                    ..Default::default()
+                },
+            )
+            .expect("convert Text to Url");
+        assert_eq!(converted.col_type, ColType::Url);
+        assert!(!converted.options.markdown);
+
+        // Enabling markdown on non-Text column fails without mutating snapshot.
+        let err = snap
+            .update_column_local(
+                "title",
+                &ColumnUpdatePatch {
+                    options: Some(md_opts),
+                    ..Default::default()
+                },
+            )
+            .expect_err("markdown on Url must fail");
+        assert!(matches!(err, CoreError::InvalidValue { .. }));
+        assert!(!snap.schema.column_by_name("title").unwrap().options.markdown);
     }
 }
