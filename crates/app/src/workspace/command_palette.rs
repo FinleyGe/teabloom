@@ -423,7 +423,7 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn run_palette_action(
+    pub(super) fn run_palette_action(
         &mut self,
         action: PaletteActionId,
         window: &mut Window,

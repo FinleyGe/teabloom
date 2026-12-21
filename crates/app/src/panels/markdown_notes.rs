@@ -37,6 +37,7 @@ pub struct MarkdownNotesPanel {
     host: WidgetHostContext,
     focus_handle: FocusHandle,
     scope: NotesScope,
+    scope_initialized: bool,
     mode: NotesMode,
     editor: Entity<TextareaState>,
     synced_key: Option<(NotesScope, String)>,
@@ -50,11 +51,10 @@ pub struct MarkdownNotesPanel {
 impl MarkdownNotesPanel {
     pub fn new(host: WidgetHostContext, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let locale = current_locale(cx);
-        let initial_scope = host
-            .workspace
-            .upgrade()
-            .map(|ws| ws.read(cx).widgets_config().notes.last_scope)
-            .unwrap_or(NotesScope::Table);
+        // Never call `ws.read(cx)` / `ws.update(cx)` here: panels can be constructed
+        // synchronously inside an active `&mut WorkspaceView` update (e.g. `toggle_right_panel`
+        // or `DockArea::load`), where reading `WorkspaceView` panics with a reentrant borrow.
+        // `last_scope` is lazily synchronized on first render in `sync_from_workspace_if_needed`.
 
         let editor = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -134,7 +134,8 @@ impl MarkdownNotesPanel {
         Self {
             host,
             focus_handle: cx.focus_handle(),
-            scope: initial_scope,
+            scope: NotesScope::Table,
+            scope_initialized: false,
             mode: NotesMode::Preview,
             editor,
             synced_key: None,
@@ -160,13 +161,16 @@ impl MarkdownNotesPanel {
     fn sync_from_workspace_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = current_locale(cx);
         let table = self.active_table_name(cx);
-        let key = (self.scope, table.clone());
         let (stored_text, is_read_only) = self
             .host
             .workspace
             .upgrade()
             .map(|ws| {
                 let ws_ref = ws.read(cx);
+                if !self.scope_initialized {
+                    self.scope = ws_ref.widgets_config().notes.last_scope;
+                    self.scope_initialized = true;
+                }
                 (
                     ws_ref
                         .widgets_config()
@@ -176,6 +180,7 @@ impl MarkdownNotesPanel {
                 )
             })
             .unwrap_or_default();
+        let key = (self.scope, table.clone());
 
         let key_changed = self.synced_key.as_ref() != Some(&key);
         let external_updated = !key_changed
@@ -214,7 +219,48 @@ impl MarkdownNotesPanel {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn scope(&self) -> NotesScope {
+        self.scope
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_scope_for_test(
+        &mut self,
+        scope: NotesScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_scope(scope, window, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn editor_for_test(&self) -> Entity<TextareaState> {
+        self.editor.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_preview_mode_for_test(&mut self, preview: bool, cx: &mut Context<Self>) {
+        self.mode = if preview {
+            NotesMode::Preview
+        } else {
+            NotesMode::Edit
+        };
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_preview_for_test(&self) -> bool {
+        self.mode == NotesMode::Preview
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synced_text_for_test(&self) -> &str {
+        &self.synced_text
+    }
+
     fn set_scope(&mut self, scope: NotesScope, window: &mut Window, cx: &mut Context<Self>) {
+        self.scope_initialized = true;
         if self.scope == scope {
             return;
         }

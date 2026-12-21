@@ -713,3 +713,257 @@ pub(super) fn right_dock_contains_focus(area: &DockArea, window: &Window, cx: &A
     });
     focused
 }
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+    use teabloom_core::NotesScope;
+
+    use super::*;
+    use crate::i18n::I18n;
+    use crate::panels::register_builtin_panels;
+    use crate::runtime::TokioBridge;
+
+    #[gpui_kit::test]
+    fn toggle_all_right_panels_inside_workspace_update_without_reentrant_panic(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_shell::init(cx);
+            cx.set_global(I18n::from_config(None));
+            register_builtin_panels(cx);
+        });
+
+        let tokio = TokioBridge::new();
+        let window_handle = cx.add_window(move |window, cx| WorkspaceView::new(tokio, window, cx));
+
+        window_handle
+            .update(cx, |ws, window, cx| {
+                // Persist a non-default notes scope so we also verify lazy sync after open.
+                ws.widgets_config.notes.last_scope = NotesScope::Workspace;
+
+                // Close panels that are already open in the default layout so that toggling
+                // them back on actually constructs fresh panel instances via `WidgetFactory::create_panel`
+                // while `&mut WorkspaceView` is actively borrowed.
+                for pre_open in [PANEL_DETAIL_CARD, PANEL_SUMMARY_BAR] {
+                    if ws.is_panel_visible(pre_open, cx) {
+                        ws.toggle_right_panel(pre_open, window, cx);
+                    }
+                    assert!(
+                        !ws.is_panel_visible(pre_open, cx),
+                        "{pre_open} should be closed before fresh construction test"
+                    );
+                }
+
+                // Open every built-in right-side panel synchronously inside `&mut WorkspaceView`.
+                // Previously `MarkdownNotesPanel::new` called `ws.read(cx)` here and panicked
+                // with a GPUI reentrant entity borrow error.
+                let all_right_panels = [
+                    PANEL_MARKDOWN_NOTES,
+                    PANEL_CHART_WIDGET,
+                    PANEL_INVENTORY_ALERT,
+                    PANEL_DETAIL_CARD,
+                    PANEL_SUMMARY_BAR,
+                ];
+                for panel_name in all_right_panels {
+                    ws.toggle_right_panel(panel_name, window, cx);
+                    assert!(
+                        ws.is_panel_visible(panel_name, cx),
+                        "{panel_name} should be visible after toggle_right_panel"
+                    );
+                }
+
+                // Select Markdown Notes (it was moved to a background tab by later panels),
+                // then close it and reopen a fresh instance inside `&mut WorkspaceView`.
+                ws.toggle_right_panel(PANEL_MARKDOWN_NOTES, window, cx);
+                assert!(ws.is_panel_visible(PANEL_MARKDOWN_NOTES, cx));
+                ws.toggle_right_panel(PANEL_MARKDOWN_NOTES, window, cx);
+                assert!(!ws.is_panel_visible(PANEL_MARKDOWN_NOTES, cx));
+                ws.toggle_right_panel(PANEL_MARKDOWN_NOTES, window, cx);
+                assert!(ws.is_panel_visible(PANEL_MARKDOWN_NOTES, cx));
+            })
+            .expect("toggling all right panels inside WorkspaceView update must not panic");
+
+        cx.run_until_parked();
+
+        // Render the window outside `&mut WorkspaceView` and confirm `MarkdownNotesPanel`
+        // lazily restored `NotesScope::Workspace`.
+        let notes_panel = window_handle
+            .read_with(cx, |ws, cx| {
+                let loc = find_panel_by_name(ws.dock_area.read(cx), PANEL_MARKDOWN_NOTES, cx)
+                    .expect("MarkdownNotesPanel should exist in dock_area");
+                ws.dock_area
+                    .read(cx)
+                    .panel(loc.panel_id)
+                    .expect("panel view should exist")
+                    .view()
+                    .downcast::<MarkdownNotesPanel>()
+                    .expect("panel should downcast to MarkdownNotesPanel")
+            })
+            .expect("reading dock_area should succeed");
+
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            gpui_kit::test::TestWindowExt::render_frame(window, cx);
+        })
+        .expect("render_frame should succeed");
+
+        cx.read(|cx| {
+            assert_eq!(
+                notes_panel.read(cx).scope(),
+                NotesScope::Workspace,
+                "MarkdownNotesPanel should lazily sync last_scope on first render"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn markdown_notes_palette_open_scope_edit_preview_and_reopen_lifecycle(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_shell::init(cx);
+            cx.set_global(I18n::from_config(None));
+            register_builtin_panels(cx);
+        });
+
+        let tokio = TokioBridge::new();
+        let window_handle = cx.add_window(move |window, cx| WorkspaceView::new(tokio, window, cx));
+
+        // Open Markdown Notes via the Command Palette (`Cmd/Ctrl+K`) action path.
+        window_handle
+            .update(cx, |ws, window, cx| {
+                ws.run_palette_action(
+                    crate::command_palette::PaletteActionId::ToggleNotesPanel,
+                    window,
+                    cx,
+                );
+                assert!(ws.is_panel_visible(PANEL_MARKDOWN_NOTES, cx));
+            })
+            .expect("opening Markdown Notes from command palette must not panic");
+
+        cx.run_until_parked();
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            gpui_kit::test::TestWindowExt::render_frame(window, cx);
+        })
+        .expect("initial render after palette open should succeed");
+
+        let notes_panel = window_handle
+            .read_with(cx, |ws, cx| {
+                let loc = find_panel_by_name(ws.dock_area.read(cx), PANEL_MARKDOWN_NOTES, cx)
+                    .expect("MarkdownNotesPanel should exist");
+                ws.dock_area
+                    .read(cx)
+                    .panel(loc.panel_id)
+                    .expect("panel view should exist")
+                    .view()
+                    .downcast::<MarkdownNotesPanel>()
+                    .expect("panel should downcast to MarkdownNotesPanel")
+            })
+            .expect("panel lookup should succeed");
+
+        // Switch scope Table -> Workspace -> Table, edit markdown via the Textarea entity
+        // (matching real user input outside `MarkdownNotesPanel::update`), switch to Preview, and render.
+        let editor = cx.read(|cx| notes_panel.read(cx).editor_for_test());
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            notes_panel.update(cx, |panel, cx| {
+                panel.set_scope_for_test(NotesScope::Workspace, window, cx);
+                panel.set_preview_mode_for_test(false, cx);
+            });
+            editor.update(cx, |s, cx| {
+                gpui_kit::EntityInputHandler::replace_text_in_range(
+                    s,
+                    None,
+                    "# Workspace Note\n- item 1",
+                    window,
+                    cx,
+                );
+            });
+        })
+        .expect("workspace note edit should succeed");
+        cx.run_until_parked();
+
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            notes_panel.update(cx, |panel, cx| {
+                panel.set_preview_mode_for_test(true, cx);
+            });
+            gpui_kit::test::TestWindowExt::render_frame(window, cx);
+            notes_panel.update(cx, |panel, cx| {
+                panel.set_scope_for_test(NotesScope::Table, window, cx);
+                panel.set_preview_mode_for_test(false, cx);
+            });
+            editor.update(cx, |s, cx| {
+                gpui_kit::EntityInputHandler::replace_text_in_range(
+                    s,
+                    None,
+                    "**Table Note**",
+                    window,
+                    cx,
+                );
+            });
+        })
+        .expect("table note edit should succeed");
+        cx.run_until_parked();
+
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            notes_panel.update(cx, |panel, cx| {
+                panel.set_preview_mode_for_test(true, cx);
+            });
+            gpui_kit::test::TestWindowExt::render_frame(window, cx);
+        })
+        .expect("preview render should succeed");
+
+        cx.read(|cx| {
+            let p = notes_panel.read(cx);
+            assert_eq!(p.scope(), NotesScope::Table);
+            assert!(p.is_preview_for_test());
+            assert_eq!(p.synced_text_for_test(), "**Table Note**");
+        });
+
+        // Close and reopen Markdown Notes via Command Palette and verify persisted note & scope.
+        window_handle
+            .update(cx, |ws, window, cx| {
+                ws.run_palette_action(
+                    crate::command_palette::PaletteActionId::ToggleNotesPanel,
+                    window,
+                    cx,
+                );
+                assert!(!ws.is_panel_visible(PANEL_MARKDOWN_NOTES, cx));
+                ws.run_palette_action(
+                    crate::command_palette::PaletteActionId::ToggleNotesPanel,
+                    window,
+                    cx,
+                );
+                assert!(ws.is_panel_visible(PANEL_MARKDOWN_NOTES, cx));
+            })
+            .expect("closing and reopening Markdown Notes via command palette must not panic");
+
+        cx.run_until_parked();
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            gpui_kit::test::TestWindowExt::render_frame(window, cx);
+        })
+        .expect("reopen render_frame should succeed");
+
+        let reopened_panel = window_handle
+            .read_with(cx, |ws, cx| {
+                let loc = find_panel_by_name(ws.dock_area.read(cx), PANEL_MARKDOWN_NOTES, cx)
+                    .expect("reopened MarkdownNotesPanel should exist");
+                ws.dock_area
+                    .read(cx)
+                    .panel(loc.panel_id)
+                    .expect("reopened panel view should exist")
+                    .view()
+                    .downcast::<MarkdownNotesPanel>()
+                    .expect("reopened panel should downcast to MarkdownNotesPanel")
+            })
+            .expect("reopened panel lookup should succeed");
+
+        cx.read(|cx| {
+            let p = reopened_panel.read(cx);
+            assert_eq!(p.scope(), NotesScope::Table);
+            assert_eq!(p.synced_text_for_test(), "**Table Note**");
+            assert!(p.is_preview_for_test());
+        });
+    }
+}
