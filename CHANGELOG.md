@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-21
+
 ### Added
 - **WYSIWYG Markdown Text Columns**: Per-column `Enable Markdown` toggle for `Text` columns (metadata-only, no `ALTER TABLE`), clean single-line cell previews with expand icon, live Obsidian-style WYSIWYG editing inside `DetailCardPanel` (headings, bold/italic/code, clickable task checkboxes, multi-column support with flush-on-switch protection), and a centered Markdown Focus Modal with WYSIWYG / Raw Source toggle and `Esc` auto-save.
 - **In-App Changelog**: Embedded `CHANGELOG.md` viewer accessible offline from **Settings → General**, Command Palette (`Cmd/Ctrl+K`), the `Teabloom` menu, and the sidebar version badge.

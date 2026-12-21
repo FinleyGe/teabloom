@@ -1,6 +1,6 @@
 # Teabloom
 
-Native high-performance TreeGrid & structured data workspace built with **Rust + GPUI (`gpui-kit`) + QuickJS + PostgreSQL + MCP**.
+Native high-performance TreeGrid & structured data workspace built with **Rust + GPUI (`gpui-kit`) + QuickJS + SQLite / PostgreSQL + MCP**.
 
 ![Teabloom Workspace — Hierarchical Todo Tasks & QuickJS Formulas](assets/screenshot-main.png)
 
@@ -18,20 +18,22 @@ Native GPUI virtual scrolling over a 10,000-row, 4-level tree table with instant
 
 ![10,000-Row Stress Bench](assets/screenshot-stress.png)
 
-## What's in v0.1.0
+## What's in v0.2.0
 
-- **Full Schema & Table Management (UI + MCP)**: Create tables (`+ New`), add/drop physical & formula columns (`Schema`), drop tables with confirmation, and configure inline `−/+` atomic numeric steppers per column.
-- **Native Virtual-Scrolled TreeGrid**: Multi-level `parent_id` hierarchy with inline editing, CJK IME guard, sibling sorting, ancestor-preserving search filter, and interactive node reordering (`Alt+↑/↓`), indent/outdent (`Cmd/Ctrl + ] / [`), and parent picker in the Detail Card.
-- **Sandboxed QuickJS Formula Engine (`rquickjs`)**: Shared across both the desktop app (`teabloom`) and MCP server (`teabloom-mcp`), with 256 KB stack / 32 MB memory / 50 ms timeout limits, DAG dependency sorting & cycle detection, incremental tree-rollup recomputation (`children`, `parent`, `ref()`), and zero-cost short-circuiting on formula-free tables.
-- **Cross-Table `reference` Columns**: Display referenced labels (`↗ Acme Tea Co.`) and pick values inline via pills or in the Detail Card.
-- **Multi-Widget Linked Dock Workspace (`DockArea`)**:
-  - **TreeGrid Panel**: Virtual-scrolled hierarchical grid with inline editing & keyboard navigation.
-  - **Detail Card Panel**: Reactive inspector, inline editor, and tree parent mover linked via `SelectionChannel`.
-  - **Summary & QuickJS Formula Studio Panel**: Live table rollups plus interactive formula dry-run, save, and delete.
-  - Drag/split/rearrange tabs freely; layout changes are debounced and persisted to `teabloom_meta.pages`.
-- **PostgreSQL `LISTEN/NOTIFY` Live Sync + Local SWR Disk Cache**: 16 ms coalesced incremental row patching across multiple desktop windows and MCP writes, instant cold-start hydration from credential-safe SHA-256 disk cache (`~/.cache/teabloom` / `~/Library/Caches/teabloom`), blocking Skeleton / non-blocking Spinner loading states, and read-only offline cache fallback.
-- **In-App PostgreSQL Connection Settings**: Test and save `postgres://...` URLs directly from the sidebar (`Database Connection`) to `~/.config/teabloom/config.toml` (`0600` permissions).
-- **First-Class MCP Server (`teabloom-mcp`)**: Official Rust SDK (`rmcp`) exposing 14 tools (schema DDL + row/tree CRUD + QuickJS formulas) over `stdio` (default) and Streamable HTTP (`--http`) with Bearer auth.
+- **Local SQLite & PostgreSQL Backends + Multi-Workspace Profiles**: Start immediately with a zero-setup local single-file **SQLite** database (`sqlite://...`) or connect to **PostgreSQL 15+** with `LISTEN/NOTIFY` 16 ms live sync, credential-safe SHA-256 local SWR disk cache, and offline read-only fallback. Switch across multiple Workspace profiles with operator audit attribution, bilingual starter templates, and 4-step interactive onboarding.
+- **Native Virtual-Scrolled TreeGrid & Multi-View Projections**:
+  - **TreeGrid & Flat Grid**: Multi-level `parent_id` hierarchy with inline editing, CJK IME guard, active parent subtree highlighting, drag-and-drop row reordering with hover `+` quick-add child button, frozen primary column, persisted column widths, Excel-style fill handle, multi-row selection & batch operations, and direct TSV/Excel paste.
+  - **Kanban & Gantt Views**: Drag-and-drop Kanban lanes (with lane collapse and context menus) and interactive Gantt timeline scheduling (Day/Week/Month zoom, milestones, and descendant summary bars).
+  - **View Ergonomics**: Multi-column sort (up to 8 chained rules) with custom `single_select` option order, structured `AND`/`OR` filters, `single_select` Group By with column-aligned `Count`/`Sum`/`Avg` subtotals, **Duplicate View**, and **Lock View** (desktop + MCP).
+- **Rich Column Types & WYSIWYG Markdown**:
+  - **WYSIWYG Markdown `Text` Columns**: Per-column `Enable Markdown` toggle (metadata-only, no `ALTER TABLE`), clean single-line cell previews, live Obsidian-style WYSIWYG editing inside `DetailCardPanel`, and a centered Markdown Focus Modal with WYSIWYG / Raw Source toggle.
+  - **Practical Column Types**: Unified calendar **Date Picker**, safe `URL` columns, read-only system timestamps (`created_at` / `updated_at`), cross-table `reference` columns, inline `−/+` atomic numeric steppers, searchable select dropdowns with custom colors & conditional styling, and `Attachment` columns with optional S3-compatible object storage.
+- **Sandboxed QuickJS Formula Engine (`rquickjs`)**: Shared across desktop (`teabloom`) and MCP (`teabloom-mcp`) with 256 KB stack / 32 MB memory / 50 ms timeout limits, DAG cycle detection, recursive `descendants` rollups (`row`, `children`, `parent`, `descendants`, `ref()`), and zero-cost short-circuiting on formula-free tables.
+- **Linked Dock Workspace, Chart Widget & Plugin Host (`gpui-shell`)**:
+  - Draggable/splittable `DockArea` with **TreeGrid**, **Detail Card** (with row-level **Audit History & One-Click Rollback**), **Summary & Formula Studio**, and the built-in general-purpose **Chart Widget** (`ChartWidgetPanel`).
+  - Read-only **`gpui-shell` QuickJS Plugin Host** (`Settings → Plugins`) for custom Dock panels with minimal-privilege sandboxing.
+- **Command Palette, In-App Changelog & CSV/JSON Import–Export**: Global `Cmd/Ctrl+K` fuzzy search across actions/workspaces/tables/views/rows, embedded offline **In-App Changelog** viewer, RFC 4180 CSV (UTF-8 BOM) & JSON import/export with single-transaction Undo/Redo, Light/Dark/System themes, EN/`zh-CN` localization, and dual-platform releases (`macOS arm64` + `Linux x86_64`) with in-app update checks.
+- **First-Class MCP Server (`teabloom-mcp`) & Official Skills**: Official Rust SDK (`rmcp`) exposing **22 tools** (schema DDL, views, row/tree CRUD, atomic `batch_write_rows`, QuickJS formulas, and read-only `list_row_history`) over `stdio` and Streamable HTTP (`--http`) with Bearer auth, plus 5 portable Agent Skills in `skills/`.
 
 ## Quickstart
 
@@ -93,39 +95,48 @@ TEABLOOM_MCP_TOKEN="your-secret-token" \
 
 Clients send `Authorization: Bearer your-secret-token` to `http://127.0.0.1:8787/mcp`. (`TEABLOOM_MCP_TOKEN` is mandatory when binding a non-loopback address; on loopback `127.0.0.1`, omitting it logs a warning and accepts loopback-only requests.)
 
-#### Exposed MCP Tools (14)
+#### Exposed MCP Tools (22)
 
 | Tool | Description |
 |---|---|
 | `list_tables` | List all Teabloom tables and row counts |
-| `describe_table` | Inspect columns, types, reference targets, and formula expressions |
+| `describe_table` | Inspect columns, types, options (including `markdown`), reference targets, and formula expressions |
 | `create_table` | Create a new table atomically with typed physical and optional formula columns |
-| `add_column` | Add a new physical column (`text`, `integer`, `number`, `boolean`, `date`, `single_select`, `multi_select`, `reference`) |
+| `update_table_meta` | Update table display metadata |
+| `add_column` | Add a new physical column (`text`, `integer`, `number`, `boolean`, `date`, `url`, `single_select`, `multi_select`, `reference`, `attachment`, `created_at`, `updated_at`) |
+| `update_column` | Update column metadata, display options, choices order, or `markdown` flag |
 | `drop_column` | Drop a physical or formula column (refuses to drop the last remaining column) |
 | `drop_table` | Permanently delete a table and its metadata (requires `confirm: true`) |
-| `query_rows` | Filter, sort, and paginate rows with evaluated QuickJS formulas |
+| `list_views` | List saved views and their configuration (filters, multi-column `sorts`, `group_by`, `locked`, Kanban/Gantt config) |
+| `create_view` | Create a named view (`tree_grid`, `grid`, `kanban`, `gantt`) |
+| `update_view` | Update or lock/unlock a view configuration |
+| `delete_view` | Delete a view (rejects locked views) |
+| `query_rows` | Filter, multi-column sort, project columns, and paginate rows with evaluated QuickJS formulas |
 | `get_tree` | Fetch a nested JSON tree (or subtree from `root_id`) with evaluated formulas |
 | `create_row` | Insert a row (root or child via `parent_id`) |
 | `update_row` | Patch fields with optimistic locking (`expected_version`) |
 | `delete_row` | Delete a row with `reject`, `reparent`, or `cascade` child policy |
 | `move_node` | Reparent or reorder a tree node with cycle protection |
 | `adjust_numeric` | Concurrency-safe atomic `col = col + delta` with optional `min`/`max` bounds |
+| `batch_write_rows` | Execute 1–200 mixed row/tree mutations in one atomic transaction (with `client_ref`/`parent_ref`) |
 | `upsert_formula_column` | Validate, DAG-check, dry-run, and persist a QuickJS formula column |
+| `list_row_history` | Read-only row-level audit history with actor attribution and field diffs |
 
 ## Controls
 
-- **Double-click cell / `Enter`** (in TreeGrid): Start inline edit (typed text/number/date input with CJK IME guard, or inline choice pills for `single_select` / compact `reference` columns)
-- **`Esc`**: Cancel inline edit
+- **`Cmd/Ctrl + K`**: Open Global Command Palette (fuzzy search actions, workspaces, tables, views, rows, and Changelog)
+- **Double-click cell / `Enter` / `F2`** (in TreeGrid): Start inline edit (typed input with CJK IME guard, Date Picker, select pills, or Markdown Focus Modal on Markdown-enabled `Text` columns)
+- **`Esc`**: Cancel inline edit or close active modal/panel
 - **`Space`**: Toggle checkbox on boolean cells, or fold/unfold tree nodes on parent rows
 - **`Cmd/Ctrl + N` / `Cmd/Ctrl + Shift + N`**: Add sibling row / add child row
-- **`Cmd/Ctrl + Backspace`**: Delete selected row
-- **`Alt + ↑ / ↓`**: Move selected row up / down among siblings
-- **`Cmd/Ctrl + ]` / `Cmd/Ctrl + [`**: Indent (make child of previous sibling) / outdent selected row
+- **`Cmd/Ctrl + Backspace`**: Delete selected row(s)
+- **`Alt + ↑ / ↓`**: Move selected row(s) up / down among siblings
+- **`Cmd/Ctrl + ]` / `Cmd/Ctrl + [`**: Indent (make child of previous sibling) / outdent selected row(s)
 - **`Cmd/Ctrl + Q`**: Quit Teabloom
 - **Click chevron**: Expand / collapse tree subtree
-- **Column header click**: Sibling-level sort preserving tree hierarchy
-- **Filter box**: Real-time full-row search preserving ancestor hierarchy as dimmed context rows
-- **Drag Dock tabs / Reset Dock Layout**: Rearrange panels freely; layout persists automatically to PostgreSQL
+- **Sort panel / column header right-click**: Configure multi-column sorting (up to 8 rules) and custom `single_select` option order
+- **Filter box & Structured Filters**: Real-time full-row search and `AND`/`OR` field filters preserving ancestor hierarchy as dimmed context rows
+- **Drag Dock tabs / Reset Dock Layout**: Rearrange panels freely; layout persists automatically
 
 ## Tests
 

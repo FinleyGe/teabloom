@@ -4,7 +4,7 @@ layout: home
 hero:
   name: Teabloom
   text: Native TreeGrid & Structured Data Workspace
-  tagline: Built with Rust, GPUI, QuickJS, PostgreSQL, and first-class AI MCP — fast hierarchical tables that humans and AI agents share in real time.
+  tagline: Built with Rust, GPUI, QuickJS, SQLite / PostgreSQL, and first-class AI MCP — fast hierarchical tables that humans and AI agents share in real time.
   image:
     src: /icon.png
     alt: Teabloom
@@ -22,8 +22,8 @@ hero:
 features:
   - title: Native GPUI TreeGrid
     details: Virtual-scrolled multi-level hierarchies with smooth 10,000-row performance, drag-and-drop reordering, frozen primary columns, CJK IME safety, and multi-view Kanban & Gantt projections.
-  - title: Strongly Typed PostgreSQL
-    details: Every table is backed by real PostgreSQL columns with strict type validation, cross-table references, LISTEN/NOTIFY 16 ms live sync, and a credential-safe local SWR disk cache.
+  - title: Local SQLite & PostgreSQL
+    details: Start with a zero-setup single-file SQLite workspace or connect to PostgreSQL with LISTEN/NOTIFY 16 ms live sync, multi-workspace profiles, optional S3 attachments, and a credential-safe local SWR cache.
   - title: Sandboxed QuickJS Formulas
     details: Write JavaScript expressions over row, children, parent, descendants, and ref() with DAG cycle detection, bottom-up tree rollups, and strict 50 ms / 32 MB sandbox limits.
   - title: First-Class AI MCP & Skills

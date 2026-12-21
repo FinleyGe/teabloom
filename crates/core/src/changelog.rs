@@ -94,7 +94,9 @@ pub fn parse_changelog(markdown: &str) -> Vec<ChangelogRelease> {
                          release: &mut Option<ChangelogRelease>,
                          out: &mut Vec<ChangelogRelease>| {
         flush_section(item, section, release);
-        if let Some(rel) = release.take() {
+        if let Some(rel) = release.take()
+            && !rel.sections.is_empty()
+        {
             out.push(rel);
         }
     };
@@ -226,21 +228,27 @@ mod tests {
         let releases = embedded_changelog_releases();
         assert!(
             releases.len() >= 2,
-            "expected at least [Unreleased] and [0.1.0], got {}",
+            "expected at least [0.2.0] and [0.1.0], got {}",
             releases.len()
         );
 
-        let unreleased = releases
+        let v020 = releases
             .iter()
-            .find(|r| r.is_unreleased)
-            .expect("CHANGELOG.md should contain an [Unreleased] release");
+            .find(|r| r.version == "0.2.0")
+            .expect("CHANGELOG.md should contain [0.2.0]");
+        assert!(!v020.is_unreleased);
+        assert_eq!(v020.date.as_deref(), Some("2026-12-21"));
         assert!(
-            !unreleased.sections.is_empty(),
-            "[Unreleased] should contain at least one section"
+            v020.sections.iter().any(|s| s.category == ChangelogCategory::Added),
+            "[0.2.0] should contain an Added section"
         );
         assert!(
-            unreleased.sections.iter().any(|s| s.category == ChangelogCategory::Added),
-            "[Unreleased] should contain an Added section"
+            v020.sections.iter().any(|s| s.category == ChangelogCategory::Changed),
+            "[0.2.0] should contain a Changed section"
+        );
+        assert!(
+            v020.sections.iter().any(|s| s.category == ChangelogCategory::Fixed),
+            "[0.2.0] should contain a Fixed section"
         );
 
         let v010 = releases
@@ -279,6 +287,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn parse_changelog_skips_empty_unreleased_placeholder() {
+        let md = r#"
+# Changelog
+
+## [Unreleased]
+
+## [0.2.0] - 2026-12-21
+
+### Added
+- Official 0.2.0 release.
+"#;
+        let releases = parse_changelog(md);
+        assert_eq!(releases.len(), 1);
+        assert!(!releases[0].is_unreleased);
+        assert_eq!(releases[0].version, "0.2.0");
+        assert_eq!(releases[0].date.as_deref(), Some("2026-12-21"));
     }
 
     #[test]

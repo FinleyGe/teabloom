@@ -78,8 +78,8 @@ P2 第一波基座（P2-1 `WorkspaceStore` 抽象）已落地，解锁 P2 第二
   - 远期独立自托管服务端 API（`teabloom-server`）、多用户账户认证、应用层细粒度 RBAC 权限隔离与多租户存储扩展。
 - [x] **欢迎页与使用指引**（P2-3，`p2-3-welcome-templates-onboarding`）
   - 已交付：零 DB Migration 与零新增依赖，在 `crates/core/src/config.rs` 向后兼容扩展 `welcome_dismissed` / `onboarding_completed` 及独立原子持久化方法；新增 `crates/core/src/templates.rs` 内置 3 套中英双语开箱模板（`Todo` 任务树、`Inventory` 仓储物料库存、`ProjectManagement` 项目排期含 Kanban/Gantt 视图，统一 ASCII `snake_case` 物理列名、QuickJS 汇总公式零 `#ERR` 与 `resolve_unique_table_name` 重名后缀去重）；新增 `crates/app/src/workspace/welcome.rs` 实现无配置冷启动居中欢迎页（含连接 PostgreSQL / 本地单机 SQLite「即将推出」预留槽 / 体验演示模式 3 列入口 + 开箱模板库双模式一键建表与离线只读保护，老用户零打扰）以及右下角 4 步非阻塞交互式上手引导，完整接入原生菜单、`Cmd/Ctrl+K` 命令面板、`Settings → General` 与侧边栏入口并适配 Dark/Light 双主题与 EN/`zh-CN` 双语。
-- [ ] **图片/附件列与对象存储（可选 S3 依赖）**
-  - 按需接入 S3 兼容对象存储（作为 optional dependency，避免核心单机/PG 链路强绑定），支持图片/附件上传、缩略图预览与安全下载。
+- [x] **图片/附件列与对象存储（可选 S3 依赖）**（P2-4）
+  - 已交付：零 DB Migration、可选 `s3` Cargo feature（默认开启且 `--no-default-features` 可独立编译）落地 `ColType::Attachment`（`JSONB`）、纯 Rust AWS SigV4 `S3ObjectStore`、凭证安全本地缓存、设置页 S3 配置、表格微缩略图、详情卡多选上传、应用内大图预览与安全另存下载（详见上方 `## Next`）。
 - [x] **公开发布文档站（`website/`）**（P2-5a）
   - 已交付：在仓库根目录独立新建中英双语（EN `/` + `zh-CN` `/zh/`）VitePress 静态文档站 `website/`（与内部 `docs/` 与 Rust workspace 严格物理隔离），配置 Deep Tea Moss 品牌配色、Light/Dark 双主题与内置本地搜索（`provider: 'local'`），完整覆盖 Landing、快速开始、TreeGrid 与多视图、QuickJS 公式、批量操作/审计/小组件、22 个 MCP 工具与 3 客户端配置片段及 5 个官方 Skills，并补齐仅监听 `website/**` 与 `.github/workflows/docs.yml` 的 GitHub Pages 自动部署工作流。
 - [x] **插件扩展宿主（`gpui-shell`）**（P2-5b）

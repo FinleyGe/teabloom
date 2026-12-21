@@ -12,8 +12,8 @@ Prebuilt archives are published on [GitHub Releases](https://github.com/FinleyGe
 2. Unzip and drag `Teabloom.app` into `/Applications`.
 3. `Teabloom.app` bundles both the desktop client and `teabloom-mcp` inside the application bundle.
 
-::: tip In-App Updates on macOS
-Teabloom checks for updates silently on startup (throttled to once every 24 hours). You can also switch between **Stable** and **Nightly** channels or trigger an atomic self-update under **Settings → General**, or via the menu bar **Teabloom → Check for Updates…**.
+::: tip In-App Updates & Changelog
+Teabloom checks for updates silently on startup (throttled to once every 24 hours). Open **Settings → General**, the Command Palette (`Cmd/Ctrl + K`), or click the sidebar version badge (`v0.2.0`) to browse the offline **In-App Changelog**, switch between **Stable** and **Nightly** channels, or trigger an atomic self-update on macOS.
 :::
 
 ### Linux (`x86_64`)
@@ -38,12 +38,13 @@ Launch `teabloom` without configuring PostgreSQL to start immediately in local i
 - **Warehouse Inventory**: 4-level `Warehouse → Zone → Shelf → SKU` tree with inline `−/+` steppers, `supplier_id` references, and `total_value` / `stock_alert` formulas.
 - **Stress Bench (10,000 rows)**: 4-level tree table for testing virtual scrolling and ancestor-preserving search.
 
-## Connect to PostgreSQL
+## Local SQLite & PostgreSQL Backends
 
-When you are ready to persist data and sync live across desktop windows and AI agents, connect Teabloom to any PostgreSQL 15+ database using one of three methods:
+Teabloom supports **Local SQLite** (zero-setup single-file persistence), **PostgreSQL 15+** (multi-window `LISTEN/NOTIFY` live sync), and multiple named **Workspace Profiles** (`Settings → Workspaces`):
 
-1. **In-App Settings (Recommended)**: Open **Database Connection** in the sidebar (or **Settings → Connection**), enter your connection URL, test the connection, and save. Teabloom stores it in `~/.config/teabloom/config.toml` with `0600` permissions.
-2. **Configuration File**: Create `~/.config/teabloom/config.toml`:
+1. **Local SQLite (Out of the Box)**: Pick **Local SQLite** from the Welcome screen or **Settings → Database** (or set `database_url = "sqlite://~/.local/share/teabloom/default.db"`). Both `teabloom` and `teabloom-mcp` can share the same local SQLite file.
+2. **PostgreSQL in App Settings**: Open **Settings → Database** (or **Settings → Workspaces**), enter your `postgres://...` URL, test the connection, and save. Teabloom stores credentials in `~/.config/teabloom/config.toml` with `0600` permissions.
+3. **Configuration File / Environment Variable**:
 
 ```toml
 database_url = "postgres://<user>:<password>@<host>:5432/teabloom"

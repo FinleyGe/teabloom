@@ -21,7 +21,7 @@ if [[ ! -f "assets/icon.png" ]]; then
 fi
 
 CARGO_VERSION="$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"
-CARGO_VERSION="${CARGO_VERSION:-0.1.0}"
+CARGO_VERSION="${CARGO_VERSION:-0.2.0}"
 VERSION="${TEABLOOM_BUILD_VERSION:-$CARGO_VERSION}"
 if [[ -n "${TEABLOOM_BUILD_VERSION:-}" ]]; then
     export TEABLOOM_BUILD_VERSION
@@ -30,8 +30,9 @@ fi
 echo "Building Linux x86_64 release binaries (teabloom + teabloom-mcp) v${VERSION}..."
 cargo build --release -p teabloom-app -p teabloom-mcp
 
-APP_BIN="target/release/teabloom"
-MCP_BIN="target/release/teabloom-mcp"
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+APP_BIN="${TARGET_DIR}/release/teabloom"
+MCP_BIN="${TARGET_DIR}/release/teabloom-mcp"
 for required in "${APP_BIN}" "${MCP_BIN}"; do
     if [[ ! -x "${required}" ]]; then
         echo "Error: expected built executable not found: ${required}" >&2

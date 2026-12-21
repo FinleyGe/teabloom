@@ -37,13 +37,12 @@ Every row insert, update, delete, batch import, TSV paste, or MCP mutation is au
 - **Field Diffs & Batch IDs**: Captures `changed_fields`, `before_data`, `after_data`, and shared `batch_id` for bulk operations.
 - **One-Click Rollback (Desktop Only)**: Open any row in the **Detail Card** and switch to the **History** tab to inspect changes and roll back to a prior state. Rollback is schema-drift safe (ignores dropped columns and validates current types). MCP agents have read-only access via `list_row_history` and cannot trigger rollbacks.
 
-## Built-In Dock Widgets
+## Built-In Dock Widget & Plugin Host
 
-Teabloom's `DockArea` lets you drag, split, and persist workspace panels. In addition to the **TreeGrid**, **Detail Card**, and **Summary & Formula Studio** panels, three built-in Dock widgets are available:
+Teabloom's `DockArea` lets you drag, split, and persist workspace panels. In addition to the **TreeGrid**, **Detail Card** (including live WYSIWYG Markdown editing for Markdown-enabled `Text` columns), and **Summary & Formula Studio** panels, Teabloom provides:
 
-1. **Chart Card**: Live aggregation (`Count`, `Sum`, `Avg`) over the current view's visible rows (skips group headers and ignores `null` / `#ERR`). Switch between horizontal bar and vertical column charts, reuse `single_select` option colors, and automatically bucket long tails into **Top 10 + Other**.
-2. **Markdown Notes Card**: Lightweight Markdown notes (`#`–`###`, lists, task checkboxes, blockquotes, inline code, fenced code blocks) with **32 KiB** limit, CJK IME safety, and toggleable **Table-scoped** or **Workspace-scoped** storage.
-3. **Low-Stock Alert Card**: Automatically detects quantity/threshold columns (e.g. `qty` / `min_qty`) or compares against a fixed threshold (`≤` / `<`), scans all leaf rows (even those hidden by active filters), ranks shortages by severity (red / amber), and jumps straight to the affected row in TreeGrid + Detail Card on click.
+1. **Chart Card (`ChartWidgetPanel`)**: Built-in general-purpose chart widget with live aggregation (`Count`, `Sum`, `Avg`) over the current view's visible rows (skips group headers and ignores `null` / `#ERR`). Switch between horizontal bar and vertical column charts, reuse `single_select` option colors, and automatically bucket long tails into **Top 10 + Other**.
+2. **`gpui-shell` QuickJS Plugin Host (`Settings → Plugins`)**: Extend your Dock workspace with read-only sandboxed plugins (`gpui-shell.json`) that query tables, views, and current selection through `CoreService` without exposing raw database credentials or write access. Toggle plugins from **Settings → Plugins** or the status bar.
 
 ## Keyboard Shortcuts
 

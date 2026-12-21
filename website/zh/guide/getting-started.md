@@ -12,8 +12,8 @@ Teabloom 原生支持 **macOS（Apple Silicon arm64，macOS 13.0+）** 与 **Lin
 2. 解压后将 `Teabloom.app` 拖入 `/Applications`。
 3. `Teabloom.app` 内部同时打包了桌面客户端与 `teabloom-mcp` 可执行文件。
 
-::: tip macOS 应用内自动更新
-Teabloom 启动后会自动静默检查更新（24 小时节流）。你也可以在 **设置 → 通用（Settings → General）** 中切换 **Stable / Nightly** 频道并执行原子原地替换更新，或通过菜单栏 **Teabloom → 检查更新…** 手动触发。
+::: tip 应用内更新与更新日志（Changelog）
+Teabloom 启动后会自动静默检查更新（24 小时节流）。你可以在 **设置 → 通用（Settings → General）**、全局命令面板（`Cmd/Ctrl + K`）或点击侧边栏版本号徽标（`v0.2.0`）离线查看 **应用内更新日志（Changelog）**，切换 **Stable / Nightly** 频道并在 macOS 上执行原子原地替换更新。
 :::
 
 ### Linux（`x86_64`）
@@ -38,12 +38,13 @@ cd teabloom-*-linux-x86_64
 - **Warehouse Inventory（仓储库存）**：4 级 `仓库 → 库区 → 货架 → SKU` 树表，演示 `−/+` 原子步进器、`supplier_id` 跨表引用及 `total_value` / `stock_alert` 公式。
 - **Stress Bench（10,000 行压测）**：4 级万行树表，用于体验虚拟滚动与保留祖先路径的实时检索。
 
-## 连接 PostgreSQL
+## 本地 SQLite 与连接 PostgreSQL
 
-需要持久化存储，或在多个桌面窗口与 AI Agent 之间实时同步数据时，可通过以下任一方式连接 PostgreSQL 15+：
+Teabloom 同时支持 **本地单机 SQLite**（零配置单文件持久化）、**PostgreSQL 15+**（多窗口 `LISTEN/NOTIFY` 实时同步）与 **多工作区配置切换**（`设置 → 工作区`）：
 
-1. **应用内设置（推荐）**：在侧边栏打开 **数据库连接（Database Connection）**（或进入 **设置 → 连接**），填写连接串并测试保存。Teabloom 会以 `0600` 权限将其写入 `~/.config/teabloom/config.toml`。
-2. **配置文件**：手动创建 `~/.config/teabloom/config.toml`：
+1. **本地单机 SQLite（开箱即用）**：在欢迎页或 **设置 → 数据库** 一键启用本地 SQLite 文件（或配置 `database_url = "sqlite://~/.local/share/teabloom/default.db"`），`teabloom` 与 `teabloom-mcp` 可共用同一本地文件。
+2. **连接 PostgreSQL（应用内设置）**：进入 **设置 → 数据库**（或 **设置 → 工作区**），填写 `postgres://...` 连接串并测试保存。Teabloom 会以 `0600` 权限将其写入 `~/.config/teabloom/config.toml`。
+3. **配置文件 / 环境变量**：
 
 ```toml
 database_url = "postgres://<user>:<password>@<host>:5432/teabloom"

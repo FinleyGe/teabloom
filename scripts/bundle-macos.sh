@@ -10,7 +10,7 @@ if [[ ! -f "assets/AppIcon.icns" || ! -f "assets/icon.png" ]]; then
 fi
 
 CARGO_VERSION="$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"
-CARGO_VERSION="${CARGO_VERSION:-0.1.0}"
+CARGO_VERSION="${CARGO_VERSION:-0.2.0}"
 VERSION="${TEABLOOM_BUILD_VERSION:-$CARGO_VERSION}"
 if [[ -n "${TEABLOOM_BUILD_VERSION:-}" ]]; then
     export TEABLOOM_BUILD_VERSION

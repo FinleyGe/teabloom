@@ -22,12 +22,15 @@ Teabloom supports 8 physical column types plus virtual QuickJS formula columns:
 
 | Column Type | Highlights |
 | --- | --- |
-| `text` | Inline editing, automatic clickable URL detection (`https://` / `http://`), and optional default values. |
+| `text` | Inline editing, optional **WYSIWYG Markdown** (`Enable Markdown` toggle — clean single-line cell previews, live Obsidian-style editing in Detail Card, and centered Focus Modal with WYSIWYG / Raw Source toggle), and optional default values. |
+| `url` | Dedicated safe link column (`http` / `https` / `mailto`) with automatic `https://` completion and one-click external open. |
 | `integer` / `number` | Optional display units (e.g. `%`, `$`, `h`) and inline `−/+` atomic numeric steppers for concurrency-safe increments. |
 | `boolean` | One-click checkbox toggle (`Space`). |
 | `date` | Unified calendar **Date Picker** (ISO Monday-first 6×7 grid, quick month/year jump, keyboard navigation, Today/Clear) used consistently across grid cells, Detail Card, batch edits, and date filters. |
-| `single_select` / `multi_select` | Searchable dropdowns, instant on-the-fly option creation, and custom per-option background/text colors. |
+| `single_select` / `multi_select` | Searchable dropdowns, instant on-the-fly option creation, custom per-option colors, and custom option order sorting (with inline option reordering). |
 | `reference` | Cross-table foreign key displaying referenced labels (`↗ Acme Tea Co.`) with inline picker pills. |
+| `attachment` | Multi-file image/attachment uploads with optional S3-compatible object storage, grid thumbnails, in-app lightbox preview, and SHA-256 verified downloads. |
+| `created_at` / `updated_at` | Read-only virtual system timestamp columns projected directly from row audit timestamps. |
 | `formula` | Read-only virtual column evaluated in the sandboxed QuickJS engine. |
 
 Additional grid ergonomics:
@@ -42,13 +45,14 @@ Press `Cmd/Ctrl + K` anywhere in the workspace to open the Zed-style global Comm
 
 ## Conditional Formatting, Structured Filters & Group By
 
+- **Multi-Column Sort & Custom Option Order**: Chain up to 8 sort rules via the unified toolbar Sort panel or column header context menus, including custom option-order sorting for `single_select` columns.
 - **Conditional Formatting**: Define column-level or whole-row highlight rules (`=`, `≠`, contains, numeric/date comparisons, is true/false, is empty) with custom background color, text color, bold, and strikethrough.
 - **Structured Filters**: Combine field-level predicates across all column types with top-level `AND` / `OR` logic, closed date/number ranges (`Between`), and full-text search. In ungrouped TreeGrid mode, matching rows keep their ancestor chain visible as dimmed context rows.
-- **Group By**: Group rows by any `single_select` column into collapsible sections ordered by option definition (with an Uncategorized group at the bottom). Disabling Group By immediately restores your TreeGrid hierarchy and expanded state.
+- **Group By & Subtotals**: Group rows by any `single_select` column into collapsible sections ordered by option definition (with an Uncategorized group at the bottom) and column-aligned `Count` / `Sum` / `Avg` group header subtotals. Disabling Group By immediately restores your TreeGrid hierarchy and expanded state.
 
 ## Multi-View Projections
 
-Every table can save multiple named views with independent filters, sorting, hidden columns, and view types:
+Every table can save multiple named views with independent filters, sorting, hidden columns, and view types — plus one-click **Duplicate View** and **Lock View** (desktop + MCP) to prevent accidental configuration changes:
 
 - **TreeGrid & Flat Grid**: Switch between hierarchical tree mode and flat tabular mode while keeping all row relationships intact.
 - **Kanban Board**: Projects rows into lanes driven by a `single_select` column (plus an Unassigned lane). Drag cards across lanes to update status atomically with one-step Undo/Redo, collapse lanes into vertical strips, create cards inline with `+ New`, and use right-click context menus on cards, lanes, and canvas.
