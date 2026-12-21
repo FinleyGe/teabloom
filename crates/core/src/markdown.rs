@@ -261,7 +261,11 @@ fn parse_markdown_link(input: &str, open_bracket: usize) -> Option<(&str, usize)
     while j < bytes.len() {
         match bytes[j] {
             b'\\' if j + 1 < bytes.len() => {
-                j += 2;
+                if bytes[j + 1].is_ascii_punctuation() {
+                    j += 2;
+                } else {
+                    j += 1;
+                }
                 continue;
             }
             b'[' => depth += 1,
@@ -289,7 +293,11 @@ fn parse_markdown_link(input: &str, open_bracket: usize) -> Option<(&str, usize)
     while k < bytes.len() {
         match bytes[k] {
             b'\\' if k + 1 < bytes.len() => {
-                k += 2;
+                if bytes[k + 1].is_ascii_punctuation() {
+                    k += 2;
+                } else {
+                    k += 1;
+                }
                 continue;
             }
             b'(' => paren_depth += 1,
@@ -339,7 +347,11 @@ fn find_closing_delimiter(rest: &str, delim: &str, is_underscore: bool) -> Optio
     let mut i = 0usize;
     while i + dlen <= bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
+            if bytes[i + 1].is_ascii_punctuation() {
+                i += 2;
+            } else {
+                i += 1;
+            }
             continue;
         }
         if bytes[i] == b'`' {
@@ -464,5 +476,28 @@ mod tests {
         assert_eq!(strip_markdown_preview("", 50), "");
         assert_eq!(strip_markdown_preview("   \n\t\n  ", 50), "");
         assert_eq!(strip_markdown_preview("```\n```", 50), "");
+    }
+
+    #[test]
+    fn handles_backslash_before_multibyte_cjk_and_emoji_without_panic() {
+        assert_eq!(strip_markdown_preview("*foo\\中文*", 50), "foo\\中文");
+        assert_eq!(strip_markdown_preview("**hello\\😀**", 50), "hello\\😀");
+        assert_eq!(strip_markdown_preview("_a\\中_", 50), "a\\中");
+        assert_eq!(strip_markdown_preview("~~测\\试~~", 50), "测\\试");
+        assert_eq!(strip_markdown_preview("__粗\\体__", 50), "粗\\体");
+        assert_eq!(strip_markdown_preview("***三\\星🎉***", 50), "三\\星🎉");
+        assert_eq!(strip_markdown_preview("___下\\划🚀___", 50), "下\\划🚀");
+        assert_eq!(
+            strip_markdown_preview("*\\*转义星号\\中文*", 50),
+            "*转义星号\\中文"
+        );
+        assert_eq!(
+            strip_markdown_preview("[链接\\中文](https://example.com/路径\\😀)", 50),
+            "链接\\中文"
+        );
+        // Unclosed delimiters ending with backslash or backslash + multibyte char must not panic.
+        assert_eq!(strip_markdown_preview("*foo\\中文", 50), "*foo\\中文");
+        assert_eq!(strip_markdown_preview("**hello\\😀", 50), "**hello\\😀");
+        assert_eq!(strip_markdown_preview("*末尾\\", 50), "*末尾\\");
     }
 }
