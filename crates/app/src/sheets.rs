@@ -9,6 +9,7 @@ use teabloom_core::{
 
 use crate::date_picker::DatePickerState;
 use crate::i18n::{Locale, current_locale};
+use crate::markdown_editor::TeabloomMarkdownEditor;
 
 pub const PHYSICAL_COL_TYPES: &[ColType] = &[
     ColType::Text,
@@ -106,15 +107,28 @@ pub enum ActiveSheet {
     ViewForm(ViewForm),
     ExportTable(ExportTableForm),
     ImportTable(ImportTableForm),
+    MarkdownFocus(MarkdownFocusForm),
+}
+
+pub struct MarkdownFocusForm {
+    pub table_name: String,
+    pub row_id: RowId,
+    pub col_name: String,
+    pub row_title: String,
+    pub col_display_name: String,
+    pub editor: Entity<TeabloomMarkdownEditor>,
+    pub read_only: bool,
+    pub _subscriptions: Vec<Subscription>,
 }
 
 impl ActiveSheet {
     /// Returns the table name if this sheet is bound to a specific table's schema/snapshot
-    /// (such as `ExportTable` or `ImportTable`).
+    /// (such as `ExportTable`, `ImportTable`, or `MarkdownFocus`).
     pub fn bound_table_name(&self) -> Option<&str> {
         match self {
             ActiveSheet::ExportTable(f) => Some(&f.table_name),
             ActiveSheet::ImportTable(f) => Some(&f.table_name),
+            ActiveSheet::MarkdownFocus(f) => Some(&f.table_name),
             _ => None,
         }
     }
@@ -343,6 +357,7 @@ pub struct DraftColumnInput {
     pub choices_input: Entity<InputState>,
     pub ref_table: Option<String>,
     pub stepper: bool,
+    pub markdown: bool,
 }
 
 impl DraftColumnInput {
@@ -379,6 +394,7 @@ impl DraftColumnInput {
             choices_input,
             ref_table: default_ref,
             stepper: false,
+            markdown: false,
         }
     }
 
@@ -427,6 +443,9 @@ impl DraftColumnInput {
             }
             ColType::Integer | ColType::Number => {
                 options.stepper = self.stepper;
+            }
+            ColType::Text => {
+                options.markdown = self.markdown;
             }
             _ => {}
         }
@@ -589,6 +608,7 @@ pub struct QuickAddColumnForm {
     pub default_value_input: Entity<InputState>,
     pub ref_table: Option<String>,
     pub stepper: bool,
+    pub markdown: bool,
     pub error: Option<String>,
     pub submitting: bool,
     pub _subscriptions: Vec<Subscription>,
@@ -616,6 +636,7 @@ impl QuickAddColumnForm {
             default_value_input,
             ref_table: default_ref,
             stepper: false,
+            markdown: false,
             error: None,
             submitting: false,
             _subscriptions: Vec::new(),
@@ -682,6 +703,9 @@ impl QuickAddColumnForm {
             ColType::Integer | ColType::Number => {
                 options.stepper = self.stepper;
             }
+            ColType::Text => {
+                options.markdown = self.markdown;
+            }
             _ => {}
         }
 
@@ -742,6 +766,7 @@ pub struct EditColumnForm {
     pub default_value_input: Entity<InputState>,
     pub ref_table: Option<String>,
     pub stepper: bool,
+    pub markdown: bool,
     pub style_rules: Vec<ConditionalStyleRule>,
     pub draft_rule_op: StyleConditionOp,
     pub draft_rule_value_input: Entity<InputState>,
@@ -818,6 +843,7 @@ impl EditColumnForm {
             default_value_input,
             ref_table: col.options.ref_table.clone().or(default_ref),
             stepper: col.options.stepper,
+            markdown: col.options.markdown,
             style_rules: col.options.style_rules.clone(),
             draft_rule_op: if col.col_type == ColType::Boolean {
                 StyleConditionOp::IsTrue
@@ -947,6 +973,9 @@ impl EditColumnForm {
                 }
                 ColType::Integer | ColType::Number => {
                     options.stepper = self.stepper;
+                }
+                ColType::Text => {
+                    options.markdown = self.markdown;
                 }
                 _ => {}
             }
@@ -1909,7 +1938,64 @@ mod tests {
 
         // None selection remains None.
         let mut none_sel = None;
-        assert!(reorder_choice_up(&mut choices, &mut none_sel, 2));
+        assert!(reorder_choice_up(&mut choices, &mut none_sel, 1));
         assert_eq!(none_sel, None);
+    }
+
+    #[gpui_kit::test]
+    fn quick_add_and_edit_column_forms_wire_markdown_option_only_for_text(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(crate::i18n::I18n::from_config(Some("en")));
+        });
+        let window_cx = cx.add_empty_window();
+
+        window_cx.update(|window, cx| {
+            // QuickAddColumnForm: Text + markdown=true -> options.markdown=true
+            let mut add_form = QuickAddColumnForm::new(None, window, cx);
+            add_form
+                .display_name_input
+                .update(cx, |s, cx| s.set_value("Notes", window, cx));
+            add_form.col_type = ColType::Text;
+            add_form.markdown = true;
+            let def = add_form.build_column_def(cx).expect("valid Text column");
+            assert_eq!(def.col_type, ColType::Text);
+            assert!(def.options.markdown);
+
+            // QuickAddColumnForm: Integer + markdown=true -> ignored (options.markdown=false)
+            add_form.col_type = ColType::Integer;
+            let int_def = add_form.build_column_def(cx).expect("valid Integer column");
+            assert!(!int_def.options.markdown);
+
+            // EditColumnForm: toggling markdown on existing Text column keeps col_type=None
+            // (zero ALTER TABLE, metadata-only update).
+            let schema = ColumnSchema {
+                id: 1,
+                table_id: 1,
+                name: "notes".to_string(),
+                display_name: "Notes".to_string(),
+                col_type: ColType::Text,
+                is_formula: false,
+                formula_expr: None,
+                formula_version: 0,
+                options: ColumnOptions::default(),
+                width_px: 200.0,
+                position: 1,
+            };
+            let mut edit_form =
+                EditColumnForm::from_schema(&schema, None, EditColumnTab::General, window, cx);
+            assert!(!edit_form.markdown);
+            edit_form.markdown = true;
+            let patch = edit_form.build_patch(cx).expect("valid patch");
+            assert_eq!(patch.col_type, None, "toggling markdown must not ALTER TABLE");
+            assert!(patch.options.expect("options present").markdown);
+
+            edit_form.markdown = false;
+            let patch_off = edit_form.build_patch(cx).expect("valid patch");
+            assert_eq!(patch_off.col_type, None);
+            assert!(!patch_off.options.expect("options present").markdown);
+        });
     }
 }

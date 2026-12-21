@@ -42,6 +42,7 @@ assets::icon_assets!(
         CircleDot,
         ClipboardPaste,
         Clock,
+        Code,
         Copy,
         CopyPlus,
         CornerDownRight,
@@ -70,6 +71,7 @@ assets::icon_assets!(
         ListTree,
         Lock,
         LockOpen,
+        Maximize2,
         Moon,
         NotebookPen,
         Paperclip,
@@ -527,6 +529,8 @@ mod tests {
             IconName::PanelRight,
             IconName::FileText,
             IconName::ChartPie,
+            IconName::Code,
+            IconName::Maximize2,
         ];
 
         for icon in icons {

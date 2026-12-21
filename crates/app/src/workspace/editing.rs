@@ -202,12 +202,20 @@ impl WorkspaceView {
                 visible.row_id,
                 col.name.clone(),
                 col.col_type,
+                col.options.markdown,
                 ref_choice_count,
                 row.get(&col.name).clone(),
             )
         };
 
-        let (row_id, col_name, col_type, ref_choice_count, original_value) = info;
+        let (row_id, col_name, col_type, col_is_markdown, ref_choice_count, original_value) = info;
+
+        // Markdown-enabled Text columns open the centered WYSIWYG Focus Modal instead of
+        // squeezing multi-line Markdown into a 32px grid cell.
+        if col_type == ColType::Text && col_is_markdown {
+            self.open_markdown_focus_modal(row_id, col_name, window, cx);
+            return;
+        }
 
         // Attachment cells are managed via upload / DetailCardPanel rather than inline text input.
         if col_type == ColType::Attachment {
@@ -829,6 +837,196 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.commit_cell_value_keeping_editor(row_id, col_name, new_value, false, window, cx);
+    }
+
+    /// Commit a cell value only if `table_name` matches the currently active table, guarding
+    /// against cross-table contamination from late debounced editor callbacks.
+    pub fn commit_cell_value_for_table(
+        &mut self,
+        table_name: String,
+        row_id: RowId,
+        col_name: String,
+        new_value: CellValue,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if table_name != self.active_table_name {
+            return;
+        }
+        self.commit_cell_value_keeping_editor(row_id, col_name, new_value, false, window, cx);
+    }
+
+    /// Open the centered WYSIWYG Markdown Focus Modal for `(row_id, col_name)` on the active table.
+    /// Flushes any pending `DetailCardPanel` edits first so the modal always opens with the latest
+    /// single-source-of-truth text.
+    pub fn open_markdown_focus_modal(
+        &mut self,
+        row_id: RowId,
+        col_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_detail_card_markdown_editors(window, cx);
+        if matches!(self.active_sheet, Some(ActiveSheet::MarkdownFocus(_))) {
+            self.close_markdown_focus_modal(window, cx);
+        }
+        self.cancel_active_edit(window, cx);
+        self.close_column_popovers(cx);
+
+        let info = {
+            let table = self.table_state.read(cx);
+            let snap = &table.delegate().snapshot;
+            snap.schema.column_by_name(&col_name).and_then(|col| {
+                if col.is_virtual() || col.col_type != ColType::Text {
+                    return None;
+                }
+                let row = snap.row(row_id)?;
+                let primary_name = snap
+                    .schema
+                    .primary_column()
+                    .map(|c| c.name.as_str())
+                    .unwrap_or("title");
+                let row_title = row.get(primary_name).display_string().trim().to_string();
+                let row_title = if row_title.is_empty() {
+                    format!("#{row_id}")
+                } else {
+                    row_title
+                };
+                Some((
+                    snap.schema.name.clone(),
+                    row_title,
+                    col.display_name.clone(),
+                    row.get(&col_name).display_string(),
+                ))
+            })
+        };
+
+        let Some((table_name, row_title, col_display_name, initial_text)) = info else {
+            return;
+        };
+
+        let read_only = self.is_read_only();
+        let placeholder: gpui_kit::SharedString =
+            current_locale(cx).markdown_editor_placeholder().into();
+
+        let editor = cx.new(|cx| {
+            crate::markdown_editor::TeabloomMarkdownEditor::new(
+                crate::markdown_editor::MarkdownEditorOptions {
+                    initial_text,
+                    placeholder,
+                    mode: crate::markdown_editor::MarkdownEditorMode::Wysiwyg,
+                    read_only,
+                    debounce_ms: crate::markdown_editor::DEFAULT_DEBOUNCE_MS,
+                    font_size: gpui_kit::px(14.5),
+                    min_height: gpui_kit::px(420.0),
+                },
+                window,
+                cx,
+            )
+        });
+
+        let bound_table = table_name.clone();
+        let bound_col = col_name.clone();
+        let sub = cx.subscribe_in(
+            &editor,
+            window,
+            move |this, _ed, event: &crate::markdown_editor::MarkdownEditorEvent, window, cx| {
+                if let crate::markdown_editor::MarkdownEditorEvent::Changed(new_text) = event {
+                    if !this.is_read_only() {
+                        this.commit_cell_value_for_table(
+                            bound_table.clone(),
+                            row_id,
+                            bound_col.clone(),
+                            CellValue::Text(new_text.clone()),
+                            window,
+                            cx,
+                        );
+                        this.sync_detail_card_markdown_editor(
+                            &bound_table,
+                            row_id,
+                            &bound_col,
+                            new_text,
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                }
+            },
+        );
+
+        let obs = cx.observe(&editor, |_, _, cx| {
+            cx.notify();
+        });
+        let editor_to_focus = editor.clone();
+        self.active_sheet = Some(ActiveSheet::MarkdownFocus(
+            crate::sheets::MarkdownFocusForm {
+                table_name,
+                row_id,
+                col_name,
+                row_title,
+                col_display_name,
+                editor,
+                read_only,
+                _subscriptions: vec![sub, obs],
+            },
+        ));
+        window.defer(cx, move |window, cx| {
+            editor_to_focus.update(cx, |ed, cx| ed.focus(window, cx));
+        });
+        cx.notify();
+    }
+
+    /// Flush any unsaved edits in the Markdown Focus Modal, sync `DetailCardPanel`, close the
+    /// modal, and return keyboard focus to the grid.
+    pub fn close_markdown_focus_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ActiveSheet::MarkdownFocus(form)) = self.active_sheet.take() else {
+            return;
+        };
+        if !self.is_read_only()
+            && let Some(text) = form
+                .editor
+                .update(cx, |ed, cx| ed.flush_returning_text(window, cx))
+        {
+            self.commit_cell_value_for_table(
+                form.table_name.clone(),
+                form.row_id,
+                form.col_name.clone(),
+                CellValue::Text(text.clone()),
+                window,
+                cx,
+            );
+            self.sync_detail_card_markdown_editor(
+                &form.table_name,
+                form.row_id,
+                &form.col_name,
+                &text,
+                cx,
+            );
+        } else {
+            let final_text = form.editor.read(cx).last_committed_text().to_string();
+            self.sync_detail_card_markdown_editor(
+                &form.table_name,
+                form.row_id,
+                &form.col_name,
+                &final_text,
+                cx,
+            );
+        }
+        self.focus_grid(window, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_markdown_focus_mode(&mut self, cx: &mut Context<Self>) {
+        if let Some(ActiveSheet::MarkdownFocus(form)) = &self.active_sheet {
+            form.editor.update(cx, |ed, cx| {
+                ed.toggle_mode(cx);
+            });
+            cx.notify();
+        }
     }
 
     /// Atomically update one or more columns on a single row (e.g. Gantt bar drag updating

@@ -4932,6 +4932,58 @@ impl Locale {
     pub fn changelog_empty(self) -> &'static str {
         self.pick("No changelog entries found.", "暂无更新日志内容。")
     }
+
+    // ---- Markdown Text Column & Focus Modal ----
+
+    pub fn field_enable_markdown(self) -> &'static str {
+        self.pick("Enable Markdown", "启用 Markdown 富文本")
+    }
+
+    pub fn field_enable_markdown_hint(self) -> &'static str {
+        self.pick(
+            "Live WYSIWYG editor in Detail Card & Focus Modal; cell shows clean preview.",
+            "在详情卡与放大弹窗中启用所见即所得编辑，单元格展示单行干净预览。",
+        )
+    }
+
+    pub fn markdown_expand_btn(self) -> &'static str {
+        self.pick("Expand", "放大写作")
+    }
+
+    pub fn markdown_expand_tooltip(self) -> &'static str {
+        self.pick("Open Markdown focus editor", "打开放大写作弹窗")
+    }
+
+    pub fn markdown_mode_wysiwyg(self) -> &'static str {
+        self.pick("WYSIWYG", "所见即所得")
+    }
+
+    pub fn markdown_mode_source(self) -> &'static str {
+        self.pick("Source", "纯源码")
+    }
+
+    pub fn markdown_status_saved(self) -> &'static str {
+        self.pick("Saved", "已保存")
+    }
+
+    pub fn markdown_status_unsaved(self) -> &'static str {
+        self.pick("Unsaved…", "编辑中…")
+    }
+
+    pub fn markdown_status_readonly(self) -> &'static str {
+        self.pick("Read-only", "只读")
+    }
+
+    pub fn markdown_editor_placeholder(self) -> &'static str {
+        self.pick(
+            "Write Markdown… (# Heading, **bold**, - [ ] task)",
+            "输入 Markdown…（# 标题、**粗体**、- [ ] 任务）",
+        )
+    }
+
+    pub fn markdown_modal_esc_hint(self) -> &'static str {
+        self.pick("Esc to save & close", "按 Esc 自动保存并关闭")
+    }
 }
 
 fn truncate_display_width(s: &str, max_width: usize) -> String {
@@ -5576,5 +5628,60 @@ mod tests {
             Locale::ZhCn.notes_placeholder_workspace(),
             "编写工作区 Markdown 备注…"
         );
+    }
+
+    #[test]
+    fn markdown_text_column_and_focus_modal_labels_are_localized() {
+        let pairs: Vec<(&str, &str)> = vec![
+            (
+                Locale::En.field_enable_markdown(),
+                Locale::ZhCn.field_enable_markdown(),
+            ),
+            (
+                Locale::En.field_enable_markdown_hint(),
+                Locale::ZhCn.field_enable_markdown_hint(),
+            ),
+            (
+                Locale::En.markdown_expand_btn(),
+                Locale::ZhCn.markdown_expand_btn(),
+            ),
+            (
+                Locale::En.markdown_expand_tooltip(),
+                Locale::ZhCn.markdown_expand_tooltip(),
+            ),
+            (
+                Locale::En.markdown_mode_wysiwyg(),
+                Locale::ZhCn.markdown_mode_wysiwyg(),
+            ),
+            (
+                Locale::En.markdown_mode_source(),
+                Locale::ZhCn.markdown_mode_source(),
+            ),
+            (
+                Locale::En.markdown_status_saved(),
+                Locale::ZhCn.markdown_status_saved(),
+            ),
+            (
+                Locale::En.markdown_status_unsaved(),
+                Locale::ZhCn.markdown_status_unsaved(),
+            ),
+            (
+                Locale::En.markdown_status_readonly(),
+                Locale::ZhCn.markdown_status_readonly(),
+            ),
+            (
+                Locale::En.markdown_editor_placeholder(),
+                Locale::ZhCn.markdown_editor_placeholder(),
+            ),
+            (
+                Locale::En.markdown_modal_esc_hint(),
+                Locale::ZhCn.markdown_modal_esc_hint(),
+            ),
+        ];
+        for (en, zh) in pairs {
+            assert!(!en.is_empty());
+            assert!(!zh.is_empty());
+            assert_ne!(en, zh);
+        }
     }
 }

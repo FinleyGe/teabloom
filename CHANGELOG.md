@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **WYSIWYG Markdown Text Columns**: Per-column `Enable Markdown` toggle for `Text` columns (metadata-only, no `ALTER TABLE`), clean single-line cell previews with expand icon, live Obsidian-style WYSIWYG editing inside `DetailCardPanel` (headings, bold/italic/code, clickable task checkboxes, multi-column support with flush-on-switch protection), and a centered Markdown Focus Modal with WYSIWYG / Raw Source toggle and `Esc` auto-save.
 - **In-App Changelog**: Embedded `CHANGELOG.md` viewer accessible offline from **Settings → General**, Command Palette (`Cmd/Ctrl+K`), the `Teabloom` menu, and the sidebar version badge.
 - **Duplicate View & Lock View**: One-click view duplication with localized copy naming, plus view-level configuration locking across desktop UI and MCP (`locked` in `ViewConfig`).
 - **Multi-Column Sort & Custom SingleSelect Order**: Up to 8 chained sort rules with a unified toolbar Sort panel, column context menus, and custom option order sorting (with inline option reordering) for `SingleSelect` columns.
@@ -24,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Appearance & Localization**: Light, Dark, and System theme switching plus English and Simplified Chinese (`zh-CN`) localization.
 
 ### Changed
+- Removed the legacy table/workspace `MarkdownNotesPanel` shortcut from the status bar and default Command Palette in favor of per-column WYSIWYG Markdown `Text` fields (while preserving layout deserialization compatibility).
 - Replaced the inline top view creation form with a centered modal and moved the multi-select action bar to the bottom of the workspace.
 - Disabled accidental left-click column header sorting in favor of the unified Sort panel and column header context menu.
 - Abstracted storage behind `WorkspaceStore` and `InMemoryStore` so Demo, SQLite, and PostgreSQL backends share one `CoreService` domain boundary.

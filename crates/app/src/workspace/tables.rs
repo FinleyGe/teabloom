@@ -42,6 +42,12 @@ impl WorkspaceView {
             return;
         }
 
+        // Flush any dirty DetailCard Markdown editors to the outgoing table before switching away.
+        self.flush_detail_card_markdown_editors(window, cx);
+        if matches!(self.active_sheet, Some(ActiveSheet::MarkdownFocus(_))) {
+            self.close_markdown_focus_modal(window, cx);
+        }
+
         // Preserve current active table in memory cache before switching away.
         self.stash_active_snapshot_into_cache(cx);
 

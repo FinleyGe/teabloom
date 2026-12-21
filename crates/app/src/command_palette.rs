@@ -39,6 +39,9 @@ pub enum PaletteActionId {
     ToggleLeftSidebar,
     ToggleRightDock,
     ToggleChartPanel,
+    /// Retained for backward compatibility with persisted layouts and legacy tests;
+    /// removed from default Command Palette entries and status bar.
+    #[allow(dead_code)]
     ToggleNotesPanel,
     ToggleInventoryAlertPanel,
     ToggleRowNumbers,
@@ -351,12 +354,6 @@ const ACTION_SPECS: &[ActionSpec] = &[
     ActionSpec {
         id: PaletteActionId::ToggleChartPanel,
         aliases: "toggle chart widget bar column graph visualization 图表 条形图 柱状图 统计图",
-        shortcut_macos: None,
-        shortcut_other: None,
-    },
-    ActionSpec {
-        id: PaletteActionId::ToggleNotesPanel,
-        aliases: "toggle markdown notes widget memo sop readme doc 备注 笔记 说明 文档",
         shortcut_macos: None,
         shortcut_other: None,
     },

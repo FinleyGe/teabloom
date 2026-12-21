@@ -996,6 +996,69 @@ impl TreeGridDelegate {
                     .child(short_text)
                     .into_any_element()
             }
+            ColType::Text if col.options.markdown => {
+                let raw = value.display_string();
+                let preview = teabloom_core::strip_markdown_preview(&raw, 160);
+                let locale = current_locale(cx);
+                let tip = locale.markdown_expand_tooltip();
+                let color = if is_context_ancestor || preview.is_empty() {
+                    theme.muted_foreground
+                } else {
+                    theme.foreground
+                };
+                let ws_expand = self.workspace.clone();
+                let col_expand = col.name.clone();
+                let hover_bg = theme.secondary;
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(4.0))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_sm()
+                            .text_color(color)
+                            .child(preview),
+                    )
+                    .child(
+                        div()
+                            .id(("cell-md-expand", (row_id as usize) * 131 + col.id as usize))
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .text_color(theme.muted_foreground.opacity(0.8))
+                            .hover(move |s| s.bg(hover_bg))
+                            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                let _ = ws_expand.update(cx, |ws, cx| {
+                                    ws.open_markdown_focus_modal(
+                                        row_id,
+                                        col_expand.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            })
+                            .child(Icon::new(IconName::Maximize2).size(px(11.0))),
+                    )
+                    .into_any_element()
+            }
             ColType::Date | ColType::Text | ColType::Formula => {
                 let text = value.display_string();
                 let color = if is_context_ancestor {
@@ -4139,6 +4202,9 @@ pub fn icon_for_col_type(col_type: ColType, is_formula: bool) -> IconName {
 }
 
 pub fn col_type_icon(col: &ColumnSchema) -> IconName {
+    if !col.is_formula && col.col_type == ColType::Text && col.options.markdown {
+        return IconName::FileText;
+    }
     icon_for_col_type(col.col_type, col.is_formula)
 }
 

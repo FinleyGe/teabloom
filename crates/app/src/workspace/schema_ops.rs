@@ -130,6 +130,14 @@ impl WorkspaceView {
         }
     }
 
+    pub fn set_quick_add_col_markdown(&mut self, markdown: bool, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.quick_add_col_popover {
+            form.markdown = markdown;
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
     pub fn set_edit_col_type(&mut self, ty: ColType, cx: &mut Context<Self>) {
         if let Some(form) = &mut self.edit_col_popover {
             form.col_type = ty;
@@ -151,6 +159,14 @@ impl WorkspaceView {
     pub fn set_edit_col_stepper(&mut self, stepper: bool, cx: &mut Context<Self>) {
         if let Some(form) = &mut self.edit_col_popover {
             form.stepper = stepper;
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn set_edit_col_markdown(&mut self, markdown: bool, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.edit_col_popover {
+            form.markdown = markdown;
             self.table_state.update(cx, |_, cx| cx.notify());
             cx.notify();
         }

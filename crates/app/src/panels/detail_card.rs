@@ -30,6 +30,9 @@ use crate::date_picker::{
 };
 use crate::delegate::{col_type_icon, format_formula_display, format_timestamp_local_full};
 use crate::i18n::{Locale, current_locale};
+use crate::markdown_editor::{
+    DEFAULT_DEBOUNCE_MS, MarkdownEditorMode, MarkdownEditorOptions, TeabloomMarkdownEditor,
+};
 use crate::theme;
 use crate::widgets::{WidgetFactory, WidgetHostContext};
 
@@ -42,6 +45,13 @@ use super::PANEL_DETAIL_CARD;
 struct CachedFieldInput {
     input: Entity<InputState>,
     _sub: Subscription,
+}
+
+struct CachedMarkdownEditor {
+    table_name: String,
+    row_id: RowId,
+    col_name: String,
+    editor: Entity<TeabloomMarkdownEditor>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -57,7 +67,12 @@ pub struct DetailCardPanel {
     /// Cache key: `(table_name, row_id, row_version, col_names_sig, locale)` so `InputState`
     /// entities are never recreated during render, while schema DDL or language changes refresh.
     cached_key: Option<(String, RowId, i64, String, Locale)>,
+    /// Separate cache key for Markdown WYSIWYG editors: `(table_name, row_id, md_col_sig, locale)`.
+    /// Deliberately excludes `row_version` so our own debounced commit ACKs never recreate the
+    /// editor or drop cursor/focus.
+    markdown_cache_key: Option<(String, RowId, String, Locale)>,
     field_inputs: BTreeMap<String, CachedFieldInput>,
+    markdown_editors: BTreeMap<String, CachedMarkdownEditor>,
     select_search_inputs: BTreeMap<String, CachedFieldInput>,
     date_pickers: BTreeMap<String, Entity<DatePickerState>>,
     open_select_col: Option<String>,
@@ -92,7 +107,9 @@ impl DetailCardPanel {
             host,
             focus_handle: cx.focus_handle(),
             cached_key: None,
+            markdown_cache_key: None,
             field_inputs: BTreeMap::new(),
+            markdown_editors: BTreeMap::new(),
             select_search_inputs: BTreeMap::new(),
             date_pickers: BTreeMap::new(),
             open_select_col: None,
@@ -107,6 +124,81 @@ impl DetailCardPanel {
             _history_task: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Flush all dirty Markdown editors and return `(table_name, row_id, col_name, text)` commits
+    /// without touching `WorkspaceView` (safe to call from inside `&mut WorkspaceView`).
+    pub fn take_dirty_markdown_commits(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<(String, RowId, String, String)> {
+        let mut commits = Vec::new();
+        for cached in self.markdown_editors.values() {
+            if let Some(text) = cached
+                .editor
+                .update(cx, |ed, cx| ed.flush_returning_text(window, cx))
+            {
+                commits.push((
+                    cached.table_name.clone(),
+                    cached.row_id,
+                    cached.col_name.clone(),
+                    text,
+                ));
+            }
+        }
+        commits
+    }
+
+    /// Flush all dirty Markdown editors directly to `WorkspaceView` (only call when
+    /// `WorkspaceView` is NOT currently mutably borrowed, e.g. from `DetailCardPanel::render`
+    /// or tab switches).
+    pub fn flush_dirty_markdown_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let commits = self.take_dirty_markdown_commits(window, cx);
+        if commits.is_empty() {
+            return;
+        }
+        if let Some(ws) = self.host.workspace.upgrade() {
+            ws.update(cx, |ws, cx| {
+                for (table_name, row_id, col_name, text) in commits {
+                    ws.commit_cell_value_for_table(
+                        table_name,
+                        row_id,
+                        col_name,
+                        CellValue::Text(text),
+                        window,
+                        cx,
+                    );
+                }
+            });
+        }
+    }
+
+    /// Sync an external update (e.g. from the Markdown Focus Modal or Undo/Redo) into the matching
+    /// cached `DetailCardPanel` editor, cancelling any pending debounce to prevent stale overwrite.
+    pub fn sync_markdown_editor_from_external(
+        &mut self,
+        table_name: &str,
+        row_id: RowId,
+        col_name: &str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cached) = self.markdown_editors.get(col_name)
+            && cached.table_name == table_name
+            && cached.row_id == row_id
+        {
+            let text_owned = text.to_string();
+            cached.editor.update(cx, |ed, cx| {
+                ed.set_text(text_owned, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn markdown_editor_for_col(&self, col_name: &str) -> Option<Entity<TeabloomMarkdownEditor>> {
+        self.markdown_editors.get(col_name).map(|c| c.editor.clone())
     }
 
     fn reload_history(
@@ -456,7 +548,143 @@ impl DetailCardPanel {
         list.into_any_element()
     }
 
+    fn sync_markdown_editors_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = current_locale(cx);
+        let selected_row_id = self.host.selection.read(cx).active_row_id();
+        let is_read_only = self
+            .host
+            .workspace
+            .upgrade()
+            .map(|ws| ws.read(cx).is_read_only())
+            .unwrap_or(false);
+
+        let next_md_key = {
+            let table = self.host.table_state.read(cx);
+            let snap = &table.delegate().snapshot;
+            let md_sig = snap
+                .schema
+                .columns
+                .iter()
+                .filter(|c| !c.is_virtual() && c.col_type == ColType::Text && c.options.markdown)
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            selected_row_id.and_then(|rid| {
+                snap.row(rid)
+                    .map(|_| (snap.schema.name.clone(), rid, md_sig, locale))
+            })
+        };
+
+        if self.markdown_cache_key == next_md_key {
+            // Same (table, row, markdown schema, locale): keep existing editors alive to preserve
+            // cursor/focus, but sync `read_only` and any external updates (Undo/Redo, Focus Modal,
+            // realtime) when the editor is not actively dirty.
+            if let Some((_, row_id, _, _)) = &next_md_key {
+                let row_id = *row_id;
+                let latest_texts: Vec<(String, String)> = {
+                    let table = self.host.table_state.read(cx);
+                    let snap = &table.delegate().snapshot;
+                    let Some(row) = snap.row(row_id) else {
+                        return;
+                    };
+                    self.markdown_editors
+                        .keys()
+                        .map(|col_name| (col_name.clone(), row.get(col_name).display_string()))
+                        .collect()
+                };
+                for (col_name, snap_text) in latest_texts {
+                    if let Some(cached) = self.markdown_editors.get(&col_name) {
+                        cached.editor.update(cx, |ed, cx| {
+                            if ed.is_read_only() != is_read_only {
+                                ed.set_read_only(is_read_only, cx);
+                            }
+                            if !ed.is_dirty() && ed.last_committed_text() != snap_text {
+                                ed.set_text(snap_text, cx);
+                            }
+                        });
+                    }
+                }
+            }
+            return;
+        }
+
+        // Row, table, markdown column set, or locale changed: flush dirty editors to their
+        // original bound `(table_name, row_id, col_name)` BEFORE clearing so no draft is lost
+        // and no text can bleed into the newly selected row.
+        self.flush_dirty_markdown_editors(window, cx);
+        self.markdown_cache_key = next_md_key.clone();
+        self.markdown_editors.clear();
+
+        let Some((table_name, row_id, _, _)) = next_md_key else {
+            return;
+        };
+
+        let md_cols_and_vals: Vec<(String, String)> = {
+            let table = self.host.table_state.read(cx);
+            let snap = &table.delegate().snapshot;
+            let Some(row) = snap.row(row_id) else {
+                return;
+            };
+            snap.schema
+                .columns
+                .iter()
+                .filter(|c| !c.is_virtual() && c.col_type == ColType::Text && c.options.markdown)
+                .map(|c| (c.name.clone(), row.get(&c.name).display_string()))
+                .collect()
+        };
+
+        for (col_name, initial_text) in md_cols_and_vals {
+            let ws_cb = self.host.workspace.clone();
+            let bound_table = table_name.clone();
+            let bound_col = col_name.clone();
+            let placeholder: SharedString = locale.markdown_editor_placeholder().into();
+
+            let editor = cx.new(|cx| {
+                TeabloomMarkdownEditor::new(
+                    MarkdownEditorOptions {
+                        initial_text,
+                        placeholder,
+                        mode: MarkdownEditorMode::Wysiwyg,
+                        read_only: is_read_only,
+                        debounce_ms: DEFAULT_DEBOUNCE_MS,
+                        font_size: px(13.0),
+                        min_height: px(96.0),
+                    },
+                    window,
+                    cx,
+                )
+                .on_change(move |text, window, cx| {
+                    let next_text = text.to_string();
+                    let _ = ws_cb.update(cx, |ws, cx| {
+                        if !ws.is_read_only() {
+                            ws.commit_cell_value_for_table(
+                                bound_table.clone(),
+                                row_id,
+                                bound_col.clone(),
+                                CellValue::Text(next_text),
+                                window,
+                                cx,
+                            );
+                        }
+                    });
+                })
+            });
+
+            self.markdown_editors.insert(
+                col_name.clone(),
+                CachedMarkdownEditor {
+                    table_name: table_name.clone(),
+                    row_id,
+                    col_name,
+                    editor,
+                },
+            );
+        }
+    }
+
     fn sync_inputs_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_markdown_editors_if_needed(window, cx);
+
         let locale = current_locale(cx);
         let selected_row_id = self.host.selection.read(cx).active_row_id();
         let next_key = {
@@ -466,7 +694,7 @@ impl DetailCardPanel {
                 .schema
                 .columns
                 .iter()
-                .map(|c| format!("{}:{}", c.name, c.col_type.as_str()))
+                .map(|c| format!("{}:{}:{}", c.name, c.col_type.as_str(), c.options.markdown as u8))
                 .collect::<Vec<_>>()
                 .join(",");
             selected_row_id.and_then(|rid| {
@@ -511,6 +739,7 @@ impl DetailCardPanel {
                 .iter()
                 .filter(|c| {
                     !c.is_virtual()
+                        && !(c.col_type == ColType::Text && c.options.markdown)
                         && !matches!(
                             c.col_type,
                             ColType::Boolean
@@ -857,12 +1086,18 @@ impl Render for DetailCardPanel {
         for (col, val, ref_choices) in cols_with_data {
             let col_name = col.name.clone();
             let is_formula = col.is_formula || col.col_type == ColType::Formula;
+            let is_markdown_text = !is_formula && col.col_type == ColType::Text && col.options.markdown;
+            let ws_expand_md = self.host.workspace.clone();
+            let col_expand_md = col.name.clone();
             let label_row = h_flex()
                 .w_full()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .child(
                     h_flex()
+                        .min_w_0()
+                        .flex_1()
                         .items_center()
                         .gap(px(6.0))
                         .child(Icon::new(col_type_icon(&col)).size(px(12.0)).text_color(
@@ -874,22 +1109,45 @@ impl Render for DetailCardPanel {
                         ))
                         .child(
                             div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
                                 .text_xs()
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(theme.muted_foreground)
                                 .child(col.display_name.clone()),
                         ),
                 )
-                .child(
+                .child(if is_markdown_text {
+                    Button::new(("detail-md-expand", col.id as usize))
+                        .xsmall()
+                        .ghost()
+                        .icon(Icon::new(IconName::Maximize2).size(px(11.0)))
+                        .label(locale.markdown_expand_btn())
+                        .tooltip(locale.markdown_expand_tooltip())
+                        .on_click(move |_, window, cx| {
+                            let _ = ws_expand_md.update(cx, |ws, cx| {
+                                ws.open_markdown_focus_modal(
+                                    row_id,
+                                    col_expand_md.clone(),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        })
+                        .into_any_element()
+                } else {
                     div()
+                        .flex_shrink_0()
                         .text_xs()
                         .text_color(theme.muted_foreground.opacity(0.65))
                         .child(locale.col_type_label(if is_formula {
                             ColType::Formula
                         } else {
                             col.col_type
-                        })),
-                );
+                        }))
+                        .into_any_element()
+                });
 
             let editor_el = if is_formula {
                 match &val {
@@ -1922,6 +2180,34 @@ impl Render for DetailCardPanel {
                             })
                             .into_any_element()
                     }
+                    ColType::Text if col.options.markdown => {
+                        if let Some(cached) = self.markdown_editors.get(&col.name) {
+                            div()
+                                .id(("detail-md-box", col.id as usize))
+                                .w_full()
+                                .min_h(px(108.0))
+                                .max_h(px(320.0))
+                                .overflow_y_scroll()
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(if is_read_only {
+                                    theme.sidebar.opacity(0.45)
+                                } else {
+                                    theme.background
+                                })
+                                .px_2()
+                                .py(px(6.0))
+                                .child(cached.editor.clone())
+                                .into_any_element()
+                        } else {
+                            div()
+                                .text_sm()
+                                .text_color(theme.foreground)
+                                .child(val.display_string())
+                                .into_any_element()
+                        }
+                    }
                     _ => {
                         if let Some(cached) = self.field_inputs.get(&col.name) {
                             Input::new(&cached.input)
@@ -2280,6 +2566,7 @@ impl Render for DetailCardPanel {
                                             })
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 if this.active_tab != DetailTab::History {
+                                                    this.flush_dirty_markdown_editors(window, cx);
                                                     this.active_tab = DetailTab::History;
                                                     this.sync_history_if_needed(
                                                         &tbl_switch,

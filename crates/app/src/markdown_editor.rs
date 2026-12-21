@@ -452,6 +452,35 @@ impl TeabloomMarkdownEditor {
         true
     }
 
+    /// Flush any pending dirty edits without invoking `on_change` (returns `Some(committed_text)`
+    /// when a dirty edit was committed). Useful when the host (`WorkspaceView`) is already
+    /// mutably borrowed and will commit the returned text directly without re-entrant `update()`.
+    pub fn flush_returning_text(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.debounce_task = None;
+        if self.read_only {
+            self.dirty = false;
+            return None;
+        }
+        let is_composing = self
+            .editor
+            .update(cx, |ed, cx| ed.marked_text_range(window, cx).is_some());
+        if is_composing {
+            return None;
+        }
+        let current = self.editor.read(cx).text().to_string();
+        if current == self.last_committed_text {
+            self.dirty = false;
+            return None;
+        }
+        self.last_committed_text = current.clone();
+        self.dirty = false;
+        Some(current)
+    }
+
     /// Window-less flush for callers switching rows/tables outside a window callback.
     /// Returns `Some(committed_text)` when dirty edits were flushed.
     pub fn flush_if_dirty(&mut self, cx: &mut Context<Self>) -> Option<String> {

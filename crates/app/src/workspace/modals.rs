@@ -41,8 +41,8 @@ impl WorkspaceView {
             ActiveSheet::RenameTable(form) => {
                 Some(self.render_rename_table_sheet(form, locale, cx))
             }
-            // ViewForm renders as a centered full-window modal overlay via `render_view_form_modal`.
-            ActiveSheet::ViewForm(_) => None,
+            // ViewForm & MarkdownFocus render as centered full-window modal overlays.
+            ActiveSheet::ViewForm(_) | ActiveSheet::MarkdownFocus(_) => None,
             ActiveSheet::ExportTable(form) => {
                 if form.table_name != self.active_table_name {
                     return None;
@@ -78,6 +78,7 @@ impl WorkspaceView {
             let cur_type = draft.col_type;
             let cur_ref = draft.ref_table.clone();
             let cur_stepper = draft.stepper;
+            let cur_markdown = draft.markdown;
 
             let mut type_pills = h_flex().flex_wrap().gap_1();
             for &ty in ADDABLE_COL_TYPES {
@@ -193,6 +194,31 @@ impl WorkspaceView {
                     );
                 }
                 row_card = row_card.child(ref_pills);
+            } else if cur_type == ColType::Text {
+                row_card = row_card.child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Checkbox::new(("ct-markdown", idx))
+                                .checked(cur_markdown)
+                                .on_click(cx.listener(move |this, next, _, cx| {
+                                    if let Some(ActiveSheet::CreateTable(f)) =
+                                        &mut this.active_sheet
+                                        && let Some(c) = f.columns.get_mut(idx)
+                                    {
+                                        c.markdown = *next;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(locale.field_enable_markdown()),
+                        ),
+                );
             } else if cur_type.is_numeric() {
                 row_card = row_card.child(
                     h_flex()
@@ -517,6 +543,232 @@ impl WorkspaceView {
                 el.child(div().text_xs().text_color(err_color).child(msg))
             })
             .into_any_element()
+    }
+
+    pub(super) fn render_markdown_focus_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Some(ActiveSheet::MarkdownFocus(form)) = &self.active_sheet else {
+            return None;
+        };
+        if form.table_name != self.active_table_name {
+            return None;
+        }
+        let locale = current_locale(cx);
+        let theme = cx.theme().clone();
+        let is_dark = theme.is_dark();
+        let backdrop_bg = if is_dark {
+            hsla(0.0, 0.0, 0.0, 0.58)
+        } else {
+            hsla(0.0, 0.0, 0.0, 0.30)
+        };
+
+        let (editor_mode, is_dirty, is_read_only) = {
+            let ed = form.editor.read(cx);
+            (ed.mode(), ed.is_dirty(), ed.is_read_only() || form.read_only)
+        };
+        let is_wysiwyg = editor_mode == crate::markdown_editor::MarkdownEditorMode::Wysiwyg;
+        let row_title = form.row_title.clone();
+        let col_display_name = form.col_display_name.clone();
+        let editor = form.editor.clone();
+
+        let (status_label, status_color) = if is_read_only {
+            (locale.markdown_status_readonly(), theme.muted_foreground)
+        } else if is_dirty {
+            (
+                locale.markdown_status_unsaved(),
+                theme::warning_color(is_dark),
+            )
+        } else {
+            (locale.markdown_status_saved(), theme::live_accent(is_dark))
+        };
+
+        Some(
+            div()
+                .id("markdown-focus-modal-backdrop")
+                .key_context("TeabloomMarkdownFocusModal")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(backdrop_bg)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.close_markdown_focus_modal(window, cx);
+                    }),
+                )
+                .capture_action(cx.listener(
+                    |this, _: &zorite_editor::Dismiss, window, cx| {
+                        cx.stop_propagation();
+                        this.close_markdown_focus_modal(window, cx);
+                    },
+                ))
+                .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    if ev.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        this.close_markdown_focus_modal(window, cx);
+                    }
+                }))
+                .on_action(cx.listener(|_, _: &ToggleCommandPalette, _, cx| {
+                    cx.stop_propagation();
+                }))
+                .child(
+                    v_flex()
+                        .id("markdown-focus-modal-card")
+                        .w(px(780.0))
+                        .max_w(gpui_kit::relative(0.92))
+                        .h(px(620.0))
+                        .max_h(gpui_kit::relative(0.86))
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .shadow_lg()
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            // Modal header: Row title · Column name | Save status | WYSIWYG/Source | Close
+                            h_flex()
+                                .w_full()
+                                .px_4()
+                                .py_3()
+                                .border_b_1()
+                                .border_color(theme.border)
+                                .bg(theme.sidebar.opacity(0.45))
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap_2()
+                                        .overflow_hidden()
+                                        .child(
+                                            Icon::new(IconName::FileText)
+                                                .size(px(14.0))
+                                                .flex_shrink_0()
+                                                .text_color(theme.primary),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_sm()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(theme.foreground)
+                                                .child(row_title),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("·"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(6.0))
+                                                .py(px(1.5))
+                                                .rounded(px(4.0))
+                                                .bg(theme.secondary)
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(col_display_name),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(status_color.opacity(0.12))
+                                                .text_xs()
+                                                .text_color(status_color)
+                                                .child(status_label),
+                                        )
+                                        .child(
+                                            Button::new("btn-md-focus-mode-toggle")
+                                                .xsmall()
+                                                .outline()
+                                                .icon(Icon::new(if is_wysiwyg {
+                                                    IconName::Code
+                                                } else {
+                                                    IconName::Eye
+                                                }))
+                                                .label(if is_wysiwyg {
+                                                    locale.markdown_mode_source()
+                                                } else {
+                                                    locale.markdown_mode_wysiwyg()
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_markdown_focus_mode(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("btn-md-focus-close")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::Close)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.close_markdown_focus_modal(window, cx);
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("markdown-focus-modal-body")
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_y_scroll()
+                                .p_4()
+                                .bg(theme.background)
+                                .child(editor),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .px_4()
+                                .py_2()
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .bg(theme.sidebar.opacity(0.35))
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(locale.markdown_modal_esc_hint()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(if is_wysiwyg {
+                                            locale.markdown_mode_wysiwyg()
+                                        } else {
+                                            locale.markdown_mode_source()
+                                        }),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     pub(super) fn render_view_form_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {

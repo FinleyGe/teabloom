@@ -287,6 +287,9 @@ impl WorkspaceView {
                 right_dock_contains_focus(area, window, cx),
             )
         };
+        if was_open {
+            self.flush_detail_card_markdown_editors(window, cx);
+        }
         self.dock_area.update(cx, |area, cx| {
             area.toggle_dock(DockPlacement::Right, window, cx);
         });
@@ -314,6 +317,53 @@ impl WorkspaceView {
         self.toggle_right_panel(PANEL_DETAIL_CARD, window, cx);
     }
 
+    /// Return the live `DetailCardPanel` entity in `dock_area`, if currently mounted.
+    pub(super) fn detail_card_panel_entity(&self, cx: &App) -> Option<Entity<DetailCardPanel>> {
+        let loc = find_panel_by_name(self.dock_area.read(cx), PANEL_DETAIL_CARD, cx)?;
+        let view = self.dock_area.read(cx).panel(loc.panel_id)?.view();
+        view.downcast::<DetailCardPanel>().ok()
+    }
+
+    /// Flush all dirty Markdown editors in `DetailCardPanel` and commit them directly on `self`
+    /// without re-entrant borrows of `WorkspaceView`.
+    pub fn flush_detail_card_markdown_editors(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.detail_card_panel_entity(cx) else {
+            return;
+        };
+        let commits = panel.update(cx, |p, cx| p.take_dirty_markdown_commits(window, cx));
+        for (table_name, row_id, col_name, text) in commits {
+            self.commit_cell_value_for_table(
+                table_name,
+                row_id,
+                col_name,
+                teabloom_core::CellValue::Text(text),
+                window,
+                cx,
+            );
+        }
+    }
+
+    /// Push an external cell text update (e.g. from the Markdown Focus Modal) into the matching
+    /// `DetailCardPanel` editor, cancelling any pending debounce timer.
+    pub(super) fn sync_detail_card_markdown_editor(
+        &self,
+        table_name: &str,
+        row_id: teabloom_core::RowId,
+        col_name: &str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(panel) = self.detail_card_panel_entity(cx) {
+            panel.update(cx, |p, cx| {
+                p.sync_markdown_editor_from_external(table_name, row_id, col_name, text, cx);
+            });
+        }
+    }
+
     pub(super) fn toggle_right_panel(
         &mut self,
         panel_name: &'static str,
@@ -323,6 +373,9 @@ impl WorkspaceView {
         let existing = find_panel_by_name(self.dock_area.read(cx), panel_name, cx);
         if let Some(loc) = existing {
             if loc.is_visible {
+                if panel_name == PANEL_DETAIL_CARD {
+                    self.flush_detail_card_markdown_editors(window, cx);
+                }
                 let had_focus = self
                     .dock_area
                     .read(cx)
@@ -965,5 +1018,294 @@ mod tests {
             assert_eq!(p.synced_text_for_test(), "**Table Note**");
             assert!(p.is_preview_for_test());
         });
+    }
+
+    #[gpui_kit::test]
+    fn markdown_text_columns_detail_card_flush_focus_modal_undo_and_readonly(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_shell::init(cx);
+            zorite_editor::bind_keys(cx);
+            cx.set_global(I18n::from_config(Some("en")));
+            register_builtin_panels(cx);
+        });
+
+        let tokio = TokioBridge::new();
+        let window_handle = cx.add_window(move |window, cx| WorkspaceView::new(tokio, window, cx));
+        cx.run_until_parked();
+
+        // 1. Add two independent Markdown-enabled Text columns to the active demo table.
+        let (row_a, row_b) = window_handle
+            .update(cx, |ws, window, cx| {
+                // Ensure DetailCardPanel is visible.
+                ws.open_detail_panel(window, cx);
+
+                // Enable markdown on two Text columns via CoreService-backed quick-add flow.
+                for (title, col_name) in [("Spec Notes", "spec_notes"), ("Runbook", "runbook")] {
+                    ws.open_quick_add_column(window, cx);
+                    if let Some(form) = ws.quick_add_col_popover.as_mut() {
+                        form.display_name_input
+                            .update(cx, |s, cx| s.set_value(title, window, cx));
+                        form.col_type = teabloom_core::ColType::Text;
+                        form.markdown = true;
+                    }
+                    ws.submit_quick_add_column(window, cx);
+                    let _ = col_name;
+                }
+
+                let snap = &ws.table_state.read(cx).delegate().snapshot;
+                let r0 = snap.tree.visible_rows[0].row_id;
+                let r1 = snap.tree.visible_rows[1].row_id;
+                (r0, r1)
+            })
+            .expect("setup markdown columns should succeed");
+
+        // Wait for async add_column tasks to settle (let Tokio finish before polling GPUI TestScheduler).
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            cx.run_until_parked();
+            let ready = window_handle
+                .read_with(cx, |ws, cx| {
+                    let schema = &ws.table_state.read(cx).delegate().snapshot.schema;
+                    schema
+                        .column_by_name("spec_notes")
+                        .is_some_and(|c| c.options.markdown)
+                        && schema
+                            .column_by_name("runbook")
+                            .is_some_and(|c| c.options.markdown)
+                })
+                .unwrap_or(false);
+            if ready {
+                break;
+            }
+        }
+
+        // Select row_a and render so DetailCardPanel mounts both Markdown editors.
+        window_handle
+            .update(cx, |ws, _window, cx| {
+                let schema = &ws.table_state.read(cx).delegate().snapshot.schema;
+                assert!(schema.column_by_name("spec_notes").unwrap().options.markdown);
+                assert!(schema.column_by_name("runbook").unwrap().options.markdown);
+                let tbl = ws.active_table_name.clone();
+                ws.selection
+                    .update(cx, |s, cx| s.set_selection(tbl, Some(row_a), cx));
+            })
+            .expect("select row_a should succeed");
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            gpui_kit::test::TestWindowExt::render_frame(window, cx);
+        })
+        .expect("render_frame after select row_a should succeed");
+        cx.run_until_parked();
+
+        // 2. Verify DetailCardPanel mounted TWO independent TeabloomMarkdownEditor instances.
+        let (ed_spec, ed_runbook) = window_handle
+            .read_with(cx, |ws, cx| {
+                let panel = ws
+                    .detail_card_panel_entity(cx)
+                    .expect("DetailCardPanel should be mounted");
+                let p = panel.read(cx);
+                (
+                    p.markdown_editor_for_col("spec_notes")
+                        .expect("spec_notes markdown editor should exist"),
+                    p.markdown_editor_for_col("runbook")
+                        .expect("runbook markdown editor should exist"),
+                )
+            })
+            .expect("lookup markdown editors should succeed");
+
+        // 3. Edit dirty text in DetailCardPanel (without blur or debounce) and switch to row_b.
+        //    Must flush to row_a and NEVER bleed into row_b!
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            ed_spec.update(cx, |ed, cx| {
+                ed.editor().update(cx, |state, cx| {
+                    state.set_text("# Row A Spec\n- [ ] Ship it".to_string(), cx);
+                });
+            });
+            ed_runbook.update(cx, |ed, cx| {
+                ed.editor().update(cx, |state, cx| {
+                    state.set_text("**Runbook A**".to_string(), cx);
+                });
+            });
+            gpui_kit::test::TestWindowExt::render_frame(window, cx);
+        })
+        .expect("dirty edit on row_a should succeed");
+
+        // Switch selection directly to row_b while editors are still dirty.
+        window_handle
+            .update(cx, |ws, _window, cx| {
+                let tbl = ws.active_table_name.clone();
+                ws.selection
+                    .update(cx, |s, cx| s.set_selection(tbl, Some(row_b), cx));
+            })
+            .expect("select row_b should succeed");
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            gpui_kit::test::TestWindowExt::render_frame(window, cx);
+        })
+        .expect("render_frame on row_b should flush row_a");
+        for _ in 0..5 {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            cx.run_until_parked();
+        }
+
+        window_handle
+            .read_with(cx, |ws, cx| {
+                let snap = &ws.table_state.read(cx).delegate().snapshot;
+                let a_spec = snap.row(row_a).unwrap().get("spec_notes").display_string();
+                let a_runbook = snap.row(row_a).unwrap().get("runbook").display_string();
+                let b_spec = snap.row(row_b).unwrap().get("spec_notes").display_string();
+                assert_eq!(a_spec, "# Row A Spec\n- [ ] Ship it");
+                assert_eq!(a_runbook, "**Runbook A**");
+                assert_eq!(b_spec, "", "dirty draft from row_a must never bleed into row_b");
+            })
+            .expect("row_a persisted and row_b clean");
+
+        // 4. Switch back to row_a, make a dirty edit in DetailCard, then open Markdown Focus Modal.
+        //    Opening the modal must flush DetailCard first, isolate shortcuts (active_sheet.is_some()),
+        //    support WYSIWYG <-> RawSource toggle, save on close, and sync back to DetailCard.
+        window_handle
+            .update(cx, |ws, _window, cx| {
+                let tbl = ws.active_table_name.clone();
+                ws.selection
+                    .update(cx, |s, cx| s.set_selection(tbl, Some(row_a), cx));
+            })
+            .expect("switch back to row_a");
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            gpui_kit::test::TestWindowExt::render_frame(window, cx);
+        })
+        .expect("render_frame back on row_a");
+
+        window_handle
+            .update(cx, |ws, window, cx| {
+                let panel = ws.detail_card_panel_entity(cx).unwrap();
+                let ed = panel.read(cx).markdown_editor_for_col("spec_notes").unwrap();
+                ed.update(cx, |e, cx| {
+                    e.editor().update(cx, |s, cx| {
+                        s.set_text("# Row A Draft Before Modal".to_string(), cx);
+                    });
+                });
+                ws.open_markdown_focus_modal(row_a, "spec_notes".to_string(), window, cx);
+                assert!(ws.active_sheet.is_some(), "modal must set active_sheet for shortcut isolation");
+                let modal_ed = match &ws.active_sheet {
+                    Some(crate::sheets::ActiveSheet::MarkdownFocus(f)) => f.editor.clone(),
+                    _ => panic!("expected MarkdownFocus active_sheet"),
+                };
+                assert_eq!(modal_ed.read(cx).text(cx), "# Row A Draft Before Modal");
+
+                // Toggle WYSIWYG -> RawSource -> WYSIWYG.
+                assert_eq!(
+                    modal_ed.read(cx).mode(),
+                    crate::markdown_editor::MarkdownEditorMode::Wysiwyg
+                );
+                ws.toggle_markdown_focus_mode(cx);
+                assert_eq!(
+                    modal_ed.read(cx).mode(),
+                    crate::markdown_editor::MarkdownEditorMode::RawSource
+                );
+                ws.toggle_markdown_focus_mode(cx);
+                assert_eq!(
+                    modal_ed.read(cx).mode(),
+                    crate::markdown_editor::MarkdownEditorMode::Wysiwyg
+                );
+
+                // Edit inside modal, then close via real Esc keystroke (even while zorite-editor
+                // is focused and binds `escape` -> `zorite_editor::Dismiss`).
+                modal_ed.update(cx, |e, cx| {
+                    e.editor().update(cx, |s, cx| {
+                        s.set_text("# Saved From Modal\n**Bold**".to_string(), cx);
+                    });
+                });
+            })
+            .expect("modal edit should succeed");
+
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window_handle.into(), "escape");
+        cx.run_until_parked();
+
+        window_handle
+            .read_with(cx, |ws, _cx| {
+                assert!(
+                    ws.active_sheet.is_none(),
+                    "Esc must flush and close Markdown Focus Modal even when zorite-editor is focused"
+                );
+            })
+            .expect("modal should be closed after Esc");
+
+        for _ in 0..5 {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            cx.run_until_parked();
+        }
+
+        window_handle
+            .read_with(cx, |ws, cx| {
+                let snap = &ws.table_state.read(cx).delegate().snapshot;
+                assert_eq!(
+                    snap.row(row_a).unwrap().get("spec_notes").display_string(),
+                    "# Saved From Modal\n**Bold**"
+                );
+                let panel = ws.detail_card_panel_entity(cx).unwrap();
+                let ed = panel.read(cx).markdown_editor_for_col("spec_notes").unwrap();
+                assert_eq!(ed.read(cx).text(cx), "# Saved From Modal\n**Bold**");
+                assert!(!ed.read(cx).is_dirty());
+            })
+            .expect("modal save synced to snapshot and DetailCard");
+
+        // 5. Undo (Cmd/Ctrl+Z) restores previous value and syncs DetailCard.
+        window_handle
+            .update(cx, |ws, window, cx| {
+                ws.perform_undo(window, cx);
+            })
+            .expect("undo should succeed");
+        for _ in 0..5 {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            cx.run_until_parked();
+        }
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            gpui_kit::test::TestWindowExt::render_frame(window, cx);
+        })
+        .expect("render_frame after undo should succeed");
+        window_handle
+            .read_with(cx, |ws, cx| {
+                let snap = &ws.table_state.read(cx).delegate().snapshot;
+                assert_eq!(
+                    snap.row(row_a).unwrap().get("spec_notes").display_string(),
+                    "# Row A Draft Before Modal"
+                );
+                let panel = ws.detail_card_panel_entity(cx).unwrap();
+                let ed = panel.read(cx).markdown_editor_for_col("spec_notes").unwrap();
+                assert_eq!(ed.read(cx).text(cx), "# Row A Draft Before Modal");
+            })
+            .expect("undo restored previous markdown value");
+
+        // 6. Legacy ToggleNotesPanel is removed from default Command Palette entries.
+        let default_items = crate::command_palette::filter_static_items(
+            "",
+            crate::i18n::Locale::En,
+            crate::command_palette::PaletteActionContext {
+                has_active_table: true,
+                is_read_only: false,
+                is_blocking_grid: false,
+                is_tree_view: true,
+                is_kanban_view: false,
+                is_view_locked: false,
+                can_undo: true,
+                can_redo: false,
+                is_macos: false,
+            },
+            &[],
+            "",
+            &[],
+            None,
+        );
+        assert!(
+            !default_items.iter().any(|item| matches!(
+                item.command,
+                crate::command_palette::PaletteCommand::Action(
+                    crate::command_palette::PaletteActionId::ToggleNotesPanel
+                )
+            )),
+            "legacy ToggleNotesPanel must not appear in default Command Palette entries"
+        );
     }
 }

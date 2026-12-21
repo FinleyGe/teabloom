@@ -183,6 +183,7 @@ pub(super) fn render_quick_add_col_popover(
         cur_type,
         cur_ref,
         cur_stepper,
+        cur_markdown,
         submitting,
         error_text,
         available_tables,
@@ -199,6 +200,7 @@ pub(super) fn render_quick_add_col_popover(
             form.col_type,
             form.ref_table.clone(),
             form.stepper,
+            form.markdown,
             form.submitting,
             form.error.clone(),
             ws_ref.available_table_names(),
@@ -224,6 +226,7 @@ pub(super) fn render_quick_add_col_popover(
     );
 
     let ws_stepper = ws.clone();
+    let ws_markdown = ws.clone();
     let ws_submit = ws.clone();
 
     v_flex()
@@ -310,6 +313,46 @@ pub(super) fn render_quick_add_col_popover(
                             .child(locale.field_reference_target()),
                     )
                     .child(ref_pills),
+            )
+        })
+        .when(cur_type == ColType::Text, |el| {
+            el.child(
+                v_flex()
+                    .w_full()
+                    .gap(px(3.0))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                Checkbox::new("qac-pop-markdown")
+                                    .checked(cur_markdown)
+                                    .disabled(submitting)
+                                    .on_click(cx.listener(move |_state, next, _, cx| {
+                                        let _ = ws_markdown.update(cx, |ws, cx| {
+                                            ws.set_quick_add_col_markdown(*next, cx);
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child(locale.field_enable_markdown()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_size(px(10.5))
+                            .text_color(theme.muted_foreground)
+                            .child(locale.field_enable_markdown_hint()),
+                    ),
             )
         })
         .when(cur_type.is_numeric(), |el| {
@@ -437,6 +480,7 @@ pub(super) fn render_edit_col_popover(
         cur_type,
         cur_ref,
         cur_stepper,
+        cur_markdown,
         style_rules,
         draft_rule_op,
         draft_rule_value_input,
@@ -468,6 +512,7 @@ pub(super) fn render_edit_col_popover(
             form.col_type,
             form.ref_table.clone(),
             form.stepper,
+            form.markdown,
             form.style_rules.clone(),
             form.draft_rule_op,
             form.draft_rule_value_input.clone(),
@@ -540,6 +585,7 @@ pub(super) fn render_edit_col_popover(
                 None
             };
             let ws_stepper = ws.clone();
+            let ws_markdown = ws.clone();
 
             v_flex()
                 .w_full()
@@ -649,6 +695,46 @@ pub(super) fn render_edit_col_popover(
                                     .child(locale.field_reference_target()),
                             )
                             .child(ref_pills),
+                    )
+                })
+                .when(!is_formula && cur_type == ColType::Text, |el| {
+                    el.child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(3.0))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        Checkbox::new("ec-pop-markdown")
+                                            .checked(cur_markdown)
+                                            .disabled(submitting)
+                                            .on_click(cx.listener(move |_state, next, _, cx| {
+                                                let _ = ws_markdown.update(cx, |ws, cx| {
+                                                    ws.set_edit_col_markdown(*next, cx);
+                                                });
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.foreground)
+                                            .child(locale.field_enable_markdown()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.muted_foreground)
+                                    .child(locale.field_enable_markdown_hint()),
+                            ),
                     )
                 })
                 .when(!is_formula && cur_type.is_numeric(), |el| {

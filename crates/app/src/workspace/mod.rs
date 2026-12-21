@@ -1141,9 +1141,12 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &ToggleDarkMode, window, cx| {
                 this.toggle_dark_mode(window, cx);
             }))
-            .on_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
-                    if this.attachment_lightbox.is_some() {
+                    if matches!(this.active_sheet, Some(ActiveSheet::MarkdownFocus(_))) {
+                        this.close_markdown_focus_modal(window, cx);
+                        cx.stop_propagation();
+                    } else if this.attachment_lightbox.is_some() {
                         this.close_attachment_lightbox(cx);
                         cx.stop_propagation();
                     } else if this.sort_panel_open {
@@ -1203,6 +1206,7 @@ impl Render for WorkspaceView {
             .children(self.render_onboarding_card(cx))
             .children(self.render_attachment_lightbox(cx))
             .children(self.render_view_form_modal(cx))
+            .children(self.render_markdown_focus_modal(cx))
             .children(self.render_welcome_overlay(cx))
             .children(self.render_command_palette(cx))
             .children(self.render_changelog_modal(cx))
