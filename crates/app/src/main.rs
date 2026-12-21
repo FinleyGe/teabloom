@@ -3,6 +3,7 @@ mod date_picker;
 mod delegate;
 mod i18n;
 mod macos_icon;
+mod markdown_editor;
 mod panels;
 mod plugins;
 mod runtime;
@@ -285,6 +286,7 @@ fn main() {
     app.run(move |cx| {
         init(cx);
         gpui_shell::init(cx);
+        zorite_editor::bind_keys(cx);
         let initial_theme_pref = theme::ThemePreference::from_config_str(
             TeabloomConfig::load_theme_preference().as_deref(),
         );
@@ -318,117 +320,129 @@ fn main() {
             KeyBinding::new("ctrl-,", OpenSettings, None),
             KeyBinding::new("cmd-k", ToggleCommandPalette, None),
             KeyBinding::new("ctrl-k", ToggleCommandPalette, None),
-            KeyBinding::new("escape", CloseSettings, Some("TeabloomSettings && !Input")),
+            KeyBinding::new("escape", CloseSettings, Some("TeabloomSettings && !Input && !Editor")),
             #[cfg(target_os = "macos")]
-            KeyBinding::new("cmd-b", ToggleLeftSidebar, Some("TeabloomWorkspace")),
+            KeyBinding::new(
+                "cmd-b",
+                ToggleLeftSidebar,
+                Some("TeabloomWorkspace && !Input && !Editor"),
+            ),
             #[cfg(not(target_os = "macos"))]
-            KeyBinding::new("ctrl-b", ToggleLeftSidebar, Some("TeabloomWorkspace")),
+            KeyBinding::new(
+                "ctrl-b",
+                ToggleLeftSidebar,
+                Some("TeabloomWorkspace && !Input && !Editor"),
+            ),
             #[cfg(target_os = "macos")]
             KeyBinding::new("cmd-alt-b", ToggleRightDock, Some("TeabloomWorkspace")),
             #[cfg(not(target_os = "macos"))]
             KeyBinding::new("ctrl-alt-b", ToggleRightDock, Some("TeabloomWorkspace")),
-            KeyBinding::new("cmd-z", UndoAction, Some("TeabloomWorkspace && !Input")),
-            KeyBinding::new("ctrl-z", UndoAction, Some("TeabloomWorkspace && !Input")),
+            KeyBinding::new("cmd-z", UndoAction, Some("TeabloomWorkspace && !Input && !Editor")),
+            KeyBinding::new("ctrl-z", UndoAction, Some("TeabloomWorkspace && !Input && !Editor")),
             KeyBinding::new(
                 "cmd-shift-z",
                 RedoAction,
-                Some("TeabloomWorkspace && !Input"),
+                Some("TeabloomWorkspace && !Input && !Editor"),
             ),
             KeyBinding::new(
                 "ctrl-shift-z",
                 RedoAction,
-                Some("TeabloomWorkspace && !Input"),
+                Some("TeabloomWorkspace && !Input && !Editor"),
             ),
-            KeyBinding::new("ctrl-y", RedoAction, Some("TeabloomWorkspace && !Input")),
+            KeyBinding::new("ctrl-y", RedoAction, Some("TeabloomWorkspace && !Input && !Editor")),
             KeyBinding::new("cmd-f", FocusFilter, Some("TeabloomWorkspace")),
             KeyBinding::new("ctrl-f", FocusFilter, Some("TeabloomWorkspace")),
-            KeyBinding::new("cmd-r", RefreshTable, Some("TeabloomWorkspace && !Input")),
-            KeyBinding::new("ctrl-r", RefreshTable, Some("TeabloomWorkspace && !Input")),
+            KeyBinding::new("cmd-r", RefreshTable, Some("TeabloomWorkspace && !Input && !Editor")),
+            KeyBinding::new("ctrl-r", RefreshTable, Some("TeabloomWorkspace && !Input && !Editor")),
             KeyBinding::new(
                 "enter",
                 StartEditCell,
-                Some("TeabloomGrid && DataTable && !Input"),
+                Some("TeabloomGrid && DataTable && !Input && !Editor"),
             ),
             KeyBinding::new(
                 "f2",
                 StartEditCell,
-                Some("TeabloomGrid && DataTable && !Input"),
+                Some("TeabloomGrid && DataTable && !Input && !Editor"),
             ),
-            KeyBinding::new("escape", CancelEditCell, Some("TeabloomGrid && DataTable")),
-            KeyBinding::new("escape", CancelEditCell, Some("TeabloomGrid && !Input")),
+            KeyBinding::new(
+                "escape",
+                CancelEditCell,
+                Some("TeabloomGrid && DataTable && !Editor"),
+            ),
+            KeyBinding::new("escape", CancelEditCell, Some("TeabloomGrid && !Input && !Editor")),
             KeyBinding::new(
                 "space",
                 ToggleExpandSelected,
-                Some("TeabloomGrid && DataTable && !Input"),
+                Some("TeabloomGrid && DataTable && !Input && !Editor"),
             ),
             KeyBinding::new(
                 "shift-space",
                 ToggleRowSelection,
-                Some("TeabloomGrid && !Input"),
+                Some("TeabloomGrid && !Input && !Editor"),
             ),
-            KeyBinding::new("cmd-a", SelectAllRows, Some("TeabloomGrid && !Input")),
-            KeyBinding::new("ctrl-a", SelectAllRows, Some("TeabloomGrid && !Input")),
+            KeyBinding::new("cmd-a", SelectAllRows, Some("TeabloomGrid && !Input && !Editor")),
+            KeyBinding::new("ctrl-a", SelectAllRows, Some("TeabloomGrid && !Input && !Editor")),
             KeyBinding::new(
                 "shift-up",
                 ExtendSelectionUp,
-                Some("TeabloomGrid && !Input"),
+                Some("TeabloomGrid && !Input && !Editor"),
             ),
             KeyBinding::new(
                 "shift-down",
                 ExtendSelectionDown,
-                Some("TeabloomGrid && !Input"),
+                Some("TeabloomGrid && !Input && !Editor"),
             ),
-            KeyBinding::new("cmd-c", CopySelection, Some("TeabloomGrid && !Input")),
-            KeyBinding::new("ctrl-c", CopySelection, Some("TeabloomGrid && !Input")),
-            KeyBinding::new("cmd-v", PasteSelection, Some("TeabloomGrid && !Input")),
-            KeyBinding::new("ctrl-v", PasteSelection, Some("TeabloomGrid && !Input")),
+            KeyBinding::new("cmd-c", CopySelection, Some("TeabloomGrid && !Input && !Editor")),
+            KeyBinding::new("ctrl-c", CopySelection, Some("TeabloomGrid && !Input && !Editor")),
+            KeyBinding::new("cmd-v", PasteSelection, Some("TeabloomGrid && !Input && !Editor")),
+            KeyBinding::new("ctrl-v", PasteSelection, Some("TeabloomGrid && !Input && !Editor")),
             KeyBinding::new(
                 "cmd-d",
                 DuplicateSelectedRows,
-                Some("TeabloomGrid && !Input"),
+                Some("TeabloomGrid && !Input && !Editor"),
             ),
             KeyBinding::new(
                 "ctrl-d",
                 DuplicateSelectedRows,
-                Some("TeabloomGrid && !Input"),
+                Some("TeabloomGrid && !Input && !Editor"),
             ),
-            KeyBinding::new("cmd-shift-e", ExpandAllRows, Some("TeabloomGrid && !Input")),
+            KeyBinding::new("cmd-shift-e", ExpandAllRows, Some("TeabloomGrid && !Input && !Editor")),
             KeyBinding::new(
                 "ctrl-shift-e",
                 ExpandAllRows,
-                Some("TeabloomGrid && !Input"),
+                Some("TeabloomGrid && !Input && !Editor"),
             ),
             KeyBinding::new(
                 "cmd-shift-c",
                 CollapseAllRows,
-                Some("TeabloomGrid && !Input"),
+                Some("TeabloomGrid && !Input && !Editor"),
             ),
             KeyBinding::new(
                 "ctrl-shift-c",
                 CollapseAllRows,
-                Some("TeabloomGrid && !Input"),
+                Some("TeabloomGrid && !Input && !Editor"),
             ),
-            KeyBinding::new("cmd-n", AddSiblingRow, Some("TeabloomGrid && !Input")),
-            KeyBinding::new("ctrl-n", AddSiblingRow, Some("TeabloomGrid && !Input")),
-            KeyBinding::new("cmd-shift-n", AddChildRow, Some("TeabloomGrid && !Input")),
-            KeyBinding::new("ctrl-shift-n", AddChildRow, Some("TeabloomGrid && !Input")),
+            KeyBinding::new("cmd-n", AddSiblingRow, Some("TeabloomGrid && !Input && !Editor")),
+            KeyBinding::new("ctrl-n", AddSiblingRow, Some("TeabloomGrid && !Input && !Editor")),
+            KeyBinding::new("cmd-shift-n", AddChildRow, Some("TeabloomGrid && !Input && !Editor")),
+            KeyBinding::new("ctrl-shift-n", AddChildRow, Some("TeabloomGrid && !Input && !Editor")),
             KeyBinding::new(
                 "cmd-backspace",
                 DeleteSelectedRow,
-                Some("TeabloomGrid && !Input"),
+                Some("TeabloomGrid && !Input && !Editor"),
             ),
             KeyBinding::new(
                 "ctrl-backspace",
                 DeleteSelectedRow,
-                Some("TeabloomGrid && !Input"),
+                Some("TeabloomGrid && !Input && !Editor"),
             ),
-            KeyBinding::new("delete", DeleteSelectedRow, Some("TeabloomGrid && !Input")),
-            KeyBinding::new("alt-up", MoveRowUp, Some("TeabloomGrid && !Input")),
-            KeyBinding::new("alt-down", MoveRowDown, Some("TeabloomGrid && !Input")),
-            KeyBinding::new("cmd-]", IndentRow, Some("TeabloomGrid && !Input")),
-            KeyBinding::new("ctrl-]", IndentRow, Some("TeabloomGrid && !Input")),
-            KeyBinding::new("cmd-[", OutdentRow, Some("TeabloomGrid && !Input")),
-            KeyBinding::new("ctrl-[", OutdentRow, Some("TeabloomGrid && !Input")),
+            KeyBinding::new("delete", DeleteSelectedRow, Some("TeabloomGrid && !Input && !Editor")),
+            KeyBinding::new("alt-up", MoveRowUp, Some("TeabloomGrid && !Input && !Editor")),
+            KeyBinding::new("alt-down", MoveRowDown, Some("TeabloomGrid && !Input && !Editor")),
+            KeyBinding::new("cmd-]", IndentRow, Some("TeabloomGrid && !Input && !Editor")),
+            KeyBinding::new("ctrl-]", IndentRow, Some("TeabloomGrid && !Input && !Editor")),
+            KeyBinding::new("cmd-[", OutdentRow, Some("TeabloomGrid && !Input && !Editor")),
+            KeyBinding::new("ctrl-[", OutdentRow, Some("TeabloomGrid && !Input && !Editor")),
         ]);
 
         open_main_window(tokio, cx);

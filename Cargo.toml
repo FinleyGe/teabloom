@@ -5,6 +5,10 @@ members = [
     "crates/app",
     "crates/mcp",
 ]
+exclude = [
+    "vendor/zorite-editor",
+    "vendor/gpui-bidi",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -39,6 +43,7 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
+zorite-editor = { path = "vendor/zorite-editor" }
 
 [profile.dev.package.gpui]
 opt-level = 2
