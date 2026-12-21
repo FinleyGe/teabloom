@@ -1713,14 +1713,12 @@ impl WorkspaceView {
                     .p_4()
                     .gap_3()
                     .child(
-                        h_flex()
+                        v_flex()
                             .w_full()
-                            .gap_4()
-                            .items_center()
-                            .justify_between()
+                            .gap_3()
                             .child(
                                 v_flex()
-                                    .flex_1()
+                                    .w_full()
                                     .min_w_0()
                                     .gap(px(2.0))
                                     .child(
@@ -1742,12 +1740,15 @@ impl WorkspaceView {
                                     )
                                     .child(
                                         div()
+                                            .w_full()
                                             .text_xs()
                                             .text_color(muted)
                                             .child(locale.settings_update_desc()),
                                     )
                                     .child(
                                         h_flex()
+                                            .w_full()
+                                            .flex_wrap()
                                             .items_center()
                                             .gap_2()
                                             .pt(px(2.0))
@@ -1763,7 +1764,8 @@ impl WorkspaceView {
                             )
                             .child(
                                 h_flex()
-                                    .flex_shrink_0()
+                                    .w_full()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_2()
                                     .child(primary_action)
@@ -3492,6 +3494,7 @@ impl WorkspaceView {
             root = root.child(
                 h_flex()
                     .w_full()
+                    .min_w_0()
                     .px_3()
                     .py_2()
                     .gap_2()
@@ -3508,6 +3511,7 @@ impl WorkspaceView {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .text_xs()
                             .text_color(fg)
                             .child(locale.ws_switcher_env_notice()),

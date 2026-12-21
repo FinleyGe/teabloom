@@ -1981,17 +1981,26 @@ impl WorkspaceView {
         Some(
             h_flex()
                 .w_full()
+                .min_w_0()
                 .px_3()
                 .py_2()
-                .gap_2()
+                .gap_3()
                 .items_center()
                 .justify_between()
                 .bg(bg)
                 .border_b_1()
                 .border_color(border)
-                .child(div().text_xs().text_color(text_col).child(text))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(text_col)
+                        .child(text),
+                )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .items_center()
                         .gap_1()
                         .when_some(

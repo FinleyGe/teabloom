@@ -3938,16 +3938,24 @@ impl Locale {
     }
 
     pub fn notes_placeholder_table(self, table: &str) -> String {
+        let trimmed = table.trim();
+        if trimmed.is_empty() {
+            return match self {
+                Locale::En => "Markdown notes for this table…".to_string(),
+                Locale::ZhCn => "编写当前表 Markdown 备注…".to_string(),
+            };
+        }
+        let display = truncate_display_width(trimmed, 16);
         match self {
-            Locale::En => format!("Write Markdown notes or SOP for `{table}`…"),
-            Locale::ZhCn => format!("编写「{table}」的 Markdown 备注或 SOP…"),
+            Locale::En => format!("Markdown notes for `{display}`…"),
+            Locale::ZhCn => format!("编写「{display}」Markdown 备注…"),
         }
     }
 
     pub fn notes_placeholder_workspace(self) -> &'static str {
         self.pick(
-            "Write workspace-wide Markdown notes or SOP…",
-            "编写工作区级 Markdown 备注或 SOP…",
+            "Markdown notes for workspace…",
+            "编写工作区 Markdown 备注…",
         )
     }
 
@@ -4926,6 +4934,27 @@ impl Locale {
     }
 }
 
+fn truncate_display_width(s: &str, max_width: usize) -> String {
+    let char_width = |c: char| if c.is_ascii() { 1 } else { 2 };
+    let total_width: usize = s.chars().map(char_width).sum();
+    if total_width <= max_width {
+        return s.to_string();
+    }
+    let budget = max_width.saturating_sub(1);
+    let mut used = 0usize;
+    let mut out = String::new();
+    for ch in s.chars() {
+        let w = char_width(ch);
+        if used + w > budget {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5510,5 +5539,42 @@ mod tests {
         }
         assert_eq!(Locale::En.changelog_github_releases(), "GitHub Releases");
         assert_eq!(Locale::ZhCn.changelog_github_releases(), "GitHub Releases");
+    }
+
+    #[test]
+    fn notes_placeholder_truncates_long_table_names_cleanly() {
+        assert_eq!(
+            Locale::En.notes_placeholder_table("inventory_bench"),
+            "Markdown notes for `inventory_bench`…"
+        );
+        assert_eq!(
+            Locale::ZhCn.notes_placeholder_table("inventory_bench"),
+            "编写「inventory_bench」Markdown 备注…"
+        );
+
+        let long_ascii_en =
+            Locale::En.notes_placeholder_table("very_long_inventory_benchmark_table");
+        assert_eq!(long_ascii_en, "Markdown notes for `very_long_inven…`…");
+
+        let long_cjk_zh = Locale::ZhCn.notes_placeholder_table("超长中文表名测试示例数据表");
+        assert_eq!(long_cjk_zh, "编写「超长中文表名测…」Markdown 备注…");
+
+        assert_eq!(
+            Locale::En.notes_placeholder_table("   "),
+            "Markdown notes for this table…"
+        );
+        assert_eq!(
+            Locale::ZhCn.notes_placeholder_table(""),
+            "编写当前表 Markdown 备注…"
+        );
+
+        assert_eq!(
+            Locale::En.notes_placeholder_workspace(),
+            "Markdown notes for workspace…"
+        );
+        assert_eq!(
+            Locale::ZhCn.notes_placeholder_workspace(),
+            "编写工作区 Markdown 备注…"
+        );
     }
 }

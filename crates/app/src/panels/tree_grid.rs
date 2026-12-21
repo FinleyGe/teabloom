@@ -447,6 +447,7 @@ impl Render for TreeGridPanel {
                 el.child(
                     h_flex()
                         .w_full()
+                        .min_w_0()
                         .h(px(28.0))
                         .px_3()
                         .gap_2()
@@ -457,23 +458,32 @@ impl Render for TreeGridPanel {
                         .border_color(theme.border)
                         .child(
                             h_flex()
+                                .flex_1()
+                                .min_w_0()
                                 .items_center()
                                 .gap_2()
                                 .child(Spinner::new().xsmall().color(theme.primary))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_xs()
                                         .text_color(theme.foreground)
                                         .child(status_msg),
                                 ),
                         )
                         .when(is_read_only, |strip| {
-                            strip.child(div().text_xs().text_color(theme.muted_foreground).child(
-                                locale.pick(
-                                    "Cached preview · read-only until connected",
-                                    "缓存预览 · 连接就绪前只读",
-                                ),
-                            ))
+                            strip.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(locale.pick(
+                                        "Cached preview · read-only until connected",
+                                        "缓存预览 · 连接就绪前只读",
+                                    )),
+                            )
                         }),
                 )
             })
