@@ -1,0 +1,543 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#266850" />
+  <title>Teabloom</title>
+  <link rel="icon" type="image/png" href="__TEABLOOM_ICON__" />
+  <style>
+    :root {
+      --tb-bg: #f6f6f7;
+      --tb-surface: #ffffff;
+      --tb-border: rgba(18, 18, 20, 0.10);
+      --tb-fg: #18181b;
+      --tb-muted: #64646c;
+      --tb-accent: #266850;
+      --tb-accent-soft: rgba(38, 104, 80, 0.12);
+      --tb-track: rgba(18, 18, 20, 0.08);
+      --tb-danger: #c43737;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --tb-bg: #141415;
+        --tb-surface: #1a1a1c;
+        --tb-border: rgba(237, 237, 237, 0.10);
+        --tb-fg: #ededed;
+        --tb-muted: #8c8c92;
+        --tb-accent: #44b085;
+        --tb-accent-soft: rgba(68, 176, 133, 0.16);
+        --tb-track: rgba(237, 237, 237, 0.10);
+        --tb-danger: #ef6b6b;
+      }
+    }
+
+    :root[data-theme="dark"] {
+      --tb-bg: #141415;
+      --tb-surface: #1a1a1c;
+      --tb-border: rgba(237, 237, 237, 0.10);
+      --tb-fg: #ededed;
+      --tb-muted: #8c8c92;
+      --tb-accent: #44b085;
+      --tb-accent-soft: rgba(68, 176, 133, 0.16);
+      --tb-track: rgba(237, 237, 237, 0.10);
+      --tb-danger: #ef6b6b;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--tb-bg);
+      color: var(--tb-fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+        "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    #teabloom-loader {
+      position: fixed;
+      inset: 0;
+      z-index: 9999;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: var(--tb-bg);
+      transition: opacity 220ms ease-out, visibility 220ms ease-out;
+    }
+
+    #teabloom-loader.tb-hidden {
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+    }
+
+    .tb-card {
+      width: 100%;
+      max-width: 440px;
+      background: var(--tb-surface);
+      border: 1px solid var(--tb-border);
+      border-radius: 14px;
+      padding: 28px 28px 24px;
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.08);
+    }
+
+    .tb-brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+
+    .tb-mark {
+      width: 36px;
+      height: 36px;
+      border-radius: 9px;
+      background: var(--tb-accent-soft);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      overflow: hidden;
+    }
+
+    .tb-mark img {
+      width: 28px;
+      height: 28px;
+      display: block;
+    }
+
+    .tb-title {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      line-height: 1.25;
+    }
+
+    .tb-subtitle {
+      margin: 2px 0 0;
+      font-size: 12px;
+      color: var(--tb-muted);
+    }
+
+    .tb-status-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 8px;
+      font-size: 13px;
+    }
+
+    .tb-status-text {
+      color: var(--tb-fg);
+      font-weight: 500;
+    }
+
+    .tb-metrics {
+      font-variant-numeric: tabular-nums;
+      color: var(--tb-muted);
+      font-size: 12px;
+      white-space: nowrap;
+    }
+
+    .tb-track {
+      width: 100%;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--tb-track);
+      overflow: hidden;
+    }
+
+    .tb-bar {
+      width: 0%;
+      height: 100%;
+      border-radius: 999px;
+      background: var(--tb-accent);
+      transition: width 120ms ease-out;
+    }
+
+    .tb-bar.tb-indeterminate {
+      width: 38%;
+      animation: tb-slide 1.1s ease-in-out infinite;
+    }
+
+    @keyframes tb-slide {
+      0% { transform: translateX(-110%); }
+      100% { transform: translateX(280%); }
+    }
+
+    .tb-detail {
+      margin-top: 12px;
+      font-size: 12px;
+      color: var(--tb-muted);
+      line-height: 1.5;
+    }
+
+    .tb-fallback {
+      display: none;
+    }
+
+    .tb-fallback.tb-visible {
+      display: block;
+    }
+
+    .tb-alert-title {
+      margin: 0 0 8px;
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--tb-danger);
+    }
+
+    .tb-alert-body {
+      margin: 0 0 12px;
+      font-size: 13px;
+      line-height: 1.6;
+      color: var(--tb-fg);
+    }
+
+    .tb-alert-body + .tb-alert-body {
+      color: var(--tb-muted);
+      font-size: 12.5px;
+    }
+
+    .tb-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 16px;
+    }
+
+    .tb-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 7px 14px;
+      border-radius: 7px;
+      font-size: 13px;
+      font-weight: 500;
+      text-decoration: none;
+      cursor: pointer;
+      border: 1px solid var(--tb-border);
+      background: transparent;
+      color: var(--tb-fg);
+    }
+
+    .tb-btn-primary {
+      background: var(--tb-accent);
+      border-color: var(--tb-accent);
+      color: #ffffff;
+    }
+
+    .tb-error-detail {
+      margin-top: 10px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--tb-track);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11.5px;
+      color: var(--tb-muted);
+      word-break: break-word;
+      white-space: pre-wrap;
+    }
+  </style>
+  <script>
+    (function () {
+      try {
+        var pref = localStorage.getItem('teabloom.theme');
+        if (pref === 'dark' || pref === 'light') {
+          document.documentElement.setAttribute('data-theme', pref);
+        }
+      } catch (_) {}
+    })();
+  </script>
+</head>
+<body>
+  <div id="teabloom-loader" role="status" aria-live="polite">
+    <div class="tb-card">
+      <div class="tb-brand">
+        <div class="tb-mark">
+          <img src="__TEABLOOM_ICON__" alt="Teabloom" />
+        </div>
+        <div>
+          <h1 class="tb-title">Teabloom</h1>
+          <p class="tb-subtitle" id="tb-subtitle">Web Workspace · v__TEABLOOM_VERSION__</p>
+        </div>
+      </div>
+
+      <div id="tb-progress-section">
+        <div class="tb-status-row">
+          <span class="tb-status-text" id="tb-status">Loading Teabloom…</span>
+          <span class="tb-metrics" id="tb-metrics">0.0 MB</span>
+        </div>
+        <div class="tb-track">
+          <div class="tb-bar" id="tb-bar"></div>
+        </div>
+        <div class="tb-detail" id="tb-detail">Downloading WebAssembly engine and typography…</div>
+      </div>
+
+      <div id="tb-fallback" class="tb-fallback" role="alert">
+        <h2 class="tb-alert-title" id="tb-fallback-title">Browser Graphics Not Supported / 浏览器图形环境不支持</h2>
+        <p class="tb-alert-body" id="tb-fallback-zh">
+          Teabloom Web 需要浏览器启用 <strong>WebGPU</strong> 或 <strong>WebGL2</strong> 与 <strong>WebAssembly</strong>。请升级至最新版 Chrome / Edge / Firefox / Safari，检查是否开启硬件加速，或下载原生桌面客户端。
+        </p>
+        <p class="tb-alert-body" id="tb-fallback-en">
+          Teabloom Web requires a browser with <strong>WebGPU</strong> or <strong>WebGL2</strong> and <strong>WebAssembly</strong> enabled. Please update Chrome, Edge, Firefox, or Safari, enable hardware acceleration, or use the native desktop app.
+        </p>
+        <div id="tb-error-detail" class="tb-error-detail" style="display:none;"></div>
+        <div class="tb-actions">
+          <button type="button" class="tb-btn tb-btn-primary" id="tb-retry-btn">Retry / 重试</button>
+          <a class="tb-btn" href="https://github.com/FinleyGe/teabloom/releases" target="_blank" rel="noopener noreferrer">Desktop Releases / 桌面端下载</a>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module">
+    const ASSETS = {
+      js: "__TEABLOOM_JS__",
+      wasm: "__TEABLOOM_WASM__",
+      font: "__TEABLOOM_FONT__",
+      wasmBytes: __TEABLOOM_WASM_BYTES__,
+      fontBytes: __TEABLOOM_FONT_BYTES__,
+      version: "__TEABLOOM_VERSION__",
+    };
+
+    const isZh = (() => {
+      try {
+        const pref = localStorage.getItem("teabloom.locale");
+        if (pref) return pref.toLowerCase().startsWith("zh");
+      } catch (_) {}
+      return (navigator.language || "").toLowerCase().startsWith("zh");
+    })();
+
+    const t = isZh
+      ? {
+          subtitle: `Web 工作区 · v${ASSETS.version}`,
+          downloading: "正在加载 Teabloom…",
+          detailDownload: "并行下载 WebAssembly 引擎与拉丁字体（中文自动复用本机字体）…",
+          initializing: "正在初始化 GPUI 渲染引擎…",
+          detailInit: "编译 WebAssembly 并连接工作区…",
+          failedTitle: "启动失败 / Failed to Launch Teabloom",
+        }
+      : {
+          subtitle: `Web Workspace · v${ASSETS.version}`,
+          downloading: "Loading Teabloom…",
+          detailDownload: "Downloading WebAssembly engine and Latin typography in parallel…",
+          initializing: "Initializing GPUI renderer…",
+          detailInit: "Compiling WebAssembly and connecting to workspace…",
+          failedTitle: "Failed to Launch Teabloom / 启动失败",
+        };
+
+    const loaderEl = document.getElementById("teabloom-loader");
+    const progressSectionEl = document.getElementById("tb-progress-section");
+    const fallbackEl = document.getElementById("tb-fallback");
+    const fallbackTitleEl = document.getElementById("tb-fallback-title");
+    const errorDetailEl = document.getElementById("tb-error-detail");
+    const statusEl = document.getElementById("tb-status");
+    const metricsEl = document.getElementById("tb-metrics");
+    const barEl = document.getElementById("tb-bar");
+    const detailEl = document.getElementById("tb-detail");
+    const subtitleEl = document.getElementById("tb-subtitle");
+    const retryBtn = document.getElementById("tb-retry-btn");
+
+    subtitleEl.textContent = t.subtitle;
+    statusEl.textContent = t.downloading;
+    detailEl.textContent = t.detailDownload;
+    retryBtn.addEventListener("click", () => window.location.reload());
+
+    function formatMb(bytes) {
+      return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    }
+
+    function showFallback(title, detailMessage) {
+      progressSectionEl.style.display = "none";
+      if (title) fallbackTitleEl.textContent = title;
+      if (detailMessage) {
+        errorDetailEl.textContent = detailMessage;
+        errorDetailEl.style.display = "block";
+      }
+      fallbackEl.classList.add("tb-visible");
+    }
+
+    async function detectGraphicsSupport() {
+      if (typeof WebAssembly !== "object") {
+        return { ok: false, reason: "WebAssembly is unavailable in this browser." };
+      }
+      let hasWebGpu = false;
+      if (typeof navigator !== "undefined" && "gpu" in navigator && navigator.gpu) {
+        try {
+          const adapter = await navigator.gpu.requestAdapter();
+          hasWebGpu = !!adapter;
+        } catch (_) {
+          hasWebGpu = false;
+        }
+      }
+      let hasWebGl2 = false;
+      try {
+        const probe = document.createElement("canvas");
+        hasWebGl2 = !!probe.getContext("webgl2");
+      } catch (_) {
+        hasWebGl2 = false;
+      }
+      if (!hasWebGpu && !hasWebGl2) {
+        return {
+          ok: false,
+          reason: "Neither a usable WebGPU adapter nor a WebGL2 canvas context is available.",
+        };
+      }
+      return { ok: true, backend: hasWebGpu ? "WebGPU" : "WebGL2" };
+    }
+
+    async function fetchBytesWithProgress(url, expectedDecodedBytes, onProgress) {
+      const response = await fetch(url, { credentials: "same-origin" });
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status} while fetching ${url}`);
+      }
+      const encoding = (response.headers.get("content-encoding") || "").trim().toLowerCase();
+      const contentLengthHeader = Number(response.headers.get("content-length") || "0");
+      // When Content-Encoding (br/gzip) is active, Content-Length is the compressed wire size
+      // while response.body.getReader() yields decoded bytes. Use the build-time decoded byte
+      // size as the denominator in that case so progress stays accurate and monotonic.
+      const totalBytes =
+        encoding && encoding !== "identity"
+          ? expectedDecodedBytes || contentLengthHeader
+          : contentLengthHeader || expectedDecodedBytes;
+
+      if (!response.body || typeof response.body.getReader !== "function") {
+        const buf = new Uint8Array(await response.arrayBuffer());
+        onProgress(buf.byteLength, Math.max(totalBytes, buf.byteLength));
+        return buf;
+      }
+
+      const reader = response.body.getReader();
+      const chunks = [];
+      let received = 0;
+      onProgress(0, totalBytes);
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          chunks.push(value);
+          received += value.byteLength;
+          onProgress(received, Math.max(totalBytes, received));
+        }
+      }
+
+      const merged = new Uint8Array(received);
+      let offset = 0;
+      for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      onProgress(received, Math.max(totalBytes, received));
+      return merged;
+    }
+
+    function dismissLoaderWhenCanvasReady() {
+      let dismissed = false;
+      const hide = () => {
+        if (dismissed) return;
+        dismissed = true;
+        loaderEl.classList.add("tb-hidden");
+        window.setTimeout(() => {
+          if (loaderEl.parentNode) loaderEl.parentNode.removeChild(loaderEl);
+        }, 260);
+      };
+
+      if (document.querySelector("canvas")) {
+        requestAnimationFrame(() => requestAnimationFrame(hide));
+        return;
+      }
+
+      const observer = new MutationObserver(() => {
+        if (document.querySelector("canvas")) {
+          observer.disconnect();
+          requestAnimationFrame(() => requestAnimationFrame(hide));
+        }
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+      // Safety fallback in case GPUI mounts asynchronously without body childList mutation
+      window.setTimeout(() => {
+        observer.disconnect();
+        if (document.querySelector("canvas")) hide();
+      }, 6000);
+    }
+
+    async function boot() {
+      const support = await detectGraphicsSupport();
+      if (!support.ok) {
+        showFallback(null, support.reason);
+        return;
+      }
+
+      const progress = {
+        wasmLoaded: 0,
+        wasmTotal: ASSETS.wasmBytes,
+        fontLoaded: 0,
+        fontTotal: ASSETS.fontBytes,
+      };
+
+      const renderProgress = () => {
+        const loaded = progress.wasmLoaded + progress.fontLoaded;
+        const total = Math.max(progress.wasmTotal + progress.fontTotal, loaded, 1);
+        const pct = Math.min(100, Math.round((loaded / total) * 100));
+        barEl.style.width = `${pct}%`;
+        metricsEl.textContent = `${formatMb(loaded)} / ${formatMb(total)} · ${pct}%`;
+      };
+
+      renderProgress();
+
+      const wasmPromise = fetchBytesWithProgress(ASSETS.wasm, ASSETS.wasmBytes, (loaded, total) => {
+        progress.wasmLoaded = loaded;
+        progress.wasmTotal = total;
+        renderProgress();
+      });
+
+      const fontPromise = ASSETS.font
+        ? fetchBytesWithProgress(ASSETS.font, ASSETS.fontBytes, (loaded, total) => {
+            progress.fontLoaded = loaded;
+            progress.fontTotal = total;
+            renderProgress();
+          }).catch((err) => {
+            console.warn("Teabloom: Latin font preload failed, continuing with fallback:", err);
+            return null;
+          })
+        : Promise.resolve(null);
+
+      const modulePromise = import(ASSETS.js);
+
+      const [wasmBytes, fontBytes, wasmMod] = await Promise.all([
+        wasmPromise,
+        fontPromise,
+        modulePromise,
+      ]);
+
+      statusEl.textContent = t.initializing;
+      detailEl.textContent = t.detailInit;
+      barEl.classList.add("tb-indeterminate");
+
+      await wasmMod.default({ module_or_path: wasmBytes });
+      dismissLoaderWhenCanvasReady();
+      wasmMod.start_teabloom_web(fontBytes && fontBytes.byteLength > 0 ? fontBytes : undefined);
+    }
+
+    boot().catch((err) => {
+      console.error("Teabloom Web boot failed:", err);
+      showFallback(t.failedTitle, err && err.stack ? String(err.stack) : String(err));
+    });
+  </script>
+</body>
+</html>

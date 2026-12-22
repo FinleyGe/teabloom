@@ -79,3 +79,53 @@ cargo build --release --workspace
 ```
 
 编译产物位于 `target/release/teabloom` 与 `target/release/teabloom-mcp`。
+
+## Web 端自托管部署（`teabloom-server` + GPUI WASM）
+
+Teabloom 支持通过单二进制 `teabloom-server` 同时托管 **GPUI WebAssembly** 浏览器工作区、`/api/v1/*` REST API、`/api/v1/events` SSE 实时同步与 `/mcp` 统一入口（支持 SQLite 或 PostgreSQL 后端）。
+
+### 1. 构建 Web 静态产物与服务端
+
+需提前安装 `wasm32-unknown-unknown`、`wasm-bindgen`、`wasm-opt`（Binaryen）、`brotli` 与 `gzip`：
+
+```bash
+bash scripts/build-web.sh
+cargo build --release -p teabloom-server
+```
+
+`scripts/build-web.sh` 会将 `teabloom-app` 编译为 `wasm32-unknown-unknown` release 产物，经 `wasm-opt -Oz` 体积优化与 content-hash 命名输出到 `dist/web/`，并生成 `.br`（Brotli）与 `.gz`（Gzip）预压缩副本及 28 KB 拉丁子集字体（中文与 Emoji 零下载直接复用本机系统字体）。
+
+### 2. 配置鉴权并启动
+
+当绑定非环回地址时，`teabloom-server` 默认 **Fail-Closed 拒启**，必须通过 `TEABLOOM_ADMIN_PASSWORD_HASH`（或 `--auth-config`）配置 Argon2id 管理员口令哈希：
+
+```bash
+# 从标准输入生成 Argon2id PHC 哈希
+printf 'your-strong-password\n' | ./target/release/teabloom-server --hash-password
+
+# 单进程启动 Web UI + REST API + SSE + MCP
+TEABLOOM_ADMIN_PASSWORD_HASH='$argon2id$...' \
+  ./target/release/teabloom-server \
+    --bind 127.0.0.1:8788 \
+    --database-url "sqlite://$HOME/.local/share/teabloom/web.db" \
+    --static-dir dist/web
+```
+
+### 3. HTTPS 反向代理与浏览器剪贴板要求
+
+::: warning HTTPS 与安全上下文（剪贴板 / Cookie）
+局域网或公网访问时，强烈建议在 `127.0.0.1:8788` 前置 **HTTPS 反向代理**（如 Caddy、Nginx 或 Traefik）：
+- **剪贴板 API 要求**：浏览器仅在 **安全上下文（Secure Context）**（`https://`、`http://localhost` 或 `http://127.0.0.1`）下开放 `navigator.clipboard`。在普通 `http://<局域网IP>` 下，Teabloom Web 会安全降级剪贴板写入避免崩溃；启用 HTTPS 后即可完整使用复制/粘贴及 `Secure` 会话 Cookie。
+- **SSE 实时同步**：反向代理需关闭 `/api/v1/events` 的响应缓冲（Caddy 默认流式转发，Nginx 需配置 `proxy_buffering off;` 与 `proxy_read_timeout 1h;`）。
+- **浏览器图形要求**：需支持 **WebGPU** 或 **WebGL2** 与 **WebAssembly**（不支持时会展示中英文友好降级提示页）。
+:::
+
+**Caddyfile** 参考示例：
+
+```caddyfile
+teabloom.example.com {
+  reverse_proxy 127.0.0.1:8788 {
+    flush_interval -1
+  }
+}
+```

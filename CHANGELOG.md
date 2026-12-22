@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Self-Hosted Web Workspace (`teabloom-server` + GPUI WASM)**:
+  - Unified `teabloom-server` binary serving pre-compressed GPUI WebAssembly static assets (`--static-dir`, `.br`/`.gz` content negotiation, immutable 1-year caching for content-hashed assets, SPA fallback), `/api/v1/*` REST API, `/api/v1/events` SSE live sync, and `/mcp` Streamable HTTP from a single process backed by SQLite or PostgreSQL.
+  - Lightweight single-admin authentication with Argon2id password hashing (`teabloom-server --hash-password`), fail-closed startup on non-loopback binds, IP login rate limiting, revocable `HttpOnly` session cookies, CSRF protection, and SHA-256 Personal Access Tokens (PATs).
+  - Full GPUI WASM browser adapter (`crates/app` `wasm32-unknown-unknown`) with WebGPU + automatic WebGL2 fallback, 0-byte CJK OS font fallback (`CanvasFontFallback::EmojiAndCjk`), caret-tracked Chinese IME positioning, Secure Context clipboard guards, and browser file download/upload adapters.
+  - Production Web build pipeline (`scripts/build-web.sh` + `web/index.html`) with `wasm-bindgen`, `wasm-opt -Oz`, content-hashed filenames, Brotli (`-q 11`) / Gzip (`-9`) pre-compression, bundled 28 KB Latin subset font, streaming MB progress loader, and bilingual WebGPU/WebGL2 fallback page.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added

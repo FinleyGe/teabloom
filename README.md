@@ -95,6 +95,29 @@ TEABLOOM_MCP_TOKEN="your-secret-token" \
 
 Clients send `Authorization: Bearer your-secret-token` to `http://127.0.0.1:8787/mcp`. (`TEABLOOM_MCP_TOKEN` is mandatory when binding a non-loopback address; on loopback `127.0.0.1`, omitting it logs a warning and accepts loopback-only requests.)
 
+### 4. Self-Host Web Workspace (`teabloom-server` + GPUI WASM)
+
+Build the optimized, pre-compressed GPUI WebAssembly bundle into `dist/web/` and serve the Web UI, REST API (`/api/v1/*`), SSE live sync (`/api/v1/events`), and MCP (`/mcp`) from a single `teabloom-server` process:
+
+```bash
+# 1. Build Web bundle (requires wasm32-unknown-unknown target, wasm-bindgen, wasm-opt, brotli, gzip)
+bash scripts/build-web.sh
+
+# 2. Generate an Argon2id admin password hash (required when binding non-loopback addresses)
+printf 'your-strong-password\n' | cargo run --release -p teabloom-server -- --hash-password
+
+# 3. Start teabloom-server (SQLite or PostgreSQL)
+TEABLOOM_ADMIN_PASSWORD_HASH='$argon2id$...' \
+  cargo run --release -p teabloom-server -- \
+    --bind 127.0.0.1:8788 \
+    --database-url "sqlite://$HOME/.local/share/teabloom/web.db" \
+    --static-dir dist/web
+```
+
+- **HTTPS Reverse Proxy (Recommended for Remote Access)**: Terminate TLS in front of `127.0.0.1:8788` (e.g. Caddy or Nginx) and disable proxy response buffering for `/api/v1/events` so SSE live sync streams immediately.
+- **Browser Clipboard Requirement**: Browsers only expose `navigator.clipboard` in a **Secure Context** (`https://` or `http://localhost` / `http://127.0.0.1`). Over plain LAN `http://<ip>`, Teabloom Web stays functional and safely guards clipboard writes without crashing, while HTTPS enables full copy/paste ergonomics.
+- **Browser Graphics Requirement**: Requires a modern browser with **WebGPU** or **WebGL2** and **WebAssembly** enabled (automatic fallback page is displayed if unsupported).
+
 #### Exposed MCP Tools (22)
 
 | Tool | Description |

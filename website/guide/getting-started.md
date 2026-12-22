@@ -79,3 +79,52 @@ cargo build --release --workspace
 ```
 
 The compiled binaries are placed at `target/release/teabloom` and `target/release/teabloom-mcp`.
+
+## Self-Host Web Workspace (`teabloom-server` + GPUI WASM)
+
+Teabloom can also be self-hosted as a single binary (`teabloom-server`) serving the GPU-accelerated **GPUI WebAssembly** workspace alongside `/api/v1/*`, real-time SSE (`/api/v1/events`), and `/mcp`.
+
+### 1. Build the Web Bundle & Server
+
+Requires `wasm32-unknown-unknown`, `wasm-bindgen`, `wasm-opt` (Binaryen), `brotli`, and `gzip`:
+
+```bash
+bash scripts/build-web.sh
+cargo build --release -p teabloom-server
+```
+
+`scripts/build-web.sh` compiles `teabloom-app` to `wasm32-unknown-unknown`, optimizes with `wasm-opt -Oz`, emits content-hashed assets into `dist/web/`, and pre-compresses `.br` (Brotli) and `.gz` (Gzip) siblings alongside a 28 KB Latin subset font (CJK & Emoji render zero-byte via host OS fonts).
+
+### 2. Configure Auth & Run
+
+`teabloom-server` enforces **fail-closed** startup on non-loopback binds: you must supply an Argon2id password hash via `TEABLOOM_ADMIN_PASSWORD_HASH` (or `--auth-config`).
+
+```bash
+# Generate an Argon2id PHC hash from stdin
+printf 'your-strong-password\n' | ./target/release/teabloom-server --hash-password
+
+# Start serving Web UI + REST API + SSE + MCP
+TEABLOOM_ADMIN_PASSWORD_HASH='$argon2id$...' \
+  ./target/release/teabloom-server \
+    --bind 127.0.0.1:8788 \
+    --database-url "sqlite://$HOME/.local/share/teabloom/web.db" \
+    --static-dir dist/web
+```
+
+### 3. HTTPS Reverse Proxy & Clipboard Requirements
+
+::: warning HTTPS & Browser Clipboard (Secure Context)
+For remote or LAN access, place `teabloom-server` behind an **HTTPS reverse proxy** (Caddy, Nginx, Traefik, etc.):
+- **Clipboard API**: Browsers restrict `navigator.clipboard` to **Secure Contexts** (`https://` or `http://localhost` / `http://127.0.0.1`). Over plain `http://<lan-ip>`, Teabloom Web safely degrades clipboard writes instead of throwing, whereas `https://` unlocks full clipboard support and `Secure` session cookies.
+- **SSE Streaming**: Disable proxy response buffering for `/api/v1/events` (Caddy streams SSE automatically; in Nginx set `proxy_buffering off;` and `proxy_read_timeout 1h;`).
+:::
+
+Example **Caddyfile**:
+
+```caddyfile
+teabloom.example.com {
+  reverse_proxy 127.0.0.1:8788 {
+    flush_interval -1
+  }
+}
+```
