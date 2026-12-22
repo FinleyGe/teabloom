@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
 
 use crate::error::Result;
 use crate::import_export::{
@@ -14,8 +13,207 @@ use crate::model::{
     RowAuditEntry, RowData, RowId, TableSchema, TableSummary, ViewConfig, ViewDef, ViewType,
     WidgetLink,
 };
+#[cfg(feature = "native")]
 use crate::realtime::RealtimeEvent;
 use crate::tree::TableSnapshot;
+
+/// Cross-platform concurrency marker: requires `Send + Sync` on native targets,
+/// and relaxes those bounds on `wasm32` where browser `JsFuture`/`EventSource` handles are `!Send`.
+#[cfg(not(target_arch = "wasm32"))]
+pub trait MaybeSendSync: Send + Sync {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Send + Sync + ?Sized> MaybeSendSync for T {}
+
+/// Cross-platform concurrency marker relaxed on `wasm32` (single-threaded JS event loop).
+#[cfg(target_arch = "wasm32")]
+pub trait MaybeSendSync {}
+#[cfg(target_arch = "wasm32")]
+impl<T: ?Sized> MaybeSendSync for T {}
+
+/// Realtime change event channel types.
+///
+/// On `native`, these alias `tokio::sync::mpsc::{Sender, Receiver}` for 100% compatibility with
+/// existing Tokio-based desktop/server callers. Without `native` (e.g. `wasm32`), a lightweight
+/// zero-dependency pure-Rust bounded async channel is used instead so `teabloom-core` has zero
+/// dependency on `tokio`.
+#[cfg(feature = "native")]
+pub type ChangeSender = tokio::sync::mpsc::Sender<RealtimeEvent>;
+
+#[cfg(feature = "native")]
+pub type ChangeReceiver = tokio::sync::mpsc::Receiver<RealtimeEvent>;
+
+#[cfg(feature = "native")]
+pub fn change_channel(capacity: usize) -> (ChangeSender, ChangeReceiver) {
+    tokio::sync::mpsc::channel(capacity.max(1))
+}
+
+#[cfg(not(feature = "native"))]
+mod portable_channel {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Poll, Waker};
+
+    use crate::realtime::RealtimeEvent;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ChangeTryRecvError {
+        Empty,
+        Disconnected,
+    }
+
+    struct ChannelState {
+        queue: VecDeque<RealtimeEvent>,
+        capacity: usize,
+        closed: bool,
+        sender_count: usize,
+        waker: Option<Waker>,
+    }
+
+    pub struct ChangeSender {
+        state: Arc<Mutex<ChannelState>>,
+    }
+
+    impl Clone for ChangeSender {
+        fn clone(&self) -> Self {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.sender_count += 1;
+            drop(guard);
+            Self {
+                state: Arc::clone(&self.state),
+            }
+        }
+    }
+
+    pub struct ChangeReceiver {
+        state: Arc<Mutex<ChannelState>>,
+    }
+
+    pub fn change_channel(capacity: usize) -> (ChangeSender, ChangeReceiver) {
+        let state = Arc::new(Mutex::new(ChannelState {
+            queue: VecDeque::new(),
+            capacity: capacity.max(1),
+            closed: false,
+            sender_count: 1,
+            waker: None,
+        }));
+        (
+            ChangeSender {
+                state: Arc::clone(&state),
+            },
+            ChangeReceiver { state },
+        )
+    }
+
+    impl ChangeSender {
+        pub fn try_send(&self, event: RealtimeEvent) -> std::result::Result<(), RealtimeEvent> {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.closed || guard.queue.len() >= guard.capacity {
+                return Err(event);
+            }
+            guard.queue.push_back(event);
+            if let Some(waker) = guard.waker.take() {
+                drop(guard);
+                waker.wake();
+            }
+            Ok(())
+        }
+
+        pub fn is_closed(&self) -> bool {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.closed
+        }
+
+        pub fn close(&self) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.closed = true;
+            if let Some(waker) = guard.waker.take() {
+                drop(guard);
+                waker.wake();
+            }
+        }
+    }
+
+    impl Drop for ChangeSender {
+        fn drop(&mut self) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.sender_count = guard.sender_count.saturating_sub(1);
+            if guard.sender_count == 0 {
+                if let Some(waker) = guard.waker.take() {
+                    drop(guard);
+                    waker.wake();
+                }
+            }
+        }
+    }
+
+    impl ChangeReceiver {
+        pub async fn recv(&mut self) -> Option<RealtimeEvent> {
+            std::future::poll_fn(|cx| {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(ev) = guard.queue.pop_front() {
+                    return Poll::Ready(Some(ev));
+                }
+                if guard.closed || guard.sender_count == 0 {
+                    return Poll::Ready(None);
+                }
+                guard.waker = Some(cx.waker().clone());
+                Poll::Pending
+            })
+            .await
+        }
+
+        pub fn try_recv(&mut self) -> std::result::Result<RealtimeEvent, ChangeTryRecvError> {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(ev) = guard.queue.pop_front() {
+                return Ok(ev);
+            }
+            if guard.closed || guard.sender_count == 0 {
+                Err(ChangeTryRecvError::Disconnected)
+            } else {
+                Err(ChangeTryRecvError::Empty)
+            }
+        }
+
+        pub fn close(&mut self) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.closed = true;
+            guard.waker = None;
+        }
+    }
+
+    impl Drop for ChangeReceiver {
+        fn drop(&mut self) {
+            self.close();
+        }
+    }
+}
+
+#[cfg(not(feature = "native"))]
+pub use portable_channel::{ChangeReceiver, ChangeSender, ChangeTryRecvError, change_channel};
 
 /// Identifies the storage engine backing a [`CoreService`] instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -28,10 +226,10 @@ pub enum StoreKind {
 
 /// Realtime change subscription boundary implemented by storage backends.
 ///
-/// Backends that support external push notifications (e.g. PostgreSQL `LISTEN/NOTIFY`)
+/// Backends that support external push notifications (e.g. PostgreSQL `LISTEN/NOTIFY` or SSE)
 /// return `Ok(Some(rx))`; local single-process backends (e.g. `InMemoryStore`) return `Ok(None)`.
-pub trait ChangeSubscriber: Send + Sync {
-    fn subscribe_changes(&self) -> Result<Option<mpsc::Receiver<RealtimeEvent>>> {
+pub trait ChangeSubscriber: MaybeSendSync {
+    fn subscribe_changes(&self) -> Result<Option<ChangeReceiver>> {
         Ok(None)
     }
 }
@@ -41,8 +239,9 @@ pub trait ChangeSubscriber: Send + Sync {
 /// Both `PgStore` (strongly typed PostgreSQL physical tables) and `InMemoryStore` (demo/test
 /// backend) implement this trait, and future backends (such as single-file SQLite or remote API)
 /// can plug in behind `CoreService` without modifying UI, formula evaluation, or MCP tools.
-#[async_trait]
-pub trait WorkspaceStore: ChangeSubscriber + Send + Sync {
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+pub trait WorkspaceStore: ChangeSubscriber + MaybeSendSync {
     fn kind(&self) -> StoreKind;
 
     /// Optional backend connection URI (e.g. PostgreSQL connection string for cache namespacing

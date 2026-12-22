@@ -995,9 +995,12 @@ fn build_project_template(locale: TemplateLocale) -> TemplateSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "native")]
     use crate::gantt::build_gantt_board;
+    #[cfg(feature = "native")]
     use crate::kanban::build_kanban_board;
-    use crate::pg::validate_batch_ops_structure;
+    #[cfg(feature = "native")]
+    use crate::model::validate_batch_ops_structure;
 
     #[test]
     fn unique_table_name_deduplicates_with_numeric_suffixes() {
@@ -1016,6 +1019,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn all_templates_in_both_locales_have_valid_identifiers_acyclic_trees_and_clean_formulas() {
         let engine = FormulaEngine::new();

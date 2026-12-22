@@ -17,7 +17,7 @@ use crate::import_export::{
 use crate::model::{
     ActorSource, AuditContext, BatchOpResult, BatchRowOp, BatchWriteResult, CellValue,
     ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch,
-    MAX_BATCH_ROW_OPS, NewColumnDef, NewTableDef, PageLayout, RollbackResult, RowAuditEntry,
+    NewColumnDef, NewTableDef, PageLayout, RollbackResult, RowAuditEntry,
     RowData, RowId, TableSchema, TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink,
     WidgetLinkKind, resolve_updated_column_options, validate_column_options,
 };
@@ -3198,120 +3198,7 @@ async fn next_sort_order_in_tx(
     Ok(next)
 }
 
-/// Pure structural validation of a `batch_write_rows` operation list (size bounds, `client_ref`
-/// uniqueness & ordering, and mutually exclusive ID/ref selectors).
-pub fn validate_batch_ops_structure(ops: &[BatchRowOp]) -> Result<()> {
-    if ops.is_empty() {
-        return Err(CoreError::InvalidValue {
-            column: "ops".to_string(),
-            expected: format!("1..={MAX_BATCH_ROW_OPS} operations"),
-            detail: "batch ops cannot be empty".to_string(),
-        });
-    }
-    if ops.len() > MAX_BATCH_ROW_OPS {
-        return Err(CoreError::InvalidValue {
-            column: "ops".to_string(),
-            expected: format!("at most {MAX_BATCH_ROW_OPS} operations"),
-            detail: format!("received {} operations", ops.len()),
-        });
-    }
-
-    let mut seen_refs = std::collections::HashSet::new();
-    for (idx, op) in ops.iter().enumerate() {
-        match op {
-            BatchRowOp::Create {
-                client_ref,
-                parent_id,
-                parent_ref,
-                ..
-            } => {
-                if parent_id.is_some() && parent_ref.is_some() {
-                    return Err(CoreError::ConstraintViolation(format!(
-                        "batch op #{idx}: cannot specify both `parent_id` and `parent_ref`"
-                    )));
-                }
-                if let Some(pref) = parent_ref {
-                    let trimmed = pref.trim();
-                    if trimmed.is_empty() || !seen_refs.contains(trimmed) {
-                        return Err(CoreError::ConstraintViolation(format!(
-                            "batch op #{idx}: `parent_ref` `{pref}` must reference an earlier `create` op's `client_ref`"
-                        )));
-                    }
-                }
-                if let Some(cref) = client_ref {
-                    let trimmed = cref.trim();
-                    if trimmed.is_empty() {
-                        return Err(CoreError::InvalidValue {
-                            column: "client_ref".to_string(),
-                            expected: "non-empty string".to_string(),
-                            detail: format!("batch op #{idx}: client_ref cannot be empty"),
-                        });
-                    }
-                    if !seen_refs.insert(trimmed.to_string()) {
-                        return Err(CoreError::ConstraintViolation(format!(
-                            "batch op #{idx}: duplicate `client_ref` `{trimmed}`"
-                        )));
-                    }
-                }
-            }
-            BatchRowOp::Update { id, client_ref, .. }
-            | BatchRowOp::AdjustNumeric { id, client_ref, .. } => {
-                validate_target_selector(idx, *id, client_ref.as_deref(), &seen_refs)?;
-            }
-            BatchRowOp::MoveNode {
-                id,
-                client_ref,
-                new_parent_id,
-                new_parent_ref,
-                ..
-            } => {
-                validate_target_selector(idx, *id, client_ref.as_deref(), &seen_refs)?;
-                if new_parent_id.is_some() && new_parent_ref.is_some() {
-                    return Err(CoreError::ConstraintViolation(format!(
-                        "batch op #{idx}: cannot specify both `new_parent_id` and `new_parent_ref`"
-                    )));
-                }
-                if let Some(pref) = new_parent_ref {
-                    let trimmed = pref.trim();
-                    if trimmed.is_empty() || !seen_refs.contains(trimmed) {
-                        return Err(CoreError::ConstraintViolation(format!(
-                            "batch op #{idx}: `new_parent_ref` `{pref}` must reference an earlier `create` op's `client_ref`"
-                        )));
-                    }
-                }
-            }
-            BatchRowOp::Delete { .. } => {}
-        }
-    }
-
-    Ok(())
-}
-
-fn validate_target_selector(
-    idx: usize,
-    id: Option<RowId>,
-    client_ref: Option<&str>,
-    seen_refs: &std::collections::HashSet<String>,
-) -> Result<()> {
-    match (id, client_ref) {
-        (Some(_), Some(_)) => Err(CoreError::ConstraintViolation(format!(
-            "batch op #{idx}: cannot specify both `id` and `client_ref`"
-        ))),
-        (None, None) => Err(CoreError::ConstraintViolation(format!(
-            "batch op #{idx}: must specify either `id` or `client_ref`"
-        ))),
-        (None, Some(cref)) => {
-            let trimmed = cref.trim();
-            if trimmed.is_empty() || !seen_refs.contains(trimmed) {
-                return Err(CoreError::ConstraintViolation(format!(
-                    "batch op #{idx}: `client_ref` `{cref}` must reference an earlier `create` op"
-                )));
-            }
-            Ok(())
-        }
-        (Some(_), None) => Ok(()),
-    }
-}
+pub use crate::model::validate_batch_ops_structure;
 
 fn resolve_batch_target_id(
     op_index: usize,

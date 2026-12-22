@@ -17,9 +17,8 @@ use crate::model::{
     ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch,
     NewColumnDef, NewTableDef, PageLayout, RollbackResult, RowAuditEntry, RowData, RowId,
     TableSchema, TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink,
-    resolve_updated_column_options, validate_column_options,
+    resolve_updated_column_options, validate_batch_ops_structure, validate_column_options,
 };
-use crate::pg::validate_batch_ops_structure;
 use crate::seed::{
     SeedRowSpec, build_stress_test_snapshot, inventory_table_def, sample_inventory_rows,
     sample_suppliers_rows, sample_todos_rows, stress_inventory_table_def, suppliers_table_def,
@@ -212,14 +211,13 @@ impl InMemoryStore {
 }
 
 impl ChangeSubscriber for InMemoryStore {
-    fn subscribe_changes(
-        &self,
-    ) -> Result<Option<tokio::sync::mpsc::Receiver<crate::realtime::RealtimeEvent>>> {
+    fn subscribe_changes(&self) -> Result<Option<crate::store::ChangeReceiver>> {
         Ok(None)
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl WorkspaceStore for InMemoryStore {
     fn kind(&self) -> StoreKind {
         StoreKind::InMemory

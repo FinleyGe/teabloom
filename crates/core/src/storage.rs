@@ -16,20 +16,10 @@ use crate::config::TeabloomConfig;
 use crate::error::{CoreError, Result};
 use crate::ident::validate_table_name;
 
-/// Maximum allowed size of a single uploaded or downloaded attachment (25 MiB).
-pub const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
-
-/// Maximum number of attachments permitted in a single cell.
-pub const MAX_ATTACHMENTS_PER_CELL: usize = 20;
-
-/// Strict allowlist of image MIME types eligible for inline thumbnail/lightbox rendering.
-/// `image/svg+xml` is intentionally excluded to prevent script/XSS execution.
-pub const PREVIEWABLE_IMAGE_MIMES: &[&str] = &[
-    "image/png",
-    "image/jpeg",
-    "image/webp",
-    "image/gif",
-];
+pub use crate::model::{
+    MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_CELL, PREVIEWABLE_IMAGE_MIMES,
+    is_previewable_image_mime, is_valid_sha256_hex,
+};
 
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -309,11 +299,6 @@ pub fn verify_sha256_hex(data: &[u8], expected_hex: &str) -> bool {
     compute_sha256_hex(data) == expected
 }
 
-/// Returns true iff `s` is a 64-character lowercase hexadecimal string.
-pub fn is_valid_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 fn bytes_to_lower_hex(bytes: &[u8]) -> String {
     let mut hex = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -328,19 +313,6 @@ pub fn storage_cache_namespace_key(endpoint: &str, bucket: &str) -> String {
     let normalized = endpoint.trim().trim_end_matches('/');
     let input = format!("{normalized}|{}", bucket.trim());
     compute_sha256_hex(input.as_bytes())
-}
-
-/// Returns true iff `content_type` is in the strict inline-previewable image allowlist
-/// (`image/png`, `image/jpeg`, `image/webp`, `image/gif`).
-/// `image/svg+xml` and all other MIME types return `false`.
-pub fn is_previewable_image_mime(content_type: &str) -> bool {
-    let base = content_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    PREVIEWABLE_IMAGE_MIMES.contains(&base.as_str())
 }
 
 /// Sanitize an untrusted filename for object keys and local Save-As defaults:

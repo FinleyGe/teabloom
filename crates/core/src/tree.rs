@@ -1859,6 +1859,7 @@ mod tests {
 
     #[test]
     fn drop_column_local_prunes_active_view_state_and_protects_last_column() {
+        #[cfg(feature = "native")]
         use crate::formula::FormulaEngine;
         use crate::model::{
             ColumnOptions, FilterCombinator, FilterGroup, FilterOp, FilterRule, GroupAggOp,
@@ -1934,14 +1935,17 @@ mod tests {
 
         // 2. Dropping `priority` (referenced by formula `double_pts`) still allows safe formula evaluation.
         snap.drop_column_local("priority").expect("drop priority");
-        let engine = FormulaEngine::new();
-        engine
-            .evaluate_snapshot(&mut snap, &crate::formula::RefTableIndex::default())
-            .expect("evaluate formula after dropping referenced column");
-        assert_eq!(
-            snap.cell_value_by_name(1, "double_pts"),
-            &CellValue::Integer(0)
-        );
+        #[cfg(feature = "native")]
+        {
+            let engine = FormulaEngine::new();
+            engine
+                .evaluate_snapshot(&mut snap, &crate::formula::RefTableIndex::default())
+                .expect("evaluate formula after dropping referenced column");
+            assert_eq!(
+                snap.cell_value_by_name(1, "double_pts"),
+                &CellValue::Integer(0)
+            );
+        }
 
         // 3. Dropping primary column `title` promotes the remaining column.
         snap.drop_column_local("title").expect("drop primary title");

@@ -227,7 +227,7 @@ impl fmt::Display for ImportRowError {
 
 impl std::error::Error for ImportRowError {}
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlannedImportRow {
     pub source_line: usize,
     pub source_key: Option<String>,
@@ -236,7 +236,7 @@ pub struct PlannedImportRow {
     pub values: BTreeMap<String, crate::model::CellValue>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImportCommitPlan {
     pub restore_hierarchy: bool,
     /// Rows arranged in topological parent-before-child order, preserving source file order
@@ -255,7 +255,7 @@ pub struct ImportValidationReport {
     pub plan: Option<ImportCommitPlan>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImportCommitResult {
     pub table: String,
     pub batch_id: String,

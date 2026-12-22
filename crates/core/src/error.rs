@@ -52,15 +52,30 @@ pub enum CoreError {
     #[error("Constraint violation: {0}")]
     ConstraintViolation(String),
 
+    #[error("Resource not found: {0}")]
+    NotFound(String),
+
+    #[error("Unauthorized: {0}")]
+    Unauthorized(String),
+
+    #[error("Forbidden: {0}")]
+    Forbidden(String),
+
+    #[error("Remote backend error: {0}")]
+    Remote(String),
+
+    #[cfg(feature = "native")]
     #[error("Database error: {0}")]
     Database(#[from] sqlx::Error),
 
+    #[cfg(feature = "native")]
     #[error("Migration error: {0}")]
     Migration(#[from] sqlx::migrate::MigrateError),
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
+    #[cfg(feature = "native")]
     #[error("Config parse error: {0}")]
     Toml(#[from] toml::de::Error),
 

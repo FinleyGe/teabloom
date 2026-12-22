@@ -2,11 +2,13 @@ use std::collections::BTreeMap;
 
 use chrono::{NaiveDate, Utc};
 
+#[cfg(feature = "native")]
 use crate::formula::{FormulaEngine, RefTableIndex};
 use crate::import_export::*;
+#[cfg(feature = "native")]
+use crate::model::{FormulaError, SortDirection, SortSpec};
 use crate::model::{
-    CellValue, ColType, ColumnOptions, ColumnSchema, FormulaError, RowData, RowId, SelectOption,
-    SortDirection, SortSpec, TableSchema,
+    CellValue, ColType, ColumnOptions, ColumnSchema, RowData, RowId, SelectOption, TableSchema,
 };
 use crate::tree::TableSnapshot;
 
@@ -199,6 +201,7 @@ fn make_row(
     }
 }
 
+#[cfg(feature = "native")]
 #[test]
 fn csv_export_bom_rfc4180_escaping_and_roundtrip() {
     let schema = full_schema(false);
@@ -280,6 +283,7 @@ fn csv_export_bom_rfc4180_escaping_and_roundtrip() {
     );
 }
 
+#[cfg(feature = "native")]
 #[test]
 fn export_scope_current_view_vs_all_rows_and_formula_toggle() {
     let schema = full_schema(true);
@@ -575,6 +579,7 @@ fn parse_guardrails_reject_oversized_invalid_utf8_empty_and_syntax() {
     );
 }
 
+#[cfg(feature = "native")]
 #[test]
 fn three_level_tree_out_of_order_roundtrip_restores_hierarchy_and_sibling_order() {
     let schema = full_schema(true);

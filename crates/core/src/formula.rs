@@ -1,14 +1,22 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(feature = "native")]
 use std::sync::Arc;
+#[cfg(feature = "native")]
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+#[cfg(feature = "native")]
 use std::sync::mpsc::{self, SyncSender};
+#[cfg(feature = "native")]
 use std::thread;
+#[cfg(feature = "native")]
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "native")]
 use rquickjs::{CatchResultExt, CaughtError, Context as JsContext, Ctx, Function, Object, Runtime, Value as JsValue};
 
 use crate::error::{CoreError, Result};
-use crate::model::{CellValue, ColId, ColType, ColumnSchema, FormulaError, RowData, RowId, TableSchema};
+#[cfg(feature = "native")]
+use crate::model::{ColType, FormulaError, RowData};
+use crate::model::{CellValue, ColId, ColumnSchema, RowId, TableSchema};
 use crate::tree::TableSnapshot;
 
 pub const DEFAULT_CELL_TIMEOUT_MS: u64 = 50;
@@ -18,6 +26,7 @@ pub const QUICKJS_MEMORY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_DESCENDANT_DEPTH: usize = 64;
 pub const MAX_DESCENDANTS_PER_ROW: usize = 10_000;
 
+#[cfg(feature = "native")]
 const HELPER_PRELUDE: &str = r#"
 function sum(arr) {
     if (!Array.isArray(arr)) return 0;
@@ -620,6 +629,10 @@ impl RefTableIndex {
 /// View-independent canonical logical tree topology built directly from `snapshot.rows`.
 /// Ignores UI state (`flat_mode`, collapsed nodes, temporary column sort, text/FK filters)
 /// so desktop TreeGrid, Flat Grid, and MCP `get_tree` / `query_rows` produce identical results.
+#[cfg(feature = "native")]
+mod native_runtime {
+    use super::*;
+
 struct LogicalTree {
     parents: HashMap<RowId, Option<RowId>>,
     children_by_parent: HashMap<RowId, Vec<RowId>>,
@@ -1695,8 +1708,80 @@ fn format_caught_error(err: &CaughtError<'_>) -> String {
         CaughtError::Value(v) => js_value_to_cell(v.clone()).display_string(),
     }
 }
+} // mod native_runtime
 
-#[cfg(test)]
+#[cfg(feature = "native")]
+pub use native_runtime::FormulaEngine;
+
+/// Lightweight no-op formula engine compiled when the `native` QuickJS runtime is disabled
+/// (e.g. `wasm32-unknown-unknown`). Formulas are evaluated server-side by `teabloom-server`
+/// and delivered in `TableSnapshot.computed`; dependency cycle validation (`FormulaPlan::build`)
+/// remains active client-side.
+#[cfg(not(feature = "native"))]
+#[derive(Debug, Clone, Default)]
+pub struct FormulaEngine;
+
+#[cfg(not(feature = "native"))]
+impl FormulaEngine {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn with_timeouts(_cell_timeout_ms: u64, _batch_timeout_ms: u64) -> Self {
+        Self
+    }
+
+    pub fn check_syntax(&self, expr: &str) -> Result<()> {
+        if expr.trim().is_empty() {
+            return Err(CoreError::FormulaError {
+                column: "<syntax>".to_string(),
+                detail: "formula expression cannot be empty".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn evaluate_snapshot(
+        &self,
+        _snapshot: &mut TableSnapshot,
+        _refs: &RefTableIndex,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn recompute_incremental(
+        &self,
+        _snapshot: &mut TableSnapshot,
+        _changed_row_ids: &[RowId],
+        _refs: &RefTableIndex,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn validate_and_dry_run(
+        &self,
+        base_schema: &TableSchema,
+        candidate: &ColumnSchema,
+        _snapshot: &TableSnapshot,
+        _refs: &RefTableIndex,
+        _sample_limit: usize,
+    ) -> Result<Vec<(RowId, CellValue)>> {
+        let mut test_schema = base_schema.clone();
+        if let Some(existing) = test_schema
+            .columns
+            .iter_mut()
+            .find(|c| c.name == candidate.name)
+        {
+            *existing = candidate.clone();
+        } else {
+            test_schema.columns.push(candidate.clone());
+        }
+        let _ = FormulaPlan::build(&test_schema)?;
+        Ok(Vec::new())
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
 mod tests {
     use std::collections::BTreeMap;
 

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::ident::RESERVED_COLUMNS;
@@ -45,7 +46,7 @@ pub enum PasteTargetMode {
     AppendRows { start_col_idx: usize },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlannedPasteUpdate {
     pub row_id: RowId,
     pub expected_row_version: i64,
@@ -53,13 +54,13 @@ pub struct PlannedPasteUpdate {
     pub old_values: BTreeMap<String, CellValue>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlannedPasteInsert {
     pub source_line: usize,
     pub values: BTreeMap<String, CellValue>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PasteCommitPlan {
     pub updates: Vec<PlannedPasteUpdate>,
     pub inserts: Vec<PlannedPasteInsert>,
@@ -82,7 +83,7 @@ pub struct PasteValidationReport {
     pub plan: Option<PasteCommitPlan>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PasteCommitResult {
     pub table: String,
     pub batch_id: String,
@@ -90,7 +91,7 @@ pub struct PasteCommitResult {
     pub inserted_rows: Vec<RowData>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PasteUndoRedoResult {
     pub updated_rows: Vec<RowData>,
     pub restored_rows: Vec<RowData>,

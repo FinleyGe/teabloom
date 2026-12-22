@@ -6,10 +6,39 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::error::{CoreError, Result};
-use crate::storage::{
-    MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_CELL, is_previewable_image_mime,
-    is_valid_sha256_hex,
-};
+
+/// Maximum allowed size of a single uploaded or downloaded attachment (25 MiB).
+pub const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+
+/// Maximum number of attachments permitted in a single cell.
+pub const MAX_ATTACHMENTS_PER_CELL: usize = 20;
+
+/// Strict allowlist of image MIME types eligible for inline thumbnail/lightbox rendering.
+/// `image/svg+xml` is intentionally excluded to prevent script/XSS execution.
+pub const PREVIEWABLE_IMAGE_MIMES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+];
+
+/// Returns true iff `s` is a 64-character lowercase hexadecimal string.
+pub fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Returns true iff `content_type` is in the strict inline-previewable image allowlist
+/// (`image/png`, `image/jpeg`, `image/webp`, `image/gif`).
+/// `image/svg+xml` and all other MIME types return `false`.
+pub fn is_previewable_image_mime(content_type: &str) -> bool {
+    let base = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    PREVIEWABLE_IMAGE_MIMES.contains(&base.as_str())
+}
 
 pub type RowId = i64;
 pub type ColId = i64;
@@ -2370,6 +2399,121 @@ pub struct GetTreeOptions {
     pub include_formulas: bool,
     pub columns: Option<Vec<String>>,
     pub omit_nulls: bool,
+}
+
+/// Pure structural validation of a `batch_write_rows` operation list (size bounds, `client_ref`
+/// uniqueness & ordering, and mutually exclusive ID/ref selectors).
+pub fn validate_batch_ops_structure(ops: &[BatchRowOp]) -> Result<()> {
+    if ops.is_empty() {
+        return Err(CoreError::InvalidValue {
+            column: "ops".to_string(),
+            expected: format!("1..={MAX_BATCH_ROW_OPS} operations"),
+            detail: "batch ops cannot be empty".to_string(),
+        });
+    }
+    if ops.len() > MAX_BATCH_ROW_OPS {
+        return Err(CoreError::InvalidValue {
+            column: "ops".to_string(),
+            expected: format!("at most {MAX_BATCH_ROW_OPS} operations"),
+            detail: format!("received {} operations", ops.len()),
+        });
+    }
+
+    let mut seen_refs = std::collections::HashSet::new();
+    for (idx, op) in ops.iter().enumerate() {
+        match op {
+            BatchRowOp::Create {
+                client_ref,
+                parent_id,
+                parent_ref,
+                ..
+            } => {
+                if parent_id.is_some() && parent_ref.is_some() {
+                    return Err(CoreError::ConstraintViolation(format!(
+                        "batch op #{idx}: cannot specify both `parent_id` and `parent_ref`"
+                    )));
+                }
+                if let Some(pref) = parent_ref {
+                    let trimmed = pref.trim();
+                    if trimmed.is_empty() || !seen_refs.contains(trimmed) {
+                        return Err(CoreError::ConstraintViolation(format!(
+                            "batch op #{idx}: `parent_ref` `{pref}` must reference an earlier `create` op's `client_ref`"
+                        )));
+                    }
+                }
+                if let Some(cref) = client_ref {
+                    let trimmed = cref.trim();
+                    if trimmed.is_empty() {
+                        return Err(CoreError::InvalidValue {
+                            column: "client_ref".to_string(),
+                            expected: "non-empty string".to_string(),
+                            detail: format!("batch op #{idx}: client_ref cannot be empty"),
+                        });
+                    }
+                    if !seen_refs.insert(trimmed.to_string()) {
+                        return Err(CoreError::ConstraintViolation(format!(
+                            "batch op #{idx}: duplicate `client_ref` `{trimmed}`"
+                        )));
+                    }
+                }
+            }
+            BatchRowOp::Update { id, client_ref, .. }
+            | BatchRowOp::AdjustNumeric { id, client_ref, .. } => {
+                validate_target_selector(idx, *id, client_ref.as_deref(), &seen_refs)?;
+            }
+            BatchRowOp::MoveNode {
+                id,
+                client_ref,
+                new_parent_id,
+                new_parent_ref,
+                ..
+            } => {
+                validate_target_selector(idx, *id, client_ref.as_deref(), &seen_refs)?;
+                if new_parent_id.is_some() && new_parent_ref.is_some() {
+                    return Err(CoreError::ConstraintViolation(format!(
+                        "batch op #{idx}: cannot specify both `new_parent_id` and `new_parent_ref`"
+                    )));
+                }
+                if let Some(pref) = new_parent_ref {
+                    let trimmed = pref.trim();
+                    if trimmed.is_empty() || !seen_refs.contains(trimmed) {
+                        return Err(CoreError::ConstraintViolation(format!(
+                            "batch op #{idx}: `new_parent_ref` `{pref}` must reference an earlier `create` op's `client_ref`"
+                        )));
+                    }
+                }
+            }
+            BatchRowOp::Delete { .. } => {}
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_target_selector(
+    idx: usize,
+    id: Option<RowId>,
+    client_ref: Option<&str>,
+    seen_refs: &std::collections::HashSet<String>,
+) -> Result<()> {
+    match (id, client_ref) {
+        (Some(_), Some(_)) => Err(CoreError::ConstraintViolation(format!(
+            "batch op #{idx}: cannot specify both `id` and `client_ref`"
+        ))),
+        (None, None) => Err(CoreError::ConstraintViolation(format!(
+            "batch op #{idx}: must specify either `id` or `client_ref`"
+        ))),
+        (None, Some(cref)) => {
+            let trimmed = cref.trim();
+            if trimmed.is_empty() || !seen_refs.contains(trimmed) {
+                return Err(CoreError::ConstraintViolation(format!(
+                    "batch op #{idx}: `client_ref` `{cref}` must reference an earlier `create` op"
+                )));
+            }
+            Ok(())
+        }
+        (Some(_), None) => Ok(()),
+    }
 }
 
 #[cfg(test)]

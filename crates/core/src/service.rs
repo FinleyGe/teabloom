@@ -17,8 +17,7 @@ use crate::model::{
     PageLayout, QueryRowsOptions, RollbackResult, RowAuditEntry, RowData, RowId, SortSpec,
     TableSchema, TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink,
 };
-use crate::realtime::RealtimeEvent;
-use crate::store::{StoreKind, WorkspaceStore};
+use crate::store::{ChangeReceiver, MaybeSendSync, StoreKind, WorkspaceStore};
 use crate::tree::{SortOrderPlan, TableSnapshot};
 
 /// Shared core service combining a [`WorkspaceStore`] backend and [`FormulaEngine`] so desktop UI
@@ -74,8 +73,9 @@ pub struct LoadedSnapshotWithRefs {
 }
 
 /// Extension command boundary for built-in commands, shortcuts, and future V0.3 plugins.
-#[async_trait]
-pub trait CommandHandler: Send + Sync {
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+pub trait CommandHandler: MaybeSendSync {
     fn id(&self) -> &'static str;
     async fn execute(
         &self,
@@ -105,7 +105,7 @@ impl CoreService {
         self.store.connection_uri()
     }
 
-    pub fn subscribe_changes(&self) -> Result<Option<tokio::sync::mpsc::Receiver<RealtimeEvent>>> {
+    pub fn subscribe_changes(&self) -> Result<Option<ChangeReceiver>> {
         self.store.subscribe_changes()
     }
 
@@ -521,19 +521,32 @@ impl CoreService {
         }
 
         if !missing_refs.is_empty() {
-            let mut join_set = tokio::task::JoinSet::new();
-            for ref_table in missing_refs {
-                let store = self.store.clone();
-                join_set.spawn(async move {
-                    let res = store.load_table_snapshot(&ref_table).await;
-                    (ref_table, res)
-                });
+            #[cfg(feature = "native")]
+            {
+                let mut join_set = tokio::task::JoinSet::new();
+                for ref_table in missing_refs {
+                    let store = self.store.clone();
+                    join_set.spawn(async move {
+                        let res = store.load_table_snapshot(&ref_table).await;
+                        (ref_table, res)
+                    });
+                }
+                while let Some(joined) = join_set.join_next().await {
+                    if let Ok((ref_table, Ok(ref_snap))) = joined {
+                        ref_schemas.insert(ref_table.clone(), ref_snap.schema.clone());
+                        fetched_ref_snapshots.insert(ref_table.clone(), ref_snap.clone());
+                        ref_snapshots.insert(ref_table, ref_snap);
+                    }
+                }
             }
-            while let Some(joined) = join_set.join_next().await {
-                if let Ok((ref_table, Ok(ref_snap))) = joined {
-                    ref_schemas.insert(ref_table.clone(), ref_snap.schema.clone());
-                    fetched_ref_snapshots.insert(ref_table.clone(), ref_snap.clone());
-                    ref_snapshots.insert(ref_table, ref_snap);
+            #[cfg(not(feature = "native"))]
+            {
+                for ref_table in missing_refs {
+                    if let Ok(ref_snap) = self.store.load_table_snapshot(&ref_table).await {
+                        ref_schemas.insert(ref_table.clone(), ref_snap.schema.clone());
+                        fetched_ref_snapshots.insert(ref_table.clone(), ref_snap.clone());
+                        ref_snapshots.insert(ref_table, ref_snap);
+                    }
                 }
             }
         }
@@ -1560,7 +1573,7 @@ mod tests {
     #[test]
     fn batch_ops_structural_validation_checks_refs_and_bounds() {
         use crate::model::{BatchRowOp, MAX_BATCH_ROW_OPS};
-        use crate::pg::validate_batch_ops_structure;
+        use crate::model::validate_batch_ops_structure;
 
         assert!(validate_batch_ops_structure(&[]).is_err());
 

@@ -1,5 +1,7 @@
+#[cfg(feature = "native")]
 pub mod cache;
 pub mod changelog;
+#[cfg(feature = "native")]
 pub mod config;
 pub mod error;
 pub mod filter;
@@ -11,18 +13,24 @@ pub mod kanban;
 pub mod markdown;
 pub mod memory_store;
 pub mod model;
+#[cfg(feature = "native")]
 pub mod pg;
+pub mod protocol;
 pub mod realtime;
 pub mod seed;
 pub mod service;
+#[cfg(feature = "native")]
 pub mod sqlite_store;
+#[cfg(feature = "native")]
 pub mod storage;
 pub mod store;
 pub mod templates;
 pub mod tree;
+#[cfg(feature = "native")]
 pub mod updater;
 pub mod widgets;
 
+#[cfg(feature = "native")]
 pub use cache::{
     CACHE_SCHEMA_VERSION, CachedManifest, CachedTableSnapshot, DiskCache,
     cache_key_for_database_url,
@@ -31,6 +39,7 @@ pub use changelog::{
     ChangelogCategory, ChangelogRelease, ChangelogSection, EMBEDDED_CHANGELOG,
     GITHUB_RELEASES_URL, embedded_changelog_releases, parse_changelog,
 };
+#[cfg(feature = "native")]
 pub use config::{
     ConfigSource, TeabloomConfig, UpdatePreferences, WorkspaceKind, WorkspaceProfile,
     display_database_target, redact_database_url, sanitize_database_error, validate_postgres_url,
@@ -80,22 +89,29 @@ pub use model::{
     ALLOWED_URL_SCHEMES, ActorSource, AttachmentItem, AuditContext, BatchOpResult, BatchRowOp,
     BatchWriteResult, CellValue, ChildDeletePolicy, ColId, ColType, ColumnOptions, ColumnSchema,
     ColumnSortKey, ColumnUpdatePatch, ConditionalStyleRule, FilterCombinator, FilterGroup,
-    FilterOp, FilterRule,
-    FormulaError, GanttScale, GanttViewConfig, GetTreeOptions, GroupAggOp, GroupByConfig,
-    KanbanViewConfig, MAX_BATCH_ROW_OPS, MAX_COLUMN_WIDTH_PX, MAX_SORT_SPECS,
-    MIN_COLUMN_WIDTH_PX, NewColumnDef,
-    NewTableDef, PageLayout, QueryRowsOptions, RollbackResult, RowAuditEntry, RowData, RowId,
-    SelectOption, SortDirection, SortSpec, StyleConditionOp, StyleTarget, TableSchema,
-    TableSummary, TimestampFilterRange, ViewConfig, ViewDef, ViewType, WidgetLink, WidgetLinkKind,
-    build_default_row_values, clamp_column_width, display_url_text, duplicate_view_name,
-    is_safe_url, normalize_sort_specs, parse_timestamp_filter_range, resolve_updated_column_options,
+    FilterOp, FilterRule, FormulaError, GanttScale, GanttViewConfig, GetTreeOptions, GroupAggOp,
+    GroupByConfig, KanbanViewConfig, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_CELL,
+    MAX_BATCH_ROW_OPS, MAX_COLUMN_WIDTH_PX, MAX_SORT_SPECS, MIN_COLUMN_WIDTH_PX, NewColumnDef,
+    NewTableDef, PREVIEWABLE_IMAGE_MIMES, PageLayout, QueryRowsOptions, RollbackResult,
+    RowAuditEntry, RowData, RowId, SelectOption, SortDirection, SortSpec, StyleConditionOp,
+    StyleTarget, TableSchema, TableSummary, TimestampFilterRange, ViewConfig, ViewDef, ViewType,
+    WidgetLink, WidgetLinkKind, build_default_row_values, clamp_column_width, display_url_text,
+    duplicate_view_name, is_previewable_image_mime, is_safe_url, is_valid_sha256_hex,
+    normalize_sort_specs, parse_timestamp_filter_range, resolve_updated_column_options,
     sanitize_column_widths, validate_and_normalize_url, validate_attachments,
-    validate_column_options,
+    validate_batch_ops_structure, validate_column_options,
 };
-pub use pg::{PgStore, validate_batch_ops_structure};
+#[cfg(feature = "native")]
+pub use pg::PgStore;
+pub use protocol::{
+    API_PREFIX, ApiError, ApiErrorCode, ApiErrorDetail, EVENTS_PATH, HEALTH_PATH,
+    HEADER_ACTOR_DETAIL, HEADER_ACTOR_SOURCE, HEADER_REQUEST_ID, HealthResponse, SseEvent,
+    TableSnapshotResponse,
+};
+#[cfg(feature = "native")]
+pub use realtime::spawn_change_listener;
 pub use realtime::{
     COALESCE_WINDOW_MS, ChangeCoalescer, NOTIFY_CHANNEL, RawChangeNotification, RealtimeEvent,
-    spawn_change_listener,
 };
 pub use seed::{
     build_sample_inventory_snapshot, build_sample_suppliers_snapshot, build_sample_todos_snapshot,
@@ -106,18 +122,23 @@ pub use service::{
     CommandHandler, CoreService, EvaluatedRow, LoadedSnapshotWithRefs, QueryRowsResult,
     TreeNodeResult, UpsertFormulaResult,
 };
+#[cfg(feature = "native")]
 pub use sqlite_store::SqliteStore;
-#[cfg(feature = "s3")]
+#[cfg(all(feature = "native", feature = "s3"))]
 pub use storage::S3ObjectStore;
+#[cfg(feature = "native")]
 pub use storage::{
-    AttachmentCache, InMemoryObjectStore, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_CELL,
-    ObjectStore, PREVIEWABLE_IMAGE_MIMES, StorageConfig, build_attachment_object_key,
+    AttachmentCache, InMemoryObjectStore, ObjectStore, StorageConfig, build_attachment_object_key,
     compute_sha256_hex, download_attachment_bytes, extract_image_dimensions,
-    is_previewable_image_mime, sanitize_attachment_filename, sniff_content_type,
-    storage_cache_namespace_key, upload_attachment_bytes, validate_storage_endpoint,
-    verify_sha256_hex,
+    sanitize_attachment_filename, sniff_content_type, storage_cache_namespace_key,
+    upload_attachment_bytes, validate_storage_endpoint, verify_sha256_hex,
 };
-pub use store::{ChangeSubscriber, StoreKind, WorkspaceStore};
+#[cfg(not(feature = "native"))]
+pub use store::ChangeTryRecvError;
+pub use store::{
+    ChangeReceiver, ChangeSender, ChangeSubscriber, MaybeSendSync, StoreKind, WorkspaceStore,
+    change_channel,
+};
 pub use templates::{
     TemplateId, TemplateLocale, TemplateRowSpec, TemplateSpec, TemplateViewSpec,
     all_template_specs, build_demo_template_snapshot, build_template_batch_ops,
@@ -126,6 +147,7 @@ pub use templates::{
 pub use tree::{
     DisplayRow, GroupAggValue, GroupHeaderRow, SortOrderPlan, TableSnapshot, TreeIndex, VisibleRow,
 };
+#[cfg(feature = "native")]
 pub use updater::{
     ALLOWED_UPDATE_HOSTS, AUTO_CHECK_INTERVAL_SECS, DEFAULT_STARTUP_CHECK_DELAY_SECS,
     DownloadProgress, MANIFEST_SCHEMA_VERSION, REPO_NAME, REPO_OWNER, ReleaseAsset, ReleaseAssets,
@@ -134,7 +156,7 @@ pub use updater::{
     cleanup_stale_update_artifacts, compute_file_sha256, current_app_version,
     default_updates_cache_dir, detect_current_install_capability, detect_install_capability,
     extract_plist_string, format_bytes, generate_swap_script, is_remote_newer,
-    is_valid_sha256_hex, launch_detached_swap_helper, parse_version, resolve_app_bundle_from_exe,
+    launch_detached_swap_helper, parse_version, resolve_app_bundle_from_exe,
     shell_single_quote, should_auto_check, validate_manifest, validate_staged_app_bundle,
     validate_update_url, verify_file_sha256,
 };
@@ -534,30 +556,34 @@ mod tests {
         );
 
         // QuickJS formula reads both Url and CreatedAt (RFC 3339 UTC string)
-        let formula_col = ColumnSchema {
-            id: 5,
-            table_id: 1,
-            name: "summary".into(),
-            display_name: "Summary".into(),
-            col_type: ColType::Formula,
-            is_formula: true,
-            formula_expr: Some("`${row.link || 'none'}@${row.created_at}`".into()),
-            formula_version: 1,
-            options: ColumnOptions::default(),
-            width_px: 200.0,
-            position: 4,
-        };
-        snap.add_column_local(formula_col);
-        let engine = FormulaEngine::new();
-        engine
-            .evaluate_snapshot(&mut snap, &RefTableIndex::default())
-            .expect("formula evaluation succeeds");
-        assert_eq!(
-            snap.cell_value_by_name(1, "summary"),
-            &CellValue::Text("https://alpha.example.com@2026-12-10T08:00:00Z".into())
-        );
+        #[cfg(feature = "native")]
+        {
+            let formula_col = ColumnSchema {
+                id: 5,
+                table_id: 1,
+                name: "summary".into(),
+                display_name: "Summary".into(),
+                col_type: ColType::Formula,
+                is_formula: true,
+                formula_expr: Some("`${row.link || 'none'}@${row.created_at}`".into()),
+                formula_version: 1,
+                options: ColumnOptions::default(),
+                width_px: 200.0,
+                position: 4,
+            };
+            snap.add_column_local(formula_col);
+            let engine = FormulaEngine::new();
+            engine
+                .evaluate_snapshot(&mut snap, &RefTableIndex::default())
+                .expect("formula evaluation succeeds");
+            assert_eq!(
+                snap.cell_value_by_name(1, "summary"),
+                &CellValue::Text("https://alpha.example.com@2026-12-10T08:00:00Z".into())
+            );
+        }
     }
 
+    #[cfg(feature = "native")]
     #[tokio::test]
     async fn actor_name_audit_attribution_persists_in_row_history() {
         let store = InMemoryStore::with_sample_tables()
@@ -673,5 +699,35 @@ mod tests {
             .expect_err("markdown on Url must fail");
         assert!(matches!(err, CoreError::InvalidValue { .. }));
         assert!(!snap.schema.column_by_name("title").unwrap().options.markdown);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_core_service_and_store_remain_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<CoreService>();
+        assert_send_sync::<std::sync::Arc<dyn WorkspaceStore>>();
+        assert_send_sync::<InMemoryStore>();
+    }
+
+    #[cfg(not(feature = "native"))]
+    #[test]
+    fn portable_change_channel_delivers_events_and_tracks_clones() {
+        let (tx, mut rx) = change_channel(2);
+        let tx2 = tx.clone();
+
+        tx.try_send(RealtimeEvent::TablesChanged).unwrap();
+        tx2.try_send(RealtimeEvent::Reconnected).unwrap();
+        // Capacity 2 reached
+        assert!(tx.try_send(RealtimeEvent::TablesChanged).is_err());
+
+        assert_eq!(rx.try_recv().unwrap(), RealtimeEvent::TablesChanged);
+        drop(tx);
+        // tx2 still alive so channel is not disconnected yet
+        assert_eq!(rx.try_recv().unwrap(), RealtimeEvent::Reconnected);
+        assert_eq!(rx.try_recv().unwrap_err(), ChangeTryRecvError::Empty);
+
+        drop(tx2);
+        assert_eq!(rx.try_recv().unwrap_err(), ChangeTryRecvError::Disconnected);
     }
 }
