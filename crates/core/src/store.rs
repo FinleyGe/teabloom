@@ -221,7 +221,21 @@ pub use portable_channel::{ChangeReceiver, ChangeSender, ChangeTryRecvError, cha
 pub enum StoreKind {
     Postgres,
     Sqlite,
+    Remote,
     InMemory,
+}
+
+impl StoreKind {
+    /// Returns `true` for durable backends (`Postgres`, `Sqlite`, `Remote`),
+    /// as opposed to ephemeral `InMemory` demo/test stores.
+    pub fn is_persistent_backend(self) -> bool {
+        matches!(self, Self::Postgres | Self::Sqlite | Self::Remote)
+    }
+
+    /// Returns `true` when the backend communicates with a remote `teabloom-server` over HTTP/SSE.
+    pub fn is_remote(self) -> bool {
+        matches!(self, Self::Remote)
+    }
 }
 
 /// Realtime change subscription boundary implemented by storage backends.

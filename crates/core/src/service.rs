@@ -552,7 +552,11 @@ impl CoreService {
         }
 
         let ref_index = RefTableIndex::from_snapshots(&ref_snapshots);
-        self.formula.evaluate_snapshot(&mut snapshot, &ref_index)?;
+        // Remote backends (`teabloom-server`) return authoritative server-evaluated QuickJS
+        // formula results in `TableSnapshot.computed`; preserve them instead of overwriting.
+        if !(self.store.kind().is_remote() && !snapshot.computed.is_empty()) {
+            self.formula.evaluate_snapshot(&mut snapshot, &ref_index)?;
+        }
         Ok(LoadedSnapshotWithRefs {
             snapshot,
             ref_index,

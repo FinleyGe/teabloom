@@ -9017,6 +9017,7 @@ dependencies = [
  "hyper",
  "hyper-rustls",
  "hyper-util",
+ "js-sys",
  "rquickjs",
  "rustls",
  "semver",
@@ -9029,6 +9030,9 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

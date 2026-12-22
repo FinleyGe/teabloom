@@ -17,6 +17,7 @@ pub mod model;
 pub mod pg;
 pub mod protocol;
 pub mod realtime;
+pub mod remote_store;
 pub mod seed;
 pub mod service;
 #[cfg(feature = "native")]
@@ -112,6 +113,11 @@ pub use protocol::{
 pub use realtime::spawn_change_listener;
 pub use realtime::{
     COALESCE_WINDOW_MS, ChangeCoalescer, NOTIFY_CHANNEL, RawChangeNotification, RealtimeEvent,
+};
+pub use remote_store::{
+    DEFAULT_REMOTE_TIMEOUT_MS, DEFAULT_SSE_RECONNECT_INITIAL_MS, DEFAULT_SSE_RECONNECT_MAX_MS,
+    HttpMethod, HttpRequest, HttpResponse, HttpTransport, RemoteHttpStore, RemoteStoreConfig,
+    SseParser, decode_http_error, normalize_base_url, parse_sse_event_data,
 };
 pub use seed::{
     build_sample_inventory_snapshot, build_sample_suppliers_snapshot, build_sample_todos_snapshot,
@@ -708,6 +714,7 @@ mod tests {
         assert_send_sync::<CoreService>();
         assert_send_sync::<std::sync::Arc<dyn WorkspaceStore>>();
         assert_send_sync::<InMemoryStore>();
+        assert_send_sync::<RemoteHttpStore>();
     }
 
     #[cfg(not(feature = "native"))]
