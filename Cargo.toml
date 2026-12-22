@@ -4,6 +4,7 @@ members = [
     "crates/core",
     "crates/app",
     "crates/mcp",
+    "crates/server",
 ]
 exclude = [
     "vendor/zorite-editor",
@@ -17,10 +18,13 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 teabloom-core = { path = "crates/core" }
+teabloom-mcp = { path = "crates/mcp" }
 async-trait = "0.1"
+axum = "0.8"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
+futures-util = "0.3"
 gpui-kit = "1.0.0"
 gpui-shell = { version = "1.0.0", default-features = false, features = ["gpui-pre", "quickjs", "components"] }
 http = "1"
@@ -39,7 +43,10 @@ sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "sqlite", "chrono", "json", "migrate", "macros"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
 toml = "0.8"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "compression-br", "compression-gzip", "fs", "limit"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"

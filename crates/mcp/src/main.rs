@@ -7,8 +7,6 @@
 //!   protected by `TEABLOOM_MCP_TOKEN` Bearer authentication.
 
 mod http;
-mod params;
-mod server;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -19,9 +17,9 @@ use teabloom_core::{
     AuditContext, CoreService, FormulaEngine, PgStore, SqliteStore, TeabloomConfig,
     current_app_version,
 };
+use teabloom_mcp::TeabloomMcpServer;
 
 use crate::http::run_http_server;
-use crate::server::TeabloomMcpServer;
 
 const DEFAULT_HTTP_ADDR: &str = "127.0.0.1:8787";
 

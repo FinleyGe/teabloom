@@ -251,6 +251,20 @@ impl CoreService {
         plan: &ImportCommitPlan,
         format: DataFileFormat,
     ) -> Result<ImportCommitResult> {
+        let audit = self
+            .store
+            .audit_context()
+            .clone()
+            .with_detail(format.audit_detail());
+        self.import_rows_with_audit(table, plan, Some(&audit)).await
+    }
+
+    pub async fn import_rows_with_audit(
+        &self,
+        table: &str,
+        plan: &ImportCommitPlan,
+        audit_override: Option<&AuditContext>,
+    ) -> Result<ImportCommitResult> {
         let schema = self.store.load_table_schema(table).await?;
         for row in &plan.rows {
             for col_name in row.values.keys() {
@@ -276,13 +290,8 @@ impl CoreService {
                 }
             }
         }
-        let audit = self
-            .store
-            .audit_context()
-            .clone()
-            .with_detail(format.audit_detail());
         self.store
-            .import_rows_atomic(&schema, plan, Some(&audit))
+            .import_rows_atomic(&schema, plan, audit_override)
             .await
     }
 
@@ -294,14 +303,25 @@ impl CoreService {
         policy: ChildDeletePolicy,
         audit_detail: &str,
     ) -> Result<u64> {
-        let schema = self.store.load_table_schema(table).await?;
         let audit = self
             .store
             .audit_context()
             .clone()
             .with_detail(audit_detail);
+        self.delete_rows_by_ids_with_audit(table, root_ids, policy, Some(&audit))
+            .await
+    }
+
+    pub async fn delete_rows_by_ids_with_audit(
+        &self,
+        table: &str,
+        root_ids: &[RowId],
+        policy: ChildDeletePolicy,
+        audit_override: Option<&AuditContext>,
+    ) -> Result<u64> {
+        let schema = self.store.load_table_schema(table).await?;
         self.store
-            .delete_rows_by_ids(&schema, root_ids, policy, Some(&audit))
+            .delete_rows_by_ids(&schema, root_ids, policy, audit_override)
             .await
     }
 
@@ -311,6 +331,20 @@ impl CoreService {
         &self,
         table: &str,
         plan: &PasteCommitPlan,
+    ) -> Result<PasteCommitResult> {
+        let audit = self
+            .store
+            .audit_context()
+            .clone()
+            .with_detail("paste_tsv");
+        self.paste_rows_with_audit(table, plan, Some(&audit)).await
+    }
+
+    pub async fn paste_rows_with_audit(
+        &self,
+        table: &str,
+        plan: &PasteCommitPlan,
+        audit_override: Option<&AuditContext>,
     ) -> Result<PasteCommitResult> {
         let schema = self.store.load_table_schema(table).await?;
         let validate_cols = |keys: std::collections::btree_map::Keys<'_, String, CellValue>| -> Result<()> {
@@ -346,13 +380,8 @@ impl CoreService {
             validate_cols(ins.values.keys())?;
         }
 
-        let audit = self
-            .store
-            .audit_context()
-            .clone()
-            .with_detail("paste_tsv");
         self.store
-            .paste_rows_atomic(&schema, plan, Some(&audit))
+            .paste_rows_atomic(&schema, plan, audit_override)
             .await
     }
 
@@ -366,15 +395,52 @@ impl CoreService {
         restore_rows: &[RowData],
         audit_detail: &str,
     ) -> Result<PasteUndoRedoResult> {
-        let schema = self.store.load_table_schema(table).await?;
         let audit = self
             .store
             .audit_context()
             .clone()
             .with_detail(audit_detail);
+        self.apply_paste_undo_redo_with_audit(
+            table,
+            updates,
+            delete_ids,
+            restore_rows,
+            Some(&audit),
+        )
+        .await
+    }
+
+    pub async fn apply_paste_undo_redo_with_audit(
+        &self,
+        table: &str,
+        updates: &[(RowId, BTreeMap<String, CellValue>)],
+        delete_ids: &[RowId],
+        restore_rows: &[RowData],
+        audit_override: Option<&AuditContext>,
+    ) -> Result<PasteUndoRedoResult> {
+        let schema = self.store.load_table_schema(table).await?;
         self.store
-            .apply_paste_undo_redo_atomic(&schema, updates, delete_ids, restore_rows, Some(&audit))
+            .apply_paste_undo_redo_atomic(&schema, updates, delete_ids, restore_rows, audit_override)
             .await
+    }
+
+    pub async fn query_subtree_ids(
+        &self,
+        table: &str,
+        root_id: Option<RowId>,
+        max_depth: Option<u32>,
+    ) -> Result<Vec<(RowId, u32)>> {
+        self.store
+            .query_subtree_ids(table, root_id, max_depth)
+            .await
+    }
+
+    pub async fn get_audit_entry(&self, audit_id: i64) -> Result<Option<RowAuditEntry>> {
+        self.store.get_audit_entry(audit_id).await
+    }
+
+    pub async fn delete_formula_column(&self, table: &str, column: &str) -> Result<bool> {
+        self.store.delete_formula_column(table, column).await
     }
 
     pub async fn list_row_history(
@@ -1069,6 +1135,95 @@ impl CoreService {
             column: saved,
             sample_preview,
         })
+    }
+
+    /// Evaluate all QuickJS formulas on `table` and return computed cell values keyed by
+    /// `row_id -> col_name -> CellValue`. If `row_ids` is non-empty, filters the returned map
+    /// to those rows (still evaluating full table dependencies accurately).
+    pub async fn evaluate_table_formulas(
+        &self,
+        table: &str,
+        row_ids: &[RowId],
+    ) -> Result<BTreeMap<RowId, BTreeMap<String, CellValue>>> {
+        let (snapshot, _, _) = self.load_evaluated_snapshot(table).await?;
+        let col_names: HashMap<i64, &str> = snapshot
+            .schema
+            .columns
+            .iter()
+            .map(|c| (c.id, c.name.as_str()))
+            .collect();
+        let filter_set: Option<HashSet<RowId>> = if row_ids.is_empty() {
+            None
+        } else {
+            Some(row_ids.iter().copied().collect())
+        };
+
+        let mut computed: BTreeMap<RowId, BTreeMap<String, CellValue>> = BTreeMap::new();
+        for (&(row_id, col_id), value) in &snapshot.computed {
+            if let Some(ref allowed) = filter_set
+                && !allowed.contains(&row_id)
+            {
+                continue;
+            }
+            if let Some(&col_name) = col_names.get(&col_id) {
+                computed
+                    .entry(row_id)
+                    .or_default()
+                    .insert(col_name.to_string(), value.clone());
+            }
+        }
+        Ok(computed)
+    }
+
+    /// Validate syntax, check DAG acyclicity, and dry-run a candidate formula column without
+    /// persisting any schema changes.
+    pub async fn preview_formula_column(
+        &self,
+        table: &str,
+        name: &str,
+        display_name: &str,
+        formula_expr: &str,
+        unit: Option<String>,
+        sample_limit: usize,
+    ) -> Result<Vec<(RowId, CellValue)>> {
+        let (snapshot, ref_index, _) = self.load_evaluated_snapshot(table).await?;
+        if let Some(existing) = snapshot.schema.column_by_name(name)
+            && !existing.is_formula
+        {
+            return Err(CoreError::ConstraintViolation(format!(
+                "column `{name}` in table `{table}` is a physical column, not a formula column"
+            )));
+        }
+
+        let candidate_id = snapshot
+            .schema
+            .column_by_name(name)
+            .map(|c| c.id)
+            .unwrap_or(-1);
+        let candidate = ColumnSchema {
+            id: candidate_id,
+            table_id: snapshot.schema.id,
+            name: name.to_string(),
+            display_name: display_name.to_string(),
+            col_type: ColType::Formula,
+            is_formula: true,
+            formula_expr: Some(formula_expr.to_string()),
+            formula_version: 1,
+            options: ColumnOptions {
+                unit,
+                ..Default::default()
+            },
+            width_px: 120.0,
+            position: snapshot.schema.columns.len() as i32,
+        };
+
+        self.formula.validate_and_dry_run(
+            &snapshot.schema,
+            &candidate,
+            &snapshot,
+            &ref_index,
+            sample_limit.clamp(1, 50),
+        )
     }
 }
 

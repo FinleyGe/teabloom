@@ -25,13 +25,13 @@ use crate::params::{
 };
 
 #[derive(Clone)]
-pub(crate) struct TeabloomMcpServer {
+pub struct TeabloomMcpServer {
     core: Arc<CoreService>,
     tool_router: ToolRouter<Self>,
 }
 
 impl TeabloomMcpServer {
-    pub(crate) fn new(core: Arc<CoreService>) -> Self {
+    pub fn new(core: Arc<CoreService>) -> Self {
         Self {
             core,
             tool_router: Self::tool_router(),

@@ -13,9 +13,8 @@ use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
 use teabloom_core::CoreService;
+use teabloom_mcp::TeabloomMcpServer;
 use tokio::net::TcpListener;
-
-use crate::server::TeabloomMcpServer;
 
 /// Constant-time comparison to avoid timing side channels on Bearer tokens.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
