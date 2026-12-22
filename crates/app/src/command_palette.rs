@@ -48,6 +48,7 @@ pub enum PaletteActionId {
     NewWorkspace,
     OpenWelcome,
     StartOnboarding,
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     CheckForUpdates,
     OpenChangelog,
     Undo,
@@ -412,6 +413,7 @@ const ACTION_SPECS: &[ActionSpec] = &[
         shortcut_macos: None,
         shortcut_other: None,
     },
+    #[cfg(not(target_family = "wasm"))]
     ActionSpec {
         id: PaletteActionId::CheckForUpdates,
         aliases: "check updates upgrade version 检查更新 更新",

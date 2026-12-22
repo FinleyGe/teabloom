@@ -338,6 +338,11 @@ mod wasm_impl {
         headers
             .set("Accept", "application/json")
             .map_err(|e| format!("{e:?}"))?;
+        // Include a non-simple custom header so cookie-authenticated state-changing
+        // requests (e.g. POST /api/v1/auth/logout) satisfy teabloom-server's CSRF check.
+        headers
+            .set("X-Requested-With", "Teabloom-Web")
+            .map_err(|e| format!("{e:?}"))?;
         if let Some(json_body) = body {
             headers
                 .set("Content-Type", "application/json")
@@ -429,7 +434,22 @@ mod wasm_impl {
         } else {
             anchor.click();
         }
-        let _ = web_sys::Url::revoke_object_url(&object_url);
+        // Delay revoking the Blob URL so Safari/Firefox can start fetching it asynchronously.
+        let url_for_timer = object_url.clone();
+        let revoke_cb = Closure::once(move || {
+            let _ = web_sys::Url::revoke_object_url(&url_for_timer);
+        });
+        if window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(
+                revoke_cb.as_ref().unchecked_ref(),
+                1_000,
+            )
+            .is_ok()
+        {
+            revoke_cb.forget();
+        } else {
+            let _ = web_sys::Url::revoke_object_url(&object_url);
+        }
         Ok(())
     }
 
