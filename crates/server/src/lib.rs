@@ -1,12 +1,16 @@
 //! Teabloom Unified Server (`teabloom-server`)
 //!
 //! Serves `/healthz`, `/api/v1/*` REST endpoints, `/api/v1/events` SSE realtime sync,
-//! and `/mcp` Streamable HTTP on a single `axum 0.8` server sharing one [`CoreService`].
+//! `/mcp` Streamable HTTP, lightweight single-admin authentication (Argon2id + Session Cookie + PAT),
+//! and optional pre-compressed GPUI WASM static hosting on a single `axum 0.8` server sharing one
+//! [`CoreService`].
 
+pub mod auth;
 pub mod broadcast;
 pub mod cli;
 pub mod error;
 pub mod routes;
+pub mod static_files;
 
 use std::sync::Arc;
 
@@ -17,11 +21,24 @@ use teabloom_core::{
 };
 use tokio::sync::broadcast as tokio_broadcast;
 
+pub use auth::{
+    AuthConfig, AuthIdentity, AuthMeResponse, AuthState, CreateTokenRequest, CreateTokenResponse,
+    ENV_ADMIN_PASSWORD, ENV_ADMIN_PASSWORD_HASH, ENV_AUTH_CONFIG, ENV_AUTH_STATE_PATH,
+    ENV_MCP_TOKEN, ENV_SECURE_COOKIES, HEADER_CSRF_TOKEN, ListTokensResponse, LoginRequest,
+    LogoutResponse, PAT_PREFIX, PatTokenInfo, SESSION_COOKIE_NAME, hash_password_argon2id,
+    is_loopback_anonymous, resolve_auth_config, validate_argon2id_hash, validate_startup_security,
+    verify_password_argon2id,
+};
 pub use broadcast::BroadcastingStore;
-pub use cli::{CliArgs, DEFAULT_BIND_ADDR, help_text, parse_cli_args, version_text};
+pub use cli::{
+    CliArgs, CliEnv, DEFAULT_BIND_ADDR, ENV_STATIC_DIR, help_text, parse_cli_args, version_text,
+};
 pub use error::{AppError, AppResult};
 pub use routes::{
     AppState, DEFAULT_SSE_HEARTBEAT_INTERVAL, MAX_REQUEST_BODY_BYTES, build_router,
+};
+pub use static_files::{
+    StaticFilesConfig, cache_control_for_path, is_content_hashed_asset, mime_type_for_path,
 };
 
 /// Default broadcast channel capacity for realtime SSE fan-out.

@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use axum::middleware;
 use axum::response::sse::{Event, Sse};
-use axum::routing::{get, patch, post, put};
+use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::Stream;
@@ -41,7 +42,12 @@ use tower_http::cors::CorsLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
 
+use crate::auth::{
+    AuthState, auth_middleware, create_token_handler, delete_token_handler, list_tokens_handler,
+    login_handler, logout_handler, me_handler,
+};
 use crate::error::{AppError, AppResult};
+use crate::static_files::{StaticFilesConfig, serve_static_fallback};
 
 /// Default SSE keep-alive heartbeat interval.
 pub const DEFAULT_SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
@@ -54,6 +60,8 @@ pub struct AppState {
     pub core: Arc<CoreService>,
     pub events_tx: broadcast::Sender<RealtimeEvent>,
     pub sse_heartbeat_interval: Duration,
+    pub auth: Arc<AuthState>,
+    pub static_files: Option<Arc<StaticFilesConfig>>,
 }
 
 impl AppState {
@@ -62,6 +70,8 @@ impl AppState {
             core,
             events_tx,
             sse_heartbeat_interval: DEFAULT_SSE_HEARTBEAT_INTERVAL,
+            auth: Arc::new(AuthState::anonymous_loopback()),
+            static_files: None,
         }
     }
 
@@ -69,16 +79,49 @@ impl AppState {
         self.sse_heartbeat_interval = interval;
         self
     }
+
+    pub fn with_auth(mut self, auth: Arc<AuthState>) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    pub fn with_static_files(mut self, static_files: Option<Arc<StaticFilesConfig>>) -> Self {
+        self.static_files = static_files;
+        self
+    }
 }
 
 /// Build the unified `teabloom-server` router:
-/// - `GET /healthz`
-/// - `/api/v1/*` REST API (with Brotli/Gzip response compression)
-/// - `GET /api/v1/events` SSE realtime change stream (uncompressed for immediate flushing)
-/// - `/mcp` Streamable HTTP MCP server sharing the exact same `Arc<CoreService>`
+/// - `GET /healthz` (public)
+/// - `POST /api/v1/auth/login` (public, rate-limited)
+/// - `/api/v1/*` REST API + `/api/v1/auth/{logout,me,tokens}` (auth-protected, Brotli/Gzip)
+/// - `GET /api/v1/events` SSE realtime change stream (auth-protected, uncompressed)
+/// - `/mcp` Streamable HTTP MCP server sharing the exact same `Arc<CoreService>` (auth-protected)
+/// - Optional pre-compressed static asset hosting + SPA fallback (never intercepts `/api/*` or `/mcp`)
 pub fn build_router(state: AppState, mcp_config: StreamableHttpServerConfig) -> Router {
-    let rest_routes = Router::new()
+    let auth = state.auth.clone();
+    let static_files = state.static_files.clone();
+
+    let public_routes = Router::new()
         .route(HEALTH_PATH, get(healthz))
+        .with_state(state.clone())
+        .merge(
+            Router::new()
+                .route("/api/v1/auth/login", post(login_handler))
+                .with_state(auth.clone()),
+        );
+
+    let auth_protected_routes = Router::new()
+        .route("/api/v1/auth/logout", post(logout_handler))
+        .route("/api/v1/auth/me", get(me_handler))
+        .route(
+            "/api/v1/auth/tokens",
+            get(list_tokens_handler).post(create_token_handler),
+        )
+        .route("/api/v1/auth/tokens/{id}", delete(delete_token_handler))
+        .with_state(auth.clone());
+
+    let rest_routes = Router::new()
         // Tables & Schema DDL
         .route("/api/v1/tables", get(list_tables).post(create_table))
         .route(
@@ -172,11 +215,26 @@ pub fn build_router(state: AppState, mcp_config: StreamableHttpServerConfig) -> 
         mcp_config,
     );
 
-    Router::new()
+    let protected_routes = Router::new()
+        .merge(auth_protected_routes)
         .merge(rest_routes)
         .merge(sse_routes)
         .nest_service("/mcp", mcp_service)
-        .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY_BYTES))
+        .route("/api/v1/{*rest}", any(api_not_found))
+        .layer(middleware::from_fn_with_state(auth, auth_middleware));
+
+    let mut app = Router::new()
+        .merge(public_routes)
+        .merge(protected_routes);
+
+    if let Some(static_cfg) = static_files {
+        let fallback_router = Router::new()
+            .fallback(serve_static_fallback)
+            .with_state(static_cfg);
+        app = app.fallback_service(fallback_router);
+    }
+
+    app.layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY_BYTES))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
 }
@@ -191,6 +249,16 @@ async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
         version: current_app_version().to_string(),
         store_kind: state.core.backend_kind(),
     })
+}
+
+async fn api_not_found(uri: axum::http::Uri) -> (StatusCode, Json<teabloom_core::ApiError>) {
+    (
+        StatusCode::NOT_FOUND,
+        Json(teabloom_core::ApiError::new(
+            teabloom_core::ApiErrorCode::NotFound,
+            format!("Endpoint `{}` not found", uri.path()),
+        )),
+    )
 }
 
 // ===========================================================================

@@ -19,14 +19,18 @@ license = "Apache-2.0"
 [workspace.dependencies]
 teabloom-core = { path = "crates/core" }
 teabloom-mcp = { path = "crates/mcp" }
+argon2 = "0.5"
 async-trait = "0.1"
 axum = "0.8"
+base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
 futures-util = "0.3"
+getrandom = "0.2"
 gpui-kit = "1.0.0"
 gpui-shell = { version = "1.0.0", default-features = false, features = ["gpui-pre", "quickjs", "components"] }
+hex = "0.4"
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2"] }
@@ -41,6 +45,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "sqlite", "chrono", "json", "migrate", "macros"] }
+subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
