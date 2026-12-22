@@ -3,9 +3,10 @@
 
 use gpui_kit::{App, Global};
 use teabloom_core::{
-    ColType, FilterCombinator, FilterOp, GroupAggOp, ImportErrorKind, ImportRowError,
-    RuntimeInstallCapability, UpdateChannel, UpdateErrorKind, ViewType,
+    ColType, FilterCombinator, FilterOp, GroupAggOp, ImportErrorKind, ImportRowError, ViewType,
 };
+#[cfg(not(target_family = "wasm"))]
+use teabloom_core::{RuntimeInstallCapability, UpdateChannel, UpdateErrorKind};
 
 /// User-selected language preference persisted in `config.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -93,6 +94,19 @@ pub fn current_preference(cx: &App) -> LocalePreference {
 /// Detect the OS UI language (checks macOS `NSLocale::preferredLanguages` first on macOS, then
 /// `LC_ALL` / `LC_MESSAGES` / `LANG`).
 pub fn detect_system_locale() -> Locale {
+    #[cfg(target_family = "wasm")]
+    {
+        if let Some(lang) = crate::web_platform::detect_browser_locale() {
+            let lower = lang.trim().to_ascii_lowercase();
+            if lower.starts_with("zh") {
+                return Locale::ZhCn;
+            }
+            if !lower.is_empty() {
+                return Locale::En;
+            }
+        }
+    }
+
     #[cfg(target_os = "macos")]
     {
         use objc2_foundation::NSLocale;
@@ -146,6 +160,7 @@ pub fn format_i64(n: i64) -> String {
     }
 }
 
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 impl Locale {
     #[inline]
     pub fn pick<'a>(self, en: &'a str, zh: &'a str) -> &'a str {
@@ -2685,6 +2700,7 @@ impl Locale {
         )
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub fn update_channel_name(self, channel: UpdateChannel) -> &'static str {
         match channel {
             UpdateChannel::Stable => self.pick("Stable", "Stable 正式版"),
@@ -2821,6 +2837,7 @@ impl Locale {
         self.pick("Open Software Update settings", "打开应用更新设置")
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub fn update_capability_hint(self, cap: &RuntimeInstallCapability) -> Option<String> {
         match cap {
             RuntimeInstallCapability::Supported { .. } => None,
@@ -2863,6 +2880,7 @@ impl Locale {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub fn format_update_error(self, kind: UpdateErrorKind, status_code: Option<u16>) -> String {
         match kind {
             UpdateErrorKind::OfflineOrDns => self
@@ -4827,6 +4845,96 @@ impl Locale {
 
     pub fn markdown_modal_esc_hint(self) -> &'static str {
         self.pick("Esc to save & close", "按 Esc 自动保存并关闭")
+    }
+
+    // ---- Web WASM Login, Clipboard & Remote Status ----
+
+    pub fn banner_clipboard_unavailable(self) -> &'static str {
+        self.pick(
+            "Clipboard access requires HTTPS or localhost in the browser.",
+            "浏览器剪贴板仅在 HTTPS 或 localhost 环境下可用。",
+        )
+    }
+
+    pub fn banner_clipboard_denied(self) -> &'static str {
+        self.pick(
+            "Clipboard read permission was denied by the browser.",
+            "浏览器拒绝了剪贴板读取权限，请在站点权限中允许后重试。",
+        )
+    }
+
+    pub fn banner_clipboard_unsupported(self) -> &'static str {
+        self.pick(
+            "Clipboard does not contain readable plain text.",
+            "剪贴板中不包含可读取的纯文本内容。",
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn web_login_title(self) -> &'static str {
+        self.pick("Sign in to Teabloom", "登录 Teabloom")
+    }
+
+    #[allow(dead_code)]
+    pub fn web_login_subtitle(self) -> &'static str {
+        self.pick(
+            "Enter your workspace password to connect to this Teabloom server.",
+            "请输入管理员口令以连接当前 Teabloom 服务。",
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn web_login_password_placeholder(self) -> &'static str {
+        self.pick("Password", "请输入口令")
+    }
+
+    #[allow(dead_code)]
+    pub fn web_login_submit(self) -> &'static str {
+        self.pick("Sign In", "登录")
+    }
+
+    #[allow(dead_code)]
+    pub fn web_login_submitting(self) -> &'static str {
+        self.pick("Signing in…", "正在登录…")
+    }
+
+    #[allow(dead_code)]
+    pub fn web_login_error_invalid(self) -> &'static str {
+        self.pick("Invalid password. Please try again.", "口令错误，请重试。")
+    }
+
+    #[allow(dead_code)]
+    pub fn web_login_error_rate_limited(self) -> &'static str {
+        self.pick(
+            "Too many login attempts. Please wait a moment and retry.",
+            "登录尝试过于频繁，请稍后再试。",
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn web_login_error_network(self, detail: &str) -> String {
+        match self {
+            Self::En => format!("Unable to reach Teabloom server: {detail}"),
+            Self::ZhCn => format!("无法连接 Teabloom 服务：{detail}"),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn web_logout_btn(self) -> &'static str {
+        self.pick("Sign Out", "退出登录")
+    }
+
+    #[allow(dead_code)]
+    pub fn status_web_remote(self) -> &'static str {
+        self.pick("Teabloom Server", "Teabloom 服务")
+    }
+
+    #[allow(dead_code)]
+    pub fn web_attachment_download_started(self, name: &str) -> String {
+        match self {
+            Self::En => format!("Download started for {name}"),
+            Self::ZhCn => format!("已开始下载 {name}"),
+        }
     }
 }
 

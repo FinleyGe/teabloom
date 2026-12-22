@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use chrono::Utc;
-use gpui_kit::{App, ClipboardItem, Context, Focusable as _, Window};
+use gpui_kit::{App, Context, Focusable as _, Window};
 use teabloom_core::{
     AuditContext, BatchRowOp, CellValue, ChildDeletePolicy, ColType, ColumnSchema,
     MAX_BATCH_ROW_OPS, RowData, RowId, SortOrderPlan, TableSnapshot,
@@ -334,11 +334,18 @@ impl WorkspaceView {
     }
 
     pub fn copy_text_to_clipboard(&mut self, text: String, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.banner = Some(BannerMessage {
-            kind: BannerKind::Info,
-            text: current_locale(cx).banner_copied_cell().to_string(),
-        });
+        let locale = current_locale(cx);
+        if crate::web_platform::safe_write_clipboard(text, cx) {
+            self.banner = Some(BannerMessage {
+                kind: BannerKind::Info,
+                text: locale.banner_copied_cell().to_string(),
+            });
+        } else {
+            self.banner = Some(BannerMessage {
+                kind: BannerKind::Warning,
+                text: locale.banner_clipboard_unavailable().to_string(),
+            });
+        }
         cx.notify();
     }
 
@@ -385,11 +392,17 @@ impl WorkspaceView {
 
         let locale = current_locale(cx);
         if let Some(text) = single_cell_text {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.banner = Some(BannerMessage {
-                kind: BannerKind::Info,
-                text: locale.banner_copied_cell().to_string(),
-            });
+            if crate::web_platform::safe_write_clipboard(text, cx) {
+                self.banner = Some(BannerMessage {
+                    kind: BannerKind::Info,
+                    text: locale.banner_copied_cell().to_string(),
+                });
+            } else {
+                self.banner = Some(BannerMessage {
+                    kind: BannerKind::Warning,
+                    text: locale.banner_clipboard_unavailable().to_string(),
+                });
+            }
             cx.notify();
         } else if let Some(row_id) = self.selected_row_id(cx) {
             self.copy_rows_to_clipboard(&[row_id], cx);
@@ -409,12 +422,18 @@ impl WorkspaceView {
                 .collect();
             build_rows_tsv(delegate, &cols, row_ids, row_ids.len() > 1)
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(tsv));
         let locale = current_locale(cx);
-        self.banner = Some(BannerMessage {
-            kind: BannerKind::Info,
-            text: locale.banner_copied_rows(row_ids.len()),
-        });
+        if crate::web_platform::safe_write_clipboard(tsv, cx) {
+            self.banner = Some(BannerMessage {
+                kind: BannerKind::Info,
+                text: locale.banner_copied_rows(row_ids.len()),
+            });
+        } else {
+            self.banner = Some(BannerMessage {
+                kind: BannerKind::Warning,
+                text: locale.banner_clipboard_unavailable().to_string(),
+            });
+        }
         cx.notify();
     }
 

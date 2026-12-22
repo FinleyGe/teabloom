@@ -7,6 +7,7 @@ use gpui_kit::{App, Context, Entity, EntityId, EventEmitter, Global, WeakEntity,
 use teabloom_core::{CoreService, RowId};
 
 use crate::delegate::TreeGridDelegate;
+#[cfg(not(target_family = "wasm"))]
 use crate::plugins::ShellPluginHost;
 use crate::runtime::TokioBridge;
 use crate::workspace::WorkspaceView;
@@ -264,9 +265,11 @@ pub fn compute_range_selection(
 #[derive(Clone)]
 pub struct SharedCoreHandle {
     core: Arc<RwLock<Option<Arc<CoreService>>>>,
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     tokio: TokioBridge,
 }
 
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 impl SharedCoreHandle {
     pub fn new(initial_core: Option<Arc<CoreService>>, tokio: TokioBridge) -> Self {
         Self {
@@ -296,7 +299,9 @@ pub struct WidgetHostContext {
     pub workspace: WeakEntity<WorkspaceView>,
     pub table_state: Entity<TableState<TreeGridDelegate>>,
     pub selection: Entity<SelectionChannel>,
+    #[cfg(not(target_family = "wasm"))]
     pub plugin_host: Entity<ShellPluginHost>,
+    #[allow(dead_code)]
     pub shared_core: SharedCoreHandle,
 }
 

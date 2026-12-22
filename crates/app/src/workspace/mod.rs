@@ -12,19 +12,28 @@ mod import_export;
 mod modals;
 mod multi_select;
 mod paste;
+#[cfg(not(target_family = "wasm"))]
 mod plugins;
 mod row_drag;
 mod rows;
 mod schema_ops;
+#[cfg(not(target_family = "wasm"))]
+mod settings;
+#[cfg(target_family = "wasm")]
+#[path = "web_settings.rs"]
 mod settings;
 mod tables;
 mod undo_ops;
+#[cfg(not(target_family = "wasm"))]
 mod updater;
 mod views;
+#[cfg(target_family = "wasm")]
+mod web_auth;
 mod welcome;
 mod write_queue;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(not(target_family = "wasm"))]
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -43,11 +52,12 @@ use gpui_kit::{
     IntoElement, ParentElement as _, Pixels, Render, Styled as _, Subscription, Task, Window, div,
     px,
 };
+#[cfg(not(target_family = "wasm"))]
+use teabloom_core::{DiskCache, TeabloomConfig, WorkspaceProfile, cache_key_for_database_url};
 use teabloom_core::{
-    ChartWidgetConfig, CoreService, DiskCache, DisplayRow, FilterGroup, FormulaEngine,
-    GroupByConfig, RefTableIndex, RowId, SortSpec, TableSchema, TableSnapshot, TableSummary,
-    TeabloomConfig, ViewConfig, ViewDef, ViewType, WORKSPACE_WIDGETS_LAYOUT_NAME, WorkspaceProfile,
-    WorkspaceWidgetsConfig, cache_key_for_database_url,
+    ChartWidgetConfig, CoreService, DisplayRow, FilterGroup, FormulaEngine, GroupByConfig,
+    RefTableIndex, RowId, SortSpec, TableSchema, TableSnapshot, TableSummary, ViewConfig, ViewDef,
+    ViewType, WORKSPACE_WIDGETS_LAYOUT_NAME, WorkspaceWidgetsConfig,
 };
 
 use crate::delegate::TreeGridDelegate;
@@ -61,14 +71,14 @@ use crate::widgets::{
 use self::command_palette::CommandPaletteState;
 pub use self::fill_handle::FillDragState;
 pub use self::row_drag::{RowDragPayload, RowDropPosition, RowDropTarget, count_descendants};
+#[cfg(not(target_family = "wasm"))]
 use self::updater::{UpdaterPhase, UpdaterState, download_percentage};
 use self::welcome::{OnboardingState, WelcomeState};
 use self::write_queue::RowWriteCoordinator;
 
-use self::cache::{
-    build_demo_core_state, config_source_label, empty_placeholder_snapshot,
-    hydrate_refs_from_disk_cache,
-};
+#[cfg(not(target_family = "wasm"))]
+use self::cache::{build_demo_core_state, config_source_label, hydrate_refs_from_disk_cache};
+use self::cache::empty_placeholder_snapshot;
 use self::dock::right_dock_contains_focus;
 
 gpui_kit::actions!(
@@ -120,10 +130,12 @@ const DOCK_LAYOUT_VERSION: usize = 2;
 const DEFAULT_RIGHT_DOCK_WIDTH: f32 = 370.0;
 const DEFAULT_SUMMARY_HEIGHT: f32 = 340.0;
 const LAYOUT_SAVE_DEBOUNCE_MS: u64 = 400;
+#[cfg(not(target_family = "wasm"))]
 const DISK_CACHE_DEBOUNCE_MS: u64 = 500;
 const VIEW_SAVE_DEBOUNCE_MS: u64 = 350;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub enum LoadingPhase {
     Idle,
     /// First-time connection to PostgreSQL with no warm disk cache yet (blocking skeleton).
@@ -189,9 +201,11 @@ struct CachedTable {
 }
 
 #[derive(Clone)]
+#[allow(dead_code)]
 pub(super) enum BackendKind {
     Postgres,
     Sqlite { display_name: String },
+    Remote,
     Demo { reason: String },
 }
 
@@ -279,12 +293,17 @@ pub struct WorkspaceView {
     layout_save_seq: u64,
     table_load_seq: u64,
     connect_seq: u64,
+    #[cfg(not(target_family = "wasm"))]
     disk_cache: Option<DiskCache>,
     table_cache: HashMap<String, CachedTable>,
     cached_layout: Option<serde_json::Value>,
+    #[cfg(not(target_family = "wasm"))]
     disk_flush_seq: u64,
+    #[cfg(not(target_family = "wasm"))]
     pending_disk_tables: HashSet<String>,
+    #[cfg(not(target_family = "wasm"))]
     pending_disk_manifest: bool,
+    #[cfg(not(target_family = "wasm"))]
     _disk_flush_task: Option<Task<()>>,
     _layout_save_task: Option<Task<()>>,
     widgets_config: WorkspaceWidgetsConfig,
@@ -303,7 +322,9 @@ pub struct WorkspaceView {
     changelog_modal: Option<changelog::ChangelogModalState>,
     welcome_state: Option<WelcomeState>,
     onboarding_state: Option<OnboardingState>,
+    #[allow(dead_code)]
     welcome_dismissed: bool,
+    #[allow(dead_code)]
     onboarding_completed: bool,
     undo: UndoManager,
     views_by_table: HashMap<String, Vec<ViewDef>>,
@@ -311,29 +332,46 @@ pub struct WorkspaceView {
     suppress_filter_sync: bool,
     view_save_seq: u64,
     _view_save_task: Option<Task<()>>,
+    #[cfg(not(target_family = "wasm"))]
     url_override: Option<String>,
+    #[cfg(not(target_family = "wasm"))]
     workspaces: Vec<WorkspaceProfile>,
+    #[cfg(not(target_family = "wasm"))]
     active_workspace_id: Option<String>,
+    #[cfg(not(target_family = "wasm"))]
     global_actor_name: Option<String>,
+    #[cfg(not(target_family = "wasm"))]
     env_url_override_active: bool,
+    #[cfg(not(target_family = "wasm"))]
     bypass_env_url: bool,
     rolling_back_audit_id: Option<i64>,
     quick_add_child_in_flight: bool,
     row_writes: RowWriteCoordinator,
+    #[cfg(not(target_family = "wasm"))]
     updater: UpdaterState,
+    #[cfg(not(target_family = "wasm"))]
     storage_config: Option<teabloom_core::StorageConfig>,
+    #[cfg(not(target_family = "wasm"))]
     attachment_cache: Option<teabloom_core::AttachmentCache>,
+    #[cfg(not(target_family = "wasm"))]
     attachment_thumb_paths: HashMap<String, PathBuf>,
+    #[cfg(not(target_family = "wasm"))]
     attachment_inflight_thumbs: HashSet<String>,
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     attachment_uploading: bool,
+    #[cfg(not(target_family = "wasm"))]
     attachment_lightbox: Option<attachments::AttachmentLightboxState>,
+    #[cfg(not(target_family = "wasm"))]
     plugin_host: Entity<crate::plugins::ShellPluginHost>,
+    #[cfg(target_family = "wasm")]
+    web_login: Option<web_auth::WebLoginState>,
     shared_core: SharedCoreHandle,
     suppress_table_select_sync: bool,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 struct ColdStartState {
     db: DbBackend,
     summaries: Vec<TableSummary>,
@@ -347,6 +385,7 @@ struct ColdStartState {
     should_connect_pg: bool,
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn hydrate_cold_start(
     tokio: &TokioBridge,
     formula: &FormulaEngine,
@@ -499,10 +538,14 @@ fn build_initial_views(
 impl WorkspaceView {
     pub fn new(tokio: TokioBridge, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let formula = FormulaEngine::new();
+        #[cfg(not(target_family = "wasm"))]
         let disk_cache = DiskCache::default_location();
+        #[cfg(not(target_family = "wasm"))]
         let mut table_cache: HashMap<String, CachedTable> = HashMap::new();
+        #[cfg(target_family = "wasm")]
+        let table_cache: HashMap<String, CachedTable> = HashMap::new();
 
-        // Decide cold-start hydration synchronously without flashing Demo data when PG is configured.
+        #[cfg(not(target_family = "wasm"))]
         let ColdStartState {
             db,
             summaries: initial_summaries,
@@ -521,6 +564,42 @@ impl WorkspaceView {
             &mut table_cache,
             current_locale(cx),
         );
+
+        #[cfg(target_family = "wasm")]
+        let (
+            db,
+            initial_summaries,
+            initial_active_name,
+            initial_snapshot,
+            initial_refs,
+            initial_ref_schemas,
+            initial_layout,
+            initial_loading_phase,
+            initial_banner,
+            should_connect_pg,
+        ) = {
+            let locale = current_locale(cx);
+            let placeholder =
+                empty_placeholder_snapshot("", locale.connecting_placeholder_title());
+            (
+                DbBackend::Connecting {
+                    cache_key: String::new(),
+                    hydrated_from_cache: false,
+                    offline_error: None,
+                },
+                Vec::<TableSummary>::new(),
+                String::new(),
+                placeholder,
+                RefTableIndex::default(),
+                HashMap::<String, TableSchema>::new(),
+                None::<serde_json::Value>,
+                LoadingPhase::ConnectingInitial {
+                    source_label: locale.status_web_remote().to_string(),
+                },
+                None::<BannerMessage>,
+                true,
+            )
+        };
 
         let initial_selected = initial_snapshot.visible_row(0).map(|v| v.row_id);
 
@@ -548,6 +627,7 @@ impl WorkspaceView {
             ch
         });
 
+        #[cfg(not(target_family = "wasm"))]
         let plugin_host = cx.new(|_| {
             crate::plugins::ShellPluginHost::new(
                 TeabloomConfig::default_plugins_dir(),
@@ -568,6 +648,7 @@ impl WorkspaceView {
             workspace: weak_self,
             table_state: table_state.clone(),
             selection: selection.clone(),
+            #[cfg(not(target_family = "wasm"))]
             plugin_host: plugin_host.clone(),
             shared_core: shared_core.clone(),
         };
@@ -577,6 +658,7 @@ impl WorkspaceView {
         let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder(filter_placeholder));
 
         let mut subscriptions = Vec::new();
+        #[cfg(not(target_family = "wasm"))]
         subscriptions.push(cx.observe(&plugin_host, |_, _, cx| {
             cx.notify();
         }));
@@ -777,6 +859,7 @@ impl WorkspaceView {
             },
         ));
 
+        #[cfg(not(target_family = "wasm"))]
         let (views_by_table, active_view_id_by_table) = match &db {
             DbBackend::Ready { core, .. } => {
                 let mut vmap = HashMap::new();
@@ -793,16 +876,28 @@ impl WorkspaceView {
             }
             DbBackend::Connecting { .. } => build_initial_views(&initial_summaries),
         };
+        #[cfg(target_family = "wasm")]
+        let (views_by_table, active_view_id_by_table) = build_initial_views(&initial_summaries);
 
         table_state.update(cx, |table, _| {
             table.delegate_mut().set_read_only(should_connect_pg);
         });
 
-        let registry = TeabloomConfig::load_workspace_registry();
-        let initial_workspaces = registry.effective_workspaces();
-        let initial_active_ws_id = registry.active_workspace().map(|w| w.id);
-        let initial_global_actor = registry.actor_name.clone();
-        let initial_env_override = TeabloomConfig::env_database_url().is_some();
+        #[cfg(not(target_family = "wasm"))]
+        let (
+            initial_workspaces,
+            initial_active_ws_id,
+            initial_global_actor,
+            initial_env_override,
+        ) = {
+            let registry = TeabloomConfig::load_workspace_registry();
+            (
+                registry.effective_workspaces(),
+                registry.active_workspace().map(|w| w.id),
+                registry.actor_name.clone(),
+                TeabloomConfig::env_database_url().is_some(),
+            )
+        };
 
         let mut view = Self {
             tokio,
@@ -825,12 +920,17 @@ impl WorkspaceView {
             layout_save_seq: 0,
             table_load_seq: 0,
             connect_seq: 0,
+            #[cfg(not(target_family = "wasm"))]
             disk_cache,
             table_cache,
             cached_layout: initial_layout.clone(),
+            #[cfg(not(target_family = "wasm"))]
             disk_flush_seq: 0,
+            #[cfg(not(target_family = "wasm"))]
             pending_disk_tables: HashSet::new(),
+            #[cfg(not(target_family = "wasm"))]
             pending_disk_manifest: false,
+            #[cfg(not(target_family = "wasm"))]
             _disk_flush_task: None,
             _layout_save_task: None,
             widgets_config: WorkspaceWidgetsConfig::default(),
@@ -849,66 +949,101 @@ impl WorkspaceView {
             changelog_modal: None,
             welcome_state: None,
             onboarding_state: None,
+            #[cfg(not(target_family = "wasm"))]
             welcome_dismissed: TeabloomConfig::load_welcome_dismissed(),
+            #[cfg(target_family = "wasm")]
+            welcome_dismissed: true,
+            #[cfg(not(target_family = "wasm"))]
             onboarding_completed: TeabloomConfig::load_onboarding_completed(),
+            #[cfg(target_family = "wasm")]
+            onboarding_completed: true,
             undo: UndoManager::new(),
             views_by_table,
             active_view_id_by_table,
             suppress_filter_sync: false,
             view_save_seq: 0,
             _view_save_task: None,
+            #[cfg(not(target_family = "wasm"))]
             url_override: None,
+            #[cfg(not(target_family = "wasm"))]
             workspaces: initial_workspaces,
+            #[cfg(not(target_family = "wasm"))]
             active_workspace_id: initial_active_ws_id,
+            #[cfg(not(target_family = "wasm"))]
             global_actor_name: initial_global_actor,
+            #[cfg(not(target_family = "wasm"))]
             env_url_override_active: initial_env_override,
+            #[cfg(not(target_family = "wasm"))]
             bypass_env_url: false,
             rolling_back_audit_id: None,
             quick_add_child_in_flight: false,
             row_writes: RowWriteCoordinator::new(),
+            #[cfg(not(target_family = "wasm"))]
             updater: UpdaterState::from_config(),
+            #[cfg(not(target_family = "wasm"))]
             storage_config: TeabloomConfig::load_storage_config()
                 .ok()
                 .flatten()
                 .map(|(cfg, _)| cfg),
+            #[cfg(not(target_family = "wasm"))]
             attachment_cache: teabloom_core::AttachmentCache::default_location(),
+            #[cfg(not(target_family = "wasm"))]
             attachment_thumb_paths: HashMap::new(),
+            #[cfg(not(target_family = "wasm"))]
             attachment_inflight_thumbs: HashSet::new(),
             attachment_uploading: false,
+            #[cfg(not(target_family = "wasm"))]
             attachment_lightbox: None,
+            #[cfg(not(target_family = "wasm"))]
             plugin_host,
+            #[cfg(target_family = "wasm")]
+            web_login: None,
             shared_core,
             suppress_table_select_sync: false,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
 
+        #[cfg(not(target_family = "wasm"))]
         view.register_enabled_plugin_panels(cx);
         view.install_default_layout(window, cx);
         if let Some(layout_json) = initial_layout {
             view.restore_saved_layout(layout_json, window, cx);
         }
-        // Keep layout saves suppressed until live PG connects (or immediately enabled in Demo mode).
+        // Keep layout saves suppressed until live backend connects (or immediately enabled in Demo mode).
         view.suppress_layout_save = should_connect_pg;
         if !should_connect_pg && view.layout_needs_save {
             view.layout_needs_save = false;
             view.schedule_layout_save(window, cx);
         }
 
-        if should_connect_pg {
+        #[cfg(target_family = "wasm")]
+        {
             cx.spawn_in(window, async move |weak, cx| {
                 let _ = weak.update_in(cx, |this, window, cx| {
-                    this.connect_postgres(window, cx);
+                    this.start_web_remote_boot(window, cx);
                 });
             })
             .detach();
-        } else if !view.welcome_dismissed {
-            view.open_welcome_screen(window, cx);
-        } else if !view.onboarding_completed {
-            view.start_onboarding(window, cx);
         }
 
-        view.init_updater_background_tasks(window, cx);
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if should_connect_pg {
+                cx.spawn_in(window, async move |weak, cx| {
+                    let _ = weak.update_in(cx, |this, window, cx| {
+                        this.connect_postgres(window, cx);
+                    });
+                })
+                .detach();
+            } else if !view.welcome_dismissed {
+                view.open_welcome_screen(window, cx);
+            } else if !view.onboarding_completed {
+                view.start_onboarding(window, cx);
+            }
+
+            view.init_updater_background_tasks(window, cx);
+        }
 
         view
     }
@@ -980,12 +1115,24 @@ impl WorkspaceView {
         matches!(
             self.db,
             DbBackend::Ready {
-                kind: BackendKind::Postgres | BackendKind::Sqlite { .. },
+                kind: BackendKind::Postgres | BackendKind::Sqlite { .. } | BackendKind::Remote,
                 ..
             }
         )
     }
 
+    #[allow(dead_code)]
+    pub(super) fn is_remote_connected(&self) -> bool {
+        matches!(
+            self.db,
+            DbBackend::Ready {
+                kind: BackendKind::Remote,
+                ..
+            }
+        )
+    }
+
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(super) fn sqlite_display_name(&self) -> Option<&str> {
         match &self.db {
             DbBackend::Ready {
@@ -1040,6 +1187,7 @@ impl WorkspaceView {
             workspace: cx.entity().downgrade(),
             table_state: self.table_state.clone(),
             selection: self.selection.clone(),
+            #[cfg(not(target_family = "wasm"))]
             plugin_host: self.plugin_host.clone(),
             shared_core: self.shared_core.clone(),
         }
@@ -1056,6 +1204,17 @@ impl WorkspaceView {
     pub fn is_grid_editing(&self, cx: &App) -> bool {
         self.table_state.read(cx).delegate().is_editing()
     }
+
+    fn has_attachment_lightbox(&self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.attachment_lightbox.is_some()
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            false
+        }
+    }
 }
 
 impl Focusable for WorkspaceView {
@@ -1065,7 +1224,16 @@ impl Focusable for WorkspaceView {
 }
 
 impl Render for WorkspaceView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_family = "wasm")]
+        {
+            if let Some(overlay) = self.render_web_login_overlay(window, cx) {
+                return overlay;
+            }
+            self.sync_web_ime_cursor(window, cx);
+        }
+        let _ = window;
+
         if let Some(settings) = &self.settings_page {
             return div()
                 .relative()
@@ -1095,7 +1263,10 @@ impl Render for WorkspaceView {
                 this.start_onboarding(window, cx);
             }))
             .on_action(cx.listener(|this, _: &CheckForUpdates, window, cx| {
+                #[cfg(not(target_family = "wasm"))]
                 this.open_updater_and_check(window, cx);
+                #[cfg(target_family = "wasm")]
+                let _ = (this, window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenChangelog, window, cx| {
                 this.open_changelog_modal(window, cx);
@@ -1135,7 +1306,7 @@ impl Render for WorkspaceView {
                     if matches!(this.active_sheet, Some(ActiveSheet::MarkdownFocus(_))) {
                         this.close_markdown_focus_modal(window, cx);
                         cx.stop_propagation();
-                    } else if this.attachment_lightbox.is_some() {
+                    } else if this.has_attachment_lightbox() {
                         this.close_attachment_lightbox(cx);
                         cx.stop_propagation();
                     } else if this.sort_panel_open {

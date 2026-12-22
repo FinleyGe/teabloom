@@ -4,24 +4,67 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "teabloom_app"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
 [[bin]]
 name = "teabloom"
 path = "src/main.rs"
 
 [dependencies]
 chrono.workspace = true
-gpui-kit.workspace = true
-gpui-shell.workspace = true
+futures = "0.3"
+gpui-kit = { workspace = true, default-features = false, features = ["gpui-pre", "component", "assets"] }
 serde.workspace = true
 serde_json.workspace = true
-teabloom-core.workspace = true
-tokio.workspace = true
+teabloom-core = { workspace = true, default-features = false }
 tracing.workspace = true
-tracing-subscriber.workspace = true
 zorite-editor.workspace = true
 
-[dev-dependencies]
-gpui-kit = { workspace = true, features = ["test-support"] }
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+gpui-kit = { workspace = true, default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
+gpui-shell.workspace = true
+teabloom-core = { workspace = true, features = ["native", "s3"] }
+tokio.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = { version = "0.4", default-features = false }
+web-sys = { version = "0.3", features = [
+    "Blob",
+    "BlobPropertyBag",
+    "Clipboard",
+    "CssStyleDeclaration",
+    "Document",
+    "DomRect",
+    "Element",
+    "Event",
+    "File",
+    "FileList",
+    "Headers",
+    "HtmlAnchorElement",
+    "HtmlCanvasElement",
+    "HtmlElement",
+    "HtmlInputElement",
+    "HtmlTextAreaElement",
+    "Location",
+    "Navigator",
+    "NodeList",
+    "Request",
+    "RequestCredentials",
+    "RequestInit",
+    "Response",
+    "Storage",
+    "Url",
+    "Window",
+] }
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+gpui-kit = { workspace = true, default-features = false, features = ["gpui-pre", "component", "assets", "x11", "test-support"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

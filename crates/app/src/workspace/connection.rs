@@ -2,18 +2,22 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui_kit::{Context, Window};
+#[cfg(not(target_family = "wasm"))]
 use teabloom_core::{
-    AuditContext, ChildDeletePolicy, ConfigSource, CoreError, CoreService, PgStore, RealtimeEvent,
-    RefTableIndex, SqliteStore, TeabloomConfig, WorkspaceProfile, cache_key_for_database_url,
-    sanitize_database_error,
+    AuditContext, ConfigSource, PgStore, SqliteStore, TeabloomConfig, WorkspaceProfile,
+    cache_key_for_database_url, sanitize_database_error,
 };
+use teabloom_core::{ChildDeletePolicy, CoreError, CoreService, RealtimeEvent, RefTableIndex};
 
+#[cfg(not(target_family = "wasm"))]
 use crate::i18n::current_locale;
 
 use super::*;
 
+#[cfg(not(target_family = "wasm"))]
 use super::cache::config_source_label;
 
+#[cfg(not(target_family = "wasm"))]
 impl WorkspaceView {
     // -----------------------------------------------------------------------
     // Multi-Workspace Registry & Isolation Switching (P2-2a)
@@ -382,7 +386,7 @@ impl WorkspaceView {
                 }
             };
             let (first_loaded_res, saved_layout, saved_widgets, first_views) =
-                tokio::join!(snapshot_fut, layout_fut, widgets_fut, views_fut);
+                crate::runtime::join4(snapshot_fut, layout_fut, widgets_fut, views_fut).await;
             let first_loaded = first_loaded_res?;
             Ok::<_, CoreError>((
                 core,
@@ -556,7 +560,25 @@ impl WorkspaceView {
         })
         .detach();
     }
+}
 
+#[cfg(target_family = "wasm")]
+impl WorkspaceView {
+    pub fn switch_workspace(
+        &mut self,
+        _workspace_id: String,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+    }
+
+    pub fn connect_postgres(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.connect_web_remote_store(window, cx);
+    }
+}
+
+impl WorkspaceView {
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(super) fn revalidate_active_table_from_pg(
         &mut self,
         window: &mut Window,
@@ -661,7 +683,8 @@ impl WorkspaceView {
         let ref_name = ref_table.clone();
         let rx = self.tokio.spawn(async move {
             let (tables_res, ref_snap_res) =
-                tokio::join!(core.list_tables(), core.load_table_snapshot(&ref_name));
+                crate::runtime::join2(core.list_tables(), core.load_table_snapshot(&ref_name))
+                    .await;
             Ok::<_, CoreError>((tables_res?, ref_snap_res?))
         });
 
@@ -807,10 +830,11 @@ impl WorkspaceView {
 
                     // 2. Batch-fetch only the changed rows from backend and incrementally recompute.
                     let rx = self.tokio.spawn(async move {
-                        let (rows_res, tables_res) = tokio::join!(
+                        let (rows_res, tables_res) = crate::runtime::join2(
                             core.fetch_rows_by_ids(&schema, &ids_to_fetch),
-                            core.list_tables()
-                        );
+                            core.list_tables(),
+                        )
+                        .await;
                         Ok::<_, CoreError>((rows_res?, tables_res?))
                     });
 
@@ -893,10 +917,11 @@ impl WorkspaceView {
                     let preserved = self.capture_view_state(cx);
                     let clean_refs = self.clean_cached_ref_snapshots(&table);
                     let rx = self.tokio.spawn(async move {
-                        let (tables_res, loaded_res) = tokio::join!(
+                        let (tables_res, loaded_res) = crate::runtime::join2(
                             core.list_tables(),
-                            core.load_evaluated_snapshot_with_cache(&table, &clean_refs)
-                        );
+                            core.load_evaluated_snapshot_with_cache(&table, &clean_refs),
+                        )
+                        .await;
                         Ok::<_, CoreError>((tables_res?, loaded_res?))
                     });
                     cx.spawn_in(window, async move |weak, cx| {
@@ -970,7 +995,8 @@ impl WorkspaceView {
                             Ok(None)
                         }
                     };
-                    let (tables_res, loaded_res) = tokio::join!(tables_fut, loaded_fut);
+                    let (tables_res, loaded_res) =
+                        crate::runtime::join2(tables_fut, loaded_fut).await;
                     Ok::<_, CoreError>((tables_res?, loaded_res?))
                 });
                 cx.spawn_in(window, async move |weak, cx| {

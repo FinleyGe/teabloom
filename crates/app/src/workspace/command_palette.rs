@@ -15,10 +15,12 @@ use gpui_kit::{
 };
 use teabloom_core::{RowId, ViewType};
 
+#[cfg(not(target_family = "wasm"))]
+use crate::command_palette::filter_workspace_items;
 use crate::command_palette::{
     BACKGROUND_ROW_SEARCH_THRESHOLD, MAX_ROW_RESULTS, PaletteActionContext, PaletteActionId,
-    PaletteCategory, PaletteCommand, PaletteItem, filter_static_items, filter_workspace_items,
-    merge_palette_items, row_hits_to_items, search_snapshot_rows,
+    PaletteCategory, PaletteCommand, PaletteItem, filter_static_items, merge_palette_items,
+    row_hits_to_items, search_snapshot_rows,
 };
 use crate::i18n::{LocalePreference, current_locale};
 use crate::sheets::SettingsSection;
@@ -159,12 +161,15 @@ impl WorkspaceView {
         let ctx = self.palette_action_context(cx);
         let views = self.views_for_active_table();
         let active_view_id = self.active_view().map(|v| v.id);
+        #[cfg(not(target_family = "wasm"))]
         let mut items = filter_workspace_items(
             query,
             locale,
             &self.workspaces,
             self.active_workspace_id.as_deref(),
         );
+        #[cfg(target_family = "wasm")]
+        let mut items = Vec::new();
         items.extend(filter_static_items(
             query,
             locale,
@@ -524,7 +529,12 @@ impl WorkspaceView {
             }
             PaletteActionId::OpenWelcome => self.open_welcome_screen(window, cx),
             PaletteActionId::StartOnboarding => self.start_onboarding(window, cx),
-            PaletteActionId::CheckForUpdates => self.open_updater_and_check(window, cx),
+            PaletteActionId::CheckForUpdates => {
+                #[cfg(not(target_family = "wasm"))]
+                self.open_updater_and_check(window, cx);
+                #[cfg(target_family = "wasm")]
+                let _ = (window, cx);
+            }
             PaletteActionId::OpenChangelog => self.open_changelog_modal(window, cx),
             PaletteActionId::Undo => {
                 self.perform_undo(window, cx);

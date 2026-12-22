@@ -617,6 +617,23 @@ impl Render for TeabloomMarkdownEditor {
             container = container.cursor_default();
         }
 
+        #[cfg(target_family = "wasm")]
+        {
+            let editor_for_ime = self.editor.clone();
+            container = container.on_children_prepainted(move |children_bounds, window, cx| {
+                if let Some(&child_bounds) = children_bounds.first()
+                    && editor_for_ime.read(cx).focus_handle(cx).is_focused(window)
+                {
+                    let caret_bounds = editor_for_ime.update(cx, |ed, cx| {
+                        use gpui_kit::EntityInputHandler as _;
+                        let sel = ed.selected_text_range(false, window, cx)?;
+                        ed.bounds_for_range(sel.range, child_bounds, window, cx)
+                    });
+                    crate::web_platform::sync_ime_from_bounds(caret_bounds.or(Some(child_bounds)));
+                }
+            });
+        }
+
         container.child(self.editor.clone())
     }
 }

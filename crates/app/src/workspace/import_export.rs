@@ -1,6 +1,9 @@
+#[cfg(not(target_family = "wasm"))]
 use std::path::PathBuf;
 
-use gpui_kit::{Context, PathPromptOptions, Window};
+#[cfg(not(target_family = "wasm"))]
+use gpui_kit::PathPromptOptions;
+use gpui_kit::{Context, Window};
 use teabloom_core::{
     DataFileFormat, ExportOptions, ImportColumnTarget, ImportErrorKind, ImportRowError,
     MAX_IMPORT_BYTES, auto_map_columns, export_snapshot_to_bytes,
@@ -13,6 +16,7 @@ use crate::undo::UndoEntry;
 
 use super::{BannerKind, BannerMessage, DbBackend, WorkspaceView};
 
+#[cfg(not(target_family = "wasm"))]
 fn default_dialog_dir() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME") {
         let home_path = PathBuf::from(home);
@@ -86,9 +90,6 @@ impl WorkspaceView {
         };
 
         let suggested_name = format!("{table_name}.{}", format.extension());
-        let initial_dir = default_dialog_dir();
-        let path_rx = cx.prompt_for_new_path(&initial_dir, Some(&suggested_name));
-
         let options = ExportOptions {
             format,
             scope,
@@ -99,97 +100,150 @@ impl WorkspaceView {
             utf8_bom: matches!(format, DataFileFormat::Csv),
         };
 
-        cx.spawn_in(window, async move |weak, cx| {
-            let chosen = match path_rx.await {
-                Ok(Ok(Some(path))) => path,
-                Ok(Ok(None)) => return, // user cancelled save dialog
-                Ok(Err(err)) => {
-                    let msg = err.to_string();
-                    let _ = weak.update(cx, |this, cx| {
-                        let locale = current_locale(cx);
-                        if let Some(ActiveSheet::ExportTable(f)) = &mut this.active_sheet
-                            && f.table_name == table_name
-                        {
-                            f.error = Some(locale.banner_export_failed(&msg));
-                        }
-                        cx.notify();
-                    });
-                    return;
-                }
-                Err(_) => return,
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = window;
+            let locale = current_locale(cx);
+            let mime = match format {
+                DataFileFormat::Csv => "text/csv;charset=utf-8",
+                DataFileFormat::Json => "application/json;charset=utf-8",
             };
-
-            let tokio = match weak.update(cx, |this, cx| {
-                if let Some(ActiveSheet::ExportTable(f)) = &mut this.active_sheet
-                    && f.table_name == table_name
-                {
-                    f.submitting = true;
-                    f.error = None;
-                }
-                cx.notify();
-                this.tokio.clone()
-            }) {
-                Ok(t) => t,
-                Err(_) => return,
-            };
-
-            let file_label = chosen
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| chosen.display().to_string());
-
-            let write_rx = tokio.spawn(async move {
-                tokio::task::spawn_blocking(move || -> Result<usize, String> {
-                    let output = export_snapshot_to_bytes(&snapshot, &options)
-                        .map_err(|e| e.to_string())?;
-                    std::fs::write(&chosen, &output.bytes).map_err(|e| e.to_string())?;
+            match export_snapshot_to_bytes(&snapshot, &options)
+                .map_err(|e| e.to_string())
+                .and_then(|output| {
+                    crate::web_platform::trigger_browser_download(
+                        &suggested_name,
+                        mime,
+                        &output.bytes,
+                    )?;
                     Ok(output.row_count)
-                })
-                .await
-                .map_err(|e| e.to_string())?
-            });
-
-            let result = write_rx.await;
-            let _ = weak.update(cx, |this, cx| {
-                let locale = current_locale(cx);
-                match result {
-                    Ok(Ok(row_count)) => {
-                        if matches!(
-                            &this.active_sheet,
-                            Some(ActiveSheet::ExportTable(f)) if f.table_name == table_name
-                        ) {
-                            this.active_sheet = None;
-                        }
-                        this.banner = Some(BannerMessage {
-                            kind: BannerKind::Info,
-                            text: locale.banner_exported_rows(row_count, &file_label),
+                }) {
+                Ok(row_count) => {
+                    if matches!(
+                        &self.active_sheet,
+                        Some(ActiveSheet::ExportTable(f)) if f.table_name == table_name
+                    ) {
+                        self.active_sheet = None;
+                    }
+                    self.banner = Some(BannerMessage {
+                        kind: BannerKind::Info,
+                        text: locale.banner_exported_rows(row_count, &suggested_name),
+                    });
+                }
+                Err(err) => {
+                    if let Some(ActiveSheet::ExportTable(f)) = &mut self.active_sheet
+                        && f.table_name == table_name
+                    {
+                        f.error = Some(locale.banner_export_failed(&err));
+                    } else {
+                        self.banner = Some(BannerMessage {
+                            kind: BannerKind::Error,
+                            text: locale.banner_export_failed(&err),
                         });
                     }
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let initial_dir = default_dialog_dir();
+            let path_rx = cx.prompt_for_new_path(&initial_dir, Some(&suggested_name));
+
+            cx.spawn_in(window, async move |weak, cx| {
+                let chosen = match path_rx.await {
+                    Ok(Ok(Some(path))) => path,
+                    Ok(Ok(None)) => return, // user cancelled save dialog
                     Ok(Err(err)) => {
-                        if let Some(ActiveSheet::ExportTable(f)) = &mut this.active_sheet
-                            && f.table_name == table_name
-                        {
-                            f.submitting = false;
-                            f.error = Some(locale.banner_export_failed(&err));
-                        } else {
+                        let msg = err.to_string();
+                        let _ = weak.update(cx, |this, cx| {
+                            let locale = current_locale(cx);
+                            if let Some(ActiveSheet::ExportTable(f)) = &mut this.active_sheet
+                                && f.table_name == table_name
+                            {
+                                f.error = Some(locale.banner_export_failed(&msg));
+                            }
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    Err(_) => return,
+                };
+
+                let tokio = match weak.update(cx, |this, cx| {
+                    if let Some(ActiveSheet::ExportTable(f)) = &mut this.active_sheet
+                        && f.table_name == table_name
+                    {
+                        f.submitting = true;
+                        f.error = None;
+                    }
+                    cx.notify();
+                    this.tokio.clone()
+                }) {
+                    Ok(t) => t,
+                    Err(_) => return,
+                };
+
+                let file_label = chosen
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| chosen.display().to_string());
+
+                let write_rx = tokio.spawn(async move {
+                    tokio::task::spawn_blocking(move || -> Result<usize, String> {
+                        let output = export_snapshot_to_bytes(&snapshot, &options)
+                            .map_err(|e| e.to_string())?;
+                        std::fs::write(&chosen, &output.bytes).map_err(|e| e.to_string())?;
+                        Ok(output.row_count)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                });
+
+                let result = write_rx.await;
+                let _ = weak.update(cx, |this, cx| {
+                    let locale = current_locale(cx);
+                    match result {
+                        Ok(Ok(row_count)) => {
+                            if matches!(
+                                &this.active_sheet,
+                                Some(ActiveSheet::ExportTable(f)) if f.table_name == table_name
+                            ) {
+                                this.active_sheet = None;
+                            }
                             this.banner = Some(BannerMessage {
-                                kind: BannerKind::Error,
-                                text: locale.banner_export_failed(&err),
+                                kind: BannerKind::Info,
+                                text: locale.banner_exported_rows(row_count, &file_label),
                             });
                         }
-                    }
-                    Err(_) => {
-                        if let Some(ActiveSheet::ExportTable(f)) = &mut this.active_sheet
-                            && f.table_name == table_name
-                        {
-                            f.submitting = false;
+                        Ok(Err(err)) => {
+                            if let Some(ActiveSheet::ExportTable(f)) = &mut this.active_sheet
+                                && f.table_name == table_name
+                            {
+                                f.submitting = false;
+                                f.error = Some(locale.banner_export_failed(&err));
+                            } else {
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Error,
+                                    text: locale.banner_export_failed(&err),
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            if let Some(ActiveSheet::ExportTable(f)) = &mut this.active_sheet
+                                && f.table_name == table_name
+                            {
+                                f.submitting = false;
+                            }
                         }
                     }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -205,145 +259,244 @@ impl WorkspaceView {
             return;
         }
         let target_table = self.active_table_name.clone();
-        let locale = current_locale(cx);
-        let path_rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(locale.import_picker_prompt().into()),
-        });
 
-        cx.spawn_in(window, async move |weak, cx| {
-            let chosen = match path_rx.await {
-                Ok(Ok(Some(mut paths))) if !paths.is_empty() => paths.remove(0),
-                Ok(Ok(_)) => return, // user cancelled
-                Ok(Err(err)) => {
-                    let msg = err.to_string();
+        #[cfg(target_family = "wasm")]
+        {
+            let pick_rx = crate::web_platform::pick_browser_file(".csv,.json", false);
+            cx.spawn_in(window, async move |weak, cx| {
+                let picked = match pick_rx.await {
+                    Ok(Ok(mut files)) if !files.is_empty() => files.remove(0),
+                    Ok(Ok(_)) => return, // user cancelled
+                    Ok(Err(msg)) => {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.banner = Some(BannerMessage {
+                                kind: BannerKind::Error,
+                                text: current_locale(cx).banner_import_failed(&msg),
+                            });
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    Err(_) => return,
+                };
+                let Some(format) = DataFileFormat::from_path(std::path::Path::new(&picked.name))
+                else {
                     let _ = weak.update(cx, |this, cx| {
                         this.banner = Some(BannerMessage {
-                            kind: BannerKind::Error,
-                            text: current_locale(cx).banner_import_failed(&msg),
+                            kind: BannerKind::Warning,
+                            text: current_locale(cx)
+                                .import_unsupported_extension()
+                                .to_string(),
                         });
                         cx.notify();
                     });
                     return;
-                }
-                Err(_) => return,
-            };
-
-            let Some(format) = DataFileFormat::from_path(&chosen) else {
+                };
+                let parsed_res = if picked.bytes.len() > MAX_IMPORT_BYTES {
+                    Err(ImportRowError {
+                        kind: ImportErrorKind::FileTooLarge,
+                        source_line: None,
+                        column: None,
+                        raw_value: Some(format!("{} bytes", picked.bytes.len())),
+                        expected: Some(format!("<= {MAX_IMPORT_BYTES} bytes")),
+                        message: format!(
+                            "file size ({} bytes) exceeds 10 MiB limit",
+                            picked.bytes.len()
+                        ),
+                    })
+                } else {
+                    parse_import_bytes(&picked.bytes, format)
+                };
+                let file_name = picked.name;
                 let _ = weak.update(cx, |this, cx| {
-                    this.banner = Some(BannerMessage {
-                        kind: BannerKind::Warning,
-                        text: current_locale(cx)
-                            .import_unsupported_extension()
-                            .to_string(),
-                    });
-                    cx.notify();
-                });
-                return;
-            };
-
-            let file_name = chosen
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| chosen.display().to_string());
-
-            let tokio = match weak.update(cx, |this, _| this.tokio.clone()) {
-                Ok(t) => t,
-                Err(_) => return,
-            };
-
-            let parse_rx = tokio.spawn(async move {
-                tokio::task::spawn_blocking(
-                    move || -> Result<teabloom_core::ParsedImportTable, ImportRowError> {
-                        let meta = std::fs::metadata(&chosen).map_err(|e| ImportRowError {
-                            kind: ImportErrorKind::ParseSyntax,
-                            source_line: None,
-                            column: None,
-                            raw_value: None,
-                            expected: None,
-                            message: e.to_string(),
-                        })?;
-                        if meta.len() > MAX_IMPORT_BYTES as u64 {
-                            return Err(ImportRowError {
-                                kind: ImportErrorKind::FileTooLarge,
-                                source_line: None,
-                                column: None,
-                                raw_value: Some(format!("{} bytes", meta.len())),
-                                expected: Some(format!("<= {MAX_IMPORT_BYTES} bytes")),
-                                message: format!(
-                                    "file size ({} bytes) exceeds 10 MiB limit",
-                                    meta.len()
-                                ),
+                    let locale = current_locale(cx);
+                    match parsed_res {
+                        Ok(parsed) => {
+                            if this.active_table_name != target_table {
+                                return;
+                            }
+                            let schema =
+                                this.table_state.read(cx).delegate().snapshot.schema.clone();
+                            let default_restore = schema.tree_enabled
+                                && parsed
+                                    .headers
+                                    .iter()
+                                    .any(|h| h.trim().eq_ignore_ascii_case("id"))
+                                && parsed
+                                    .headers
+                                    .iter()
+                                    .any(|h| h.trim().eq_ignore_ascii_case("parent_id"));
+                            let mapping =
+                                auto_map_columns(&schema, &parsed.headers, default_restore);
+                            let report = validate_and_plan_import(&schema, &parsed, &mapping);
+                            this.active_sheet = Some(ActiveSheet::ImportTable(ImportTableForm {
+                                table_name: target_table,
+                                file_name,
+                                parsed,
+                                mapping,
+                                report,
+                                submitting: false,
+                                error: None,
+                            }));
+                        }
+                        Err(import_err) => {
+                            let formatted = locale.format_import_error(&import_err);
+                            this.banner = Some(BannerMessage {
+                                kind: BannerKind::Error,
+                                text: locale.banner_import_failed(&formatted),
                             });
                         }
-                        let bytes = std::fs::read(&chosen).map_err(|e| ImportRowError {
-                            kind: ImportErrorKind::ParseSyntax,
-                            source_line: None,
-                            column: None,
-                            raw_value: None,
-                            expected: None,
-                            message: e.to_string(),
-                        })?;
-                        parse_import_bytes(&bytes, format)
-                    },
-                )
-                .await
-                .map_err(|e| ImportRowError {
-                    kind: ImportErrorKind::ParseSyntax,
-                    source_line: None,
-                    column: None,
-                    raw_value: None,
-                    expected: None,
-                    message: e.to_string(),
-                })?
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let locale = current_locale(cx);
+            let path_rx = cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some(locale.import_picker_prompt().into()),
             });
 
-            let parsed_res = parse_rx.await;
-            let _ = weak.update(cx, |this, cx| {
-                let locale = current_locale(cx);
-                match parsed_res {
-                    Ok(Ok(parsed)) => {
-                        if this.active_table_name != target_table {
-                            return;
-                        }
-                        let schema = this.table_state.read(cx).delegate().snapshot.schema.clone();
-                        let default_restore = schema.tree_enabled
-                            && parsed
-                                .headers
-                                .iter()
-                                .any(|h| h.trim().eq_ignore_ascii_case("id"))
-                            && parsed
-                                .headers
-                                .iter()
-                                .any(|h| h.trim().eq_ignore_ascii_case("parent_id"));
-                        let mapping =
-                            auto_map_columns(&schema, &parsed.headers, default_restore);
-                        let report = validate_and_plan_import(&schema, &parsed, &mapping);
-                        this.active_sheet = Some(ActiveSheet::ImportTable(ImportTableForm {
-                            table_name: target_table,
-                            file_name,
-                            parsed,
-                            mapping,
-                            report,
-                            submitting: false,
-                            error: None,
-                        }));
-                    }
-                    Ok(Err(import_err)) => {
-                        let formatted = locale.format_import_error(&import_err);
-                        this.banner = Some(BannerMessage {
-                            kind: BannerKind::Error,
-                            text: locale.banner_import_failed(&formatted),
+            cx.spawn_in(window, async move |weak, cx| {
+                let chosen = match path_rx.await {
+                    Ok(Ok(Some(mut paths))) if !paths.is_empty() => paths.remove(0),
+                    Ok(Ok(_)) => return, // user cancelled
+                    Ok(Err(err)) => {
+                        let msg = err.to_string();
+                        let _ = weak.update(cx, |this, cx| {
+                            this.banner = Some(BannerMessage {
+                                kind: BannerKind::Error,
+                                text: current_locale(cx).banner_import_failed(&msg),
+                            });
+                            cx.notify();
                         });
+                        return;
                     }
-                    Err(_) => {}
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+                    Err(_) => return,
+                };
+
+                let Some(format) = DataFileFormat::from_path(&chosen) else {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.banner = Some(BannerMessage {
+                            kind: BannerKind::Warning,
+                            text: current_locale(cx)
+                                .import_unsupported_extension()
+                                .to_string(),
+                        });
+                        cx.notify();
+                    });
+                    return;
+                };
+
+                let file_name = chosen
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| chosen.display().to_string());
+
+                let tokio = match weak.update(cx, |this, _| this.tokio.clone()) {
+                    Ok(t) => t,
+                    Err(_) => return,
+                };
+
+                let parse_rx = tokio.spawn(async move {
+                    tokio::task::spawn_blocking(
+                        move || -> Result<teabloom_core::ParsedImportTable, ImportRowError> {
+                            let meta = std::fs::metadata(&chosen).map_err(|e| ImportRowError {
+                                kind: ImportErrorKind::ParseSyntax,
+                                source_line: None,
+                                column: None,
+                                raw_value: None,
+                                expected: None,
+                                message: e.to_string(),
+                            })?;
+                            if meta.len() > MAX_IMPORT_BYTES as u64 {
+                                return Err(ImportRowError {
+                                    kind: ImportErrorKind::FileTooLarge,
+                                    source_line: None,
+                                    column: None,
+                                    raw_value: Some(format!("{} bytes", meta.len())),
+                                    expected: Some(format!("<= {MAX_IMPORT_BYTES} bytes")),
+                                    message: format!(
+                                        "file size ({} bytes) exceeds 10 MiB limit",
+                                        meta.len()
+                                    ),
+                                });
+                            }
+                            let bytes = std::fs::read(&chosen).map_err(|e| ImportRowError {
+                                kind: ImportErrorKind::ParseSyntax,
+                                source_line: None,
+                                column: None,
+                                raw_value: None,
+                                expected: None,
+                                message: e.to_string(),
+                            })?;
+                            parse_import_bytes(&bytes, format)
+                        },
+                    )
+                    .await
+                    .map_err(|e| ImportRowError {
+                        kind: ImportErrorKind::ParseSyntax,
+                        source_line: None,
+                        column: None,
+                        raw_value: None,
+                        expected: None,
+                        message: e.to_string(),
+                    })?
+                });
+
+                let parsed_res = parse_rx.await;
+                let _ = weak.update(cx, |this, cx| {
+                    let locale = current_locale(cx);
+                    match parsed_res {
+                        Ok(Ok(parsed)) => {
+                            if this.active_table_name != target_table {
+                                return;
+                            }
+                            let schema =
+                                this.table_state.read(cx).delegate().snapshot.schema.clone();
+                            let default_restore = schema.tree_enabled
+                                && parsed
+                                    .headers
+                                    .iter()
+                                    .any(|h| h.trim().eq_ignore_ascii_case("id"))
+                                && parsed
+                                    .headers
+                                    .iter()
+                                    .any(|h| h.trim().eq_ignore_ascii_case("parent_id"));
+                            let mapping =
+                                auto_map_columns(&schema, &parsed.headers, default_restore);
+                            let report = validate_and_plan_import(&schema, &parsed, &mapping);
+                            this.active_sheet = Some(ActiveSheet::ImportTable(ImportTableForm {
+                                table_name: target_table,
+                                file_name,
+                                parsed,
+                                mapping,
+                                report,
+                                submitting: false,
+                                error: None,
+                            }));
+                        }
+                        Ok(Err(import_err)) => {
+                            let formatted = locale.format_import_error(&import_err);
+                            this.banner = Some(BannerMessage {
+                                kind: BannerKind::Error,
+                                text: locale.banner_import_failed(&formatted),
+                            });
+                        }
+                        Err(_) => {}
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
     pub fn set_import_restore_hierarchy(&mut self, enabled: bool, cx: &mut Context<Self>) {

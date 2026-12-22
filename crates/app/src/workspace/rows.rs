@@ -686,7 +686,7 @@ impl WorkspaceView {
         table_name: String,
         row_id: RowId,
         limit: usize,
-    ) -> Option<tokio::sync::oneshot::Receiver<Result<Vec<RowAuditEntry>, String>>> {
+    ) -> Option<crate::runtime::OneshotReceiver<Result<Vec<RowAuditEntry>, String>>> {
         let core = self.active_core()?;
         Some(self.tokio.spawn(async move {
             core.list_row_history(&table_name, row_id, limit, 0)
@@ -721,10 +721,11 @@ impl WorkspaceView {
                 .rollback_row_to_audit(audit_id, Some("desktop-detail-card"))
                 .await?;
             let empty_refs = HashMap::new();
-            let (tables_res, loaded_res) = tokio::join!(
+            let (tables_res, loaded_res) = crate::runtime::join2(
                 core.list_tables(),
-                core.load_evaluated_snapshot_with_cache(&target_table, &empty_refs)
-            );
+                core.load_evaluated_snapshot_with_cache(&target_table, &empty_refs),
+            )
+            .await;
             Ok::<_, CoreError>((rb, tables_res?, loaded_res?))
         });
 

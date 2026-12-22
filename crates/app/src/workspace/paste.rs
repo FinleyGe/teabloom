@@ -107,14 +107,59 @@ impl WorkspaceView {
         if !self.guard_writable(cx) || self.active_table_name.is_empty() {
             return;
         }
+        // Must be initiated synchronously inside the user gesture for browser Clipboard API
+        // user-activation requirements, and handles non-HTTPS / denied gracefully without panic.
+        let clipboard_task = cx.read_from_clipboard_async();
+        cx.spawn_in(window, async move |weak, cx| {
+            let read_result = clipboard_task.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                let locale = current_locale(cx);
+                let raw_text = match read_result {
+                    Ok(item) => item.and_then(|i| i.text()).unwrap_or_default(),
+                    Err(gpui_kit::ClipboardReadError::Unavailable) => {
+                        this.banner = Some(BannerMessage {
+                            kind: BannerKind::Warning,
+                            text: locale.banner_clipboard_unavailable().to_string(),
+                        });
+                        cx.notify();
+                        return;
+                    }
+                    Err(gpui_kit::ClipboardReadError::Denied(_)) => {
+                        this.banner = Some(BannerMessage {
+                            kind: BannerKind::Warning,
+                            text: locale.banner_clipboard_denied().to_string(),
+                        });
+                        cx.notify();
+                        return;
+                    }
+                    Err(gpui_kit::ClipboardReadError::UnsupportedContent) => {
+                        this.banner = Some(BannerMessage {
+                            kind: BannerKind::Warning,
+                            text: locale.banner_clipboard_unsupported().to_string(),
+                        });
+                        cx.notify();
+                        return;
+                    }
+                };
+                this.apply_tsv_paste_text(&raw_text, mode, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn apply_tsv_paste_text(
+        &mut self,
+        raw_text: &str,
+        mode: PasteTargetMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_writable(cx) || self.active_table_name.is_empty() {
+            return;
+        }
         let locale = current_locale(cx);
 
-        let raw_text = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-            .unwrap_or_default();
-
-        let parsed = match parse_tsv_clipboard(&raw_text) {
+        let parsed = match parse_tsv_clipboard(raw_text) {
             Ok(grid) => grid,
             Err(err) => {
                 self.banner = Some(BannerMessage {

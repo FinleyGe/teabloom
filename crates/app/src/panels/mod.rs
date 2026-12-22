@@ -24,6 +24,7 @@ pub const PANEL_CHART_WIDGET: &str = "ChartWidgetPanel";
 
 /// Retired built-in panel names kept solely so persisted legacy Dock layouts can
 /// silently prune them on load without panicking or resetting the user's layout.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub const RETIRED_BUILTIN_PANELS: &[&str] = &["InventoryAlertPanel", "MarkdownNotesPanel"];
 
 // ---------------------------------------------------------------------------

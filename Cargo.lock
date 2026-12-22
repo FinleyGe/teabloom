@@ -3725,7 +3725,6 @@ dependencies = [
  "gpui-component",
  "gpui-fast",
  "gpui-fast-platform",
- "gpui-fast-web",
  "gpui-kit-assets",
  "gpui-pre-macros",
  "gpui_platform",
@@ -9127,8 +9126,10 @@ name = "teabloom-app"
 version = "0.2.0"
 dependencies = [
  "chrono",
+ "futures",
  "gpui-kit",
  "gpui-shell",
+ "js-sys",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -9138,6 +9139,9 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "zorite-editor",
 ]
 

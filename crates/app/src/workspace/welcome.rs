@@ -11,9 +11,11 @@ use gpui_kit::{
     AnyElement, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
+#[cfg(not(target_family = "wasm"))]
+use teabloom_core::{SqliteStore, TeabloomConfig};
 use teabloom_core::{
-    AuditContext, CoreError, SqliteStore, TeabloomConfig, TemplateId, TemplateLocale, ViewType,
-    all_template_specs, build_template_batch_ops, resolve_unique_table_name, template_spec,
+    AuditContext, CoreError, TemplateId, TemplateLocale, ViewType, all_template_specs,
+    build_template_batch_ops, resolve_unique_table_name, template_spec,
 };
 
 use crate::i18n::{Locale, current_locale};
@@ -78,21 +80,27 @@ fn view_type_badge_label(vtype: ViewType, locale: Locale) -> &'static str {
 
 impl WorkspaceView {
     pub(super) fn persist_welcome_dismissed(&self, dismissed: bool) {
+        #[cfg(not(target_family = "wasm"))]
         drop(self.tokio.spawn(async move {
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = TeabloomConfig::save_welcome_dismissed(dismissed);
             })
             .await;
         }));
+        #[cfg(target_family = "wasm")]
+        let _ = dismissed;
     }
 
     pub(super) fn persist_onboarding_completed(&self, completed: bool) {
+        #[cfg(not(target_family = "wasm"))]
         drop(self.tokio.spawn(async move {
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = TeabloomConfig::save_onboarding_completed(completed);
             })
             .await;
         }));
+        #[cfg(target_family = "wasm")]
+        let _ = completed;
     }
 
     pub fn open_welcome_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -713,6 +721,10 @@ impl WorkspaceView {
         )
     }
 
+    #[cfg(target_family = "wasm")]
+    pub fn activate_default_sqlite(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    #[cfg(not(target_family = "wasm"))]
     pub fn activate_default_sqlite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_sqlite_connected() {
             self.dismiss_welcome_screen(true, window, cx);

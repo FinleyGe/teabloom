@@ -13,9 +13,13 @@ use gpui_kit::{
     Styled as _, StyledText, Window, div, hsla, px,
 };
 use teabloom_core::{
-    ChangelogCategory, ChangelogRelease, GITHUB_RELEASES_URL, MarkdownInline, current_app_version,
+    ChangelogCategory, ChangelogRelease, GITHUB_RELEASES_URL, MarkdownInline,
     embedded_changelog_releases, is_safe_url,
 };
+
+fn current_app_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
 
 use crate::i18n::{Locale, current_locale};
 use crate::theme;

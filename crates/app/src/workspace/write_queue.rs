@@ -45,6 +45,7 @@ pub struct RowWriteCoordinator {
     queued: HashMap<(String, RowId), PendingBuffer>,
 }
 
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 impl RowWriteCoordinator {
     pub fn new() -> Self {
         Self::default()

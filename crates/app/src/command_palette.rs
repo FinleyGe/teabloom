@@ -1,9 +1,8 @@
 use std::collections::HashSet;
 
-use teabloom_core::{
-    RowId, TableSnapshot, TableSummary, ViewDef, ViewType, WorkspaceProfile,
-    display_database_target,
-};
+use teabloom_core::{RowId, TableSnapshot, TableSummary, ViewDef, ViewType};
+#[cfg(not(target_family = "wasm"))]
+use teabloom_core::{WorkspaceProfile, display_database_target};
 
 use crate::i18n::Locale;
 
@@ -68,6 +67,7 @@ pub enum PaletteDisabledReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteCommand {
     Action(PaletteActionId),
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     SwitchWorkspace {
         workspace_id: String,
     },
@@ -767,6 +767,7 @@ pub fn filter_static_items(
 }
 
 /// Filter saved workspace profiles for the Command Palette (credential-free subtitles).
+#[cfg(not(target_family = "wasm"))]
 pub fn filter_workspace_items(
     query: &str,
     locale: Locale,

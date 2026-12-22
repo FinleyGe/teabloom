@@ -7,6 +7,7 @@ use crate::i18n::current_locale;
 
 use super::*;
 
+#[cfg(not(target_family = "wasm"))]
 use super::cache::hydrate_refs_from_disk_cache;
 
 impl WorkspaceView {
@@ -64,25 +65,26 @@ impl WorkspaceView {
 
         match &mut self.db {
             DbBackend::Connecting { cache_key, .. } => {
-                let cache_key = cache_key.clone();
-                let cached_snap = self
-                    .table_cache
-                    .get(&table_name)
-                    .map(|c| c.snapshot.clone())
-                    .or_else(|| {
-                        self.disk_cache
-                            .as_ref()
-                            .and_then(|c| c.load_table(&cache_key, &table_name))
-                            .map(|raw| raw.into_snapshot())
-                    });
+                let _cache_key = cache_key.clone();
+                let cached_snap = self.table_cache.get(&table_name).map(|c| c.snapshot.clone());
+                #[cfg(not(target_family = "wasm"))]
+                let cached_snap = cached_snap.or_else(|| {
+                    self.disk_cache
+                        .as_ref()
+                        .and_then(|c| c.load_table(&_cache_key, &table_name))
+                        .map(|raw| raw.into_snapshot())
+                });
 
                 if let Some(mut snap) = cached_snap {
+                    #[cfg(not(target_family = "wasm"))]
                     let (ref_index, ref_schemas) = hydrate_refs_from_disk_cache(
                         &snap.schema,
                         self.disk_cache.as_ref(),
-                        &cache_key,
+                        &_cache_key,
                         &mut self.table_cache,
                     );
+                    #[cfg(target_family = "wasm")]
+                    let (ref_index, ref_schemas) = (RefTableIndex::default(), HashMap::new());
                     if snap.schema.has_formula_columns() {
                         let _ = self.formula.evaluate_snapshot(&mut snap, &ref_index);
                     }
@@ -160,20 +162,19 @@ impl WorkspaceView {
                 }
 
                 // Tier 2: Dirty in-memory hit OR lazy disk-cache hit -> 0ms preview + background revalidation.
-                let stale_preview = self
-                    .table_cache
-                    .get(&table_name)
-                    .map(|c| c.snapshot.clone())
-                    .or_else(|| {
-                        cache_key.as_deref().and_then(|ck| {
-                            self.disk_cache
-                                .as_ref()
-                                .and_then(|c| c.load_table(ck, &table_name))
-                                .map(|raw| raw.into_snapshot())
-                        })
-                    });
+                let stale_preview = self.table_cache.get(&table_name).map(|c| c.snapshot.clone());
+                #[cfg(not(target_family = "wasm"))]
+                let stale_preview = stale_preview.or_else(|| {
+                    cache_key.as_deref().and_then(|ck| {
+                        self.disk_cache
+                            .as_ref()
+                            .and_then(|c| c.load_table(ck, &table_name))
+                            .map(|raw| raw.into_snapshot())
+                    })
+                });
 
                 let is_preview = if let Some(mut snap) = stale_preview {
+                    #[cfg(not(target_family = "wasm"))]
                     let (ref_index, ref_schemas) = if let Some(ck) = cache_key.as_deref() {
                         hydrate_refs_from_disk_cache(
                             &snap.schema,
@@ -182,6 +183,11 @@ impl WorkspaceView {
                             &mut self.table_cache,
                         )
                     } else {
+                        (RefTableIndex::default(), HashMap::new())
+                    };
+                    #[cfg(target_family = "wasm")]
+                    let (ref_index, ref_schemas) = {
+                        let _ = &cache_key;
                         (RefTableIndex::default(), HashMap::new())
                     };
                     if snap.schema.has_formula_columns() {
@@ -272,7 +278,7 @@ impl WorkspaceView {
         match &self.db {
             DbBackend::Ready {
                 core,
-                kind: BackendKind::Postgres | BackendKind::Sqlite { .. },
+                kind: BackendKind::Postgres | BackendKind::Sqlite { .. } | BackendKind::Remote,
                 ..
             } => {
                 let core = core.clone();
@@ -300,7 +306,8 @@ impl WorkspaceView {
                             Ok(None)
                         }
                     };
-                    let (tables_res, loaded_res) = tokio::join!(tables_fut, loaded_fut);
+                    let (tables_res, loaded_res) =
+                        crate::runtime::join2(tables_fut, loaded_fut).await;
                     Ok::<_, CoreError>((tables_res?, loaded_res?))
                 });
                 cx.spawn_in(window, async move |weak, cx| {
@@ -365,6 +372,7 @@ impl WorkspaceView {
         }
     }
 
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub fn seed_pg_samples(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.guard_writable(cx) {
             return;
@@ -393,7 +401,7 @@ impl WorkspaceView {
                     None
                 }
             };
-            let (tables_res, loaded) = tokio::join!(tables_fut, loaded_fut);
+            let (tables_res, loaded) = crate::runtime::join2(tables_fut, loaded_fut).await;
             Ok::<_, CoreError>((created, tables_res?, loaded))
         });
 
@@ -460,6 +468,7 @@ impl WorkspaceView {
         .detach();
     }
 
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub fn seed_pg_stress_10k(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.guard_writable(cx) {
             return;
@@ -482,10 +491,11 @@ impl WorkspaceView {
         let rx = self.tokio.spawn(async move {
             let inserted = core.seed_stress_table("inventory_bench_10k", 10_000).await?;
             let empty_refs = HashMap::new();
-            let (tables_res, loaded_res) = tokio::join!(
+            let (tables_res, loaded_res) = crate::runtime::join2(
                 core.list_tables(),
-                core.load_evaluated_snapshot_with_cache("inventory_bench_10k", &empty_refs)
-            );
+                core.load_evaluated_snapshot_with_cache("inventory_bench_10k", &empty_refs),
+            )
+            .await;
             Ok::<_, CoreError>((inserted, tables_res?, loaded_res?))
         });
 

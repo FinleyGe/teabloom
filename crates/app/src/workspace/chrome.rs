@@ -18,10 +18,11 @@ use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
+#[cfg(not(target_family = "wasm"))]
+use teabloom_core::display_database_target;
 use teabloom_core::{
-    ChildDeletePolicy, ColType, KanbanViewConfig, ViewType,
-    available_gantt_date_columns, available_kanban_group_columns, display_database_target,
-    resolve_kanban_card_columns,
+    ChildDeletePolicy, ColType, KanbanViewConfig, ViewType, available_gantt_date_columns,
+    available_kanban_group_columns, resolve_kanban_card_columns,
 };
 
 use crate::date_picker::{DatePickerCallbacks, format_iso_date, render_date_picker_popover};
@@ -39,6 +40,52 @@ impl WorkspaceView {
     // Rendering
     // -----------------------------------------------------------------------
 
+    #[cfg(target_family = "wasm")]
+    fn render_sidebar_workspace_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let locale = current_locale(cx);
+        h_flex()
+            .w_full()
+            .mt_1()
+            .px_2()
+            .py_1()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(theme.border)
+            .items_center()
+            .justify_between()
+            .gap_1()
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Icon::new(IconName::Database)
+                            .size(px(12.0))
+                            .text_color(theme.primary),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .truncate()
+                            .child(locale.status_web_remote()),
+                    ),
+            )
+            .child(
+                Button::new("web-sidebar-logout")
+                    .xsmall()
+                    .ghost()
+                    .compact()
+                    .label(locale.web_logout_btn())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.web_logout(window, cx);
+                    })),
+            )
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn render_sidebar_workspace_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let locale = current_locale(cx);
@@ -213,7 +260,7 @@ impl WorkspaceView {
             ) => locale.status_seeding(),
             (
                 DbBackend::Ready {
-                    kind: BackendKind::Postgres,
+                    kind: BackendKind::Postgres | BackendKind::Remote,
                     ..
                 },
                 _,
@@ -280,7 +327,7 @@ impl WorkspaceView {
                                     .xsmall()
                                     .ghost()
                                     .compact()
-                                    .label(format!("v{}", teabloom_core::current_app_version()))
+                                    .label(format!("v{}", env!("CARGO_PKG_VERSION")))
                                     .tooltip(locale.sidebar_version_changelog_tooltip())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_changelog_modal(window, cx);
@@ -2223,6 +2270,16 @@ impl WorkspaceView {
                 .status_pg_connected(self.live_sync_active, cached_count)
                 .into(),
             DbBackend::Ready {
+                kind: BackendKind::Remote,
+                ..
+            } => {
+                if self.live_sync_active {
+                    format!("{} · {}", locale.status_web_remote(), locale.status_live()).into()
+                } else {
+                    locale.status_web_remote().into()
+                }
+            }
+            DbBackend::Ready {
                 kind: BackendKind::Sqlite { display_name },
                 ..
             } => format!("SQLite · {display_name}").into(),
@@ -2240,9 +2297,12 @@ impl WorkspaceView {
         let right_dock_open = self.is_right_dock_open(cx);
         let active_icon_color = theme.primary;
         let inactive_icon_color = theme.muted_foreground;
+        #[cfg(not(target_family = "wasm"))]
         let is_dark = theme.is_dark();
+        #[cfg(not(target_family = "wasm"))]
         let live_color = theme::live_accent(is_dark);
 
+        #[cfg(not(target_family = "wasm"))]
         let update_badge: Option<(String, gpui_kit::Hsla, bool)> = match &self.updater.phase {
             UpdaterPhase::UpdateAvailable { manifest } => Some((
                 locale.update_badge_available(&manifest.version),
@@ -2266,6 +2326,8 @@ impl WorkspaceView {
             }
             _ => None,
         };
+        #[cfg(target_family = "wasm")]
+        let update_badge: Option<(String, gpui_kit::Hsla, bool)> = None;
 
         h_flex()
             .w_full()
@@ -2456,36 +2518,46 @@ impl WorkspaceView {
                             })),
                     )
                     .children({
-                        let enabled_plugins: Vec<(String, String, Option<&'static str>)> = {
-                            let host = self.plugin_host.read(cx);
-                            host.discovered()
-                                .iter()
-                                .filter(|p| p.is_ready() && host.is_enabled(&p.id))
-                                .map(|p| (p.id.clone(), p.name.clone(), p.panel_name))
+                        #[cfg(not(target_family = "wasm"))]
+                        let plugin_buttons: Vec<_> = {
+                            let enabled_plugins: Vec<(String, String, Option<&'static str>)> = {
+                                let host = self.plugin_host.read(cx);
+                                host.discovered()
+                                    .iter()
+                                    .filter(|p| p.is_ready() && host.is_enabled(&p.id))
+                                    .map(|p| (p.id.clone(), p.name.clone(), p.panel_name))
+                                    .collect()
+                            };
+                            enabled_plugins
+                                .into_iter()
+                                .enumerate()
+                                .map(|(idx, (pid, pname, panel_name))| {
+                                    let visible = panel_name
+                                        .is_some_and(|pn| self.is_panel_visible(pn, cx));
+                                    Button::new(("status-toggle-plugin-panel", idx))
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .selected(visible)
+                                        .toggled(visible)
+                                        .icon(Icon::new(IconName::Puzzle).size(px(14.0)).text_color(
+                                            if visible {
+                                                active_icon_color
+                                            } else {
+                                                inactive_icon_color
+                                            },
+                                        ))
+                                        .tooltip(locale.status_toggle_plugin_panel(&pname))
+                                        .tooltip_placement(Placement::Top)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_or_toggle_plugin_panel(&pid, window, cx);
+                                        }))
+                                })
                                 .collect()
                         };
-                        enabled_plugins.into_iter().enumerate().map(|(idx, (pid, pname, panel_name))| {
-                            let visible = panel_name
-                                .is_some_and(|pn| self.is_panel_visible(pn, cx));
-                            Button::new(("status-toggle-plugin-panel", idx))
-                                .xsmall()
-                                .ghost()
-                                .compact()
-                                .selected(visible)
-                                .toggled(visible)
-                                .icon(Icon::new(IconName::Puzzle).size(px(14.0)).text_color(
-                                    if visible {
-                                        active_icon_color
-                                    } else {
-                                        inactive_icon_color
-                                    },
-                                ))
-                                .tooltip(locale.status_toggle_plugin_panel(&pname))
-                                .tooltip_placement(Placement::Top)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_or_toggle_plugin_panel(&pid, window, cx);
-                                }))
-                        })
+                        #[cfg(target_family = "wasm")]
+                        let plugin_buttons: Vec<Button> = Vec::new();
+                        plugin_buttons
                     })
                     .child(
                         Button::new("status-toggle-right-dock")

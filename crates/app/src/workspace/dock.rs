@@ -74,6 +74,7 @@ impl WorkspaceView {
         self.suppress_layout_save = prev_suppress;
     }
 
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub fn reset_dock_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar_open = true;
         self.install_default_layout(window, cx);
@@ -99,15 +100,26 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let parsed: Result<DockAreaState, _> = serde_json::from_value(layout_json);
+        #[cfg(not(target_family = "wasm"))]
         let Ok(mut state) = parsed else {
+            tracing::warn!("Saved DockAreaState JSON could not be parsed; keeping default layout");
+            return;
+        };
+        #[cfg(target_family = "wasm")]
+        let Ok(state) = parsed else {
             tracing::warn!("Saved DockAreaState JSON could not be parsed; keeping default layout");
             return;
         };
 
         // Gracefully skip any persisted `shell:*` plugin panels that are disabled or uninstalled.
-        let allowed_shell_panels = self.plugin_host.read(cx).enabled_panel_names();
-        if crate::plugins::prune_unknown_shell_panels(&mut state, &allowed_shell_panels) {
-            tracing::info!("Pruned missing or disabled gpui-shell plugin panels from saved dock layout");
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let allowed_shell_panels = self.plugin_host.read(cx).enabled_panel_names();
+            if crate::plugins::prune_unknown_shell_panels(&mut state, &allowed_shell_panels) {
+                tracing::info!(
+                    "Pruned missing or disabled gpui-shell plugin panels from saved dock layout"
+                );
+            }
         }
 
         if state.version != Some(DOCK_LAYOUT_VERSION) {

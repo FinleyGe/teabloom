@@ -945,6 +945,18 @@ impl Panel for DetailCardPanel {
 impl Render for DetailCardPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_inputs_if_needed(window, cx);
+        #[cfg(target_family = "wasm")]
+        {
+            for cached in self
+                .field_inputs
+                .values()
+                .chain(self.select_search_inputs.values())
+            {
+                if crate::web_platform::sync_ime_from_input_state(&cached.input, window, cx) {
+                    break;
+                }
+            }
+        }
 
         let theme = cx.theme().clone();
         let is_dark = theme.is_dark();
@@ -1896,14 +1908,23 @@ impl Render for DetailCardPanel {
                                     .content_type
                                     .to_ascii_lowercase()
                                     .starts_with("image/svg");
+                                let format_size = |bytes: u64| -> String {
+                                    if bytes >= 1024 * 1024 {
+                                        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+                                    } else if bytes >= 1024 {
+                                        format!("{:.1} KB", bytes as f64 / 1024.0)
+                                    } else {
+                                        format!("{bytes} B")
+                                    }
+                                };
                                 let meta_text = match (item.width, item.height) {
                                     (Some(w), Some(h)) => format!(
                                         "{}×{} · {}",
                                         w,
                                         h,
-                                        teabloom_core::format_bytes(item.size_bytes)
+                                        format_size(item.size_bytes)
                                     ),
-                                    _ => teabloom_core::format_bytes(item.size_bytes),
+                                    _ => format_size(item.size_bytes),
                                 };
 
                                 let thumb: AnyElement = if let Some(path) = cached_path {

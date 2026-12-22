@@ -1,10 +1,14 @@
+#![cfg_attr(target_family = "wasm", allow(dead_code))]
+
 use gpui_kit::component::input::InputState;
 use gpui_kit::{App, AppContext as _, Entity, Subscription, Window};
+#[cfg(not(target_family = "wasm"))]
+use teabloom_core::{StorageConfig, TeabloomConfig};
 use teabloom_core::{
     CellValue, ColType, ColumnOptions, ColumnSchema, ColumnUpdatePatch, ConditionalStyleRule,
     DataFileFormat, ExportScope, ImportMappingConfig, ImportValidationReport, NewColumnDef,
-    NewTableDef, ParsedImportTable, RowId, SelectOption, StorageConfig, StyleConditionOp,
-    StyleTarget, TeabloomConfig, ViewType, validate_column_name_for_type, validate_table_name,
+    NewTableDef, ParsedImportTable, RowId, SelectOption, StyleConditionOp, StyleTarget, ViewType,
+    validate_column_name_for_type, validate_table_name,
 };
 
 use crate::date_picker::DatePickerState;
@@ -1317,6 +1321,7 @@ pub struct WorkspaceEditorForm {
     pub error: Option<String>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl WorkspaceEditorForm {
     pub fn new(
         editing: Option<&teabloom_core::WorkspaceProfile>,
@@ -1397,14 +1402,19 @@ impl WorkspacesSettingsState {
 
 pub struct SettingsForm {
     pub section: SettingsSection,
+    #[cfg(not(target_family = "wasm"))]
     pub workspaces: WorkspacesSettingsState,
+    #[cfg(not(target_family = "wasm"))]
     pub connection: ConnectionForm,
+    #[cfg(not(target_family = "wasm"))]
     pub storage: StorageForm,
+    #[cfg(not(target_family = "wasm"))]
     pub mcp: McpSettingsState,
     pub notice: Option<String>,
 }
 
 impl SettingsForm {
+    #[cfg(not(target_family = "wasm"))]
     pub fn new(
         section: SettingsSection,
         initial_url: Option<&str>,
@@ -1421,8 +1431,17 @@ impl SettingsForm {
             notice: None,
         }
     }
+
+    #[cfg(target_family = "wasm")]
+    pub fn new_web(section: SettingsSection) -> Self {
+        Self {
+            section,
+            notice: None,
+        }
+    }
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub struct StorageForm {
     pub endpoint_input: Entity<InputState>,
     pub region_input: Entity<InputState>,
@@ -1437,6 +1456,7 @@ pub struct StorageForm {
     pub status: Option<String>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl StorageForm {
     pub fn new(window: &mut Window, cx: &mut App) -> Self {
         let env_override_active = StorageConfig::has_env_override();
@@ -1546,6 +1566,7 @@ pub struct ConnectionForm {
     pub env_override_active: bool,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl ConnectionForm {
     pub fn new(initial_url: Option<&str>, window: &mut Window, cx: &mut App) -> Self {
         let env_override_active = TeabloomConfig::env_database_url().is_some();

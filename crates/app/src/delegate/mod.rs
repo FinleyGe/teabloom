@@ -405,6 +405,21 @@ impl TreeGridDelegate {
             || self.quick_add_draft.is_some()
     }
 
+    #[allow(dead_code)]
+    pub fn active_inline_input(&self) -> Option<&Entity<InputState>> {
+        self.active_edit.as_ref().and_then(|e| e.input.as_ref())
+    }
+
+    #[allow(dead_code)]
+    pub fn quick_add_input(&self) -> Option<&Entity<InputState>> {
+        self.quick_add_draft.as_ref().and_then(|e| e.input.as_ref())
+    }
+
+    #[allow(dead_code)]
+    pub fn header_rename_input(&self) -> Option<&Entity<InputState>> {
+        self.active_header_edit.as_ref().map(|e| &e.input)
+    }
+
     pub fn can_drag_rows(&self) -> bool {
         !self.read_only
             && !self.snapshot.is_grouped()

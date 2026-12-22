@@ -1,32 +1,42 @@
 use std::path::PathBuf;
 
+#[cfg(not(target_family = "wasm"))]
 use gpui_kit::assets::IconName;
+#[cfg(not(target_family = "wasm"))]
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
 };
+#[cfg(not(target_family = "wasm"))]
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
-    PathPromptOptions, Styled as _, StyledImage as _, Window, div, img, px,
+    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, PathPromptOptions,
+    Styled as _, StyledImage as _, div, img, px,
 };
+use gpui_kit::{AnyElement, Context, Window};
+use teabloom_core::{AttachmentItem, CellValue, RowId};
+#[cfg(not(target_family = "wasm"))]
 use teabloom_core::{
-    AttachmentItem, CellValue, MAX_ATTACHMENTS_PER_CELL, RowId, S3ObjectStore,
-    download_attachment_bytes, format_bytes, sanitize_attachment_filename,
-    storage_cache_namespace_key, upload_attachment_bytes,
+    MAX_ATTACHMENTS_PER_CELL, S3ObjectStore, download_attachment_bytes, format_bytes,
+    sanitize_attachment_filename, storage_cache_namespace_key, upload_attachment_bytes,
 };
 
 use crate::i18n::current_locale;
+#[cfg(not(target_family = "wasm"))]
 use crate::sheets::SettingsSection;
 
-use super::{BackendKind, BannerKind, BannerMessage, DbBackend, WorkspaceView};
+#[cfg(not(target_family = "wasm"))]
+use super::{BackendKind, DbBackend};
+use super::{BannerKind, BannerMessage, WorkspaceView};
 
+#[cfg(not(target_family = "wasm"))]
 #[derive(Debug, Clone)]
 pub struct AttachmentLightboxState {
     pub item: AttachmentItem,
     pub image_path: PathBuf,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl WorkspaceView {
     pub fn is_storage_configured(&self) -> bool {
         self.storage_config.is_some()
@@ -609,5 +619,146 @@ impl WorkspaceView {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl WorkspaceView {
+    pub fn is_storage_configured(&self) -> bool {
+        false
+    }
+
+    pub fn can_upload_attachments(&self) -> bool {
+        false
+    }
+
+    pub fn cached_thumbnail_path(&self, _sha256: &str) -> Option<PathBuf> {
+        None
+    }
+
+    pub fn open_storage_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_page(crate::sheets::SettingsSection::General, window, cx);
+    }
+
+    pub fn ensure_thumbnail_cached(
+        &mut self,
+        _item: &AttachmentItem,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+    }
+
+    pub fn pick_and_upload_attachments(
+        &mut self,
+        _row_id: RowId,
+        _col_name: String,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.banner = Some(BannerMessage {
+            kind: BannerKind::Warning,
+            text: current_locale(cx)
+                .attachment_unconfigured_hint()
+                .to_string(),
+        });
+        cx.notify();
+    }
+
+    pub fn open_attachment_preview(
+        &mut self,
+        item: AttachmentItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.download_attachment_to_disk(item, window, cx);
+    }
+
+    #[allow(dead_code)]
+    pub fn close_attachment_lightbox(&mut self, _cx: &mut Context<Self>) {}
+
+    pub fn download_attachment_to_disk(
+        &mut self,
+        item: AttachmentItem,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = current_locale(cx);
+        let safe_name = item.filename.clone();
+        if let Some(window) = web_sys::window()
+            && let Some(document) = window.document()
+            && let Ok(el) = document.create_element("a")
+            && let Ok(anchor) = wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlAnchorElement>(el)
+        {
+            let href = format!("/api/v1/attachments/{}", item.key);
+            anchor.set_href(&href);
+            anchor.set_download(&safe_name);
+            let _ = anchor.style().set_property("display", "none");
+            if let Some(body) = document.body() {
+                let _ = body.append_child(&anchor);
+                anchor.click();
+                let _ = body.remove_child(&anchor);
+            } else {
+                anchor.click();
+            }
+            self.banner = Some(BannerMessage {
+                kind: BannerKind::Info,
+                text: locale.web_attachment_download_started(&safe_name),
+            });
+            cx.notify();
+            return;
+        }
+        self.banner = Some(BannerMessage {
+            kind: BannerKind::Warning,
+            text: locale.attachment_unconfigured_hint().to_string(),
+        });
+        cx.notify();
+    }
+
+    pub fn remove_attachment_reference(
+        &mut self,
+        row_id: RowId,
+        col_name: String,
+        attachment_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = current_locale(cx);
+        let existing: Vec<AttachmentItem> = self
+            .table_state
+            .read(cx)
+            .delegate()
+            .snapshot
+            .rows
+            .get(&row_id)
+            .and_then(|r| r.values.get(&col_name))
+            .map(|v| v.as_attachments().to_vec())
+            .unwrap_or_default();
+
+        let removed_name = existing
+            .iter()
+            .find(|a| a.id == attachment_id)
+            .map(|a| a.filename.clone());
+        let next: Vec<AttachmentItem> = existing
+            .into_iter()
+            .filter(|a| a.id != attachment_id)
+            .collect();
+
+        let next_val = if next.is_empty() {
+            CellValue::Null
+        } else {
+            CellValue::Attachments(next)
+        };
+        self.commit_cell_value(row_id, col_name, next_val, window, cx);
+        if let Some(name) = removed_name {
+            self.banner = Some(BannerMessage {
+                kind: BannerKind::Info,
+                text: locale.attachment_removed_banner(&name),
+            });
+            cx.notify();
+        }
+    }
+
+    pub(super) fn render_attachment_lightbox(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
+        None
     }
 }

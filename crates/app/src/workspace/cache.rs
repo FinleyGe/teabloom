@@ -1,13 +1,19 @@
 use std::collections::{HashMap, HashSet};
+#[cfg(not(target_family = "wasm"))]
 use std::sync::Arc;
+#[cfg(not(target_family = "wasm"))]
 use std::time::Duration;
 
 use gpui_kit::component::table::TableState;
 use gpui_kit::{App, Context, Entity, Window};
+#[cfg(not(target_family = "wasm"))]
 use teabloom_core::{
-    AuditContext, CachedManifest, ConfigSource, CoreService, DiskCache, FormulaEngine,
-    InMemoryStore, LoadedSnapshotWithRefs, RefTableIndex, RowData, RowId, TableSchema,
-    TableSnapshot, TableSummary, ViewType,
+    AuditContext, CachedManifest, ConfigSource, CoreService, DiskCache, InMemoryStore, RowData,
+    TableSummary,
+};
+use teabloom_core::{
+    FormulaEngine, LoadedSnapshotWithRefs, RefTableIndex, RowId, TableSchema, TableSnapshot,
+    ViewType,
 };
 
 use crate::delegate::TreeGridDelegate;
@@ -95,6 +101,7 @@ impl WorkspaceView {
                 dirty: false,
             },
         );
+        #[cfg(not(target_family = "wasm"))]
         self.pending_disk_tables.insert(primary_name);
         for (ref_name, ref_snap) in &loaded.fetched_ref_snapshots {
             self.table_cache.insert(
@@ -104,6 +111,7 @@ impl WorkspaceView {
                     dirty: false,
                 },
             );
+            #[cfg(not(target_family = "wasm"))]
             self.pending_disk_tables.insert(ref_name.clone());
         }
         self.schedule_disk_flush(None, include_manifest, cx);
@@ -123,6 +131,17 @@ impl WorkspaceView {
     }
 
     /// Debounced, off-thread persistence of queued table payloads and workspace manifest.
+    #[cfg(target_family = "wasm")]
+    pub(super) fn schedule_disk_flush(
+        &mut self,
+        _table_name: Option<String>,
+        _include_manifest: bool,
+        _cx: &mut Context<Self>,
+    ) {
+    }
+
+    /// Debounced, off-thread persistence of queued table payloads and workspace manifest.
+    #[cfg(not(target_family = "wasm"))]
     pub(super) fn schedule_disk_flush(
         &mut self,
         table_name: Option<String>,
@@ -229,8 +248,10 @@ impl WorkspaceView {
         }
         for name in &removed {
             self.table_cache.remove(name);
+            #[cfg(not(target_family = "wasm"))]
             self.pending_disk_tables.remove(name);
         }
+        #[cfg(not(target_family = "wasm"))]
         if let (Some(disk_cache), Some(cache_key)) = (
             self.disk_cache.clone(),
             self.cache_key().map(ToOwned::to_owned),
@@ -248,6 +269,7 @@ impl WorkspaceView {
 
     /// Fall back cleanly to Demo in-memory tables (unified behind `CoreService` + `InMemoryStore`)
     /// when PostgreSQL is unavailable and no disk cache exists.
+    #[cfg(not(target_family = "wasm"))]
     pub(super) fn fallback_to_demo(
         &mut self,
         reason: String,
@@ -511,6 +533,7 @@ pub(super) fn recompute_table_formulas(
     });
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(super) struct DemoCoreState {
     pub core: Arc<CoreService>,
     pub summaries: Vec<TableSummary>,
@@ -519,6 +542,7 @@ pub(super) struct DemoCoreState {
     pub ref_schemas: HashMap<String, TableSchema>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(super) fn build_demo_core_state(
     tokio: &TokioBridge,
     formula: &FormulaEngine,
@@ -545,6 +569,7 @@ pub(super) fn build_demo_core_state(
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(super) fn config_source_label(source: &ConfigSource) -> String {
     match source {
         ConfigSource::EnvVar => "DATABASE_URL".to_string(),
@@ -566,6 +591,7 @@ pub(super) fn empty_placeholder_snapshot(name: &str, display_name: &str) -> Tabl
     )
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(super) fn hydrate_refs_from_disk_cache(
     schema: &TableSchema,
     disk_cache: Option<&DiskCache>,
