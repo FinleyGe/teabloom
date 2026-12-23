@@ -442,6 +442,16 @@ impl WorkspaceView {
                                 )
                         }))
                     })
+                    .when(!show_sidebar_skeleton && self.tables.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .px_2()
+                                .py_3()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(locale.empty_tables_title()),
+                        )
+                    })
                     .when(!show_sidebar_skeleton, |el| {
                         let is_read_only = self.is_read_only();
                         let ws_weak = cx.entity().downgrade();
@@ -703,7 +713,13 @@ impl WorkspaceView {
         let hidden_count = hidden_cols.len();
         let is_read_only = self.is_read_only();
         let is_blocking = self.loading_phase.is_blocking_grid();
-        let write_disabled = is_read_only || is_blocking;
+        let no_active_table = self.active_table_name.is_empty();
+        let write_disabled = is_read_only || is_blocking || no_active_table;
+        let title = if no_active_table && !is_blocking {
+            locale.empty_tables_title().to_string()
+        } else {
+            title
+        };
         let is_view_locked = self.is_active_view_locked();
         let has_active_view = self.active_view().is_some();
         let can_undo = self.undo.can_undo(&self.active_table_name);
@@ -741,7 +757,7 @@ impl WorkspaceView {
                             .text_ellipsis()
                             .child(title),
                     )
-                    .when(!is_blocking, |el| {
+                    .when(!is_blocking && !no_active_table, |el| {
                         el.child(
                             div()
                                 .flex_shrink_0()
@@ -805,7 +821,7 @@ impl WorkspaceView {
                             .child(
                                 Input::new(&self.filter_input)
                                     .small()
-                                    .disabled(is_blocking || is_view_locked),
+                                    .disabled(is_blocking || is_view_locked || no_active_table),
                             )
                     })
                     .child(
@@ -2243,6 +2259,8 @@ impl WorkspaceView {
                 }
             } else if let Some(rid) = self.selection.read(cx).active_row_id() {
                 locale.status_row_selected(rid).into()
+            } else if self.tables.is_empty() && !self.loading_phase.is_blocking_grid() {
+                locale.empty_tables_title().into()
             } else {
                 locale.status_select_cell().into()
             }
@@ -2276,7 +2294,12 @@ impl WorkspaceView {
                 if self.live_sync_active {
                     format!("{} · {}", locale.status_web_remote(), locale.status_live()).into()
                 } else {
-                    locale.status_web_remote().into()
+                    format!(
+                        "{} · {}",
+                        locale.status_web_remote(),
+                        locale.status_connected()
+                    )
+                    .into()
                 }
             }
             DbBackend::Ready {

@@ -665,7 +665,7 @@ impl WorkspaceView {
                                 this.active_sheet = None;
                                 this.banner = Some(BannerMessage {
                                     kind: BannerKind::Info,
-                                    text: format!("Created PostgreSQL table `{new_name}`."),
+                                    text: current_locale(cx).banner_table_created(&new_name),
                                 });
                                 this.select_table(new_name, window, cx);
                             }
@@ -1135,15 +1135,6 @@ impl WorkspaceView {
         if !self.guard_writable(cx) {
             return;
         }
-        if self.tables.len() <= 1 {
-            self.banner = Some(BannerMessage {
-                kind: BannerKind::Warning,
-                text: "Cannot delete the last remaining table. Create another table first."
-                    .to_string(),
-            });
-            cx.notify();
-            return;
-        }
         self.active_sheet = None;
         self.banner = Some(BannerMessage {
             kind: BannerKind::ConfirmDeleteTable {
@@ -1188,12 +1179,20 @@ impl WorkspaceView {
                                 this.schedule_disk_flush(None, true, cx);
                                 this.banner = Some(BannerMessage {
                                     kind: BannerKind::Info,
-                                    text: format!("Deleted table `{table_name}` from PostgreSQL."),
+                                    text: current_locale(cx).banner_table_deleted(&table_name),
                                 });
-                                if this.active_table_name == table_name
-                                    && let Some(next) = this.tables.first().map(|t| t.name.clone())
-                                {
-                                    this.select_table(next, window, cx);
+                                match resolve_post_drop_table_action(
+                                    &this.tables,
+                                    &this.active_table_name,
+                                    &table_name,
+                                ) {
+                                    PostDropTableAction::EnterEmptyState => {
+                                        this.apply_empty_tables_state(cx);
+                                    }
+                                    PostDropTableAction::SelectTable(next) => {
+                                        this.select_table(next, window, cx);
+                                    }
+                                    PostDropTableAction::KeepActive => {}
                                 }
                             }
                             Ok(Err(err)) => {

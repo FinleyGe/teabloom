@@ -158,8 +158,7 @@ impl WorkspaceView {
             });
             self.apply_loaded_snapshot(snap, ref_index, ref_schemas, None, cx);
         } else {
-            let placeholder =
-                empty_placeholder_snapshot("", locale.connecting_placeholder_title());
+            let placeholder = connecting_placeholder_snapshot(locale, false);
             self.set_db(DbBackend::Connecting {
                 cache_key: cache_key.clone(),
                 hydrated_from_cache: false,
@@ -344,11 +343,7 @@ impl WorkspaceView {
                     BackendKind::Postgres,
                 )
             };
-            let mut tables = core.list_tables().await?;
-            if tables.is_empty() {
-                core.seed_sample_tables().await?;
-                tables = core.list_tables().await?;
-            }
+            let tables = core.list_tables().await?;
             let target_table = preferred_table
                 .filter(|pref| tables.iter().any(|t| &t.name == pref))
                 .or_else(|| tables.first().map(|t| t.name.clone()));
@@ -481,6 +476,7 @@ impl WorkspaceView {
                                 this.sync_filter_input_from_active_view(window, cx);
                             }
                         } else {
+                            this.apply_empty_tables_state(cx);
                             this.schedule_disk_flush(None, true, cx);
                         }
 
@@ -1019,6 +1015,9 @@ impl WorkspaceView {
                                     this.load_views_for_table(target.clone(), window, cx);
                                 }
                             } else {
+                                if this.tables.is_empty() {
+                                    this.apply_empty_tables_state(cx);
+                                }
                                 this.schedule_disk_flush(None, true, cx);
                             }
                             this.banner = Some(BannerMessage {

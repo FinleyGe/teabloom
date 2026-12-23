@@ -308,6 +308,8 @@ impl WorkspaceView {
                                     .insert(active_name, first_id);
                                 this.apply_active_view_to_grid(cx);
                             }
+                        } else {
+                            this.apply_empty_tables_state(cx);
                         }
 
                         if let Some(layout_json) = saved_layout {

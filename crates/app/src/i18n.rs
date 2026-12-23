@@ -1658,6 +1658,43 @@ impl Locale {
         self.pick("Connecting to PostgreSQL", "正在连接 PostgreSQL")
     }
 
+    pub fn connecting_server_placeholder_title(self) -> &'static str {
+        self.pick("Connecting to server…", "正在连接服务…")
+    }
+
+    pub fn empty_tables_title(self) -> &'static str {
+        self.pick("No tables yet", "暂无数据表")
+    }
+
+    pub fn empty_tables_desc(self) -> &'static str {
+        self.pick(
+            "Connected to your workspace. Create your first table or start from a template.",
+            "已连接到工作区，新建首张数据表或从模板快速开始。",
+        )
+    }
+
+    pub fn empty_tables_btn_new(self) -> &'static str {
+        self.pick("New Table", "新建数据表")
+    }
+
+    pub fn empty_tables_btn_templates(self) -> &'static str {
+        self.pick("Browse Templates", "从模板创建")
+    }
+
+    pub fn banner_table_created(self, name: &str) -> String {
+        match self {
+            Self::En => format!("Created table `{name}`."),
+            Self::ZhCn => format!("已创建数据表 `{name}`。"),
+        }
+    }
+
+    pub fn banner_table_deleted(self, name: &str) -> String {
+        match self {
+            Self::En => format!("Deleted table `{name}`."),
+            Self::ZhCn => format!("已删除数据表 `{name}`。"),
+        }
+    }
+
     // --- System & connection banners ---
 
     pub fn banner_demo_mode(self, err: &str) -> String {

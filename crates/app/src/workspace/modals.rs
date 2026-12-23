@@ -447,7 +447,7 @@ impl WorkspaceView {
         let tree_enabled = form.tree_enabled;
         let submitting = form.submitting;
         let error_text = form.error.clone();
-        let can_delete_table = self.tables.len() > 1;
+        let can_delete_table = !self.tables.is_empty();
         let drop_name = table_name.clone();
 
         v_flex()

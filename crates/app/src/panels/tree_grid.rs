@@ -1,8 +1,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _,
+    button::{Button, ButtonVariants as _},
     dock::{BasePanel, BasePanelView, Panel, PanelEvent, panel_handle},
     h_flex,
     input::{InputEvent, InputState},
@@ -15,20 +17,20 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EntityInputHandler as _, EventEmitter, FocusHandle,
     Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle,
-    SharedString, Styled as _, Subscription, Window, div, px,
+    SharedString, Styled as _, Subscription, WeakEntity, Window, div, px,
 };
 use teabloom_core::{
     GanttViewConfig, KanbanLaneKey, KanbanViewConfig, ViewType, build_default_row_values,
     build_gantt_board,
 };
 
-use crate::i18n::current_locale;
+use crate::i18n::{Locale, current_locale};
 use crate::widgets::{WidgetFactory, WidgetHostContext};
 use crate::workspace::{
     AddChildRow, AddSiblingRow, CancelEditCell, CollapseAllRows, CopySelection, DeleteSelectedRow,
     DuplicateSelectedRows, ExpandAllRows, ExtendSelectionDown, ExtendSelectionUp, IndentRow,
     LoadingPhase, MoveRowDown, MoveRowUp, OutdentRow, PasteSelection, SelectAllRows, StartEditCell,
-    ToggleExpandSelected, ToggleRowSelection,
+    ToggleExpandSelected, ToggleRowSelection, WorkspaceView,
 };
 
 use super::PANEL_TREE_GRID;
@@ -247,27 +249,45 @@ impl Render for TreeGridPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let locale = current_locale(cx);
-        let (loading_phase, is_read_only, active_view_opt, active_table_name, has_blocking_overlay) =
-            self.host
-                .workspace
-                .upgrade()
-                .map(|ws| {
-                    let ws = ws.read(cx);
-                    (
-                        ws.loading_phase().clone(),
-                        ws.is_read_only(),
-                        ws.active_view().cloned(),
-                        ws.active_table_name().to_string(),
-                        ws.has_blocking_overlay(),
-                    )
-                })
-                .unwrap_or((LoadingPhase::Idle, false, None, String::new(), false));
+        let (
+            loading_phase,
+            is_read_only,
+            active_view_opt,
+            active_table_name,
+            has_no_tables,
+            has_blocking_overlay,
+        ) = self
+            .host
+            .workspace
+            .upgrade()
+            .map(|ws| {
+                let ws = ws.read(cx);
+                (
+                    ws.loading_phase().clone(),
+                    ws.is_read_only(),
+                    ws.active_view().cloned(),
+                    ws.active_table_name().to_string(),
+                    ws.has_no_tables(),
+                    ws.has_blocking_overlay(),
+                )
+            })
+            .unwrap_or((LoadingPhase::Idle, false, None, String::new(), false, false));
 
         if loading_phase.is_blocking_grid() {
             let status_msg = loading_phase
                 .status_text(locale)
                 .unwrap_or_else(|| locale.loading_table_fallback().to_string());
             return render_grid_skeleton(&status_msg, &theme).into_any_element();
+        }
+
+        if has_no_tables && active_table_name.is_empty() {
+            return render_empty_tables_state(
+                self.host.workspace.clone(),
+                is_read_only,
+                locale,
+                &theme,
+            )
+            .into_any_element();
         }
 
         let is_kanban = active_view_opt
@@ -551,6 +571,104 @@ impl Render for TreeGridPanel {
             }))
             .into_any_element()
     }
+}
+
+fn render_empty_tables_state(
+    ws_weak: WeakEntity<WorkspaceView>,
+    is_read_only: bool,
+    locale: Locale,
+    theme: &gpui_kit::component::theme::Theme,
+) -> impl IntoElement {
+    let ws_new = ws_weak.clone();
+    let ws_tpl = ws_weak;
+    div()
+        .id("empty-tables-state")
+        .size_full()
+        .bg(theme.background)
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .child(
+            v_flex()
+                .w_full()
+                .max_w(px(420.0))
+                .p_6()
+                .gap_4()
+                .items_center()
+                .rounded(px(12.0))
+                .bg(theme.sidebar)
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .w(px(44.0))
+                        .h(px(44.0))
+                        .rounded(px(10.0))
+                        .bg(theme.muted)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(IconName::Table2)
+                                .size(px(22.0))
+                                .text_color(theme.muted_foreground),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child(locale.empty_tables_title()),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .text_center()
+                                .child(locale.empty_tables_desc()),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .justify_center()
+                        .flex_wrap()
+                        .child(
+                            Button::new("btn-empty-state-new-table")
+                                .small()
+                                .primary()
+                                .disabled(is_read_only)
+                                .icon(IconName::Plus)
+                                .label(locale.empty_tables_btn_new())
+                                .on_click(move |_, window, cx| {
+                                    let _ = ws_new.update(cx, |ws, cx| {
+                                        ws.open_create_table_sheet(window, cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("btn-empty-state-templates")
+                                .small()
+                                .outline()
+                                .disabled(is_read_only)
+                                .icon(IconName::Leaf)
+                                .label(locale.empty_tables_btn_templates())
+                                .on_click(move |_, window, cx| {
+                                    let _ = ws_tpl.update(cx, |ws, cx| {
+                                        ws.open_welcome_screen(window, cx);
+                                    });
+                                }),
+                        ),
+                ),
+        )
 }
 
 fn render_grid_skeleton(

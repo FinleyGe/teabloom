@@ -78,7 +78,10 @@ use self::write_queue::RowWriteCoordinator;
 
 #[cfg(not(target_family = "wasm"))]
 use self::cache::{build_demo_core_state, config_source_label, hydrate_refs_from_disk_cache};
-use self::cache::empty_placeholder_snapshot;
+use self::cache::{
+    PostDropTableAction, connecting_placeholder_snapshot, empty_placeholder_snapshot,
+    resolve_post_drop_table_action,
+};
 use self::dock::right_dock_contains_focus;
 
 gpui_kit::actions!(
@@ -458,8 +461,7 @@ fn hydrate_cold_start(
                     should_connect_pg: true,
                 }
             } else {
-                let placeholder =
-                    empty_placeholder_snapshot("", locale.connecting_placeholder_title());
+                let placeholder = connecting_placeholder_snapshot(locale, false);
                 ColdStartState {
                     db: DbBackend::Connecting {
                         cache_key,
@@ -579,8 +581,7 @@ impl WorkspaceView {
             should_connect_pg,
         ) = {
             let locale = current_locale(cx);
-            let placeholder =
-                empty_placeholder_snapshot("", locale.connecting_placeholder_title());
+            let placeholder = connecting_placeholder_snapshot(locale, true);
             (
                 DbBackend::Connecting {
                     cache_key: String::new(),
@@ -1069,6 +1070,10 @@ impl WorkspaceView {
         &self.active_table_name
     }
 
+    pub fn has_no_tables(&self) -> bool {
+        self.tables.is_empty()
+    }
+
     /// True when any modal sheet, full-window settings page, command palette,
     /// or floating popover is open — used to suppress background context menus.
     pub fn has_blocking_overlay(&self) -> bool {
@@ -1440,5 +1445,100 @@ mod tests {
             assert!(failed.contains("boom"));
             assert!(!locale.err_worker_stopped().is_empty());
         }
+    }
+
+    fn summary(id: i64, name: &str) -> TableSummary {
+        TableSummary {
+            id,
+            name: name.to_string(),
+            display_name: name.to_string(),
+            tree_enabled: true,
+            primary_col_id: None,
+            row_count: 0,
+        }
+    }
+
+    #[test]
+    fn wasm_connecting_placeholder_avoids_hardcoded_postgresql() {
+        for locale in [Locale::En, Locale::ZhCn] {
+            let web_snap = connecting_placeholder_snapshot(locale, true);
+            assert!(web_snap.schema.name.is_empty());
+            assert_eq!(
+                web_snap.schema.display_name,
+                locale.connecting_server_placeholder_title()
+            );
+            assert!(
+                !web_snap
+                    .schema
+                    .display_name
+                    .to_ascii_lowercase()
+                    .contains("postgres"),
+                "WASM connecting placeholder must stay backend-agnostic"
+            );
+
+            let desktop_snap = connecting_placeholder_snapshot(locale, false);
+            assert_eq!(
+                desktop_snap.schema.display_name,
+                locale.connecting_placeholder_title()
+            );
+        }
+    }
+
+    #[test]
+    fn empty_tables_placeholder_replaces_connecting_title_bilingually() {
+        for locale in [Locale::En, Locale::ZhCn] {
+            let empty_snap = super::cache::empty_tables_placeholder_snapshot(locale);
+            assert!(empty_snap.schema.name.is_empty());
+            assert_eq!(empty_snap.schema.display_name, locale.empty_tables_title());
+            assert_ne!(
+                empty_snap.schema.display_name,
+                locale.connecting_placeholder_title()
+            );
+            assert_ne!(
+                empty_snap.schema.display_name,
+                locale.connecting_server_placeholder_title()
+            );
+            assert!(empty_snap.rows.is_empty());
+            assert!(empty_snap.schema.columns.is_empty());
+
+            assert!(!locale.empty_tables_desc().is_empty());
+            assert!(!locale.empty_tables_btn_new().is_empty());
+            assert!(!locale.empty_tables_btn_templates().is_empty());
+            assert!(locale.banner_table_created("tasks").contains("tasks"));
+            assert!(locale.banner_table_deleted("tasks").contains("tasks"));
+        }
+    }
+
+    #[test]
+    fn post_drop_table_action_handles_last_table_one_to_zero_and_fallback() {
+        // 1 -> 0: dropping the last remaining table enters the clean empty state.
+        assert_eq!(
+            resolve_post_drop_table_action(&[], "todos", "todos"),
+            PostDropTableAction::EnterEmptyState
+        );
+        // External drop leaving 0 tables also enters the clean empty state.
+        assert_eq!(
+            resolve_post_drop_table_action(&[], "todos", "other"),
+            PostDropTableAction::EnterEmptyState
+        );
+
+        // 2 -> 1: dropping the active table selects the next available table.
+        let remaining = vec![summary(2, "projects")];
+        assert_eq!(
+            resolve_post_drop_table_action(&remaining, "todos", "todos"),
+            PostDropTableAction::SelectTable("projects".to_string())
+        );
+
+        // 2 -> 1: dropping a non-active table keeps the current active table.
+        assert_eq!(
+            resolve_post_drop_table_action(&remaining, "projects", "todos"),
+            PostDropTableAction::KeepActive
+        );
+
+        // Active table missing from remaining list selects the first remaining table.
+        assert_eq!(
+            resolve_post_drop_table_action(&remaining, "deleted_elsewhere", "other"),
+            PostDropTableAction::SelectTable("projects".to_string())
+        );
     }
 }

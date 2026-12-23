@@ -9,11 +9,10 @@ use gpui_kit::{App, Context, Entity, Window};
 #[cfg(not(target_family = "wasm"))]
 use teabloom_core::{
     AuditContext, CachedManifest, ConfigSource, CoreService, DiskCache, InMemoryStore, RowData,
-    TableSummary,
 };
 use teabloom_core::{
     FormulaEngine, LoadedSnapshotWithRefs, RefTableIndex, RowId, TableSchema, TableSnapshot,
-    ViewType,
+    TableSummary, ViewType,
 };
 
 use crate::delegate::TreeGridDelegate;
@@ -493,6 +492,20 @@ impl WorkspaceView {
         });
     }
 
+    /// Transition the workspace into the clean connected-but-empty-tables state
+    /// (used after connecting to a 0-table database or dropping the last table).
+    pub(super) fn apply_empty_tables_state(&mut self, cx: &mut Context<Self>) {
+        let locale = current_locale(cx);
+        let empty_snap = empty_tables_placeholder_snapshot(locale);
+        self.apply_loaded_snapshot(
+            empty_snap,
+            RefTableIndex::default(),
+            HashMap::new(),
+            None,
+            cx,
+        );
+    }
+
     pub(super) fn recompute_active_formulas_for(
         &mut self,
         changed_ids: &[RowId],
@@ -589,6 +602,45 @@ pub(super) fn empty_placeholder_snapshot(name: &str, display_name: &str) -> Tabl
         },
         Vec::new(),
     )
+}
+
+pub(super) fn connecting_placeholder_snapshot(locale: Locale, is_web_remote: bool) -> TableSnapshot {
+    let title = if is_web_remote {
+        locale.connecting_server_placeholder_title()
+    } else {
+        locale.connecting_placeholder_title()
+    };
+    empty_placeholder_snapshot("", title)
+}
+
+pub(super) fn empty_tables_placeholder_snapshot(locale: Locale) -> TableSnapshot {
+    empty_placeholder_snapshot("", locale.empty_tables_title())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum PostDropTableAction {
+    KeepActive,
+    SelectTable(String),
+    EnterEmptyState,
+}
+
+/// Decide the next active-table transition after dropping `dropped_table_name`
+/// (or refreshing a table list where the active table may have been removed).
+pub(super) fn resolve_post_drop_table_action(
+    remaining_tables: &[TableSummary],
+    active_table_name: &str,
+    dropped_table_name: &str,
+) -> PostDropTableAction {
+    if remaining_tables.is_empty() {
+        return PostDropTableAction::EnterEmptyState;
+    }
+    if active_table_name == dropped_table_name
+        || (!active_table_name.is_empty()
+            && !remaining_tables.iter().any(|t| t.name == active_table_name))
+    {
+        return PostDropTableAction::SelectTable(remaining_tables[0].name.clone());
+    }
+    PostDropTableAction::KeepActive
 }
 
 #[cfg(not(target_family = "wasm"))]

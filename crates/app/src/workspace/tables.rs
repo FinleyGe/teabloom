@@ -21,6 +21,9 @@ impl WorkspaceView {
                 let _ = weak.update(cx, |this, cx| {
                     this.tables = tables;
                     this.prune_removed_tables_from_cache();
+                    if this.tables.is_empty() && !this.active_table_name.is_empty() {
+                        this.apply_empty_tables_state(cx);
+                    }
                     this.schedule_disk_flush(None, true, cx);
                     cx.notify();
                 });
@@ -335,6 +338,9 @@ impl WorkspaceView {
                                         this.banner = None;
                                     }
                                 } else {
+                                    if this.tables.is_empty() {
+                                        this.apply_empty_tables_state(cx);
+                                    }
                                     this.schedule_disk_flush(None, true, cx);
                                 }
                                 if let Some(settings) = &mut this.settings_page {
@@ -407,7 +413,7 @@ impl WorkspaceView {
 
         cx.spawn_in(window, async move |weak, cx| {
             let res = rx.await;
-            let _ = weak.update_in(cx, |this, _window, cx| {
+            let _ = weak.update_in(cx, |this, window, cx| {
                 let is_current =
                     this.table_load_seq == load_seq && this.active_table_name == target;
                 if is_current {
@@ -431,6 +437,10 @@ impl WorkspaceView {
                                     cx,
                                 );
                             }
+                        } else if this.active_table_name.is_empty()
+                            && let Some(first) = this.tables.first().map(|t| t.name.clone())
+                        {
+                            this.select_table(first, window, cx);
                         } else {
                             this.schedule_disk_flush(None, true, cx);
                         }
