@@ -4,19 +4,21 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
-    input::Input,
+    input::{Input, InputState},
     popover::PopoverState,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, px,
+    AnyElement, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, px,
 };
-use teabloom_core::{ColType, StyleConditionOp, StyleTarget};
+use teabloom_core::{ColType, StyleConditionOp, StyleTarget, supports_default_formula};
 
 use crate::i18n::{Locale, current_locale};
-use crate::sheets::{ADDABLE_COL_TYPES, EditColumnTab, PHYSICAL_COL_TYPES, col_type_label};
+use crate::sheets::{
+    ADDABLE_COL_TYPES, DefaultValueMode, EditColumnTab, PHYSICAL_COL_TYPES, col_type_label,
+};
 use crate::theme::{self, STYLE_COLOR_PRESETS};
 use crate::workspace::WorkspaceView;
 
@@ -168,6 +170,188 @@ fn render_color_swatch_row(
     row.into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_default_value_section(
+    id_prefix: &'static str,
+    col_type: ColType,
+    default_mode: DefaultValueMode,
+    default_value_input: &Entity<InputState>,
+    default_formula_input: &Entity<InputState>,
+    formula_preview: Option<Result<String, String>>,
+    locale: Locale,
+    is_dark: bool,
+    on_mode: impl Fn(DefaultValueMode, &mut Window, &mut Context<PopoverState>) + Clone + 'static,
+    on_preset: impl Fn(&'static str, &mut Window, &mut Context<PopoverState>) + Clone + 'static,
+    cx: &mut Context<PopoverState>,
+) -> AnyElement {
+    let theme = cx.theme().clone();
+    let err_color = theme::error_color(is_dark);
+    let can_formula = supports_default_formula(col_type);
+    let effective_mode = if can_formula {
+        default_mode
+    } else {
+        DefaultValueMode::Fixed
+    };
+
+    let on_mode_fixed = on_mode.clone();
+    let on_mode_formula = on_mode;
+
+    let header = h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(locale.field_default_value()),
+        )
+        .when(can_formula, |el| {
+            let fixed_active = effective_mode == DefaultValueMode::Fixed;
+            let formula_active = effective_mode == DefaultValueMode::Formula;
+            el.child(
+                h_flex()
+                    .p(px(2.0))
+                    .gap(px(2.0))
+                    .rounded(px(5.0))
+                    .bg(theme.secondary)
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .id((id_prefix, 0usize))
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(3.5))
+                            .text_xs()
+                            .cursor_pointer()
+                            .bg(if fixed_active {
+                                theme.background
+                            } else {
+                                theme.secondary
+                            })
+                            .text_color(if fixed_active {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .font_weight(if fixed_active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                on_mode_fixed(DefaultValueMode::Fixed, window, cx);
+                            }))
+                            .child(locale.default_mode_fixed()),
+                    )
+                    .child(
+                        div()
+                            .id((id_prefix, 1usize))
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(3.5))
+                            .text_xs()
+                            .cursor_pointer()
+                            .bg(if formula_active {
+                                theme.background
+                            } else {
+                                theme.secondary
+                            })
+                            .text_color(if formula_active {
+                                theme.primary
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .font_weight(if formula_active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                on_mode_formula(DefaultValueMode::Formula, window, cx);
+                            }))
+                            .child(locale.default_mode_formula()),
+                    ),
+            )
+        });
+
+    let mut container = v_flex().w_full().gap(px(5.0)).child(header);
+
+    if effective_mode == DefaultValueMode::Fixed {
+        container = container.child(Input::new(default_value_input).small());
+    } else {
+        container = container.child(
+            div()
+                .w_full()
+                .font_family(theme.mono_font_family.clone())
+                .child(Input::new(default_formula_input).small()),
+        );
+
+        if col_type == ColType::Date {
+            let presets: [(&str, &'static str); 4] = [
+                (locale.preset_date_today(), "today()"),
+                (locale.preset_date_tomorrow(), "today() + 1"),
+                (locale.preset_date_plus_7d(), "today() + 7"),
+                (locale.preset_date_end_of_month(), "endOfMonth()"),
+            ];
+            let mut chip_row = h_flex().w_full().flex_wrap().gap(px(4.0));
+            for (idx, (label, expr)) in presets.into_iter().enumerate() {
+                let on_preset_c = on_preset.clone();
+                chip_row = chip_row.child(
+                    div()
+                        .id((id_prefix, 100usize + idx))
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary)
+                        .hover(|s| s.border_color(theme.primary).bg(theme.primary.opacity(0.08)))
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            on_preset_c(expr, window, cx);
+                        }))
+                        .child(label),
+                );
+            }
+            container = container.child(chip_row);
+        }
+
+        if let Some(preview_res) = formula_preview {
+            match preview_res {
+                Ok(val) => {
+                    container = container.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_xs()
+                            .text_color(theme.primary)
+                            .child(locale.default_formula_preview(&val)),
+                    );
+                }
+                Err(msg) => {
+                    container = container.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_xs()
+                            .text_color(err_color)
+                            .child(msg),
+                    );
+                }
+            }
+        }
+    }
+
+    container.into_any_element()
+}
+
 pub(super) fn render_quick_add_col_popover(
     ws: &WeakEntity<WorkspaceView>,
     cx: &mut Context<PopoverState>,
@@ -179,7 +363,10 @@ pub(super) fn render_quick_add_col_popover(
         display_name_input,
         choices_input,
         unit_input,
+        default_mode,
         default_value_input,
+        default_formula_input,
+        formula_preview,
         cur_type,
         cur_ref,
         cur_stepper,
@@ -196,7 +383,10 @@ pub(super) fn render_quick_add_col_popover(
             form.display_name_input.clone(),
             form.choices_input.clone(),
             form.unit_input.clone(),
+            form.default_mode,
             form.default_value_input.clone(),
+            form.default_formula_input.clone(),
+            form.preview_default_formula(cx),
             form.col_type,
             form.ref_table.clone(),
             form.stepper,
@@ -206,6 +396,7 @@ pub(super) fn render_quick_add_col_popover(
             ws_ref.available_table_names(),
         )
     };
+    let formula_invalid = matches!(&formula_preview, Some(Err(_)));
 
     let theme = cx.theme().clone();
     let is_dark = theme.is_dark();
@@ -228,6 +419,35 @@ pub(super) fn render_quick_add_col_popover(
     let ws_stepper = ws.clone();
     let ws_markdown = ws.clone();
     let ws_submit = ws.clone();
+    let ws_def_mode = ws.clone();
+    let ws_def_preset = ws.clone();
+    let default_section = if !cur_type.is_virtual() {
+        Some(render_default_value_section(
+            "qac-def",
+            cur_type,
+            default_mode,
+            &default_value_input,
+            &default_formula_input,
+            formula_preview,
+            locale,
+            is_dark,
+            move |mode, window, cx| {
+                let _ = ws_def_mode.update(cx, |ws, cx| {
+                    ws.set_quick_add_col_default_mode(mode, window, cx);
+                });
+                cx.notify();
+            },
+            move |expr, window, cx| {
+                let _ = ws_def_preset.update(cx, |ws, cx| {
+                    ws.apply_quick_add_col_default_preset(expr, window, cx);
+                });
+                cx.notify();
+            },
+            cx,
+        ))
+    } else {
+        None
+    };
 
     v_flex()
         .w_full()
@@ -394,20 +614,7 @@ pub(super) fn render_quick_add_col_popover(
                     .child(locale.readonly_system_timestamp_hint()),
             )
         })
-        .when(!cur_type.is_virtual(), |el| {
-            el.child(
-                v_flex()
-                    .w_full()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(locale.field_default_value()),
-                    )
-                    .child(Input::new(&default_value_input).small()),
-            )
-        })
+        .when_some(default_section, |el, section| el.child(section))
         .when_some(error_text, |el, msg| {
             el.child(
                 div()
@@ -442,7 +649,7 @@ pub(super) fn render_quick_add_col_popover(
                     Button::new("btn-submit-add-col-pop")
                         .small()
                         .primary()
-                        .disabled(submitting)
+                        .disabled(submitting || formula_invalid)
                         .label(if submitting {
                             locale.btn_adding()
                         } else {
@@ -476,7 +683,10 @@ pub(super) fn render_edit_col_popover(
         new_choice_input,
         selected_choice_idx,
         unit_input,
+        default_mode,
         default_value_input,
+        default_formula_input,
+        formula_preview,
         cur_type,
         cur_ref,
         cur_stepper,
@@ -508,7 +718,10 @@ pub(super) fn render_edit_col_popover(
             form.new_choice_input.clone(),
             form.selected_choice_idx,
             form.unit_input.clone(),
+            form.default_mode,
             form.default_value_input.clone(),
+            form.default_formula_input.clone(),
+            form.preview_default_formula(cx),
             form.col_type,
             form.ref_table.clone(),
             form.stepper,
@@ -533,6 +746,7 @@ pub(super) fn render_edit_col_popover(
     let locale = current_locale(cx);
     let err_color = theme::error_color(is_dark);
     let warn_color = theme::warning_color(is_dark);
+    let formula_invalid = matches!(&formula_preview, Some(Err(_)));
     let is_system_ts = cur_type.is_system_timestamp() || original_type.is_system_timestamp();
     let is_locked_type = is_formula || is_system_ts;
     let type_changed = !is_locked_type && cur_type != original_type;
@@ -775,18 +989,31 @@ pub(super) fn render_edit_col_popover(
                     )
                 })
                 .when(!is_locked_type, |el| {
-                    el.child(
-                        v_flex()
-                            .w_full()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(locale.field_default_value()),
-                            )
-                            .child(Input::new(&default_value_input).small()),
-                    )
+                    let ws_def_mode = ws.clone();
+                    let ws_def_preset = ws.clone();
+                    el.child(render_default_value_section(
+                        "ec-def",
+                        cur_type,
+                        default_mode,
+                        &default_value_input,
+                        &default_formula_input,
+                        formula_preview,
+                        locale,
+                        is_dark,
+                        move |mode, window, cx| {
+                            let _ = ws_def_mode.update(cx, |ws, cx| {
+                                ws.set_edit_col_default_mode(mode, window, cx);
+                            });
+                            cx.notify();
+                        },
+                        move |expr, window, cx| {
+                            let _ = ws_def_preset.update(cx, |ws, cx| {
+                                ws.apply_edit_col_default_preset(expr, window, cx);
+                            });
+                            cx.notify();
+                        },
+                        cx,
+                    ))
                 })
                 .into_any_element()
         }
@@ -1442,7 +1669,7 @@ pub(super) fn render_edit_col_popover(
                             Button::new("btn-submit-edit-col-pop")
                                 .small()
                                 .primary()
-                                .disabled(submitting)
+                                .disabled(submitting || formula_invalid)
                                 .label(if submitting {
                                     locale.btn_saving()
                                 } else {

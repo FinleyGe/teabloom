@@ -604,12 +604,21 @@ impl RenameTableForm {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DefaultValueMode {
+    #[default]
+    Fixed,
+    Formula,
+}
+
 pub struct QuickAddColumnForm {
     pub display_name_input: Entity<InputState>,
     pub col_type: ColType,
     pub choices_input: Entity<InputState>,
     pub unit_input: Entity<InputState>,
+    pub default_mode: DefaultValueMode,
     pub default_value_input: Entity<InputState>,
+    pub default_formula_input: Entity<InputState>,
     pub ref_table: Option<String>,
     pub stepper: bool,
     pub markdown: bool,
@@ -632,12 +641,17 @@ impl QuickAddColumnForm {
         let default_value_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale.ph_default_value())
         });
+        let default_formula_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale.ph_default_formula(ColType::Text))
+        });
         Self {
             display_name_input,
             col_type: ColType::Text,
             choices_input,
             unit_input,
+            default_mode: DefaultValueMode::Fixed,
             default_value_input,
+            default_formula_input,
             ref_table: default_ref,
             stepper: false,
             markdown: false,
@@ -645,6 +659,37 @@ impl QuickAddColumnForm {
             submitting: false,
             _subscriptions: Vec::new(),
         }
+    }
+
+    pub fn preview_default_formula(&self, cx: &App) -> Option<Result<String, String>> {
+        if self.default_mode != DefaultValueMode::Formula
+            || !teabloom_core::supports_default_formula(self.col_type)
+        {
+            return None;
+        }
+        let raw = self.default_formula_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            return None;
+        }
+        let mut options = ColumnOptions::default();
+        if matches!(self.col_type, ColType::SingleSelect | ColType::MultiSelect) {
+            options.choices = parse_choices_csv(&self.choices_input.read(cx).value());
+        }
+        let col_name = {
+            let s = slugify_identifier(self.display_name_input.read(cx).value().trim());
+            if s.is_empty() { "column".to_string() } else { s }
+        };
+        Some(
+            teabloom_core::validate_default_formula(&col_name, self.col_type, &options, &raw)
+                .map(|val| {
+                    if val.is_null() {
+                        "null".to_string()
+                    } else {
+                        val.display_string()
+                    }
+                })
+                .map_err(|e| e.to_string()),
+        )
     }
 
     pub fn build_column_def(&self, cx: &App) -> Result<NewColumnDef, String> {
@@ -714,13 +759,31 @@ impl QuickAddColumnForm {
         }
 
         if !self.col_type.is_virtual() {
-            let raw_default = self.default_value_input.read(cx).value().trim().to_string();
-            if !raw_default.is_empty() {
-                let parsed =
-                    CellValue::parse_from_input(&name, self.col_type, &raw_default, &options)
-                        .map_err(|e| e.to_string())?;
-                if !parsed.is_null() {
-                    options.default_value = Some(parsed);
+            if self.default_mode == DefaultValueMode::Formula
+                && teabloom_core::supports_default_formula(self.col_type)
+            {
+                let raw_formula = self.default_formula_input.read(cx).value().trim().to_string();
+                if !raw_formula.is_empty() {
+                    teabloom_core::validate_default_formula(
+                        &name,
+                        self.col_type,
+                        &options,
+                        &raw_formula,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    options.default_formula = Some(raw_formula);
+                    options.default_value = None;
+                }
+            } else {
+                let raw_default = self.default_value_input.read(cx).value().trim().to_string();
+                if !raw_default.is_empty() {
+                    let parsed =
+                        CellValue::parse_from_input(&name, self.col_type, &raw_default, &options)
+                            .map_err(|e| e.to_string())?;
+                    if !parsed.is_null() {
+                        options.default_value = Some(parsed);
+                        options.default_formula = None;
+                    }
                 }
             }
         }
@@ -767,7 +830,9 @@ pub struct EditColumnForm {
     pub new_choice_input: Entity<InputState>,
     pub selected_choice_idx: Option<usize>,
     pub unit_input: Entity<InputState>,
+    pub default_mode: DefaultValueMode,
     pub default_value_input: Entity<InputState>,
+    pub default_formula_input: Entity<InputState>,
     pub ref_table: Option<String>,
     pub stepper: bool,
     pub markdown: bool,
@@ -819,6 +884,27 @@ impl EditColumnForm {
             }
             s
         });
+        let has_default_formula = col
+            .options
+            .default_formula
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && teabloom_core::supports_default_formula(col.col_type);
+        let default_mode = if has_default_formula {
+            DefaultValueMode::Formula
+        } else {
+            DefaultValueMode::Fixed
+        };
+        let default_formula_input = cx.new(|cx| {
+            let mut s =
+                InputState::new(window, cx).placeholder(locale.ph_default_formula(col.col_type));
+            if let Some(df) = &col.options.default_formula
+                && !df.trim().is_empty()
+            {
+                s.set_value(df, window, cx);
+            }
+            s
+        });
         let draft_rule_value_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale.ph_style_rule_value())
         });
@@ -844,7 +930,9 @@ impl EditColumnForm {
             new_choice_input,
             selected_choice_idx,
             unit_input,
+            default_mode,
             default_value_input,
+            default_formula_input,
             ref_table: col.options.ref_table.clone().or(default_ref),
             stepper: col.options.stepper,
             markdown: col.options.markdown,
@@ -936,6 +1024,35 @@ impl EditColumnForm {
         self.error = None;
     }
 
+    pub fn preview_default_formula(&self, cx: &App) -> Option<Result<String, String>> {
+        if self.is_formula
+            || self.original_type.is_virtual()
+            || self.default_mode != DefaultValueMode::Formula
+            || !teabloom_core::supports_default_formula(self.col_type)
+        {
+            return None;
+        }
+        let raw = self.default_formula_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            return None;
+        }
+        let mut options = ColumnOptions::default();
+        if matches!(self.col_type, ColType::SingleSelect | ColType::MultiSelect) {
+            options.choices = self.choices.clone();
+        }
+        Some(
+            teabloom_core::validate_default_formula(&self.col_name, self.col_type, &options, &raw)
+                .map(|val| {
+                    if val.is_null() {
+                        "null".to_string()
+                    } else {
+                        val.display_string()
+                    }
+                })
+                .map_err(|e| e.to_string()),
+        )
+    }
+
     pub fn build_patch(&self, cx: &App) -> Result<ColumnUpdatePatch, String> {
         let locale = current_locale(cx);
         let title = self.display_name_input.read(cx).value().trim().to_string();
@@ -984,17 +1101,35 @@ impl EditColumnForm {
                 _ => {}
             }
 
-            let raw_default = self.default_value_input.read(cx).value().trim().to_string();
-            if !raw_default.is_empty() {
-                let parsed = CellValue::parse_from_input(
-                    &self.col_name,
-                    self.col_type,
-                    &raw_default,
-                    &options,
-                )
-                .map_err(|e| e.to_string())?;
-                if !parsed.is_null() {
-                    options.default_value = Some(parsed);
+            if self.default_mode == DefaultValueMode::Formula
+                && teabloom_core::supports_default_formula(self.col_type)
+            {
+                let raw_formula = self.default_formula_input.read(cx).value().trim().to_string();
+                if !raw_formula.is_empty() {
+                    teabloom_core::validate_default_formula(
+                        &self.col_name,
+                        self.col_type,
+                        &options,
+                        &raw_formula,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    options.default_formula = Some(raw_formula);
+                    options.default_value = None;
+                }
+            } else {
+                let raw_default = self.default_value_input.read(cx).value().trim().to_string();
+                if !raw_default.is_empty() {
+                    let parsed = CellValue::parse_from_input(
+                        &self.col_name,
+                        self.col_type,
+                        &raw_default,
+                        &options,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if !parsed.is_null() {
+                        options.default_value = Some(parsed);
+                        options.default_formula = None;
+                    }
                 }
             }
         }
@@ -2017,6 +2152,56 @@ mod tests {
             let patch_off = edit_form.build_patch(cx).expect("valid patch");
             assert_eq!(patch_off.col_type, None);
             assert!(!patch_off.options.expect("options present").markdown);
+
+            // DefaultValueMode::Formula in QuickAddColumnForm & EditColumnForm
+            let mut date_add = QuickAddColumnForm::new(None, window, cx);
+            date_add
+                .display_name_input
+                .update(cx, |s, cx| s.set_value("Due Date", window, cx));
+            date_add.col_type = ColType::Date;
+            date_add.default_mode = DefaultValueMode::Formula;
+            date_add
+                .default_formula_input
+                .update(cx, |s, cx| s.set_value("today()", window, cx));
+            assert!(matches!(date_add.preview_default_formula(cx), Some(Ok(_))));
+            let date_def = date_add.build_column_def(cx).expect("valid date formula col");
+            assert_eq!(date_def.options.default_formula.as_deref(), Some("today()"));
+            assert!(date_def.options.default_value.is_none());
+
+            // Invalid formula shows error preview and blocks build_column_def
+            date_add
+                .default_formula_input
+                .update(cx, |s, cx| s.set_value("row.title", window, cx));
+            assert!(matches!(date_add.preview_default_formula(cx), Some(Err(_))));
+            assert!(date_add.build_column_def(cx).is_err());
+
+            // EditColumnForm opens in Formula mode when default_formula is present & preserves col_type=None
+            let date_schema = ColumnSchema {
+                id: 2,
+                table_id: 1,
+                name: "due_date".to_string(),
+                display_name: "Due Date".to_string(),
+                col_type: ColType::Date,
+                is_formula: false,
+                formula_expr: None,
+                formula_version: 0,
+                options: ColumnOptions {
+                    default_formula: Some("today() + 7".to_string()),
+                    ..Default::default()
+                },
+                width_px: 120.0,
+                position: 2,
+            };
+            let edit_date =
+                EditColumnForm::from_schema(&date_schema, None, EditColumnTab::General, window, cx);
+            assert_eq!(edit_date.default_mode, DefaultValueMode::Formula);
+            assert!(matches!(edit_date.preview_default_formula(cx), Some(Ok(_))));
+            let date_patch = edit_date.build_patch(cx).expect("valid date patch");
+            assert_eq!(date_patch.col_type, None, "updating default_formula must not ALTER TABLE");
+            assert_eq!(
+                date_patch.options.expect("options").default_formula.as_deref(),
+                Some("today() + 7")
+            );
         });
     }
 }

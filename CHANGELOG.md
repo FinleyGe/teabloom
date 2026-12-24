@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Column Default Value Formulas (`default_formula`)**:
+  - Added zero-migration `ColumnOptions.default_formula` alongside a pure-Rust, cross-platform (`native` + `wasm32`) row-context-free expression evaluator supporting local-timezone date helpers (`today()`, `now()`, `today() + 7`, `dateAdd(...)`, ISO-Monday `startOfWeek`/`endOfWeek`, `startOfMonth`/`endOfMonth`, `startOfYear`/`endOfYear`, `year`/`month`/`day`/`weekday`, `formatDate`) and general text/math/boolean/select expressions, evaluated once at row creation into editable physical cell values without affecting existing rows.
+  - Wired configured defaults consistently across TreeGrid quick-add, hover `+` child creation, Kanban lane creation, CSV/JSON import, TSV paste, `CoreService` / `teabloom-server` HTTP APIs, and MCP `create_row` / `batch_write_rows` (strictly respecting explicit values including `null` and preserving source values on Duplicate Row), while incrementally extending MCP `create_table` / `add_column` / `update_column` with optional `default_value` and `default_formula`.
+  - Updated New Column and Edit Column popovers with a `Fixed / Formula` toggle, one-click Date presets (`Today`, `Tomorrow`, `+7 Days`, `End of Month`), live evaluation preview, and inline validation errors in Light/Dark themes and EN/`zh-CN`.
 - **Self-Hosted Web Workspace (`teabloom-server` + GPUI WASM)**:
   - Unified `teabloom-server` binary serving pre-compressed GPUI WebAssembly static assets (`--static-dir`, `.br`/`.gz` content negotiation, immutable 1-year caching for content-hashed assets, SPA fallback), `/api/v1/*` REST API, `/api/v1/events` SSE live sync, and `/mcp` Streamable HTTP from a single process backed by SQLite or PostgreSQL.
   - Lightweight single-admin authentication with Argon2id password hashing (`teabloom-server --hash-password`), fail-closed startup on non-loopback binds, IP login rate limiting, revocable `HttpOnly` session cookies, CSRF protection, and SHA-256 Personal Access Tokens (PATs).

@@ -910,10 +910,13 @@ impl WorkspaceView {
                     .and_modify(|v| *v += 1000.0)
                     .or_insert_with(|| snap.next_sort_order_for_parent(parent_id));
                 let mut vals = BTreeMap::new();
-                for (k, v) in &row.values {
-                    if physical_cols.contains(k.as_str()) {
-                        vals.insert(k.clone(), v.clone());
-                    }
+                for &col_name in &physical_cols {
+                    let val = row
+                        .values
+                        .get(col_name)
+                        .cloned()
+                        .unwrap_or(CellValue::Null);
+                    vals.insert(col_name.to_string(), val);
                 }
                 out.push((parent_id, sort_order, vals));
             }

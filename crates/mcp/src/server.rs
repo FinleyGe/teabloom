@@ -183,7 +183,7 @@ impl TeabloomMcpServer {
 
     #[tool(
         name = "update_column",
-        description = "Partially update an existing column's display_name, col_type, select choices, reference options, unit, stepper, markdown, or width_px."
+        description = "Partially update an existing column's display_name, col_type, select choices, reference options, unit, stepper, markdown, default_value, default_formula, or width_px."
     )]
     async fn update_column(
         &self,
@@ -201,7 +201,9 @@ impl TeabloomMcpServer {
             || params.ref_display_col.is_some()
             || params.unit.is_some()
             || params.stepper.is_some()
-            || params.markdown.is_some();
+            || params.markdown.is_some()
+            || params.default_value.is_some()
+            || params.default_formula.is_some();
 
         let merged_options = if has_option_changes {
             let schema = self
@@ -254,6 +256,45 @@ impl TeabloomMcpServer {
                 opts.markdown = markdown;
             } else if next_type != ColType::Text {
                 opts.markdown = false;
+            }
+            let setting_non_null_default_val = params
+                .default_value
+                .as_ref()
+                .is_some_and(|v| !v.is_null());
+            let setting_non_empty_formula = params
+                .default_formula
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+
+            if let Some(raw_default) = params.default_value {
+                let parsed = crate::params::parse_default_value_json(
+                    &params.column,
+                    next_type,
+                    &opts,
+                    &raw_default,
+                )?;
+                opts.default_value = parsed;
+                if opts.default_value.is_some() && !setting_non_empty_formula {
+                    opts.default_formula = None;
+                }
+            }
+            if let Some(raw_formula) = params.default_formula {
+                let trimmed = raw_formula.trim().to_string();
+                if trimmed.is_empty() {
+                    opts.default_formula = None;
+                } else {
+                    opts.default_formula = Some(trimmed);
+                    if !setting_non_null_default_val {
+                        opts.default_value = None;
+                    }
+                }
+            } else if col_type.is_some()
+                && let Some(expr) = opts.default_formula.as_deref()
+                && teabloom_core::validate_default_formula(&params.column, next_type, &opts, expr)
+                    .is_err()
+            {
+                opts.default_formula = None;
             }
             Some(opts)
         } else {
@@ -1530,5 +1571,136 @@ mod tests {
             serde_json::from_str(clean_res.content[0].as_text().unwrap().text.as_str()).unwrap();
         assert_eq!(clean_json["col_type"], json!("url"));
         assert!(clean_json["options"].get("markdown").is_none());
+    }
+
+    #[tokio::test]
+    async fn mcp_default_formula_and_default_value_lifecycle() {
+        use teabloom_core::{CoreService, DefaultFormulaContext, FormulaEngine, InMemoryStore};
+
+        let store = InMemoryStore::new();
+        let core = std::sync::Arc::new(CoreService::from_store(store, FormulaEngine::new()));
+        let server = TeabloomMcpServer::new(core);
+
+        // 1. create_table with default_formula on date column and default_value on text column
+        let create_params: crate::params::CreateTableParams = serde_json::from_value(json!({
+            "name": "daily_logs",
+            "display_name": "Daily Logs",
+            "columns": [
+                { "name": "title", "col_type": "text", "default_value": "Untitled" },
+                { "name": "log_date", "col_type": "date", "default_formula": "today()" }
+            ]
+        }))
+        .unwrap();
+        let created = server
+            .create_table(Parameters(create_params))
+            .await
+            .expect("create_table with default_formula");
+        let created_json: serde_json::Value =
+            serde_json::from_str(created.content[0].as_text().unwrap().text.as_str()).unwrap();
+        let log_date_col = created_json["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "log_date")
+            .unwrap();
+        assert_eq!(log_date_col["options"]["default_formula"], json!("today()"));
+
+        // 2. create_row omitting log_date & title fills both defaults; explicit null respects Null
+        let expected_today = DefaultFormulaContext::now()
+            .today()
+            .format("%Y-%m-%d")
+            .to_string();
+        let r1: crate::params::CreateRowParams = serde_json::from_value(json!({
+            "table": "daily_logs",
+            "values": {}
+        }))
+        .unwrap();
+        let r1_res = server
+            .create_row(Parameters(r1))
+            .await
+            .expect("create_row auto defaults");
+        let r1_json: serde_json::Value =
+            serde_json::from_str(r1_res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(
+            r1_json["values"]["title"],
+            json!({ "kind": "text", "value": "Untitled" })
+        );
+        assert_eq!(
+            r1_json["values"]["log_date"],
+            json!({ "kind": "date", "value": expected_today })
+        );
+
+        let r2: crate::params::CreateRowParams = serde_json::from_value(json!({
+            "table": "daily_logs",
+            "values": { "title": "Manual", "log_date": null }
+        }))
+        .unwrap();
+        let r2_res = server
+            .create_row(Parameters(r2))
+            .await
+            .expect("create_row explicit null");
+        let r2_json: serde_json::Value =
+            serde_json::from_str(r2_res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        let r2_date = &r2_json["values"]["log_date"];
+        assert!(
+            r2_date.is_null() || r2_date == &json!({ "kind": "null" }),
+            "expected null date, got {r2_date}"
+        );
+
+        // 3. add_column rejects invalid formula and disallowed column types
+        let bad_formula: crate::params::AddColumnParams = serde_json::from_value(json!({
+            "table": "daily_logs",
+            "column": {
+                "name": "bad_col",
+                "col_type": "date",
+                "default_formula": "row.title"
+            }
+        }))
+        .unwrap();
+        assert!(server.add_column(Parameters(bad_formula)).await.is_err());
+
+        let bad_type: crate::params::AddColumnParams = serde_json::from_value(json!({
+            "table": "daily_logs",
+            "column": {
+                "name": "files",
+                "col_type": "attachment",
+                "default_formula": "'x'"
+            }
+        }))
+        .unwrap();
+        assert!(server.add_column(Parameters(bad_type)).await.is_err());
+
+        // 4. update_column setting default_formula on title auto-clears default_value; "" clears default_formula
+        let switch_to_formula: crate::params::UpdateColumnParams = serde_json::from_value(json!({
+            "table": "daily_logs",
+            "column": "title",
+            "default_formula": "concat('Log-', formatDate(today()))"
+        }))
+        .unwrap();
+        let sw_res = server
+            .update_column(Parameters(switch_to_formula))
+            .await
+            .expect("switch to default_formula");
+        let sw_json: serde_json::Value =
+            serde_json::from_str(sw_res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(
+            sw_json["options"]["default_formula"],
+            json!("concat('Log-', formatDate(today()))")
+        );
+        assert!(sw_json["options"].get("default_value").is_none());
+
+        let clear_formula: crate::params::UpdateColumnParams = serde_json::from_value(json!({
+            "table": "daily_logs",
+            "column": "title",
+            "default_formula": ""
+        }))
+        .unwrap();
+        let clr_res = server
+            .update_column(Parameters(clear_formula))
+            .await
+            .expect("clear default_formula with empty string");
+        let clr_json: serde_json::Value =
+            serde_json::from_str(clr_res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert!(clr_json["options"].get("default_formula").is_none());
     }
 }

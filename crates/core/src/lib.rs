@@ -3,6 +3,7 @@ pub mod cache;
 pub mod changelog;
 #[cfg(feature = "native")]
 pub mod config;
+pub mod default_formula;
 pub mod error;
 pub mod filter;
 pub mod formula;
@@ -44,6 +45,10 @@ pub use changelog::{
 pub use config::{
     ConfigSource, TeabloomConfig, UpdatePreferences, WorkspaceKind, WorkspaceProfile,
     display_database_target, redact_database_url, sanitize_database_error, validate_postgres_url,
+};
+pub use default_formula::{
+    DefaultFormulaContext, MAX_DEFAULT_FORMULA_LEN, evaluate_default_formula,
+    evaluate_default_formula_with_context, supports_default_formula, validate_default_formula,
 };
 pub use error::{CoreError, Result};
 pub use filter::{
@@ -96,11 +101,13 @@ pub use model::{
     NewTableDef, PREVIEWABLE_IMAGE_MIMES, PageLayout, QueryRowsOptions, RollbackResult,
     RowAuditEntry, RowData, RowId, SelectOption, SortDirection, SortSpec, StyleConditionOp,
     StyleTarget, TableSchema, TableSummary, TimestampFilterRange, ViewConfig, ViewDef, ViewType,
-    WidgetLink, WidgetLinkKind, build_default_row_values, clamp_column_width, display_url_text,
-    duplicate_view_name, is_previewable_image_mime, is_safe_url, is_valid_sha256_hex,
-    normalize_sort_specs, parse_timestamp_filter_range, resolve_updated_column_options,
-    sanitize_column_widths, validate_and_normalize_url, validate_attachments,
-    validate_batch_ops_structure, validate_column_options,
+    WidgetLink, WidgetLinkKind, apply_configured_column_defaults, build_default_row_values,
+    build_default_row_values_with_context, clamp_column_width, display_url_text,
+    duplicate_view_name, evaluate_configured_column_default,
+    evaluate_configured_column_default_with_context, is_previewable_image_mime, is_safe_url,
+    is_valid_sha256_hex, normalize_sort_specs, parse_timestamp_filter_range,
+    resolve_updated_column_options, sanitize_column_widths, validate_and_normalize_url,
+    validate_attachments, validate_batch_ops_structure, validate_column_options,
 };
 #[cfg(feature = "native")]
 pub use pg::PgStore;
@@ -736,5 +743,231 @@ mod tests {
 
         drop(tx2);
         assert_eq!(rx.try_recv().unwrap_err(), ChangeTryRecvError::Disconnected);
+    }
+
+    #[test]
+    fn column_options_default_formula_serde_validation_and_degradation() {
+        use chrono::NaiveDate;
+
+        // Backward compatibility: legacy JSON without `default_formula` -> None and omitted on serialize
+        let legacy: ColumnOptions = serde_json::from_str("{}").unwrap();
+        assert!(legacy.default_formula.is_none());
+        let serialized_legacy = serde_json::to_value(&legacy).unwrap();
+        assert!(serialized_legacy.get("default_formula").is_none());
+
+        // Round-trip
+        let opts = ColumnOptions {
+            default_formula: Some("today()".to_string()),
+            ..Default::default()
+        };
+        let serialized = serde_json::to_value(&opts).unwrap();
+        assert_eq!(serialized.get("default_formula"), Some(&serde_json::json!("today()")));
+        let rt: ColumnOptions = serde_json::from_value(serialized).unwrap();
+        assert_eq!(rt.default_formula.as_deref(), Some("today()"));
+
+        // Validation: mutual exclusion with default_value
+        let both = ColumnOptions {
+            default_value: Some(CellValue::Date(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap())),
+            default_formula: Some("today()".to_string()),
+            ..Default::default()
+        };
+        assert!(validate_column_options("due", ColType::Date, &both).is_err());
+
+        // Validation: SingleSelect must evaluate to a configured choice
+        let sel_opts = ColumnOptions {
+            choices: vec![SelectOption::new("Todo", None), SelectOption::new("Done", None)],
+            default_formula: Some("'Unknown'".to_string()),
+            ..Default::default()
+        };
+        assert!(validate_column_options("status", ColType::SingleSelect, &sel_opts).is_err());
+
+        // Type conversion via resolve_updated_column_options safely clears incompatible default_formula
+        let cleared = resolve_updated_column_options("due", &opts, ColType::Integer, None).unwrap();
+        assert!(cleared.default_formula.is_none());
+
+        // Runtime safe degradation: SingleSelect choice later removed -> degrades to Null (not first choice!)
+        let ctx = DefaultFormulaContext::from_local_date(NaiveDate::from_ymd_opt(2026, 12, 24).unwrap());
+        let schema = TableSchema {
+            id: 1,
+            name: "t".into(),
+            display_name: "T".into(),
+            tree_enabled: false,
+            primary_col_id: Some(1),
+            columns: vec![
+                ColumnSchema {
+                    id: 1,
+                    table_id: 1,
+                    name: "title".into(),
+                    display_name: "Title".into(),
+                    col_type: ColType::Text,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 1,
+                    options: ColumnOptions::default(),
+                    width_px: 160.0,
+                    position: 0,
+                },
+                ColumnSchema {
+                    id: 2,
+                    table_id: 1,
+                    name: "status".into(),
+                    display_name: "Status".into(),
+                    col_type: ColType::SingleSelect,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 1,
+                    options: ColumnOptions {
+                        choices: vec![SelectOption::new("Done", None)],
+                        default_formula: Some("'DeletedChoice'".to_string()),
+                        ..Default::default()
+                    },
+                    width_px: 140.0,
+                    position: 1,
+                },
+            ],
+        };
+        let defaults = build_default_row_values_with_context(&schema, Some("New"), ctx);
+        assert!(
+            !defaults.contains_key("status"),
+            "degraded SingleSelect default_formula must stay Null, not fall back to first choice"
+        );
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn core_service_default_formula_lifecycle_and_explicit_null_precedence() {
+        use chrono::NaiveDate;
+        use std::collections::BTreeMap;
+
+        let store = InMemoryStore::new();
+        let core = CoreService::from_store(store, FormulaEngine::new());
+
+        let table_def = NewTableDef {
+            name: "tasks".into(),
+            display_name: "Tasks".into(),
+            tree_enabled: true,
+            primary_column_name: Some("title".into()),
+            columns: vec![
+                NewColumnDef {
+                    name: "title".into(),
+                    display_name: "Title".into(),
+                    col_type: ColType::Text,
+                    is_formula: false,
+                    formula_expr: None,
+                    options: ColumnOptions::default(),
+                    width_px: 200.0,
+                },
+                NewColumnDef {
+                    name: "due_date".into(),
+                    display_name: "Due Date".into(),
+                    col_type: ColType::Date,
+                    is_formula: false,
+                    formula_expr: None,
+                    options: ColumnOptions {
+                        default_formula: Some("today()".to_string()),
+                        ..Default::default()
+                    },
+                    width_px: 120.0,
+                },
+            ],
+        };
+        let schema = core.create_table(&table_def).await.expect("create table");
+        let expected_today = DefaultFormulaContext::now().today();
+
+        // 1. create_row_json omits due_date -> evaluated to local today()
+        let mut r1_vals = serde_json::Map::new();
+        r1_vals.insert("title".into(), serde_json::json!("Auto today"));
+        let r1 = core
+            .create_row_json("tasks", &r1_vals, None, None)
+            .await
+            .expect("create r1");
+        assert_eq!(r1.values.get("due_date"), Some(&CellValue::Date(expected_today)));
+
+        // 2. create_row_json with explicit null -> stays Null (not overwritten)
+        let mut r2_vals = serde_json::Map::new();
+        r2_vals.insert("title".into(), serde_json::json!("Explicit null"));
+        r2_vals.insert("due_date".into(), serde_json::Value::Null);
+        let r2 = core
+            .create_row_json("tasks", &r2_vals, None, None)
+            .await
+            .expect("create r2");
+        assert!(r2.values.get("due_date").is_none_or(CellValue::is_null));
+
+        // 3. AC-2: manually editing r1 persists and is NOT overwritten; updating column default_formula
+        // does NOT retroactively change existing rows, while new rows get the new formula.
+        let manual_date = NaiveDate::from_ymd_opt(2027, 5, 15).unwrap();
+        let mut edit_patch = BTreeMap::new();
+        edit_patch.insert("due_date".into(), CellValue::Date(manual_date));
+        let r1_edited = core
+            .update_row(&schema, r1.id, &edit_patch, r1.row_version)
+            .await
+            .expect("manual edit r1");
+        assert_eq!(r1_edited.values.get("due_date"), Some(&CellValue::Date(manual_date)));
+
+        let col_patch = ColumnUpdatePatch {
+            options: Some(ColumnOptions {
+                default_formula: Some("today() + 7".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        core.update_column("tasks", "due_date", &col_patch)
+            .await
+            .expect("update default_formula to today() + 7");
+
+        // Existing r1 stays 2027-05-15
+        let snap_after = core.load_table_snapshot("tasks").await.expect("reload");
+        assert_eq!(
+            snap_after.row(r1.id).unwrap().values.get("due_date"),
+            Some(&CellValue::Date(manual_date))
+        );
+
+        // 4. batch_write_rows Create fills omitted key with new default_formula (today() + 7),
+        // while preserving explicit null (e.g. duplicate row with empty date).
+        let expected_plus_7 = expected_today + chrono::Duration::days(7);
+        let mut b_auto = serde_json::Map::new();
+        b_auto.insert("title".into(), serde_json::json!("Batch auto"));
+        let mut b_null = serde_json::Map::new();
+        b_null.insert("title".into(), serde_json::json!("Batch explicit null"));
+        b_null.insert("due_date".into(), serde_json::Value::Null);
+
+        let batch = core
+            .batch_write_rows(
+                "tasks",
+                &[
+                    BatchRowOp::Create {
+                        client_ref: Some("a".into()),
+                        parent_id: None,
+                        parent_ref: None,
+                        sort_order: None,
+                        values: b_auto,
+                    },
+                    BatchRowOp::Create {
+                        client_ref: Some("b".into()),
+                        parent_id: None,
+                        parent_ref: None,
+                        sort_order: None,
+                        values: b_null,
+                    },
+                ],
+                None,
+            )
+            .await
+            .expect("batch_write_rows");
+        let id_a = batch.results[0].row_id.unwrap();
+        let id_b = batch.results[1].row_id.unwrap();
+        let snap_final = core.load_table_snapshot("tasks").await.expect("reload final");
+        assert_eq!(
+            snap_final.row(id_a).unwrap().values.get("due_date"),
+            Some(&CellValue::Date(expected_plus_7))
+        );
+        assert!(
+            snap_final
+                .row(id_b)
+                .unwrap()
+                .values
+                .get("due_date")
+                .is_none_or(CellValue::is_null)
+        );
     }
 }

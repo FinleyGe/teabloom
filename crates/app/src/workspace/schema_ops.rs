@@ -6,8 +6,8 @@ use teabloom_core::{
 };
 
 use crate::sheets::{
-    ActiveSheet, CreateTableForm, EditColumnForm, EditColumnTab, QuickAddColumnForm,
-    RenameTableForm, deduplicate_column_name,
+    ActiveSheet, CreateTableForm, DefaultValueMode, EditColumnForm, EditColumnTab,
+    QuickAddColumnForm, RenameTableForm, deduplicate_column_name,
 };
 use super::*;
 
@@ -96,6 +96,13 @@ impl WorkspaceView {
             let prev_ty = form.col_type;
             form.col_type = ty;
             form.error = None;
+            if !teabloom_core::supports_default_formula(ty) {
+                form.default_mode = DefaultValueMode::Fixed;
+            }
+            let ph = current_locale(cx).ph_default_formula(ty);
+            form.default_formula_input.update(cx, |input, cx| {
+                input.set_placeholder(ph, window, cx);
+            });
             if ty.is_system_timestamp() {
                 let locale = current_locale(cx);
                 let cur_val = form.display_name_input.read(cx).value().trim().to_string();
@@ -138,10 +145,95 @@ impl WorkspaceView {
         }
     }
 
+    pub fn set_quick_add_col_default_mode(
+        &mut self,
+        mode: DefaultValueMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(form) = &mut self.quick_add_col_popover {
+            if mode == DefaultValueMode::Formula
+                && !teabloom_core::supports_default_formula(form.col_type)
+            {
+                return;
+            }
+            form.default_mode = mode;
+            form.error = None;
+            let focus_target = match mode {
+                DefaultValueMode::Fixed => form.default_value_input.clone(),
+                DefaultValueMode::Formula => form.default_formula_input.clone(),
+            };
+            focus_target.update(cx, |s, cx| s.focus(window, cx));
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn apply_quick_add_col_default_preset(
+        &mut self,
+        expr: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(form) = &mut self.quick_add_col_popover {
+            form.default_mode = DefaultValueMode::Formula;
+            form.error = None;
+            form.default_formula_input.update(cx, |input, cx| {
+                input.set_value(expr, window, cx);
+            });
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
     pub fn set_edit_col_type(&mut self, ty: ColType, cx: &mut Context<Self>) {
         if let Some(form) = &mut self.edit_col_popover {
             form.col_type = ty;
             form.error = None;
+            if !teabloom_core::supports_default_formula(ty) {
+                form.default_mode = DefaultValueMode::Fixed;
+            }
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn set_edit_col_default_mode(
+        &mut self,
+        mode: DefaultValueMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(form) = &mut self.edit_col_popover {
+            if mode == DefaultValueMode::Formula
+                && !teabloom_core::supports_default_formula(form.col_type)
+            {
+                return;
+            }
+            form.default_mode = mode;
+            form.error = None;
+            let focus_target = match mode {
+                DefaultValueMode::Fixed => form.default_value_input.clone(),
+                DefaultValueMode::Formula => form.default_formula_input.clone(),
+            };
+            focus_target.update(cx, |s, cx| s.focus(window, cx));
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn apply_edit_col_default_preset(
+        &mut self,
+        expr: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(form) = &mut self.edit_col_popover {
+            form.default_mode = DefaultValueMode::Formula;
+            form.error = None;
+            form.default_formula_input.update(cx, |input, cx| {
+                input.set_value(expr, window, cx);
+            });
             self.table_state.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
@@ -478,14 +570,25 @@ impl WorkspaceView {
             &form.choices_input,
             &form.unit_input,
             &form.default_value_input,
+            &form.default_formula_input,
         ] {
             let sub = cx.subscribe_in(input, window, |this, state, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    let is_composing =
-                        state.update(cx, |s, cx| s.marked_text_range(window, cx).is_some());
-                    if !is_composing {
-                        this.submit_quick_add_column(window, cx);
+                match event {
+                    InputEvent::PressEnter { .. } => {
+                        let is_composing =
+                            state.update(cx, |s, cx| s.marked_text_range(window, cx).is_some());
+                        if !is_composing {
+                            this.submit_quick_add_column(window, cx);
+                        }
                     }
+                    InputEvent::Change => {
+                        if let Some(f) = &mut this.quick_add_col_popover {
+                            f.error = None;
+                        }
+                        this.table_state.update(cx, |_, cx| cx.notify());
+                        cx.notify();
+                    }
+                    _ => {}
                 }
             });
             form._subscriptions.push(sub);
@@ -542,14 +645,25 @@ impl WorkspaceView {
             &form.display_name_input,
             &form.unit_input,
             &form.default_value_input,
+            &form.default_formula_input,
         ] {
             let sub = cx.subscribe_in(input, window, |this, state, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    let is_composing =
-                        state.update(cx, |s, cx| s.marked_text_range(window, cx).is_some());
-                    if !is_composing {
-                        this.submit_edit_column(window, cx);
+                match event {
+                    InputEvent::PressEnter { .. } => {
+                        let is_composing =
+                            state.update(cx, |s, cx| s.marked_text_range(window, cx).is_some());
+                        if !is_composing {
+                            this.submit_edit_column(window, cx);
+                        }
                     }
+                    InputEvent::Change => {
+                        if let Some(f) = &mut this.edit_col_popover {
+                            f.error = None;
+                        }
+                        this.table_state.update(cx, |_, cx| cx.notify());
+                        cx.notify();
+                    }
+                    _ => {}
                 }
             });
             form._subscriptions.push(sub);

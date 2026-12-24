@@ -5,16 +5,55 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use teabloom_core::{
-    ActorSource, BatchRowOp, ChildDeletePolicy, ColType, ColumnOptions, FilterCombinator,
-    FilterGroup, FilterOp, FilterRule, GanttScale, GanttViewConfig, GroupAggOp, GroupByConfig,
-    KanbanViewConfig, NewColumnDef, RowId, SelectOption, SortDirection, SortSpec, ViewConfig,
-    ViewType, clamp_column_width,
+    ActorSource, BatchRowOp, CellValue, ChildDeletePolicy, ColType, ColumnOptions, ColumnSchema,
+    FilterCombinator, FilterGroup, FilterOp, FilterRule, GanttScale, GanttViewConfig, GroupAggOp,
+    GroupByConfig, KanbanViewConfig, NewColumnDef, RowId, SelectOption, SortDirection, SortSpec,
+    ViewConfig, ViewType, clamp_column_width,
 };
 
 use crate::server::map_core_error;
 
 fn default_true() -> bool {
     true
+}
+
+/// Deserialize a present JSON field (including explicit `null`) as `Some(Value)` while
+/// `#[serde(default)]` leaves omitted fields as `None`.
+pub(crate) fn deserialize_explicit_json<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+pub(crate) fn parse_default_value_json(
+    column_name: &str,
+    col_type: ColType,
+    options: &ColumnOptions,
+    raw: &Value,
+) -> Result<Option<CellValue>, McpError> {
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let dummy_col = ColumnSchema {
+        id: 0,
+        table_id: 0,
+        name: column_name.to_string(),
+        display_name: column_name.to_string(),
+        col_type,
+        is_formula: col_type == ColType::Formula,
+        formula_expr: None,
+        formula_version: 1,
+        options: options.clone(),
+        width_px: 160.0,
+        position: 0,
+    };
+    let parsed = CellValue::from_json_for_column(&dummy_col, raw).map_err(map_core_error)?;
+    if parsed.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(parsed))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -66,6 +105,12 @@ pub(crate) struct McpColumnDefParam {
     /// Render and edit `text` column cells as WYSIWYG Markdown (only allowed when `col_type` is `"text"`).
     #[serde(default)]
     pub(crate) markdown: bool,
+    /// Optional static default cell value for newly created rows (mutually exclusive with `default_formula`).
+    #[serde(default)]
+    pub(crate) default_value: Option<Value>,
+    /// Optional dynamic default-value formula evaluated once on row creation (e.g. `"today()"`, `"today() + 7"`, `"endOfMonth()"`). Mutually exclusive with `default_value`.
+    #[serde(default)]
+    pub(crate) default_formula: Option<String>,
     /// Optional initial column width in pixels (defaults to 160).
     #[serde(default)]
     pub(crate) width_px: Option<f32>,
@@ -87,21 +132,34 @@ impl McpColumnDefParam {
             .into_iter()
             .map(|c| SelectOption::new(c.value, c.color.as_deref()))
             .collect();
+        let mut options = ColumnOptions {
+            choices,
+            ref_table: self.ref_table,
+            ref_display_col: self.ref_display_col,
+            unit: self.unit,
+            stepper: self.stepper,
+            markdown: self.markdown,
+            ..Default::default()
+        };
+        if let Some(raw_default) = &self.default_value {
+            options.default_value =
+                parse_default_value_json(&self.name, col_type, &options, raw_default)?;
+        }
+        if let Some(raw_formula) = self.default_formula.as_deref() {
+            let trimmed = raw_formula.trim();
+            if !trimmed.is_empty() {
+                options.default_formula = Some(trimmed.to_string());
+            }
+        }
+        teabloom_core::validate_column_options(&self.name, col_type, &options)
+            .map_err(map_core_error)?;
         Ok(NewColumnDef {
             name: self.name,
             display_name,
             col_type,
             is_formula,
             formula_expr: self.formula_expr,
-            options: ColumnOptions {
-                choices,
-                ref_table: self.ref_table,
-                ref_display_col: self.ref_display_col,
-                unit: self.unit,
-                stepper: self.stepper,
-                markdown: self.markdown,
-                ..Default::default()
-            },
+            options,
             width_px: self.width_px.unwrap_or(160.0),
         })
     }
@@ -162,6 +220,12 @@ pub(crate) struct UpdateColumnParams {
     /// Optional toggle for WYSIWYG Markdown rendering/editing (only allowed on `text` columns).
     #[serde(default)]
     pub(crate) markdown: Option<bool>,
+    /// Optional static default cell value (pass `null` to clear; setting a non-null value clears `default_formula`).
+    #[serde(default, deserialize_with = "deserialize_explicit_json")]
+    pub(crate) default_value: Option<Value>,
+    /// Optional dynamic default-value formula (pass empty string `""` to clear; setting a non-empty formula clears `default_value`).
+    #[serde(default)]
+    pub(crate) default_formula: Option<String>,
     /// Optional column width in pixels.
     #[serde(default)]
     pub(crate) width_px: Option<f32>,

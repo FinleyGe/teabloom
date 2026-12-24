@@ -613,8 +613,13 @@ pub struct ColumnOptions {
     pub choices: Vec<SelectOption>,
     #[serde(default)]
     pub precision: Option<u8>,
+    /// Static default cell value for newly created rows (mutually exclusive with `default_formula`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_value: Option<CellValue>,
+    /// Dynamic default-value formula evaluated once at row creation time
+    /// (e.g. `today()`, `today() + 7`, `endOfMonth()`). Mutually exclusive with `default_value`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_formula: Option<String>,
     /// Target physical table name for `ColType::Reference`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ref_table: Option<String>,
@@ -637,7 +642,11 @@ pub struct ColumnOptions {
 
 /// Validate `ColumnOptions` invariants for a column of `col_type`.
 ///
-/// Currently enforces that `options.markdown` may only be `true` on `ColType::Text` columns.
+/// Enforces:
+/// - `options.markdown` may only be `true` on `ColType::Text` columns.
+/// - `options.default_formula` and non-null `options.default_value` are mutually exclusive.
+/// - `options.default_formula` (when set) must be on a supported column type, syntactically valid,
+///   row-context-free, and evaluate to a value compatible with `col_type` and `options`.
 pub fn validate_column_options(
     column_name: &str,
     col_type: ColType,
@@ -653,15 +662,33 @@ pub fn validate_column_options(
             ),
         });
     }
+    if let Some(expr) = options.default_formula.as_deref() {
+        let has_static_default = options
+            .default_value
+            .as_ref()
+            .is_some_and(|v| !v.is_null());
+        if has_static_default {
+            return Err(CoreError::InvalidValue {
+                column: column_name.to_string(),
+                expected: "either default_value or default_formula, not both".to_string(),
+                detail: format!(
+                    "column `{column_name}` cannot set both `default_value` and `default_formula`"
+                ),
+            });
+        }
+        crate::default_formula::validate_default_formula(column_name, col_type, options, expr)?;
+    }
     Ok(())
 }
 
 /// Compute and validate the effective `ColumnOptions` for an `update_column` operation:
 ///
 /// - When `patch_options` is `Some(opts)`, validates `opts` against `next_type` (rejecting
-///   explicit `markdown: true` on non-`Text` columns with `CoreError::InvalidValue`).
+///   explicit `markdown: true` on non-`Text` columns or invalid `default_formula` with
+///   `CoreError::InvalidValue`).
 /// - When `patch_options` is `None`, inherits `cur_opts` and automatically clears
-///   `markdown = false` if `next_type != ColType::Text` (e.g., converting `Text` to another type).
+///   `markdown = false` if `next_type != ColType::Text` and clears `default_formula` if it is
+///   incompatible with `next_type`.
 pub fn resolve_updated_column_options(
     column_name: &str,
     cur_opts: &ColumnOptions,
@@ -678,21 +705,141 @@ pub fn resolve_updated_column_options(
             if next_type != ColType::Text {
                 next.markdown = false;
             }
+            if let Some(expr) = next.default_formula.as_deref()
+                && crate::default_formula::validate_default_formula(
+                    column_name,
+                    next_type,
+                    &next,
+                    expr,
+                )
+                .is_err()
+            {
+                next.default_formula = None;
+            }
             Ok(next)
         }
     }
 }
 
+/// Evaluate ONLY a column's explicitly configured default (`default_formula` or `default_value`)
+/// using the current local clock. Returns `None` if neither is configured or if evaluation
+/// degrades to empty/null.
+pub fn evaluate_configured_column_default(col: &ColumnSchema) -> Option<CellValue> {
+    evaluate_configured_column_default_with_context(
+        col,
+        crate::default_formula::DefaultFormulaContext::now(),
+    )
+}
+
+/// Deterministic variant of [`evaluate_configured_column_default`] accepting an explicit time
+/// context. Runtime formula errors are logged and safely degraded (never blocking row creation).
+pub fn evaluate_configured_column_default_with_context(
+    col: &ColumnSchema,
+    ctx: crate::default_formula::DefaultFormulaContext,
+) -> Option<CellValue> {
+    if col.is_virtual() {
+        return None;
+    }
+    if let Some(expr) = col
+        .options
+        .default_formula
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match crate::default_formula::evaluate_default_formula_with_context(
+            &col.name,
+            col.col_type,
+            &col.options,
+            expr,
+            ctx,
+        ) {
+            Ok(val) if !val.is_null() => return Some(val),
+            Ok(_) => return None,
+            Err(_err) => {
+                #[cfg(feature = "native")]
+                tracing::warn!(
+                    column = %col.name,
+                    formula = %expr,
+                    error = %_err,
+                    "default_formula evaluation failed at row creation; degrading safely"
+                );
+                // Safe fallback only if a legacy static default_value coexists in persisted JSON
+                if let Some(dv) = &col.options.default_value
+                    && !dv.is_null()
+                {
+                    return Some(dv.clone());
+                }
+                return None;
+            }
+        }
+    }
+    if let Some(dv) = &col.options.default_value
+        && !dv.is_null()
+    {
+        return Some(dv.clone());
+    }
+    None
+}
+
+/// Populate omitted physical column keys in `values` with each column's explicitly configured
+/// default (`default_formula` or `default_value`).
+///
+/// Keys already present in `values` — including explicit [`CellValue::Null`] — are strictly
+/// preserved and never overwritten.
+pub fn apply_configured_column_defaults(
+    schema: &TableSchema,
+    values: &mut BTreeMap<String, CellValue>,
+    ctx: crate::default_formula::DefaultFormulaContext,
+) {
+    for col in &schema.columns {
+        if col.is_virtual() || values.contains_key(&col.name) {
+            continue;
+        }
+        if let Some(val) = evaluate_configured_column_default_with_context(col, ctx) {
+            values.insert(col.name.clone(), val);
+        }
+    }
+}
+
 /// Build default initial physical cell values for a newly created row using each column's
-/// configured `options.default_value` (falling back to type-safe defaults when omitted).
+/// configured `options.default_formula` / `options.default_value` (falling back to type-safe
+/// UI defaults when unconfigured).
 pub fn build_default_row_values(
     schema: &TableSchema,
     primary_fallback_label: Option<&str>,
+) -> BTreeMap<String, CellValue> {
+    build_default_row_values_with_context(
+        schema,
+        primary_fallback_label,
+        crate::default_formula::DefaultFormulaContext::now(),
+    )
+}
+
+/// Deterministic variant of [`build_default_row_values`] accepting an explicit time context.
+pub fn build_default_row_values_with_context(
+    schema: &TableSchema,
+    primary_fallback_label: Option<&str>,
+    ctx: crate::default_formula::DefaultFormulaContext,
 ) -> BTreeMap<String, CellValue> {
     let mut values = BTreeMap::new();
     let primary_name = schema.primary_column().map(|c| c.name.as_str());
     for col in &schema.columns {
         if col.is_virtual() {
+            continue;
+        }
+        let has_default_formula = col
+            .options
+            .default_formula
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_default_formula {
+            if let Some(val) = evaluate_configured_column_default_with_context(col, ctx) {
+                values.insert(col.name.clone(), val);
+            }
+            // When a default_formula is configured and degrades to Null/error (e.g. a
+            // SingleSelect choice was later removed), stay Null rather than substituting
+            // an unrelated UI fallback.
             continue;
         }
         if let Some(default_val) = &col.options.default_value

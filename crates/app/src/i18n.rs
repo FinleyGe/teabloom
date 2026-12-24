@@ -2121,6 +2121,67 @@ impl Locale {
         self.pick("Default value", "默认值")
     }
 
+    pub fn default_mode_fixed(self) -> &'static str {
+        self.pick("Fixed", "固定值")
+    }
+
+    pub fn default_mode_formula(self) -> &'static str {
+        self.pick("Formula", "公式")
+    }
+
+    pub fn ph_default_formula(self, col_type: teabloom_core::ColType) -> &'static str {
+        match col_type {
+            teabloom_core::ColType::Date => {
+                self.pick("e.g. today() or today() + 7", "例如 today() 或 today() + 7")
+            }
+            teabloom_core::ColType::Number | teabloom_core::ColType::Integer => {
+                self.pick("e.g. year() or 100", "例如 year() 或 100")
+            }
+            teabloom_core::ColType::Boolean => {
+                self.pick("e.g. weekday() <= 5", "例如 weekday() <= 5")
+            }
+            teabloom_core::ColType::SingleSelect => {
+                self.pick("e.g. weekday() >= 6 ? 'Rest' : 'Todo'", "例如 weekday() >= 6 ? '休息' : '待办'")
+            }
+            teabloom_core::ColType::MultiSelect => {
+                self.pick("e.g. ['TagA', 'TagB']", "例如 ['标签A', '标签B']")
+            }
+            teabloom_core::ColType::Url => {
+                self.pick(
+                    "e.g. 'https://example.com/' + formatDate(today())",
+                    "例如 'https://example.com/' + formatDate(today())",
+                )
+            }
+            _ => self.pick(
+                "e.g. concat('Task-', formatDate(today(), 'YYYYMMDD'))",
+                "例如 concat('任务-', formatDate(today(), 'YYYYMMDD'))",
+            ),
+        }
+    }
+
+    pub fn preset_date_today(self) -> &'static str {
+        self.pick("Today", "今天")
+    }
+
+    pub fn preset_date_tomorrow(self) -> &'static str {
+        self.pick("Tomorrow", "明天")
+    }
+
+    pub fn preset_date_plus_7d(self) -> &'static str {
+        self.pick("+7 Days", "7天后")
+    }
+
+    pub fn preset_date_end_of_month(self) -> &'static str {
+        self.pick("End of Month", "本月末")
+    }
+
+    pub fn default_formula_preview(self, value: &str) -> String {
+        match self {
+            Self::En => format!("Preview: {value}"),
+            Self::ZhCn => format!("预览：{value}"),
+        }
+    }
+
     pub fn ph_search_or_create_option(self) -> &'static str {
         self.pick("Search or create option…", "搜索或输入新选项…")
     }

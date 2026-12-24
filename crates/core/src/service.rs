@@ -238,8 +238,51 @@ impl CoreService {
         ops: &[BatchRowOp],
         audit_override: Option<&AuditContext>,
     ) -> Result<BatchWriteResult> {
+        let has_create = ops
+            .iter()
+            .any(|op| matches!(op, BatchRowOp::Create { .. }));
+        if !has_create {
+            return self
+                .store
+                .batch_write_rows(table, ops, audit_override)
+                .await;
+        }
+        let schema = self.store.load_table_schema(table).await?;
+        let ctx = crate::default_formula::DefaultFormulaContext::now();
+        let enriched: Vec<BatchRowOp> = ops
+            .iter()
+            .map(|op| match op {
+                BatchRowOp::Create {
+                    client_ref,
+                    parent_id,
+                    parent_ref,
+                    sort_order,
+                    values,
+                } => {
+                    let mut filled = values.clone();
+                    for col in &schema.columns {
+                        if col.is_virtual() || filled.contains_key(&col.name) {
+                            continue;
+                        }
+                        if let Some(val) =
+                            crate::model::evaluate_configured_column_default_with_context(col, ctx)
+                        {
+                            filled.insert(col.name.clone(), val.to_plain_json());
+                        }
+                    }
+                    BatchRowOp::Create {
+                        client_ref: client_ref.clone(),
+                        parent_id: *parent_id,
+                        parent_ref: parent_ref.clone(),
+                        sort_order: *sort_order,
+                        values: filled,
+                    }
+                }
+                other => other.clone(),
+            })
+            .collect();
         self.store
-            .batch_write_rows(table, ops, audit_override)
+            .batch_write_rows(table, &enriched, audit_override)
             .await
     }
 
@@ -905,7 +948,12 @@ impl CoreService {
         sort_order: Option<f64>,
     ) -> Result<RowData> {
         let schema = self.store.load_table_schema(table).await?;
-        let typed = parse_json_values(&schema, values)?;
+        let mut typed = parse_json_values(&schema, values)?;
+        crate::model::apply_configured_column_defaults(
+            &schema,
+            &mut typed,
+            crate::default_formula::DefaultFormulaContext::now(),
+        );
 
         // Verify parent_id exists if specified.
         if let Some(pid) = parent_id
@@ -973,8 +1021,14 @@ impl CoreService {
         parent_id: Option<RowId>,
         sort_order: f64,
     ) -> Result<RowData> {
+        let mut filled = values.clone();
+        crate::model::apply_configured_column_defaults(
+            schema,
+            &mut filled,
+            crate::default_formula::DefaultFormulaContext::now(),
+        );
         self.store
-            .create_row(schema, values, parent_id, sort_order)
+            .create_row(schema, &filled, parent_id, sort_order)
             .await
     }
 
