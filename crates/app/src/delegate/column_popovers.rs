@@ -789,8 +789,8 @@ pub(super) fn render_edit_col_popover(
                     PHYSICAL_COL_TYPES,
                     cur_type,
                     locale,
-                    move |ty, _window, cx| {
-                        let _ = ws_type.update(cx, |ws, cx| ws.set_edit_col_type(ty, cx));
+                    move |ty, window, cx| {
+                        let _ = ws_type.update(cx, |ws, cx| ws.set_edit_col_type(ty, window, cx));
                         cx.notify();
                     },
                     cx,

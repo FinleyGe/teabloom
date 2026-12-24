@@ -186,13 +186,22 @@ impl WorkspaceView {
         }
     }
 
-    pub fn set_edit_col_type(&mut self, ty: ColType, cx: &mut Context<Self>) {
+    pub fn set_edit_col_type(
+        &mut self,
+        ty: ColType,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(form) = &mut self.edit_col_popover {
             form.col_type = ty;
             form.error = None;
             if !teabloom_core::supports_default_formula(ty) {
                 form.default_mode = DefaultValueMode::Fixed;
             }
+            let ph = current_locale(cx).ph_default_formula(ty);
+            form.default_formula_input.update(cx, |input, cx| {
+                input.set_placeholder(ph, window, cx);
+            });
             self.table_state.update(cx, |_, cx| cx.notify());
             cx.notify();
         }

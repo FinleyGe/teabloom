@@ -818,7 +818,7 @@ impl EvalValue {
                 if n.is_finite()
                     && n.fract() == 0.0
                     && *n >= i64::MIN as f64
-                    && *n <= i64::MAX as f64 =>
+                    && *n < (i64::MAX as f64) =>
             {
                 Ok(*n as i64)
             }
@@ -967,15 +967,19 @@ fn eval_binary(
         BinaryOp::Add => match (&lv, &rv) {
             (EvalValue::Date(d), EvalValue::Number(_)) => {
                 let days = rv.as_i64_exact("+")?;
+                let delta = Duration::try_days(days)
+                    .ok_or_else(|| "date overflow in `+`".to_string())?;
                 let next = d
-                    .checked_add_signed(Duration::days(days))
+                    .checked_add_signed(delta)
                     .ok_or_else(|| "date overflow in `+`".to_string())?;
                 Ok(EvalValue::Date(next))
             }
             (EvalValue::DateTime(dt), EvalValue::Number(_)) => {
                 let days = rv.as_i64_exact("+")?;
+                let delta = Duration::try_days(days)
+                    .ok_or_else(|| "datetime overflow in `+`".to_string())?;
                 let next = dt
-                    .checked_add_signed(Duration::days(days))
+                    .checked_add_signed(delta)
                     .ok_or_else(|| "datetime overflow in `+`".to_string())?;
                 Ok(EvalValue::DateTime(next))
             }
@@ -996,15 +1000,19 @@ fn eval_binary(
         BinaryOp::Sub => match (&lv, &rv) {
             (EvalValue::Date(d), EvalValue::Number(_)) => {
                 let days = rv.as_i64_exact("-")?;
+                let delta = Duration::try_days(days)
+                    .ok_or_else(|| "date overflow in `-`".to_string())?;
                 let next = d
-                    .checked_sub_signed(Duration::days(days))
+                    .checked_sub_signed(delta)
                     .ok_or_else(|| "date overflow in `-`".to_string())?;
                 Ok(EvalValue::Date(next))
             }
             (EvalValue::DateTime(dt), EvalValue::Number(_)) => {
                 let days = rv.as_i64_exact("-")?;
+                let delta = Duration::try_days(days)
+                    .ok_or_else(|| "datetime overflow in `-`".to_string())?;
                 let next = dt
-                    .checked_sub_signed(Duration::days(days))
+                    .checked_sub_signed(delta)
                     .ok_or_else(|| "datetime overflow in `-`".to_string())?;
                 Ok(EvalValue::DateTime(next))
             }
@@ -1152,16 +1160,20 @@ fn eval_call(
         "startofweek" => {
             let d = optional_date_arg(name, &evaluated, ctx)?;
             let offset = i64::from(d.weekday().num_days_from_monday());
+            let delta = Duration::try_days(offset)
+                .ok_or_else(|| "date underflow in `startOfWeek`".to_string())?;
             let monday = d
-                .checked_sub_signed(Duration::days(offset))
+                .checked_sub_signed(delta)
                 .ok_or_else(|| "date underflow in `startOfWeek`".to_string())?;
             Ok(EvalValue::Date(monday))
         }
         "endofweek" => {
             let d = optional_date_arg(name, &evaluated, ctx)?;
             let offset = i64::from(6 - d.weekday().num_days_from_monday());
+            let delta = Duration::try_days(offset)
+                .ok_or_else(|| "date overflow in `endOfWeek`".to_string())?;
             let sunday = d
-                .checked_add_signed(Duration::days(offset))
+                .checked_add_signed(delta)
                 .ok_or_else(|| "date overflow in `endOfWeek`".to_string())?;
             Ok(EvalValue::Date(sunday))
         }
@@ -1256,6 +1268,9 @@ fn eval_call(
             };
             let factor = 10f64.powi(digits);
             let out = (n * factor).round() / factor;
+            if !out.is_finite() {
+                return Err("numeric overflow in `round`".to_string());
+            }
             Ok(EvalValue::Number(if out == 0.0 { 0.0 } else { out }))
         }
         "floor" => {
@@ -1347,14 +1362,19 @@ fn add_date_unit(
     unit: &str,
 ) -> std::result::Result<NaiveDate, String> {
     match unit {
-        "day" | "days" | "d" => base
-            .checked_add_signed(Duration::days(amount))
-            .ok_or_else(|| "date overflow in `dateAdd`".to_string()),
+        "day" | "days" | "d" => {
+            let delta = Duration::try_days(amount)
+                .ok_or_else(|| "date overflow in `dateAdd`".to_string())?;
+            base.checked_add_signed(delta)
+                .ok_or_else(|| "date overflow in `dateAdd`".to_string())
+        }
         "week" | "weeks" | "w" => {
             let days = amount
                 .checked_mul(7)
                 .ok_or_else(|| "week overflow in `dateAdd`".to_string())?;
-            base.checked_add_signed(Duration::days(days))
+            let delta = Duration::try_days(days)
+                .ok_or_else(|| "date overflow in `dateAdd`".to_string())?;
+            base.checked_add_signed(delta)
                 .ok_or_else(|| "date overflow in `dateAdd`".to_string())
         }
         "month" | "months" | "m" => add_months_clamped(base, amount),
@@ -1478,7 +1498,7 @@ fn coerce_eval_value_for_column(
                 if n.is_finite()
                     && n.fract() == 0.0
                     && n >= i64::MIN as f64
-                    && n <= i64::MAX as f64 =>
+                    && n < (i64::MAX as f64) =>
             {
                 Ok(CellValue::Integer(n as i64))
             }
@@ -1983,26 +2003,43 @@ mod tests {
         );
 
         // Overflow, modulo by zero, fractional day addition return explicit Err (never panic)
-        assert!(
-            evaluate_default_formula_with_context(
-                "d",
-                ColType::Date,
-                &opts,
-                "dateAdd(today(), 999999999, 'year')",
-                leap_ctx
-            )
-            .is_err()
-        );
+        for expr in [
+            "dateAdd(today(), 999999999, 'year')",
+            "today() + 1000000000000",
+            "today() - 1000000000000",
+            "now() + 1000000000000",
+            "now() - 1000000000000",
+            "dateAdd(today(), 1000000000000, 'day')",
+            "dateAdd(today(), 100000000000, 'week')",
+            "today() + 1.5",
+            "today() + 9223372036854775808",
+        ] {
+            assert!(
+                evaluate_default_formula_with_context("d", ColType::Date, &opts, expr, leap_ctx)
+                    .is_err(),
+                "expected explicit error (no panic) for `{expr}`"
+            );
+        }
         assert!(
             evaluate_default_formula_with_context("n", ColType::Number, &opts, "5 % 0", leap_ctx)
                 .is_err()
         );
         assert!(
             evaluate_default_formula_with_context(
-                "d",
-                ColType::Date,
+                "n",
+                ColType::Number,
                 &opts,
-                "today() + 1.5",
+                "round(1e308, 12)",
+                leap_ctx
+            )
+            .is_err()
+        );
+        assert!(
+            evaluate_default_formula_with_context(
+                "i",
+                ColType::Integer,
+                &opts,
+                "9223372036854775808",
                 leap_ctx
             )
             .is_err()
