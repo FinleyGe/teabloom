@@ -18,8 +18,9 @@ use crate::error::{CoreError, Result};
 #[cfg(feature = "native")]
 use crate::model::{FormulaError, RowData, validate_and_normalize_url};
 use crate::model::{
-    CellValue, ColId, ColType, ColumnOptions, ColumnSchema, MAX_DEFAULT_FORMULA_LEN, RowId,
-    TableSchema, supports_default_formula,
+    CellValue, ColId, ColType, ColumnOptions, ColumnSchema, MAX_DEFAULT_FORMULA_LEN,
+    MAX_TRIGGER_FORMULA_LEN, RowId, TableSchema, supports_default_formula,
+    supports_trigger_formula,
 };
 use crate::tree::TableSnapshot;
 
@@ -29,6 +30,7 @@ pub const QUICKJS_STACK_LIMIT_BYTES: usize = 256 * 1024;
 pub const QUICKJS_MEMORY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_DESCENDANT_DEPTH: usize = 64;
 pub const MAX_DESCENDANTS_PER_ROW: usize = 10_000;
+pub const MAX_TRIGGER_CASCADE_DEPTH: usize = 32;
 
 /// Explicit per-evaluation clock injected into QuickJS formula jobs so `today()` and `now()`
 /// never read ambient `new Date()` or leak global state across jobs on the shared worker.
@@ -176,6 +178,76 @@ pub fn validate_default_formula_static(
                     expected: "row-context-free default formula".to_string(),
                     detail: format!(
                         "`default_formula` cannot reference `{ident}` (no row context at row creation)"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Pure synchronous structural validation for `ColumnOptions.trigger_formula` (no QuickJS runtime).
+///
+/// Checks supported editable physical `ColType`, non-empty expression, max byte length,
+/// rejects watching self in `trigger_watch_columns`, and rejects tree/ref helpers
+/// (`children`, `parent`, `descendants`, `ref`) that do not exist in trigger context.
+pub fn validate_trigger_formula_static(
+    column_name: &str,
+    col_type: ColType,
+    expr: &str,
+    watch_columns: &[String],
+) -> Result<()> {
+    if !supports_trigger_formula(col_type) {
+        return Err(CoreError::InvalidValue {
+            column: column_name.to_string(),
+            expected: "editable physical column type supporting trigger_formula".to_string(),
+            detail: format!(
+                "`trigger_formula` is not supported on `{}` column `{column_name}`",
+                col_type.as_str()
+            ),
+        });
+    }
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidValue {
+            column: column_name.to_string(),
+            expected: "non-empty trigger formula".to_string(),
+            detail: "trigger formula cannot be empty".to_string(),
+        });
+    }
+    if trimmed.len() > MAX_TRIGGER_FORMULA_LEN {
+        return Err(CoreError::InvalidValue {
+            column: column_name.to_string(),
+            expected: format!("formula length <= {MAX_TRIGGER_FORMULA_LEN} bytes"),
+            detail: format!("trigger formula is too long ({} bytes)", trimmed.len()),
+        });
+    }
+    for watched in watch_columns {
+        if watched == column_name {
+            return Err(CoreError::InvalidValue {
+                column: column_name.to_string(),
+                expected: "trigger_watch_columns without self-reference".to_string(),
+                detail: format!(
+                    "column `{column_name}` cannot watch itself in `trigger_watch_columns`"
+                ),
+            });
+        }
+    }
+    let tokens = tokenize_js(trimmed);
+    for (idx, tok) in tokens.iter().enumerate() {
+        if let JsToken::Ident(ident) = tok
+            && matches!(
+                ident.as_str(),
+                "children" | "parent" | "descendants" | "ref"
+            )
+        {
+            let preceded_by_dot = idx > 0 && tokens[idx - 1] == JsToken::Dot;
+            if !preceded_by_dot {
+                return Err(CoreError::InvalidValue {
+                    column: column_name.to_string(),
+                    expected: "single-row physical trigger formula".to_string(),
+                    detail: format!(
+                        "`trigger_formula` cannot reference `{ident}` (only `row`, `old`, `value` and date/math helpers are available)"
                     ),
                 });
             }
@@ -517,6 +589,14 @@ function __teabloom_compile_default(expr) {
     }
 }
 
+function __teabloom_compile_trigger(expr) {
+    try {
+        return new Function("row", "old", "value", "return (\n" + expr + "\n);");
+    } catch (e1) {
+        return new Function("row", "old", "value", expr);
+    }
+}
+
 function __teabloom_set_clock(localDate, localDateTime) {
     globalThis.__teabloom_clock = Object.freeze({
         localDate: localDate,
@@ -708,6 +788,205 @@ impl FormulaPlan {
             tree_aggregating,
         })
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct TriggerColPlan {
+    pub col_id: ColId,
+    pub name: String,
+    pub col_type: ColType,
+    pub options: ColumnOptions,
+    pub expr: String,
+    pub watch_columns: Vec<String>,
+    pub trigger_on_create: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TriggerPlan {
+    /// Physical columns with `trigger_formula` ordered topologically (upstream before downstream).
+    pub ordered: Vec<TriggerColPlan>,
+}
+
+impl TriggerPlan {
+    /// Validate all trigger formulas in `schema` (watch-column existence, no self-watch, no
+    /// virtual/formula column references in `row.*` / `old.*`, and static DAG acyclicity) and
+    /// return the topological execution order.
+    pub fn build(schema: &TableSchema) -> Result<Self> {
+        let mut trigger_cols: Vec<&ColumnSchema> = Vec::new();
+        for col in &schema.columns {
+            if col.options.has_trigger_formula() {
+                if col.is_virtual() || !supports_trigger_formula(col.col_type) {
+                    return Err(CoreError::InvalidValue {
+                        column: col.name.clone(),
+                        expected: "editable physical column type supporting trigger_formula"
+                            .to_string(),
+                        detail: format!(
+                            "`trigger_formula` is not supported on `{}` column `{}`",
+                            col.col_type.as_str(),
+                            col.name
+                        ),
+                    });
+                }
+                trigger_cols.push(col);
+            }
+        }
+        if trigger_cols.is_empty() {
+            return Ok(Self {
+                ordered: Vec::new(),
+            });
+        }
+
+        let all_col_names: HashSet<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+        let virtual_col_names: HashSet<&str> = schema
+            .columns
+            .iter()
+            .filter(|c| c.is_virtual())
+            .map(|c| c.name.as_str())
+            .collect();
+        let trigger_names: HashSet<&str> = trigger_cols.iter().map(|c| c.name.as_str()).collect();
+
+        let mut edges: HashMap<String, Vec<String>> = HashMap::new();
+        let mut indegree: HashMap<String, usize> = HashMap::new();
+        for col in &trigger_cols {
+            edges.entry(col.name.clone()).or_default();
+            indegree.insert(col.name.clone(), 0);
+        }
+
+        for col in &trigger_cols {
+            let expr = col.options.trigger_formula.as_deref().unwrap_or("").trim();
+            validate_trigger_formula_static(
+                &col.name,
+                col.col_type,
+                expr,
+                &col.options.trigger_watch_columns,
+            )?;
+
+            let mut upstream: HashSet<String> = HashSet::new();
+
+            for watched in &col.options.trigger_watch_columns {
+                let Some(watched_col) = schema.column_by_name(watched) else {
+                    return Err(CoreError::UnknownColumn {
+                        table: schema.name.clone(),
+                        column: watched.clone(),
+                    });
+                };
+                if watched_col.is_virtual() {
+                    return Err(CoreError::InvalidValue {
+                        column: col.name.clone(),
+                        expected: "writable physical column in trigger_watch_columns".to_string(),
+                        detail: format!(
+                            "trigger on `{}` cannot watch virtual/read-only column `{watched}`",
+                            col.name
+                        ),
+                    });
+                }
+                if trigger_names.contains(watched.as_str()) && watched != &col.name {
+                    upstream.insert(watched.clone());
+                }
+            }
+
+            let deps = analyze_formula_deps(expr, &all_col_names);
+            for rdep in &deps.row_cols {
+                if virtual_col_names.contains(rdep.as_str()) {
+                    return Err(CoreError::InvalidValue {
+                        column: col.name.clone(),
+                        expected: "physical column reference in trigger_formula".to_string(),
+                        detail: format!(
+                            "trigger on `{}` cannot reference virtual column `row.{rdep}`",
+                            col.name
+                        ),
+                    });
+                }
+                if rdep != &col.name && trigger_names.contains(rdep.as_str()) {
+                    upstream.insert(rdep.clone());
+                }
+            }
+
+            for odep in extract_old_member_cols(expr) {
+                if virtual_col_names.contains(odep.as_str()) {
+                    return Err(CoreError::InvalidValue {
+                        column: col.name.clone(),
+                        expected: "physical column reference in trigger_formula".to_string(),
+                        detail: format!(
+                            "trigger on `{}` cannot reference virtual column `old.{odep}`",
+                            col.name
+                        ),
+                    });
+                }
+            }
+
+            for u in upstream {
+                edges.entry(u).or_default().push(col.name.clone());
+                *indegree.entry(col.name.clone()).or_insert(0) += 1;
+            }
+        }
+
+        // Deterministic Kahn's topological sort
+        let mut queue: VecDeque<String> = trigger_cols
+            .iter()
+            .filter(|c| indegree.get(&c.name).copied().unwrap_or(0) == 0)
+            .map(|c| c.name.clone())
+            .collect();
+
+        let mut sorted_names = Vec::with_capacity(trigger_cols.len());
+        while let Some(name) = queue.pop_front() {
+            sorted_names.push(name.clone());
+            if let Some(nexts) = edges.get(&name) {
+                for nxt in nexts {
+                    if let Some(deg) = indegree.get_mut(nxt) {
+                        *deg = deg.saturating_sub(1);
+                        if *deg == 0 {
+                            queue.push_back(nxt.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        if sorted_names.len() < trigger_cols.len() {
+            let cycle = find_cycle_path(&edges, &indegree);
+            return Err(CoreError::FormulaCycle(cycle));
+        }
+
+        let ordered = sorted_names
+            .into_iter()
+            .filter_map(|name| {
+                let col = schema.column_by_name(&name)?;
+                let expr = col.options.trigger_formula.as_deref()?.trim().to_string();
+                let mut watch_columns: Vec<String> = Vec::new();
+                for w in &col.options.trigger_watch_columns {
+                    if !watch_columns.contains(w) {
+                        watch_columns.push(w.clone());
+                    }
+                }
+                Some(TriggerColPlan {
+                    col_id: col.id,
+                    name: col.name.clone(),
+                    col_type: col.col_type,
+                    options: col.options.clone(),
+                    expr,
+                    watch_columns,
+                    trigger_on_create: col.options.trigger_on_create,
+                })
+            })
+            .collect();
+
+        Ok(Self { ordered })
+    }
+}
+
+fn extract_old_member_cols(expr: &str) -> HashSet<String> {
+    let tokens = tokenize_js(expr);
+    let mut cols = HashSet::new();
+    for (i, tok) in tokens.iter().enumerate() {
+        if let JsToken::Ident(ident) = tok
+            && ident == "old"
+            && let Some(prop) = extract_member_after(&tokens, i)
+        {
+            cols.insert(prop);
+        }
+    }
+    cols
 }
 
 fn find_cycle_path(
@@ -1239,6 +1518,19 @@ struct EvalDefaultFormulaRequest {
     reply: mpsc::Sender<Result<CellValue>>,
 }
 
+struct EvalTriggerFormulaRequest {
+    column_name: String,
+    col_type: ColType,
+    options: ColumnOptions,
+    expr: String,
+    row: BTreeMap<String, CellValue>,
+    old: Option<BTreeMap<String, CellValue>>,
+    value: CellValue,
+    clock: FormulaClock,
+    cell_timeout_ms: u64,
+    reply: mpsc::Sender<Result<CellValue>>,
+}
+
 struct SyntaxCheckRequest {
     expr: String,
     reply: mpsc::Sender<std::result::Result<(), String>>,
@@ -1250,6 +1542,7 @@ type EvalBatchReply = mpsc::Sender<Result<ComputedMap>>;
 enum WorkerJob {
     EvalBatch(Box<EvalBatchRequest>),
     EvalDefaultFormula(Box<EvalDefaultFormulaRequest>),
+    EvalTriggerFormula(Box<EvalTriggerFormulaRequest>),
     CheckSyntax(SyntaxCheckRequest),
 }
 
@@ -1557,6 +1850,241 @@ impl FormulaEngine {
         }
     }
 
+    /// Evaluate a single column `trigger_formula` via QuickJS using read-only `row`, `old`
+    /// (`None` -> JS `null` on create), `value` (target column's previous value), and `clock`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_trigger_formula(
+        &self,
+        column_name: &str,
+        col_type: ColType,
+        options: &ColumnOptions,
+        expr: &str,
+        row: &BTreeMap<String, CellValue>,
+        old: Option<&BTreeMap<String, CellValue>>,
+        value: &CellValue,
+        clock: &FormulaClock,
+    ) -> Result<CellValue> {
+        validate_trigger_formula_static(
+            column_name,
+            col_type,
+            expr,
+            &options.trigger_watch_columns,
+        )?;
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(WorkerJob::EvalTriggerFormula(Box::new(
+                EvalTriggerFormulaRequest {
+                    column_name: column_name.to_string(),
+                    col_type,
+                    options: options.clone(),
+                    expr: expr.trim().to_string(),
+                    row: row.clone(),
+                    old: old.cloned(),
+                    value: value.clone(),
+                    clock: clock.clone(),
+                    cell_timeout_ms: self.cell_timeout_ms,
+                    reply: reply_tx,
+                },
+            )))
+            .map_err(|_| CoreError::FormulaError {
+                column: column_name.to_string(),
+                detail: "QuickJS worker thread terminated".to_string(),
+            })?;
+        reply_rx.recv().map_err(|_| CoreError::FormulaError {
+            column: column_name.to_string(),
+            detail: "QuickJS worker failed to respond".to_string(),
+        })?
+    }
+
+    /// Run one topological pass of `trigger_on_create` formulas on a newly created row (after
+    /// `apply_configured_column_defaults`). Explicitly supplied keys in `explicit_keys` always win
+    /// and are never overwritten. Runtime errors/timeouts degrade safely with a warning log.
+    pub fn apply_trigger_formulas_for_create(
+        &self,
+        schema: &TableSchema,
+        values: &mut BTreeMap<String, CellValue>,
+        explicit_keys: &HashSet<String>,
+        clock: &FormulaClock,
+    ) {
+        let plan = match TriggerPlan::build(schema) {
+            Ok(p) => p,
+            Err(err) => {
+                tracing::warn!(
+                    table = %schema.name,
+                    error = %err,
+                    "failed to build TriggerPlan during row create; skipping triggers"
+                );
+                return;
+            }
+        };
+        if plan.ordered.is_empty() {
+            return;
+        }
+
+        let mut current_row = BTreeMap::new();
+        for col in &schema.columns {
+            if col.is_virtual() {
+                continue;
+            }
+            let val = values.get(&col.name).cloned().unwrap_or(CellValue::Null);
+            current_row.insert(col.name.clone(), val);
+        }
+
+        let mut eval_count = 0usize;
+        for col_plan in &plan.ordered {
+            if eval_count >= MAX_TRIGGER_CASCADE_DEPTH {
+                tracing::warn!(
+                    table = %schema.name,
+                    limit = MAX_TRIGGER_CASCADE_DEPTH,
+                    "trigger cascade depth limit reached during create"
+                );
+                break;
+            }
+            if !col_plan.trigger_on_create || explicit_keys.contains(&col_plan.name) {
+                continue;
+            }
+            let cur_val = current_row
+                .get(&col_plan.name)
+                .cloned()
+                .unwrap_or(CellValue::Null);
+            eval_count += 1;
+            match self.evaluate_trigger_formula(
+                &col_plan.name,
+                col_plan.col_type,
+                &col_plan.options,
+                &col_plan.expr,
+                &current_row,
+                None,
+                &cur_val,
+                clock,
+            ) {
+                Ok(new_val) => {
+                    if new_val != cur_val {
+                        current_row.insert(col_plan.name.clone(), new_val.clone());
+                        values.insert(col_plan.name.clone(), new_val);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        table = %schema.name,
+                        column = %col_plan.name,
+                        formula = %col_plan.expr,
+                        error = %err,
+                        "trigger_formula evaluation failed during row create; degrading safely"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Run one topological pass of `trigger_formula` evaluations on an updated row.
+    ///
+    /// - `old_row` holds the pre-update physical column values.
+    /// - `effective_patch` starts with the explicit user patch and receives any triggered writes.
+    /// - Keys in `explicit_keys` always win and are never overwritten by triggers.
+    /// - Runtime errors/timeouts degrade safely (logged as warning, skipped without aborting the
+    ///   main write).
+    pub fn apply_trigger_formulas_for_update(
+        &self,
+        schema: &TableSchema,
+        old_row: &BTreeMap<String, CellValue>,
+        effective_patch: &mut BTreeMap<String, CellValue>,
+        explicit_keys: &HashSet<String>,
+        clock: &FormulaClock,
+    ) {
+        let plan = match TriggerPlan::build(schema) {
+            Ok(p) => p,
+            Err(err) => {
+                tracing::warn!(
+                    table = %schema.name,
+                    error = %err,
+                    "failed to build TriggerPlan during row update; skipping triggers"
+                );
+                return;
+            }
+        };
+        if plan.ordered.is_empty() {
+            return;
+        }
+
+        let mut old_physical = BTreeMap::new();
+        for col in &schema.columns {
+            if col.is_virtual() {
+                continue;
+            }
+            let val = old_row.get(&col.name).cloned().unwrap_or(CellValue::Null);
+            old_physical.insert(col.name.clone(), val);
+        }
+
+        let mut current_row = old_physical.clone();
+        let mut changed_cols: HashSet<String> = HashSet::new();
+        for (col_name, new_val) in effective_patch.iter() {
+            if let Some(old_val) = old_physical.get(col_name) {
+                current_row.insert(col_name.clone(), new_val.clone());
+                if new_val != old_val {
+                    changed_cols.insert(col_name.clone());
+                }
+            }
+        }
+        if changed_cols.is_empty() {
+            return;
+        }
+
+        let mut eval_count = 0usize;
+        for col_plan in &plan.ordered {
+            if eval_count >= MAX_TRIGGER_CASCADE_DEPTH {
+                tracing::warn!(
+                    table = %schema.name,
+                    limit = MAX_TRIGGER_CASCADE_DEPTH,
+                    "trigger cascade depth limit reached during update"
+                );
+                break;
+            }
+            if explicit_keys.contains(&col_plan.name) {
+                continue;
+            }
+            if !col_plan
+                .watch_columns
+                .iter()
+                .any(|w| changed_cols.contains(w))
+            {
+                continue;
+            }
+            let old_val = old_physical
+                .get(&col_plan.name)
+                .cloned()
+                .unwrap_or(CellValue::Null);
+            eval_count += 1;
+            match self.evaluate_trigger_formula(
+                &col_plan.name,
+                col_plan.col_type,
+                &col_plan.options,
+                &col_plan.expr,
+                &current_row,
+                Some(&old_physical),
+                &old_val,
+                clock,
+            ) {
+                Ok(new_val) => {
+                    if new_val != old_val {
+                        current_row.insert(col_plan.name.clone(), new_val.clone());
+                        effective_patch.insert(col_plan.name.clone(), new_val);
+                        changed_cols.insert(col_plan.name.clone());
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        table = %schema.name,
+                        column = %col_plan.name,
+                        formula = %col_plan.expr,
+                        error = %err,
+                        "trigger_formula evaluation failed during row update; degrading safely"
+                    );
+                }
+            }
+        }
+    }
+
     /// Validate syntax, check DAG acyclicity, and dry-run a candidate formula column on sample rows.
     pub fn validate_and_dry_run(
         &self,
@@ -1749,6 +2277,10 @@ fn run_quickjs_worker(rx: mpsc::Receiver<WorkerJob>) {
             }
             WorkerJob::EvalDefaultFormula(req) => {
                 let res = eval_default_formula_in_worker(&mut state, *req);
+                let _ = res.1.send(res.0);
+            }
+            WorkerJob::EvalTriggerFormula(req) => {
+                let res = eval_trigger_formula_in_worker(&mut state, *req);
                 let _ = res.1.send(res.0);
             }
         }
@@ -1981,14 +2513,219 @@ fn coerce_default_js_value(
                 detail: format!("formula evaluated to `{other:?}`, expected string array"),
             }),
         },
+        ColType::Reference => match val {
+            DefaultJsValue::Integer(i) => Ok(CellValue::Integer(i)),
+            DefaultJsValue::Number(n)
+                if n.fract() == 0.0 && n >= i64::MIN as f64 && n <= i64::MAX as f64 =>
+            {
+                Ok(CellValue::Integer(n as i64))
+            }
+            other => Err(CoreError::InvalidValue {
+                column: column_name.to_string(),
+                expected: "reference row ID integer or null".to_string(),
+                detail: format!("formula evaluated to `{other:?}`, expected integer row ID"),
+            }),
+        },
         _ => Err(CoreError::InvalidValue {
             column: column_name.to_string(),
-            expected: "column type supporting default_formula".to_string(),
+            expected: "column type supporting formula".to_string(),
             detail: format!(
-                "`default_formula` is not supported on `{}` column `{column_name}`",
+                "formula is not supported on `{}` column `{column_name}`",
                 col_type.as_str()
             ),
         }),
+    }
+}
+
+fn eval_trigger_formula_in_worker(
+    state: &mut WorkerState,
+    req: EvalTriggerFormulaRequest,
+) -> (Result<CellValue>, mpsc::Sender<Result<CellValue>>) {
+    let EvalTriggerFormulaRequest {
+        column_name,
+        col_type,
+        options,
+        expr,
+        row,
+        old,
+        value,
+        clock,
+        cell_timeout_ms,
+        reply,
+    } = req;
+
+    if let Err(msg) = state.set_clock(&clock) {
+        return (
+            Err(CoreError::FormulaError {
+                column: column_name,
+                detail: msg,
+            }),
+            reply,
+        );
+    }
+
+    let eval_res: std::result::Result<DefaultJsValue, (CoreError, bool)> = state.context.with(|ctx| {
+        state.deadline_ms.store(0, AtomicOrdering::Relaxed);
+        let compile_fn: Function = ctx
+            .globals()
+            .get("__teabloom_compile_trigger")
+            .map_err(|e| {
+                (
+                    CoreError::FormulaError {
+                        column: column_name.clone(),
+                        detail: e.to_string(),
+                    },
+                    false,
+                )
+            })?;
+        let compiled = compile_fn
+            .call::<_, Function>((expr.as_str(),))
+            .catch(&ctx)
+            .map_err(|e| {
+                (
+                    CoreError::InvalidValue {
+                        column: column_name.clone(),
+                        expected: "valid JS trigger formula".to_string(),
+                        detail: format_caught_error(&e),
+                    },
+                    false,
+                )
+            })?;
+
+        let freeze_fn: Function = ctx.globals().get("__teabloom_freeze").map_err(|e| {
+            (
+                CoreError::FormulaError {
+                    column: column_name.clone(),
+                    detail: e.to_string(),
+                },
+                false,
+            )
+        })?;
+
+        let build_frozen_map = |map: &BTreeMap<String, CellValue>| -> std::result::Result<JsValue<'_>, (CoreError, bool)> {
+            let obj = Object::new(ctx.clone()).map_err(|e| {
+                (
+                    CoreError::FormulaError {
+                        column: column_name.clone(),
+                        detail: e.to_string(),
+                    },
+                    false,
+                )
+            })?;
+            for (k, v) in map {
+                let js_v = cell_to_js_value(&ctx, v).map_err(|e| {
+                    (
+                        CoreError::FormulaError {
+                            column: column_name.clone(),
+                            detail: e,
+                        },
+                        false,
+                    )
+                })?;
+                obj.set(k.as_str(), js_v).map_err(|e| {
+                    (
+                        CoreError::FormulaError {
+                            column: column_name.clone(),
+                            detail: e.to_string(),
+                        },
+                        false,
+                    )
+                })?;
+            }
+            freeze_fn.call::<_, JsValue>((obj,)).map_err(|e| {
+                (
+                    CoreError::FormulaError {
+                        column: column_name.clone(),
+                        detail: e.to_string(),
+                    },
+                    false,
+                )
+            })
+        };
+
+        let js_row = build_frozen_map(&row)?;
+        let js_old = match &old {
+            Some(old_map) => build_frozen_map(old_map)?,
+            None => JsValue::new_null(ctx.clone()),
+        };
+        let js_value = cell_to_js_value(&ctx, &value).map_err(|e| {
+            (
+                CoreError::FormulaError {
+                    column: column_name.clone(),
+                    detail: e,
+                },
+                false,
+            )
+        })?;
+
+        let deadline = state.now_ms().saturating_add(cell_timeout_ms).max(1);
+        state.deadline_ms.store(deadline, AtomicOrdering::Relaxed);
+        let call_result = compiled
+            .call::<_, JsValue>((js_row, js_old, js_value))
+            .catch(&ctx);
+        let timed_out = state.now_ms() >= deadline;
+        state.deadline_ms.store(0, AtomicOrdering::Relaxed);
+
+        match call_result {
+            Ok(val) => extract_default_js_value(val).map_err(|e| {
+                (
+                    CoreError::InvalidValue {
+                        column: column_name.clone(),
+                        expected: col_type.as_str().to_string(),
+                        detail: e,
+                    },
+                    false,
+                )
+            }),
+            Err(caught) => {
+                let msg = format_caught_error(&caught);
+                let lower = msg.to_lowercase();
+                if timed_out || lower.contains("interrupted") {
+                    Err((
+                        CoreError::FormulaError {
+                            column: column_name.clone(),
+                            detail: format!("trigger formula timed out (> {cell_timeout_ms}ms)"),
+                        },
+                        false,
+                    ))
+                } else if lower.contains("out of memory") {
+                    Err((
+                        CoreError::FormulaError {
+                            column: column_name.clone(),
+                            detail: "trigger formula exceeded memory limit".to_string(),
+                        },
+                        true,
+                    ))
+                } else {
+                    Err((
+                        CoreError::InvalidValue {
+                            column: column_name.clone(),
+                            expected: "valid JS trigger formula".to_string(),
+                            detail: msg,
+                        },
+                        false,
+                    ))
+                }
+            }
+        }
+    });
+
+    match eval_res {
+        Ok(js_val) => {
+            state.clear_clock();
+            state.runtime.run_gc();
+            let coerced = coerce_default_js_value(&column_name, col_type, &options, js_val);
+            (coerced, reply)
+        }
+        Err((err, reset_needed)) => {
+            if reset_needed {
+                state.reset();
+            } else {
+                state.clear_clock();
+                state.runtime.run_gc();
+            }
+            (Err(err), reply)
+        }
     }
 }
 
@@ -2793,6 +3530,46 @@ impl FormulaEngine {
                 values.insert(col.name.clone(), val);
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_trigger_formula(
+        &self,
+        column_name: &str,
+        col_type: ColType,
+        options: &ColumnOptions,
+        expr: &str,
+        _row: &BTreeMap<String, CellValue>,
+        _old: Option<&BTreeMap<String, CellValue>>,
+        _value: &CellValue,
+        _clock: &FormulaClock,
+    ) -> Result<CellValue> {
+        validate_trigger_formula_static(
+            column_name,
+            col_type,
+            expr,
+            &options.trigger_watch_columns,
+        )?;
+        Ok(CellValue::Null)
+    }
+
+    pub fn apply_trigger_formulas_for_create(
+        &self,
+        _schema: &TableSchema,
+        _values: &mut BTreeMap<String, CellValue>,
+        _explicit_keys: &HashSet<String>,
+        _clock: &FormulaClock,
+    ) {
+    }
+
+    pub fn apply_trigger_formulas_for_update(
+        &self,
+        _schema: &TableSchema,
+        _old_row: &BTreeMap<String, CellValue>,
+        _effective_patch: &mut BTreeMap<String, CellValue>,
+        _explicit_keys: &HashSet<String>,
+        _clock: &FormulaClock,
+    ) {
     }
 
     pub fn validate_and_dry_run(
@@ -3902,5 +4679,158 @@ mod tests {
                 .unwrap(),
             CellValue::Integer(3)
         );
+    }
+
+    #[test]
+    fn trigger_plan_dag_cycle_and_validation() {
+        let mut schema = TableSchema {
+            id: 1,
+            name: "tasks".into(),
+            display_name: "Tasks".into(),
+            tree_enabled: true,
+            primary_col_id: Some(1),
+            columns: vec![
+                ColumnSchema {
+                    id: 1,
+                    table_id: 1,
+                    name: "status".into(),
+                    display_name: "Status".into(),
+                    col_type: ColType::SingleSelect,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 1,
+                    options: ColumnOptions {
+                        choices: vec![
+                            crate::model::SelectOption::new("Todo", None),
+                            crate::model::SelectOption::new("Done", None),
+                        ],
+                        ..Default::default()
+                    },
+                    width_px: 120.0,
+                    position: 0,
+                },
+                ColumnSchema {
+                    id: 2,
+                    table_id: 1,
+                    name: "finish_date".into(),
+                    display_name: "Finish Date".into(),
+                    col_type: ColType::Date,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 1,
+                    options: ColumnOptions {
+                        trigger_formula: Some(
+                            "row.status === 'Done' ? (value ?? today()) : value".into(),
+                        ),
+                        trigger_watch_columns: vec!["status".into()],
+                        trigger_on_create: true,
+                        ..Default::default()
+                    },
+                    width_px: 120.0,
+                    position: 1,
+                },
+                ColumnSchema {
+                    id: 3,
+                    table_id: 1,
+                    name: "summary".into(),
+                    display_name: "Summary".into(),
+                    col_type: ColType::Text,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 1,
+                    options: ColumnOptions {
+                        trigger_formula: Some(
+                            "row.finish_date ? concat('Done on ', row.finish_date) : old.summary"
+                                .into(),
+                        ),
+                        trigger_watch_columns: vec!["finish_date".into()],
+                        trigger_on_create: true,
+                        ..Default::default()
+                    },
+                    width_px: 160.0,
+                    position: 2,
+                },
+                ColumnSchema {
+                    id: 4,
+                    table_id: 1,
+                    name: "virt_calc".into(),
+                    display_name: "Calc".into(),
+                    col_type: ColType::Formula,
+                    is_formula: true,
+                    formula_expr: Some("1 + 1".into()),
+                    formula_version: 1,
+                    options: ColumnOptions::default(),
+                    width_px: 100.0,
+                    position: 3,
+                },
+            ],
+        };
+
+        // Valid topological DAG: finish_date before summary
+        let plan = TriggerPlan::build(&schema).expect("valid trigger DAG");
+        assert_eq!(
+            plan.ordered.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["finish_date", "summary"]
+        );
+
+        // Evaluate cascade update: status -> Done triggers finish_date -> summary in one pass
+        let engine = FormulaEngine::new();
+        let clock = FormulaClock::from_local_date(NaiveDate::from_ymd_opt(2026, 12, 28).unwrap());
+        let old_row = BTreeMap::from([
+            ("status".into(), CellValue::Text("Todo".into())),
+            ("finish_date".into(), CellValue::Null),
+            ("summary".into(), CellValue::Null),
+        ]);
+        let mut patch = BTreeMap::from([("status".into(), CellValue::Text("Done".into()))]);
+        let explicit = HashSet::from(["status".to_string()]);
+        engine.apply_trigger_formulas_for_update(&schema, &old_row, &mut patch, &explicit, &clock);
+        assert_eq!(
+            patch.get("finish_date"),
+            Some(&CellValue::Date(NaiveDate::from_ymd_opt(2026, 12, 28).unwrap()))
+        );
+        assert_eq!(
+            patch.get("summary"),
+            Some(&CellValue::Text("Done on 2026-12-28".into()))
+        );
+
+        // Explicit write wins: finish_date explicitly set is NOT overwritten by trigger
+        let custom_date = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let mut patch_explicit = BTreeMap::from([
+            ("status".into(), CellValue::Text("Done".into())),
+            ("finish_date".into(), CellValue::Date(custom_date)),
+        ]);
+        let explicit_both = HashSet::from(["status".to_string(), "finish_date".to_string()]);
+        engine.apply_trigger_formulas_for_update(
+            &schema,
+            &old_row,
+            &mut patch_explicit,
+            &explicit_both,
+            &clock,
+        );
+        assert_eq!(
+            patch_explicit.get("finish_date"),
+            Some(&CellValue::Date(custom_date))
+        );
+        // Downstream summary still sees the explicit finish_date!
+        assert_eq!(
+            patch_explicit.get("summary"),
+            Some(&CellValue::Text("Done on 2026-12-01".into()))
+        );
+
+        // Cycle rejection: status watches summary -> status -> finish_date -> summary -> status
+        let mut cyclic = schema.clone();
+        cyclic.columns[0].options.trigger_formula = Some("'Done'".into());
+        cyclic.columns[0].options.trigger_watch_columns = vec!["summary".into()];
+        let err = TriggerPlan::build(&cyclic).expect_err("must reject trigger cycle");
+        assert!(matches!(err, CoreError::FormulaCycle(_)));
+
+        // Virtual formula column reference rejected
+        let mut virt_ref = schema.clone();
+        virt_ref.columns[2].options.trigger_formula = Some("String(row.virt_calc)".into());
+        assert!(TriggerPlan::build(&virt_ref).is_err());
+
+        // Self-watch rejected
+        schema.columns[1].options.trigger_watch_columns = vec!["finish_date".into()];
+        assert!(TriggerPlan::build(&schema).is_err());
     }
 }

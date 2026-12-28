@@ -475,6 +475,10 @@ pub struct DeleteFormulaColumnResponse {
 // Row CRUD & Tree Operations
 // ===========================================================================
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CreateRowRequest {
     pub values: BTreeMap<String, CellValue>,
@@ -487,6 +491,9 @@ pub struct CreateRowRequest {
     /// caller's local calendar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_date: Option<String>,
+    /// When `true`, bypasses column trigger formulas (used by Undo/Redo & audit rollback).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skip_triggers: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -495,6 +502,13 @@ pub struct UpdateRowRequest {
     pub expected_row_version: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit: Option<AuditContext>,
+    /// Optional client local calendar date (`"YYYY-MM-DD"`) so server-side `today()` matches the
+    /// caller's local calendar during trigger evaluation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_date: Option<String>,
+    /// When `true`, bypasses column trigger formulas (used by Undo/Redo & audit rollback).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skip_triggers: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -507,6 +521,9 @@ pub struct AdjustNumericRequest {
     pub max_value: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit: Option<AuditContext>,
+    /// Optional client local calendar date (`"YYYY-MM-DD"`) for trigger formula `today()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_date: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -582,9 +599,12 @@ pub struct BatchWriteRowsRequest {
     pub ops: Vec<BatchRowOp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_override: Option<AuditContext>,
-    /// Optional client local calendar date (`"YYYY-MM-DD"`) for `today()` evaluation on `Create` ops.
+    /// Optional client local calendar date (`"YYYY-MM-DD"`) for `today()` evaluation on `Create` / `Update` ops.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_date: Option<String>,
+    /// When `true`, bypasses column trigger formulas (used by Undo/Redo).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skip_triggers: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -674,6 +694,38 @@ pub struct PreviewDefaultFormulaRequest {
 /// Response body for `POST /api/v1/tables/{table}/formulas/preview-default`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PreviewDefaultFormulaResponse {
+    pub value: CellValue,
+}
+
+fn default_cell_null() -> CellValue {
+    CellValue::Null
+}
+
+/// Request body for `POST /api/v1/tables/{table}/formulas/preview-trigger`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreviewTriggerFormulaRequest {
+    pub col_name: String,
+    pub col_type: ColType,
+    pub formula_expr: String,
+    #[serde(default)]
+    pub options: ColumnOptions,
+    /// Sample post-change physical row values (`row` in JS).
+    #[serde(default)]
+    pub sample_row: BTreeMap<String, CellValue>,
+    /// Sample pre-change physical row values (`old` in JS; `None` -> JS `null` for create preview).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_old: Option<BTreeMap<String, CellValue>>,
+    /// Sample current value of the target column (`value` in JS).
+    #[serde(default = "default_cell_null")]
+    pub sample_value: CellValue,
+    /// Optional client local calendar date (`"YYYY-MM-DD"`) so `today()` matches the caller's calendar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_date: Option<String>,
+}
+
+/// Response body for `POST /api/v1/tables/{table}/formulas/preview-trigger`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreviewTriggerFormulaResponse {
     pub value: CellValue,
 }
 
@@ -1178,6 +1230,7 @@ mod tests {
             sort_order: 1500.0,
             audit: Some(AuditContext::desktop_with_actor(Some("Finley"))),
             local_date: Some("2026-12-28".into()),
+            skip_triggers: false,
         };
         assert_eq!(
             serde_json::from_str::<CreateRowRequest>(&serde_json::to_string(&create_row).unwrap())

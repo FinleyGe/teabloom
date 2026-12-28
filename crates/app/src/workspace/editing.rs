@@ -9,7 +9,7 @@ use teabloom_core::{
 use crate::date_picker::{DatePickerState, parse_iso_date};
 use crate::delegate::{ActiveEdit, ActiveHeaderEdit, QuickAddRowDraft};
 use crate::i18n::current_locale;
-use crate::undo::UndoEntry;
+use crate::undo::{UndoEntry, build_row_undo_entry, diff_row_physical_values};
 
 use super::*;
 
@@ -1097,14 +1097,27 @@ impl WorkspaceView {
                         let same_table = this.active_table_name == target_table;
                         match res {
                             Ok(Ok(committed_row)) => {
-                                this.undo.record(
-                                    &target_table,
-                                    UndoEntry::RowFieldsEdit {
-                                        row_id: committed_row.id,
-                                        old_values,
-                                        new_values: changed_patch,
-                                    },
-                                );
+                                let (diff_old, diff_new) =
+                                    diff_row_physical_values(&schema, &prev_row, &committed_row);
+                                if !diff_old.is_empty() {
+                                    this.undo.record(
+                                        &target_table,
+                                        UndoEntry::RowFieldsEdit {
+                                            row_id: committed_row.id,
+                                            old_values: diff_old,
+                                            new_values: diff_new,
+                                        },
+                                    );
+                                } else {
+                                    this.undo.record(
+                                        &target_table,
+                                        UndoEntry::RowFieldsEdit {
+                                            row_id: committed_row.id,
+                                            old_values,
+                                            new_values: changed_patch,
+                                        },
+                                    );
+                                }
                                 if same_table {
                                     this.table_state.update(cx, |table, _| {
                                         table.delegate_mut().snapshot.upsert_row(committed_row);
@@ -1260,6 +1273,7 @@ impl WorkspaceView {
                 .await
         });
 
+        let schema_for_undo = write.schema;
         cx.spawn_in(window, async move |weak, cx| {
             let res = rx.await;
             let _ = weak.update_in(cx, |this, window, cx| {
@@ -1267,17 +1281,23 @@ impl WorkspaceView {
                 match res {
                     Ok(Ok(committed_row)) => {
                         let rid = committed_row.id;
-                        for (col_name, old_value, new_value) in undo_changes {
-                            if old_value != new_value {
-                                this.undo.record(
-                                    &target_table,
-                                    UndoEntry::CellEdit {
-                                        row_id: rid,
-                                        col_name,
-                                        old_value,
-                                        new_value,
-                                    },
-                                );
+                        if let Some(entry) =
+                            build_row_undo_entry(&schema_for_undo, &fallback_row, &committed_row)
+                        {
+                            this.undo.record(&target_table, entry);
+                        } else {
+                            for (col_name, old_value, new_value) in undo_changes {
+                                if old_value != new_value {
+                                    this.undo.record(
+                                        &target_table,
+                                        UndoEntry::CellEdit {
+                                            row_id: rid,
+                                            col_name,
+                                            old_value,
+                                            new_value,
+                                        },
+                                    );
+                                }
                             }
                         }
                         let (merged_for_ui, next_write) =
@@ -1370,6 +1390,7 @@ impl WorkspaceView {
                 let core = core.clone();
                 let target_table = schema.name.clone();
                 let col_c = col_name.clone();
+                let schema_for_undo = schema.clone();
                 let rx = self.tokio.spawn(async move {
                     core.adjust_numeric_with_schema(&schema, row_id, &col_c, delta, min_value, None)
                         .await
@@ -1380,17 +1401,23 @@ impl WorkspaceView {
                         match res {
                             Ok(Ok(row)) => {
                                 let rid = row.id;
-                                let new_value = row.get(&col_name).clone();
-                                if old_value != new_value {
-                                    this.undo.record(
-                                        &target_table,
-                                        UndoEntry::CellEdit {
-                                            row_id: rid,
-                                            col_name: col_name.clone(),
-                                            old_value: old_value.clone(),
-                                            new_value,
-                                        },
-                                    );
+                                if let Some(entry) =
+                                    build_row_undo_entry(&schema_for_undo, &prev_row, &row)
+                                {
+                                    this.undo.record(&target_table, entry);
+                                } else {
+                                    let new_value = row.get(&col_name).clone();
+                                    if old_value != new_value {
+                                        this.undo.record(
+                                            &target_table,
+                                            UndoEntry::CellEdit {
+                                                row_id: rid,
+                                                col_name: col_name.clone(),
+                                                old_value: old_value.clone(),
+                                                new_value,
+                                            },
+                                        );
+                                    }
                                 }
                                 if this.active_table_name == target_table {
                                     this.table_state.update(cx, |table, _| {

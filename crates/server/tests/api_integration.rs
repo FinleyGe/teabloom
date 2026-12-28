@@ -222,6 +222,7 @@ async fn healthz_and_table_column_formula_lifecycle() {
                 sort_order: 1000.0,
                 audit: None,
                 local_date: None,
+                skip_triggers: false,
             })
             .unwrap(),
         ),
@@ -369,6 +370,7 @@ async fn row_crud_optimistic_lock_conflict_tree_ops_and_views_and_pages() {
                 sort_order: 9999.0,
                 audit: None,
                 local_date: None,
+                skip_triggers: false,
             })
             .unwrap(),
         ),
@@ -389,6 +391,7 @@ async fn row_crud_optimistic_lock_conflict_tree_ops_and_views_and_pages() {
                 sort_order: 1000.0,
                 audit: None,
                 local_date: None,
+                skip_triggers: false,
             })
             .unwrap(),
         ),
@@ -444,6 +447,8 @@ async fn row_crud_optimistic_lock_conflict_tree_ops_and_views_and_pages() {
                 patch: patch.clone(),
                 expected_row_version: parent.row_version,
                 audit: None,
+                local_date: None,
+                skip_triggers: false,
             })
             .unwrap(),
         ),
@@ -461,6 +466,8 @@ async fn row_crud_optimistic_lock_conflict_tree_ops_and_views_and_pages() {
                 patch,
                 expected_row_version: parent.row_version, // stale!
                 audit: None,
+                local_date: None,
+                skip_triggers: false,
             })
             .unwrap(),
         ),
@@ -493,6 +500,7 @@ async fn row_crud_optimistic_lock_conflict_tree_ops_and_views_and_pages() {
                 min_value: Some(0.0),
                 max_value: None,
                 audit: None,
+                local_date: None,
             })
             .unwrap(),
         ),
@@ -541,6 +549,7 @@ async fn row_crud_optimistic_lock_conflict_tree_ops_and_views_and_pages() {
                 }],
                 audit_override: None,
                 local_date: None,
+                skip_triggers: false,
             })
             .unwrap(),
         ),
@@ -791,6 +800,7 @@ async fn sqlite_sse_multi_tab_push_audit_rollback_and_mcp_unified_mount() {
                 sort_order: 5000.0,
                 audit: None,
                 local_date: None,
+                skip_triggers: false,
             })
             .unwrap(),
         ),
@@ -865,6 +875,8 @@ async fn sqlite_sse_multi_tab_push_audit_rollback_and_mcp_unified_mount() {
                 patch,
                 expected_row_version: created_row.row_version,
                 audit: None,
+                local_date: None,
+                skip_triggers: false,
             })
             .unwrap(),
         ),
@@ -1546,4 +1558,188 @@ async fn remote_http_store_delegates_default_formula_preview_and_row_eval_to_ser
 
     server_handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn trigger_formula_preview_and_remote_authoritative_execution() {
+    let app = build_in_memory_app();
+
+    let (status, _tbl): (StatusCode, TableSchemaResponse) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/tables",
+        Some(
+            serde_json::to_value(CreateTableRequest {
+                def: NewTableDef {
+                    name: "sprint_tasks".into(),
+                    display_name: "Sprint Tasks".into(),
+                    tree_enabled: true,
+                    primary_column_name: Some("title".into()),
+                    columns: vec![
+                        NewColumnDef {
+                            name: "title".into(),
+                            display_name: "Title".into(),
+                            col_type: ColType::Text,
+                            is_formula: false,
+                            formula_expr: None,
+                            options: ColumnOptions::default(),
+                            width_px: 180.0,
+                        },
+                        NewColumnDef {
+                            name: "status".into(),
+                            display_name: "Status".into(),
+                            col_type: ColType::SingleSelect,
+                            is_formula: false,
+                            formula_expr: None,
+                            options: ColumnOptions {
+                                choices: vec![
+                                    teabloom_core::SelectOption::new("Todo", None),
+                                    teabloom_core::SelectOption::new("Done", None),
+                                ],
+                                ..Default::default()
+                            },
+                            width_px: 120.0,
+                        },
+                        NewColumnDef {
+                            name: "finish_date".into(),
+                            display_name: "Finish Date".into(),
+                            col_type: ColType::Date,
+                            is_formula: false,
+                            formula_expr: None,
+                            options: ColumnOptions {
+                                trigger_formula: Some(
+                                    "row.status === 'Done' ? (value ?? today()) : value".into(),
+                                ),
+                                trigger_watch_columns: vec!["status".into()],
+                                trigger_on_create: true,
+                                ..Default::default()
+                            },
+                            width_px: 120.0,
+                        },
+                    ],
+                },
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // 1. Preview trigger formula endpoint
+    let (status, preview): (StatusCode, teabloom_core::protocol::PreviewTriggerFormulaResponse) =
+        send_json(
+            &app,
+            Method::POST,
+            "/api/v1/tables/sprint_tasks/formulas/preview-trigger",
+            Some(
+                serde_json::to_value(teabloom_core::protocol::PreviewTriggerFormulaRequest {
+                    col_name: "finish_date".into(),
+                    col_type: ColType::Date,
+                    formula_expr: "row.status === 'Done' ? (value ?? today()) : value".into(),
+                    options: ColumnOptions {
+                        trigger_watch_columns: vec!["status".into()],
+                        trigger_on_create: true,
+                        ..Default::default()
+                    },
+                    sample_row: BTreeMap::from([(
+                        "status".into(),
+                        CellValue::Text("Done".into()),
+                    )]),
+                    sample_old: Some(BTreeMap::from([(
+                        "status".into(),
+                        CellValue::Text("Todo".into()),
+                    )])),
+                    sample_value: CellValue::Null,
+                    local_date: Some("2026-12-28".into()),
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        preview.value,
+        CellValue::Date(chrono::NaiveDate::from_ymd_opt(2026, 12, 28).unwrap())
+    );
+
+    // 2. Create Todo row -> update to Done -> finish_date auto-filled in single version bump
+    let (status, row): (StatusCode, RowResponse) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/tables/sprint_tasks/rows",
+        Some(
+            serde_json::to_value(CreateRowRequest {
+                values: BTreeMap::from([
+                    ("title".into(), CellValue::Text("Ship Triggers".into())),
+                    ("status".into(), CellValue::Text("Todo".into())),
+                ]),
+                parent_id: None,
+                sort_order: 1000.0,
+                audit: None,
+                local_date: Some("2026-12-28".into()),
+                skip_triggers: false,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(row.values.get("finish_date").is_none_or(CellValue::is_null));
+
+    let (status, updated): (StatusCode, RowResponse) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/tables/sprint_tasks/rows/{}", row.id),
+        Some(
+            serde_json::to_value(UpdateRowRequest {
+                patch: BTreeMap::from([("status".into(), CellValue::Text("Done".into()))]),
+                expected_row_version: row.row_version,
+                audit: None,
+                local_date: Some("2026-12-28".into()),
+                skip_triggers: false,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated.row_version, row.row_version + 1);
+    assert_eq!(
+        updated.values.get("finish_date"),
+        Some(&CellValue::Date(
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 28).unwrap()
+        ))
+    );
+
+    // 3. Undo via HTTP with skip_triggers=true does not re-trigger
+    let (status, undone): (StatusCode, RowResponse) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/tables/sprint_tasks/rows/{}", row.id),
+        Some(
+            serde_json::to_value(UpdateRowRequest {
+                patch: BTreeMap::from([
+                    ("status".into(), CellValue::Text("Todo".into())),
+                    ("finish_date".into(), CellValue::Null),
+                ]),
+                expected_row_version: updated.row_version,
+                audit: None,
+                local_date: Some("2026-12-28".into()),
+                skip_triggers: true,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        undone.values.get("status"),
+        Some(&CellValue::Text("Todo".into()))
+    );
+    assert!(
+        undone
+            .values
+            .get("finish_date")
+            .is_none_or(CellValue::is_null)
+    );
 }

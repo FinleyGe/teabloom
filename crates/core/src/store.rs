@@ -13,7 +13,7 @@ use crate::model::{
     RowAuditEntry, RowData, RowId, TableSchema, TableSummary, ViewConfig, ViewDef, ViewType,
     WidgetLink,
 };
-use crate::protocol::PreviewDefaultFormulaRequest;
+use crate::protocol::{PreviewDefaultFormulaRequest, PreviewTriggerFormulaRequest};
 #[cfg(feature = "native")]
 use crate::realtime::RealtimeEvent;
 use crate::tree::TableSnapshot;
@@ -311,6 +311,16 @@ pub trait WorkspaceStore: ChangeSubscriber + MaybeSendSync {
         parent_id: Option<RowId>,
         sort_order: f64,
     ) -> Result<RowData>;
+    async fn create_row_with_options(
+        &self,
+        schema: &TableSchema,
+        values: &BTreeMap<String, CellValue>,
+        parent_id: Option<RowId>,
+        sort_order: f64,
+        _skip_triggers: bool,
+    ) -> Result<RowData> {
+        self.create_row(schema, values, parent_id, sort_order).await
+    }
     async fn update_row(
         &self,
         schema: &TableSchema,
@@ -318,6 +328,17 @@ pub trait WorkspaceStore: ChangeSubscriber + MaybeSendSync {
         patch: &BTreeMap<String, CellValue>,
         expected_row_version: i64,
     ) -> Result<RowData>;
+    async fn update_row_with_options(
+        &self,
+        schema: &TableSchema,
+        row_id: RowId,
+        patch: &BTreeMap<String, CellValue>,
+        expected_row_version: i64,
+        _skip_triggers: bool,
+    ) -> Result<RowData> {
+        self.update_row(schema, row_id, patch, expected_row_version)
+            .await
+    }
     async fn adjust_numeric(
         &self,
         schema: &TableSchema,
@@ -381,6 +402,15 @@ pub trait WorkspaceStore: ChangeSubscriber + MaybeSendSync {
         ops: &[BatchRowOp],
         audit_override: Option<&AuditContext>,
     ) -> Result<BatchWriteResult>;
+    async fn batch_write_rows_with_options(
+        &self,
+        table_name: &str,
+        ops: &[BatchRowOp],
+        audit_override: Option<&AuditContext>,
+        _skip_triggers: bool,
+    ) -> Result<BatchWriteResult> {
+        self.batch_write_rows(table_name, ops, audit_override).await
+    }
     async fn import_rows_atomic(
         &self,
         schema: &TableSchema,
@@ -492,6 +522,16 @@ pub trait WorkspaceStore: ChangeSubscriber + MaybeSendSync {
         &self,
         _table_name: &str,
         _req: &PreviewDefaultFormulaRequest,
+    ) -> Result<Option<CellValue>> {
+        Ok(None)
+    }
+
+    /// Optional remote preview hook for `ColumnOptions::trigger_formula`.
+    /// Local stores return `Ok(None)` and `CoreService` evaluates via its local `FormulaEngine`.
+    async fn preview_trigger_formula(
+        &self,
+        _table_name: &str,
+        _req: &PreviewTriggerFormulaRequest,
     ) -> Result<Option<CellValue>> {
         Ok(None)
     }

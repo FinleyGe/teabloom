@@ -324,12 +324,35 @@ impl WorkspaceView {
         let target_table = self.active_table_name.clone();
         let changed_ids: Vec<RowId> = changes.iter().map(|(id, _, _)| *id).collect();
         let filled_count = changed_ids.len();
+        let (schema_snap, has_triggers, prev_rows): (
+            teabloom_core::TableSchema,
+            bool,
+            HashMap<RowId, teabloom_core::RowData>,
+        ) = {
+            let snap = &self.table_state.read(cx).delegate().snapshot;
+            let has_tr = snap
+                .schema
+                .columns
+                .iter()
+                .any(|c| !c.is_virtual() && c.options.has_trigger_formula());
+            let prev = if has_tr {
+                changed_ids
+                    .iter()
+                    .filter_map(|id| snap.row(*id).cloned().map(|r| (*id, r)))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+            (snap.schema.clone(), has_tr, prev)
+        };
 
         match &mut self.db {
             DbBackend::Connecting { .. } => {}
             DbBackend::Ready { core, .. } => {
                 let core = core.clone();
                 let table_c = target_table.clone();
+                let schema_c = schema_snap.clone();
+                let ids_c = changed_ids.clone();
                 let ops: Vec<BatchRowOp> = changes
                     .iter()
                     .map(|(id, _, val)| {
@@ -355,30 +378,43 @@ impl WorkspaceView {
                             }
                         }
                     }
-                    Ok::<Vec<(RowId, i64)>, teabloom_core::CoreError>(version_updates)
+                    let refreshed_rows = if has_triggers {
+                        core.fetch_rows_by_ids(&schema_c, &ids_c).await?
+                    } else {
+                        Vec::new()
+                    };
+                    Ok::<(Vec<(RowId, i64)>, Vec<teabloom_core::RowData>), teabloom_core::CoreError>(
+                        (version_updates, refreshed_rows),
+                    )
                 });
 
                 cx.spawn_in(window, async move |weak, cx| {
                     let res = rx.await;
                     let _ = weak.update(cx, |this, cx| {
                         match res {
-                            Ok(Ok(version_updates)) => {
+                            Ok(Ok((version_updates, refreshed_rows))) => {
                                 let ver_map: HashMap<RowId, i64> =
                                     version_updates.into_iter().collect();
                                 if this.active_table_name == target_table {
                                     this.table_state.update(cx, |table, cx| {
                                         let snap = &mut table.delegate_mut().snapshot;
-                                        let now = Utc::now();
-                                        for (id, _, val) in &changes {
-                                            if let Some(mut row) = snap.row(*id).cloned() {
-                                                row.values.insert(col_name.clone(), val.clone());
-                                                if let Some(&v) = ver_map.get(id) {
-                                                    row.row_version = v;
-                                                } else {
-                                                    row.row_version += 1;
+                                        if !refreshed_rows.is_empty() {
+                                            for row in &refreshed_rows {
+                                                snap.upsert_row(row.clone());
+                                            }
+                                        } else {
+                                            let now = Utc::now();
+                                            for (id, _, val) in &changes {
+                                                if let Some(mut row) = snap.row(*id).cloned() {
+                                                    row.values.insert(col_name.clone(), val.clone());
+                                                    if let Some(&v) = ver_map.get(id) {
+                                                        row.row_version = v;
+                                                    } else {
+                                                        row.row_version += 1;
+                                                    }
+                                                    row.updated_at = now;
+                                                    snap.upsert_row(row);
                                                 }
-                                                row.updated_at = now;
-                                                snap.upsert_row(row);
                                             }
                                         }
                                         table.refresh(cx);
@@ -389,10 +425,36 @@ impl WorkspaceView {
                                 {
                                     entry.dirty = true;
                                 }
-                                this.undo.record(
-                                    &target_table,
-                                    UndoEntry::BatchCellEdit { col_name, changes },
-                                );
+                                if !refreshed_rows.is_empty() {
+                                    let diffs: Vec<crate::undo::PasteRowDiff> = refreshed_rows
+                                        .iter()
+                                        .filter_map(|committed| {
+                                            let prev = prev_rows.get(&committed.id)?;
+                                            let (old_v, new_v) =
+                                                crate::undo::diff_row_physical_values(
+                                                    &schema_snap,
+                                                    prev,
+                                                    committed,
+                                                );
+                                            if old_v.is_empty() {
+                                                None
+                                            } else {
+                                                Some((committed.id, old_v, new_v))
+                                            }
+                                        })
+                                        .collect();
+                                    if !diffs.is_empty() {
+                                        this.undo.record(
+                                            &target_table,
+                                            UndoEntry::BatchRowFieldsEdit { changes: diffs },
+                                        );
+                                    }
+                                } else {
+                                    this.undo.record(
+                                        &target_table,
+                                        UndoEntry::BatchCellEdit { col_name, changes },
+                                    );
+                                }
                                 this.banner = Some(BannerMessage {
                                     kind: BannerKind::Info,
                                     text: current_locale(cx).banner_filled_rows(filled_count),

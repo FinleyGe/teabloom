@@ -6,7 +6,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
-use crate::formula::{FormulaClock, FormulaEngine, RefTableIndex};
+use crate::formula::{FormulaClock, FormulaEngine, RefTableIndex, TriggerPlan};
 use crate::import_export::{
     DataFileFormat, ImportCommitPlan, ImportCommitResult, PasteCommitPlan, PasteCommitResult,
     PasteUndoRedoResult,
@@ -15,9 +15,10 @@ use crate::model::{
     ActorSource, AuditContext, BatchRowOp, BatchWriteResult, CellValue, ChildDeletePolicy, ColType,
     ColumnOptions, ColumnSchema, ColumnUpdatePatch, GetTreeOptions, NewColumnDef, NewTableDef,
     PageLayout, QueryRowsOptions, RollbackResult, RowAuditEntry, RowData, RowId, SortSpec,
-    TableSchema, TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink, validate_column_options,
+    TableSchema, TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink, supports_trigger_formula,
+    validate_column_options,
 };
-use crate::protocol::PreviewDefaultFormulaRequest;
+use crate::protocol::{PreviewDefaultFormulaRequest, PreviewTriggerFormulaRequest};
 use crate::store::{ChangeReceiver, MaybeSendSync, StoreKind, WorkspaceStore};
 use crate::tree::{SortOrderPlan, TableSnapshot};
 
@@ -171,7 +172,7 @@ impl CoreService {
     }
 
     pub async fn create_table(&self, def: &NewTableDef) -> Result<TableSchema> {
-        // Validate any inline formula expressions and default_formula configs before mutating the database.
+        // Validate any inline formula expressions, default_formula, and trigger_formula configs before mutating the database.
         for col in &def.columns {
             let effective_type = if col.is_formula {
                 ColType::Formula
@@ -188,12 +189,49 @@ impl CoreService {
                     });
                 }
                 self.formula.check_syntax(expr)?;
-            } else if !self.store.kind().is_remote()
-                && let Some(expr) = col.options.default_formula.as_deref()
-            {
-                self.formula
-                    .validate_default_formula(&col.name, effective_type, &col.options, expr)?;
+            } else if !self.store.kind().is_remote() {
+                if let Some(expr) = col.options.default_formula.as_deref() {
+                    self.formula
+                        .validate_default_formula(&col.name, effective_type, &col.options, expr)?;
+                }
+                if let Some(expr) = col.options.trigger_formula.as_deref() {
+                    self.formula.check_syntax(expr.trim())?;
+                }
             }
+        }
+        if !self.store.kind().is_remote()
+            && def.columns.iter().any(|c| c.options.has_trigger_formula())
+        {
+            let synthetic = TableSchema {
+                id: 0,
+                name: def.name.clone(),
+                display_name: def.display_name.clone(),
+                tree_enabled: def.tree_enabled,
+                primary_col_id: None,
+                columns: def
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| ColumnSchema {
+                        id: i as i64 + 1,
+                        table_id: 0,
+                        name: c.name.clone(),
+                        display_name: c.display_name.clone(),
+                        col_type: if c.is_formula {
+                            ColType::Formula
+                        } else {
+                            c.col_type
+                        },
+                        is_formula: c.is_formula,
+                        formula_expr: c.formula_expr.clone(),
+                        formula_version: 1,
+                        options: c.options.clone(),
+                        width_px: c.width_px,
+                        position: i as i32,
+                    })
+                    .collect(),
+            };
+            let _ = TriggerPlan::build(&synthetic)?;
         }
         self.store.create_table(def).await
     }
@@ -205,12 +243,29 @@ impl CoreService {
             def.col_type
         };
         validate_column_options(&def.name, effective_type, &def.options)?;
-        if !self.store.kind().is_remote()
-            && !def.is_formula
-            && let Some(expr) = def.options.default_formula.as_deref()
-        {
-            self.formula
-                .validate_default_formula(&def.name, effective_type, &def.options, expr)?;
+        if !self.store.kind().is_remote() && !def.is_formula {
+            if let Some(expr) = def.options.default_formula.as_deref() {
+                self.formula
+                    .validate_default_formula(&def.name, effective_type, &def.options, expr)?;
+            }
+            if let Some(expr) = def.options.trigger_formula.as_deref() {
+                self.formula.check_syntax(expr.trim())?;
+                let mut schema = self.store.load_table_schema(table).await?;
+                schema.columns.push(ColumnSchema {
+                    id: -1,
+                    table_id: schema.id,
+                    name: def.name.clone(),
+                    display_name: def.display_name.clone(),
+                    col_type: effective_type,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 1,
+                    options: def.options.clone(),
+                    width_px: def.width_px,
+                    position: schema.columns.len() as i32,
+                });
+                let _ = TriggerPlan::build(&schema)?;
+            }
         }
         self.store.add_column(table, def).await
     }
@@ -235,31 +290,75 @@ impl CoreService {
                 self.formula
                     .validate_default_formula(column, next_type, opts, expr)?;
             }
+            if let Some(expr) = opts.trigger_formula.as_deref() {
+                self.formula.check_syntax(expr.trim())?;
+            }
+            let mut candidate_schema = schema.clone();
+            if let Some(col_mut) = candidate_schema
+                .columns
+                .iter_mut()
+                .find(|c| c.name == column)
+            {
+                col_mut.col_type = next_type;
+                col_mut.options = opts.clone();
+            }
+            let _ = TriggerPlan::build(&candidate_schema)?;
             return self.store.update_column(table, column, patch).await;
         }
-        if patch.col_type.is_some()
-            && let Some(expr) = cur_col.options.default_formula.as_deref()
-            && self
-                .formula
-                .validate_default_formula(column, next_type, &cur_col.options, expr)
-                .is_err()
-        {
+        if patch.col_type.is_some() {
             let mut next_opts = cur_col.options.clone();
-            if next_type != ColType::Text {
+            let mut changed_opts = false;
+            if next_type != ColType::Text && next_opts.markdown {
                 next_opts.markdown = false;
+                changed_opts = true;
             }
-            next_opts.default_formula = None;
-            let mut effective_patch = patch.clone();
-            effective_patch.options = Some(next_opts);
-            return self
-                .store
-                .update_column(table, column, &effective_patch)
-                .await;
+            if let Some(expr) = cur_col.options.default_formula.as_deref()
+                && self
+                    .formula
+                    .validate_default_formula(column, next_type, &cur_col.options, expr)
+                    .is_err()
+            {
+                next_opts.default_formula = None;
+                changed_opts = true;
+            }
+            if !supports_trigger_formula(next_type)
+                && (next_opts.trigger_formula.is_some()
+                    || !next_opts.trigger_watch_columns.is_empty()
+                    || next_opts.trigger_on_create)
+            {
+                next_opts.trigger_formula = None;
+                next_opts.trigger_watch_columns.clear();
+                next_opts.trigger_on_create = false;
+                changed_opts = true;
+            }
+            if changed_opts {
+                let mut effective_patch = patch.clone();
+                effective_patch.options = Some(next_opts);
+                return self
+                    .store
+                    .update_column(table, column, &effective_patch)
+                    .await;
+            }
         }
         self.store.update_column(table, column, patch).await
     }
 
     pub async fn drop_column(&self, table: &str, column: &str) -> Result<()> {
+        if !self.store.kind().is_remote()
+            && let Ok(schema) = self.store.load_table_schema(table).await
+        {
+            for col in &schema.columns {
+                if col.name != column && col.options.trigger_watch_columns.iter().any(|w| w == column) {
+                    let mut next_opts = col.options.clone();
+                    next_opts.trigger_watch_columns.retain(|w| w != column);
+                    let patch = ColumnUpdatePatch {
+                        options: Some(next_opts),
+                        ..Default::default()
+                    };
+                    self.store.update_column(table, &col.name, &patch).await?;
+                }
+            }
+        }
         self.store.drop_column(table, column).await
     }
 
@@ -298,7 +397,7 @@ impl CoreService {
         ops: &[BatchRowOp],
         audit_override: Option<&AuditContext>,
     ) -> Result<BatchWriteResult> {
-        self.batch_write_rows_with_clock(table, ops, audit_override, None)
+        self.batch_write_rows_with_options(table, ops, audit_override, None, false)
             .await
     }
 
@@ -309,30 +408,72 @@ impl CoreService {
         audit_override: Option<&AuditContext>,
         clock_override: Option<&FormulaClock>,
     ) -> Result<BatchWriteResult> {
-        // Remote clients (WASM or remote Desktop) never evaluate defaults locally;
+        self.batch_write_rows_with_options(table, ops, audit_override, clock_override, false)
+            .await
+    }
+
+    pub async fn batch_write_rows_with_options(
+        &self,
+        table: &str,
+        ops: &[BatchRowOp],
+        audit_override: Option<&AuditContext>,
+        clock_override: Option<&FormulaClock>,
+        skip_triggers: bool,
+    ) -> Result<BatchWriteResult> {
+        // Remote clients (WASM or remote Desktop) never evaluate defaults or triggers locally;
         // `teabloom-server` is the single authoritative evaluator.
         if self.store.kind().is_remote() {
             return self
                 .store
-                .batch_write_rows(table, ops, audit_override)
+                .batch_write_rows_with_options(table, ops, audit_override, skip_triggers)
                 .await;
         }
         let has_create = ops
             .iter()
             .any(|op| matches!(op, BatchRowOp::Create { .. }));
-        if !has_create {
+        let has_update = ops
+            .iter()
+            .any(|op| matches!(op, BatchRowOp::Update { .. }));
+        if !has_create && !has_update {
             return self
                 .store
                 .batch_write_rows(table, ops, audit_override)
                 .await;
         }
         let schema = self.store.load_table_schema(table).await?;
-        let clock = clock_override
-            .cloned()
-            .unwrap_or_else(FormulaClock::now);
-        let enriched: Vec<BatchRowOp> = ops
-            .iter()
-            .map(|op| match op {
+        let need_defaults = has_create && schema_has_configured_defaults(&schema);
+        let need_triggers = !skip_triggers && schema_has_triggers(&schema);
+        if !need_defaults && !need_triggers {
+            return self
+                .store
+                .batch_write_rows(table, ops, audit_override)
+                .await;
+        }
+        let clock = clock_override.cloned().unwrap_or_else(FormulaClock::now);
+
+        let old_rows_by_id: HashMap<RowId, RowData> = if need_triggers && has_update {
+            let mut ids: Vec<RowId> = ops
+                .iter()
+                .filter_map(|op| match op {
+                    BatchRowOp::Update { id: Some(rid), .. } => Some(*rid),
+                    _ => None,
+                })
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            self.store
+                .fetch_rows_by_ids(&schema, &ids)
+                .await?
+                .into_iter()
+                .map(|r| (r.id, r))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+        let mut enriched: Vec<BatchRowOp> = Vec::with_capacity(ops.len());
+        for op in ops {
+            match op {
                 BatchRowOp::Create {
                     client_ref,
                     parent_id,
@@ -341,27 +482,79 @@ impl CoreService {
                     values,
                 } => {
                     let mut filled = values.clone();
-                    for col in &schema.columns {
-                        if col.is_virtual() || filled.contains_key(&col.name) {
-                            continue;
-                        }
-                        if let Some(val) =
-                            self.formula.evaluate_configured_column_default(col, &clock)
-                        {
-                            filled.insert(col.name.clone(), val.to_plain_json());
+                    let explicit_keys: HashSet<String> = values.keys().cloned().collect();
+                    let mut typed = parse_json_values(&schema, values)?;
+                    if need_defaults {
+                        self.formula
+                            .apply_configured_column_defaults(&schema, &mut typed, &clock);
+                    }
+                    if need_triggers {
+                        self.formula.apply_trigger_formulas_for_create(
+                            &schema,
+                            &mut typed,
+                            &explicit_keys,
+                            &clock,
+                        );
+                    }
+                    for (k, v) in &typed {
+                        if !explicit_keys.contains(k) {
+                            filled.insert(k.clone(), v.to_plain_json());
                         }
                     }
-                    BatchRowOp::Create {
+                    enriched.push(BatchRowOp::Create {
                         client_ref: client_ref.clone(),
                         parent_id: *parent_id,
                         parent_ref: parent_ref.clone(),
                         sort_order: *sort_order,
                         values: filled,
+                    });
+                }
+                BatchRowOp::Update {
+                    id,
+                    client_ref,
+                    expected_row_version,
+                    patch,
+                } if need_triggers => {
+                    if let Some(row_id) = id
+                        && let Some(old_row) = old_rows_by_id.get(row_id)
+                    {
+                        if let Some(expected) = expected_row_version
+                            && old_row.row_version != *expected
+                        {
+                            return Err(CoreError::VersionConflict {
+                                row_id: *row_id,
+                                expected_version: *expected,
+                                current_row: Some(Box::new(old_row.clone())),
+                            });
+                        }
+                        let mut typed_patch = parse_json_values(&schema, patch)?;
+                        let explicit_keys: HashSet<String> = typed_patch.keys().cloned().collect();
+                        self.formula.apply_trigger_formulas_for_update(
+                            &schema,
+                            &old_row.values,
+                            &mut typed_patch,
+                            &explicit_keys,
+                            &clock,
+                        );
+                        let mut merged_json = patch.clone();
+                        for (k, v) in &typed_patch {
+                            if !explicit_keys.contains(k) {
+                                merged_json.insert(k.clone(), v.to_plain_json());
+                            }
+                        }
+                        enriched.push(BatchRowOp::Update {
+                            id: *id,
+                            client_ref: client_ref.clone(),
+                            expected_row_version: *expected_row_version,
+                            patch: merged_json,
+                        });
+                    } else {
+                        enriched.push(op.clone());
                     }
                 }
-                other => other.clone(),
-            })
-            .collect();
+                other => enriched.push(other.clone()),
+            }
+        }
         self.store
             .batch_write_rows(table, &enriched, audit_override)
             .await
@@ -425,12 +618,25 @@ impl CoreService {
                 }
             }
         }
-        if !self.store.kind().is_remote() && schema_has_configured_defaults(&schema) {
+        let has_defaults = schema_has_configured_defaults(&schema);
+        let has_triggers = schema_has_triggers(&schema);
+        if !self.store.kind().is_remote() && (has_defaults || has_triggers) {
             let clock = clock_override.cloned().unwrap_or_else(FormulaClock::now);
             let mut enriched = plan.clone();
             for row in &mut enriched.rows {
-                self.formula
-                    .apply_configured_column_defaults(&schema, &mut row.values, &clock);
+                let explicit_keys: HashSet<String> = row.values.keys().cloned().collect();
+                if has_defaults {
+                    self.formula
+                        .apply_configured_column_defaults(&schema, &mut row.values, &clock);
+                }
+                if has_triggers {
+                    self.formula.apply_trigger_formulas_for_create(
+                        &schema,
+                        &mut row.values,
+                        &explicit_keys,
+                        &clock,
+                    );
+                }
             }
             return self
                 .store
@@ -538,15 +744,52 @@ impl CoreService {
             validate_cols(ins.values.keys())?;
         }
 
+        let has_defaults = schema_has_configured_defaults(&schema);
+        let has_triggers = schema_has_triggers(&schema);
         if !self.store.kind().is_remote()
-            && !plan.inserts.is_empty()
-            && schema_has_configured_defaults(&schema)
+            && ((!plan.inserts.is_empty() && (has_defaults || has_triggers))
+                || (!plan.updates.is_empty() && has_triggers))
         {
             let clock = clock_override.cloned().unwrap_or_else(FormulaClock::now);
             let mut enriched = plan.clone();
             for ins in &mut enriched.inserts {
-                self.formula
-                    .apply_configured_column_defaults(&schema, &mut ins.values, &clock);
+                let explicit_keys: HashSet<String> = ins.values.keys().cloned().collect();
+                if has_defaults {
+                    self.formula
+                        .apply_configured_column_defaults(&schema, &mut ins.values, &clock);
+                }
+                if has_triggers {
+                    self.formula.apply_trigger_formulas_for_create(
+                        &schema,
+                        &mut ins.values,
+                        &explicit_keys,
+                        &clock,
+                    );
+                }
+            }
+            if has_triggers && !enriched.updates.is_empty() {
+                let mut ids: Vec<RowId> = enriched.updates.iter().map(|u| u.row_id).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                let old_rows_by_id: HashMap<RowId, RowData> = self
+                    .store
+                    .fetch_rows_by_ids(&schema, &ids)
+                    .await?
+                    .into_iter()
+                    .map(|r| (r.id, r))
+                    .collect();
+                for upd in &mut enriched.updates {
+                    if let Some(old_row) = old_rows_by_id.get(&upd.row_id) {
+                        let explicit_keys: HashSet<String> = upd.patch.keys().cloned().collect();
+                        self.formula.apply_trigger_formulas_for_update(
+                            &schema,
+                            &old_row.values,
+                            &mut upd.patch,
+                            &explicit_keys,
+                            &clock,
+                        );
+                    }
+                }
             }
             return self
                 .store
@@ -1089,8 +1332,18 @@ impl CoreService {
         let schema = self.store.load_table_schema(table).await?;
         let mut typed = parse_json_values(&schema, values)?;
         if !self.store.kind().is_remote() {
+            let explicit_keys: HashSet<String> = typed.keys().cloned().collect();
+            let clock = FormulaClock::now();
             self.formula
-                .apply_configured_column_defaults(&schema, &mut typed, &FormulaClock::now());
+                .apply_configured_column_defaults(&schema, &mut typed, &clock);
+            if schema_has_triggers(&schema) {
+                self.formula.apply_trigger_formulas_for_create(
+                    &schema,
+                    &mut typed,
+                    &explicit_keys,
+                    &clock,
+                );
+            }
         }
 
         // Verify parent_id exists if specified.
@@ -1120,6 +1373,57 @@ impl CoreService {
         patch: &BTreeMap<String, CellValue>,
         expected_row_version: i64,
     ) -> Result<RowData> {
+        self.update_row_with_options(schema, row_id, patch, expected_row_version, None, false)
+            .await
+    }
+
+    pub async fn update_row_with_options(
+        &self,
+        schema: &TableSchema,
+        row_id: RowId,
+        patch: &BTreeMap<String, CellValue>,
+        expected_row_version: i64,
+        clock_override: Option<&FormulaClock>,
+        skip_triggers: bool,
+    ) -> Result<RowData> {
+        if self.store.kind().is_remote() {
+            return self
+                .store
+                .update_row_with_options(
+                    schema,
+                    row_id,
+                    patch,
+                    expected_row_version,
+                    skip_triggers,
+                )
+                .await;
+        }
+        if !skip_triggers
+            && schema_has_triggers(schema)
+            && let Some(old_row) = self.store.fetch_row_by_id(schema, row_id).await?
+        {
+            if old_row.row_version != expected_row_version {
+                return Err(CoreError::VersionConflict {
+                    row_id,
+                    expected_version: expected_row_version,
+                    current_row: Some(Box::new(old_row)),
+                });
+            }
+            let explicit_keys: HashSet<String> = patch.keys().cloned().collect();
+            let mut effective_patch = patch.clone();
+            let clock = clock_override.cloned().unwrap_or_else(FormulaClock::now);
+            self.formula.apply_trigger_formulas_for_update(
+                schema,
+                &old_row.values,
+                &mut effective_patch,
+                &explicit_keys,
+                &clock,
+            );
+            return self
+                .store
+                .update_row(schema, row_id, &effective_patch, expected_row_version)
+                .await;
+        }
         self.store
             .update_row(schema, row_id, patch, expected_row_version)
             .await
@@ -1149,7 +1453,7 @@ impl CoreService {
                 .row_version,
         };
 
-        self.store.update_row(&schema, row_id, &typed, version).await
+        self.update_row(&schema, row_id, &typed, version).await
     }
 
     pub async fn create_row_with_schema(
@@ -1159,7 +1463,7 @@ impl CoreService {
         parent_id: Option<RowId>,
         sort_order: f64,
     ) -> Result<RowData> {
-        self.create_row_with_schema_and_clock(schema, values, parent_id, sort_order, None)
+        self.create_row_with_schema_and_options(schema, values, parent_id, sort_order, None, false)
             .await
     }
 
@@ -1171,16 +1475,45 @@ impl CoreService {
         sort_order: f64,
         clock_override: Option<&FormulaClock>,
     ) -> Result<RowData> {
+        self.create_row_with_schema_and_options(
+            schema,
+            values,
+            parent_id,
+            sort_order,
+            clock_override,
+            false,
+        )
+        .await
+    }
+
+    pub async fn create_row_with_schema_and_options(
+        &self,
+        schema: &TableSchema,
+        values: &BTreeMap<String, CellValue>,
+        parent_id: Option<RowId>,
+        sort_order: f64,
+        clock_override: Option<&FormulaClock>,
+        skip_triggers: bool,
+    ) -> Result<RowData> {
         if self.store.kind().is_remote() {
             return self
                 .store
-                .create_row(schema, values, parent_id, sort_order)
+                .create_row_with_options(schema, values, parent_id, sort_order, skip_triggers)
                 .await;
         }
+        let explicit_keys: HashSet<String> = values.keys().cloned().collect();
         let mut filled = values.clone();
         let clock = clock_override.cloned().unwrap_or_else(FormulaClock::now);
         self.formula
             .apply_configured_column_defaults(schema, &mut filled, &clock);
+        if !skip_triggers && schema_has_triggers(schema) {
+            self.formula.apply_trigger_formulas_for_create(
+                schema,
+                &mut filled,
+                &explicit_keys,
+                &clock,
+            );
+        }
         self.store
             .create_row(schema, &filled, parent_id, sort_order)
             .await
@@ -1263,10 +1596,32 @@ impl CoreService {
         min_value: Option<f64>,
         max_value: Option<f64>,
     ) -> Result<RowData> {
-        let schema = self.store.load_table_schema(table).await?;
-        self.store
-            .adjust_numeric(&schema, row_id, column, delta, min_value, max_value)
+        self.adjust_numeric_with_clock(table, row_id, column, delta, min_value, max_value, None)
             .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn adjust_numeric_with_clock(
+        &self,
+        table: &str,
+        row_id: RowId,
+        column: &str,
+        delta: f64,
+        min_value: Option<f64>,
+        max_value: Option<f64>,
+        clock_override: Option<&FormulaClock>,
+    ) -> Result<RowData> {
+        let schema = self.store.load_table_schema(table).await?;
+        self.adjust_numeric_with_schema_and_clock(
+            &schema,
+            row_id,
+            column,
+            delta,
+            min_value,
+            max_value,
+            clock_override,
+        )
+        .await
     }
 
     pub async fn adjust_numeric_with_schema(
@@ -1278,6 +1633,76 @@ impl CoreService {
         min_value: Option<f64>,
         max_value: Option<f64>,
     ) -> Result<RowData> {
+        self.adjust_numeric_with_schema_and_clock(
+            schema, row_id, column, delta, min_value, max_value, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn adjust_numeric_with_schema_and_clock(
+        &self,
+        schema: &TableSchema,
+        row_id: RowId,
+        column: &str,
+        delta: f64,
+        min_value: Option<f64>,
+        max_value: Option<f64>,
+        clock_override: Option<&FormulaClock>,
+    ) -> Result<RowData> {
+        if !self.store.kind().is_remote() && schema_has_triggers(schema) {
+            let col = schema.column_by_name(column).ok_or_else(|| {
+                CoreError::UnknownColumn {
+                    table: schema.name.clone(),
+                    column: column.to_string(),
+                }
+            })?;
+            if !matches!(col.col_type, ColType::Integer | ColType::Number) || col.is_virtual() {
+                return Err(CoreError::InvalidValue {
+                    column: column.to_string(),
+                    expected: "integer or number column".to_string(),
+                    detail: format!("cannot adjust numeric on `{}` column", col.col_type.as_str()),
+                });
+            }
+            if !delta.is_finite() {
+                return Err(CoreError::InvalidValue {
+                    column: column.to_string(),
+                    expected: "finite delta".to_string(),
+                    detail: "delta must be finite".to_string(),
+                });
+            }
+            if let Some(old_row) = self.store.fetch_row_by_id(schema, row_id).await? {
+                let current = match old_row.values.get(column) {
+                    Some(CellValue::Integer(i)) => *i as f64,
+                    Some(CellValue::Number(n)) => *n,
+                    _ => 0.0,
+                };
+                let mut next = current + delta;
+                if let Some(min_v) = min_value {
+                    next = next.max(min_v);
+                }
+                if let Some(max_v) = max_value {
+                    next = next.min(max_v);
+                }
+                let next_cell = match col.col_type {
+                    ColType::Integer => CellValue::Integer(next.round() as i64),
+                    ColType::Number => CellValue::Number(next),
+                    _ => unreachable!(),
+                };
+                let mut patch = BTreeMap::new();
+                patch.insert(column.to_string(), next_cell);
+                return self
+                    .update_row_with_options(
+                        schema,
+                        row_id,
+                        &patch,
+                        old_row.row_version,
+                        clock_override,
+                        false,
+                    )
+                    .await;
+            }
+        }
         self.store
             .adjust_numeric(schema, row_id, column, delta, min_value, max_value)
             .await
@@ -1455,6 +1880,69 @@ impl CoreService {
             &clock,
         )
     }
+
+    /// Validate (syntax, watch columns, DAG acyclicity) and preview a column `trigger_formula`
+    /// expression via QuickJS (locally on native stores, or authoritatively via `teabloom-server`
+    /// when backed by `RemoteHttpStore`).
+    pub async fn preview_trigger_formula(
+        &self,
+        table: &str,
+        req: &PreviewTriggerFormulaRequest,
+    ) -> Result<CellValue> {
+        if self.store.kind().is_remote()
+            && let Some(val) = self.store.preview_trigger_formula(table, req).await?
+        {
+            return Ok(val);
+        }
+        let mut opts = req.options.clone();
+        opts.trigger_formula = Some(req.formula_expr.clone());
+        crate::formula::validate_trigger_formula_static(
+            &req.col_name,
+            req.col_type,
+            &req.formula_expr,
+            &opts.trigger_watch_columns,
+        )?;
+        self.formula.check_syntax(req.formula_expr.trim())?;
+        if let Ok(mut schema) = self.store.load_table_schema(table).await {
+            if let Some(existing) = schema.columns.iter_mut().find(|c| c.name == req.col_name) {
+                existing.col_type = req.col_type;
+                existing.options = opts.clone();
+            } else {
+                schema.columns.push(ColumnSchema {
+                    id: -1,
+                    table_id: schema.id,
+                    name: req.col_name.clone(),
+                    display_name: req.col_name.clone(),
+                    col_type: req.col_type,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 1,
+                    options: opts.clone(),
+                    width_px: 120.0,
+                    position: schema.columns.len() as i32,
+                });
+            }
+            let _ = TriggerPlan::build(&schema)?;
+        }
+        let clock = FormulaClock::from_optional_local_date(req.local_date.as_deref())?;
+        self.formula.evaluate_trigger_formula(
+            &req.col_name,
+            req.col_type,
+            &opts,
+            &req.formula_expr,
+            &req.sample_row,
+            req.sample_old.as_ref(),
+            &req.sample_value,
+            &clock,
+        )
+    }
+}
+
+fn schema_has_triggers(schema: &TableSchema) -> bool {
+    schema
+        .columns
+        .iter()
+        .any(|c| !c.is_virtual() && c.options.has_trigger_formula())
 }
 
 fn schema_has_configured_defaults(schema: &TableSchema) -> bool {
@@ -2183,6 +2671,240 @@ mod tests {
             .expect("connect_sqlite");
         let sqlite = CoreService::from_store(sqlite_store, FormulaEngine::new());
         assert_reorder_views_contract(&sqlite).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn assert_trigger_formula_contract(core: &CoreService) {
+        let fixed_clock =
+            FormulaClock::from_local_date(NaiveDate::from_ymd_opt(2026, 12, 28).unwrap());
+        let expected_today = NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+
+        let schema = core
+            .create_table(&NewTableDef {
+                name: "trigger_tasks".into(),
+                display_name: "Trigger Tasks".into(),
+                tree_enabled: true,
+                primary_column_name: Some("title".into()),
+                columns: vec![
+                    NewColumnDef {
+                        name: "title".into(),
+                        display_name: "Title".into(),
+                        col_type: ColType::Text,
+                        is_formula: false,
+                        formula_expr: None,
+                        options: ColumnOptions::default(),
+                        width_px: 180.0,
+                    },
+                    NewColumnDef {
+                        name: "status".into(),
+                        display_name: "Status".into(),
+                        col_type: ColType::SingleSelect,
+                        is_formula: false,
+                        formula_expr: None,
+                        options: ColumnOptions {
+                            choices: vec![
+                                crate::model::SelectOption::new("Todo", None),
+                                crate::model::SelectOption::new("Done", None),
+                            ],
+                            ..Default::default()
+                        },
+                        width_px: 120.0,
+                    },
+                    NewColumnDef {
+                        name: "finish_date".into(),
+                        display_name: "Finish Date".into(),
+                        col_type: ColType::Date,
+                        is_formula: false,
+                        formula_expr: None,
+                        options: ColumnOptions {
+                            trigger_formula: Some(
+                                "row.status === 'Done' ? (value ?? today()) : value".into(),
+                            ),
+                            trigger_watch_columns: vec!["status".into()],
+                            trigger_on_create: true,
+                            ..Default::default()
+                        },
+                        width_px: 120.0,
+                    },
+                    NewColumnDef {
+                        name: "points".into(),
+                        display_name: "Points".into(),
+                        col_type: ColType::Integer,
+                        is_formula: false,
+                        formula_expr: None,
+                        options: ColumnOptions {
+                            stepper: true,
+                            ..Default::default()
+                        },
+                        width_px: 100.0,
+                    },
+                    NewColumnDef {
+                        name: "tier".into(),
+                        display_name: "Tier".into(),
+                        col_type: ColType::Text,
+                        is_formula: false,
+                        formula_expr: None,
+                        options: ColumnOptions {
+                            trigger_formula: Some(
+                                "row.points >= 5 ? 'High' : 'Normal'".into(),
+                            ),
+                            trigger_watch_columns: vec!["points".into()],
+                            trigger_on_create: false,
+                            ..Default::default()
+                        },
+                        width_px: 100.0,
+                    },
+                ],
+            })
+            .await
+            .expect("create trigger_tasks");
+
+        // 1. Create with status=Done fires trigger_on_create (old === null)
+        let done_on_create = core
+            .create_row_with_schema_and_clock(
+                &schema,
+                &BTreeMap::from([
+                    ("title".into(), CellValue::Text("Created Done".into())),
+                    ("status".into(), CellValue::Text("Done".into())),
+                ]),
+                None,
+                1000.0,
+                Some(&fixed_clock),
+            )
+            .await
+            .expect("create done row");
+        assert_eq!(
+            done_on_create.values.get("finish_date"),
+            Some(&CellValue::Date(expected_today))
+        );
+
+        // 2. Create with status=Todo -> finish_date remains Null
+        let todo_row = core
+            .create_row_with_schema_and_clock(
+                &schema,
+                &BTreeMap::from([
+                    ("title".into(), CellValue::Text("Todo Task".into())),
+                    ("status".into(), CellValue::Text("Todo".into())),
+                    ("points".into(), CellValue::Integer(4)),
+                ]),
+                None,
+                2000.0,
+                Some(&fixed_clock),
+            )
+            .await
+            .expect("create todo row");
+        assert!(
+            todo_row
+                .values
+                .get("finish_date")
+                .is_none_or(CellValue::is_null)
+        );
+        assert_eq!(todo_row.row_version, 1);
+
+        // 3. Stale expected_row_version rejected before trigger write (anti-TOCTOU)
+        let conflict = core
+            .update_row_with_options(
+                &schema,
+                todo_row.id,
+                &BTreeMap::from([("status".into(), CellValue::Text("Done".into()))]),
+                999,
+                Some(&fixed_clock),
+                false,
+            )
+            .await
+            .expect_err("stale version must fail");
+        assert!(matches!(conflict, CoreError::VersionConflict { .. }));
+
+        // 4. Valid update_row fires trigger in single transaction (+1 row_version only)
+        let updated = core
+            .update_row_with_options(
+                &schema,
+                todo_row.id,
+                &BTreeMap::from([("status".into(), CellValue::Text("Done".into()))]),
+                todo_row.row_version,
+                Some(&fixed_clock),
+                false,
+            )
+            .await
+            .expect("update status to Done");
+        assert_eq!(updated.row_version, todo_row.row_version + 1);
+        assert_eq!(
+            updated.values.get("finish_date"),
+            Some(&CellValue::Date(expected_today))
+        );
+
+        // 5. Undo with skip_triggers=true restores both columns without re-triggering
+        let undone = core
+            .update_row_with_options(
+                &schema,
+                todo_row.id,
+                &BTreeMap::from([
+                    ("status".into(), CellValue::Text("Todo".into())),
+                    ("finish_date".into(), CellValue::Null),
+                ]),
+                updated.row_version,
+                Some(&fixed_clock),
+                true,
+            )
+            .await
+            .expect("undo with skip_triggers");
+        assert_eq!(undone.values.get("status"), Some(&CellValue::Text("Todo".into())));
+        assert!(
+            undone
+                .values
+                .get("finish_date")
+                .is_none_or(CellValue::is_null)
+        );
+
+        // 6. adjust_numeric stepper (4 + 1 = 5) triggers tier -> High
+        let stepped = core
+            .adjust_numeric_with_schema_and_clock(
+                &schema,
+                todo_row.id,
+                "points",
+                1.0,
+                Some(0.0),
+                None,
+                Some(&fixed_clock),
+            )
+            .await
+            .expect("adjust_numeric fires trigger");
+        assert_eq!(stepped.values.get("points"), Some(&CellValue::Integer(5)));
+        assert_eq!(
+            stepped.values.get("tier"),
+            Some(&CellValue::Text("High".into()))
+        );
+
+        // 7. drop_column safely removes watched column from dependent trigger_watch_columns
+        core.drop_column("trigger_tasks", "points")
+            .await
+            .expect("drop watched column");
+        let after_drop = core.describe_table("trigger_tasks").await.unwrap();
+        let tier_col = after_drop.column_by_name("tier").unwrap();
+        assert!(tier_col.options.trigger_watch_columns.is_empty());
+    }
+
+    #[tokio::test]
+    async fn trigger_formula_contract_in_memory_and_sqlite() {
+        let mem = CoreService::from_store(
+            crate::memory_store::InMemoryStore::new(),
+            FormulaEngine::new(),
+        );
+        assert_trigger_formula_contract(&mem).await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "teabloom-trigger-sqlite-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.sqlite");
+        let db_url = crate::config::TeabloomConfig::sqlite_url_for_path(&db_path);
+        let sqlite_store = crate::sqlite_store::SqliteStore::connect(&db_url)
+            .await
+            .expect("connect_sqlite");
+        let sqlite = CoreService::from_store(sqlite_store, FormulaEngine::new());
+        assert_trigger_formula_contract(&sqlite).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

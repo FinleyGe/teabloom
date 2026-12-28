@@ -206,7 +206,19 @@ impl WorkspaceView {
             return;
         }
 
-        let updated_cells_for_undo: Vec<_> = plan
+        let (schema_for_undo, prev_rows_for_undo): (
+            teabloom_core::TableSchema,
+            std::collections::HashMap<teabloom_core::RowId, teabloom_core::RowData>,
+        ) = {
+            let snap = &self.table_state.read(cx).delegate().snapshot;
+            let prev = plan
+                .updates
+                .iter()
+                .filter_map(|u| snap.row(u.row_id).cloned().map(|r| (u.row_id, r)))
+                .collect();
+            (snap.schema.clone(), prev)
+        };
+        let fallback_updated_cells_for_undo: Vec<_> = plan
             .updates
             .iter()
             .map(|u| (u.row_id, u.old_values.clone(), u.patch.clone()))
@@ -244,6 +256,32 @@ impl WorkspaceView {
                                 {
                                     sum.row_count += inserted_count as i64;
                                 }
+
+                                let updated_cells_for_undo: Vec<crate::undo::PasteRowDiff> =
+                                    if !committed.updated_rows.is_empty()
+                                        && !prev_rows_for_undo.is_empty()
+                                    {
+                                        committed
+                                            .updated_rows
+                                            .iter()
+                                            .filter_map(|row| {
+                                                let prev = prev_rows_for_undo.get(&row.id)?;
+                                                let (old_v, new_v) =
+                                                    crate::undo::diff_row_physical_values(
+                                                        &schema_for_undo,
+                                                        prev,
+                                                        row,
+                                                    );
+                                                if old_v.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some((row.id, old_v, new_v))
+                                                }
+                                            })
+                                            .collect()
+                                    } else {
+                                        fallback_updated_cells_for_undo
+                                    };
 
                                 this.undo.record(
                                     &target_table,

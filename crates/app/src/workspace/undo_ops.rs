@@ -192,6 +192,20 @@ impl WorkspaceView {
                     cx,
                 );
             }
+            UndoEntry::BatchRowFieldsEdit { changes } => {
+                let updates: Vec<(RowId, BTreeMap<String, CellValue>)> = changes
+                    .into_iter()
+                    .map(|(rid, old_v, new_v)| (rid, if is_undo { old_v } else { new_v }))
+                    .collect();
+                self.apply_undo_batch_row_fields_edit(
+                    target_table,
+                    updates,
+                    verb,
+                    label,
+                    window,
+                    cx,
+                );
+            }
             UndoEntry::BatchRowsCreated { rows, .. } => {
                 if is_undo {
                     let inserted_set: std::collections::HashSet<RowId> =
@@ -374,8 +388,15 @@ impl WorkspaceView {
                 let schema_c = schema.clone();
                 let patch_c = patch.clone();
                 let rx = self.tokio.spawn(async move {
-                    core.update_row(&schema_c, row_id, &patch_c, expected_version)
-                        .await
+                    core.update_row_with_options(
+                        &schema_c,
+                        row_id,
+                        &patch_c,
+                        expected_version,
+                        None,
+                        true,
+                    )
+                    .await
                 });
                 cx.spawn_in(window, async move |weak, cx| {
                     let res = rx.await;
@@ -448,8 +469,15 @@ impl WorkspaceView {
                 let mut patch = BTreeMap::new();
                 patch.insert(col_name, target_val);
                 let rx = self.tokio.spawn(async move {
-                    core.update_row(&schema, row_id, &patch, expected_version)
-                        .await
+                    core.update_row_with_options(
+                        &schema,
+                        row_id,
+                        &patch,
+                        expected_version,
+                        None,
+                        true,
+                    )
+                    .await
                 });
                 cx.spawn_in(window, async move |weak, cx| {
                     let res = rx.await;
@@ -721,7 +749,9 @@ impl WorkspaceView {
                     let audit = AuditContext::desktop().with_detail("undo_batch_edit");
                     let mut versions: Vec<(RowId, i64)> = Vec::with_capacity(ops.len());
                     for chunk in ops.chunks(MAX_BATCH_ROW_OPS) {
-                        let res = core.batch_write_rows(&table_c, chunk, Some(&audit)).await?;
+                        let res = core
+                            .batch_write_rows_with_options(&table_c, chunk, Some(&audit), None, true)
+                            .await?;
                         for item in res.results {
                             if let (Some(rid), Some(ver)) = (item.row_id, item.row_version) {
                                 versions.push((rid, ver));
@@ -743,6 +773,105 @@ impl WorkspaceView {
                                         for (rid, val) in &updates {
                                             if let Some(mut row) = snap.row(*rid).cloned() {
                                                 row.values.insert(col_name.clone(), val.clone());
+                                                if let Some(&v) = ver_map.get(rid) {
+                                                    row.row_version = v;
+                                                } else {
+                                                    row.row_version += 1;
+                                                }
+                                                row.updated_at = now;
+                                                snap.upsert_row(row);
+                                            }
+                                        }
+                                        table.refresh(cx);
+                                    });
+                                    this.recompute_active_formulas_for(&changed_ids, cx);
+                                    this.mirror_active_snapshot_to_cache(false, cx);
+                                }
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Info,
+                                    text: format!("{verb} {label}."),
+                                });
+                            }
+                            Ok(Err(err)) => {
+                                this.banner = Some(BannerMessage {
+                                    kind: BannerKind::Warning,
+                                    text: format!("{verb} {label} failed: {err}"),
+                                });
+                            }
+                            Err(_) => {}
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_undo_batch_row_fields_edit(
+        &mut self,
+        target_table: String,
+        updates: Vec<(RowId, BTreeMap<String, CellValue>)>,
+        verb: &'static str,
+        label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if updates.is_empty() {
+            return;
+        }
+        let changed_ids: Vec<RowId> = updates.iter().map(|(id, _)| *id).collect();
+        match &mut self.db {
+            DbBackend::Connecting { .. } => {}
+            DbBackend::Ready { core, .. } => {
+                let core = core.clone();
+                let table_c = target_table.clone();
+                let ops: Vec<BatchRowOp> = updates
+                    .iter()
+                    .map(|(rid, fields)| {
+                        let mut patch = serde_json::Map::new();
+                        for (col, val) in fields {
+                            patch.insert(col.clone(), val.to_plain_json());
+                        }
+                        BatchRowOp::Update {
+                            id: Some(*rid),
+                            client_ref: None,
+                            expected_row_version: None,
+                            patch,
+                        }
+                    })
+                    .collect();
+                let rx = self.tokio.spawn(async move {
+                    let audit = AuditContext::desktop().with_detail("undo_batch_edit");
+                    let mut versions: Vec<(RowId, i64)> = Vec::with_capacity(ops.len());
+                    for chunk in ops.chunks(MAX_BATCH_ROW_OPS) {
+                        let res = core
+                            .batch_write_rows_with_options(&table_c, chunk, Some(&audit), None, true)
+                            .await?;
+                        for item in res.results {
+                            if let (Some(rid), Some(ver)) = (item.row_id, item.row_version) {
+                                versions.push((rid, ver));
+                            }
+                        }
+                    }
+                    Ok::<Vec<(RowId, i64)>, teabloom_core::CoreError>(versions)
+                });
+                cx.spawn_in(window, async move |weak, cx| {
+                    let res = rx.await;
+                    let _ = weak.update(cx, |this, cx| {
+                        match res {
+                            Ok(Ok(versions)) => {
+                                let ver_map: HashMap<RowId, i64> = versions.into_iter().collect();
+                                if this.active_table_name == target_table {
+                                    this.table_state.update(cx, |table, cx| {
+                                        let snap = &mut table.delegate_mut().snapshot;
+                                        let now = Utc::now();
+                                        for (rid, fields) in &updates {
+                                            if let Some(mut row) = snap.row(*rid).cloned() {
+                                                for (col, val) in fields {
+                                                    row.values.insert(col.clone(), val.clone());
+                                                }
                                                 if let Some(&v) = ver_map.get(rid) {
                                                     row.row_version = v;
                                                 } else {
@@ -889,7 +1018,9 @@ impl WorkspaceView {
                     let audit = AuditContext::desktop().with_detail("undo_batch_move");
                     let mut versions: Vec<(RowId, i64)> = Vec::with_capacity(ops.len());
                     for chunk in ops.chunks(MAX_BATCH_ROW_OPS) {
-                        let res = core.batch_write_rows(&table_c, chunk, Some(&audit)).await?;
+                        let res = core
+                            .batch_write_rows_with_options(&table_c, chunk, Some(&audit), None, true)
+                            .await?;
                         for item in res.results {
                             if let (Some(rid), Some(ver)) = (item.row_id, item.row_version) {
                                 versions.push((rid, ver));

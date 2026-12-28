@@ -621,6 +621,11 @@ pub struct QuickAddColumnForm {
     pub default_formula_input: Entity<InputState>,
     pub default_formula_preview: Option<Result<String, String>>,
     pub default_formula_preview_seq: u64,
+    pub trigger_formula_input: Entity<InputState>,
+    pub trigger_watch_columns: Vec<String>,
+    pub trigger_on_create: bool,
+    pub trigger_formula_preview: Option<Result<String, String>>,
+    pub trigger_formula_preview_seq: u64,
     pub ref_table: Option<String>,
     pub stepper: bool,
     pub markdown: bool,
@@ -646,6 +651,9 @@ impl QuickAddColumnForm {
         let default_formula_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale.ph_default_formula(ColType::Text))
         });
+        let trigger_formula_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale.ph_trigger_formula())
+        });
         Self {
             display_name_input,
             col_type: ColType::Text,
@@ -656,6 +664,11 @@ impl QuickAddColumnForm {
             default_formula_input,
             default_formula_preview: None,
             default_formula_preview_seq: 0,
+            trigger_formula_input,
+            trigger_watch_columns: Vec::new(),
+            trigger_on_create: false,
+            trigger_formula_preview: None,
+            trigger_formula_preview_seq: 0,
             ref_table: default_ref,
             stepper: false,
             markdown: false,
@@ -713,6 +726,62 @@ impl QuickAddColumnForm {
                 })
                 .map_err(|e| e.to_string()),
         )
+    }
+
+    pub fn build_trigger_formula_preview_request(
+        &self,
+        sample_row: &std::collections::BTreeMap<String, CellValue>,
+        cx: &App,
+    ) -> Option<teabloom_core::protocol::PreviewTriggerFormulaRequest> {
+        if !teabloom_core::supports_trigger_formula(self.col_type) {
+            return None;
+        }
+        let raw = self.trigger_formula_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            return None;
+        }
+        let mut options = ColumnOptions {
+            trigger_formula: Some(raw.clone()),
+            trigger_watch_columns: self.trigger_watch_columns.clone(),
+            trigger_on_create: self.trigger_on_create,
+            ..Default::default()
+        };
+        if matches!(self.col_type, ColType::SingleSelect | ColType::MultiSelect) {
+            options.choices = parse_choices_csv(&self.choices_input.read(cx).value());
+        }
+        let col_name = {
+            let s = slugify_identifier(self.display_name_input.read(cx).value().trim());
+            if s.is_empty() {
+                "column".to_string()
+            } else {
+                s
+            }
+        };
+        let sample_value = sample_row
+            .get(&col_name)
+            .cloned()
+            .unwrap_or(CellValue::Null);
+        Some(teabloom_core::protocol::PreviewTriggerFormulaRequest {
+            col_name,
+            col_type: self.col_type,
+            formula_expr: raw,
+            options,
+            sample_row: sample_row.clone(),
+            sample_old: Some(sample_row.clone()),
+            sample_value,
+            local_date: Some(teabloom_core::FormulaClock::now().local_date_string()),
+        })
+    }
+
+    pub fn preview_trigger_formula_with(
+        &self,
+        schema: &teabloom_core::TableSchema,
+        sample_row: &std::collections::BTreeMap<String, CellValue>,
+        formula: &teabloom_core::FormulaEngine,
+        cx: &App,
+    ) -> Option<Result<String, String>> {
+        let req = self.build_trigger_formula_preview_request(sample_row, cx)?;
+        Some(preview_trigger_formula_locally(schema, &req, formula))
     }
 
     pub fn build_column_def(&self, cx: &App) -> Result<NewColumnDef, String> {
@@ -811,6 +880,24 @@ impl QuickAddColumnForm {
                     }
                 }
             }
+            if teabloom_core::supports_trigger_formula(self.col_type) {
+                let raw_trigger = self.trigger_formula_input.read(cx).value().trim().to_string();
+                if !raw_trigger.is_empty() {
+                    teabloom_core::validate_trigger_formula_static(
+                        &name,
+                        self.col_type,
+                        &raw_trigger,
+                        &self.trigger_watch_columns,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if let Some(Err(err_msg)) = &self.trigger_formula_preview {
+                        return Err(err_msg.clone());
+                    }
+                    options.trigger_formula = Some(raw_trigger);
+                    options.trigger_watch_columns = self.trigger_watch_columns.clone();
+                    options.trigger_on_create = self.trigger_on_create;
+                }
+            }
         }
 
         let width_px = match self.col_type {
@@ -860,6 +947,11 @@ pub struct EditColumnForm {
     pub default_formula_input: Entity<InputState>,
     pub default_formula_preview: Option<Result<String, String>>,
     pub default_formula_preview_seq: u64,
+    pub trigger_formula_input: Entity<InputState>,
+    pub trigger_watch_columns: Vec<String>,
+    pub trigger_on_create: bool,
+    pub trigger_formula_preview: Option<Result<String, String>>,
+    pub trigger_formula_preview_seq: u64,
     pub ref_table: Option<String>,
     pub stepper: bool,
     pub markdown: bool,
@@ -932,6 +1024,15 @@ impl EditColumnForm {
             }
             s
         });
+        let trigger_formula_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(locale.ph_trigger_formula());
+            if let Some(tf) = &col.options.trigger_formula
+                && !tf.trim().is_empty()
+            {
+                s.set_value(tf, window, cx);
+            }
+            s
+        });
         let draft_rule_value_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale.ph_style_rule_value())
         });
@@ -962,6 +1063,11 @@ impl EditColumnForm {
             default_formula_input,
             default_formula_preview: None,
             default_formula_preview_seq: 0,
+            trigger_formula_input,
+            trigger_watch_columns: col.options.trigger_watch_columns.clone(),
+            trigger_on_create: col.options.trigger_on_create,
+            trigger_formula_preview: None,
+            trigger_formula_preview_seq: 0,
             ref_table: col.options.ref_table.clone().or(default_ref),
             stepper: col.options.stepper,
             markdown: col.options.markdown,
@@ -1101,6 +1207,57 @@ impl EditColumnForm {
         )
     }
 
+    pub fn build_trigger_formula_preview_request(
+        &self,
+        sample_row: &std::collections::BTreeMap<String, CellValue>,
+        cx: &App,
+    ) -> Option<teabloom_core::protocol::PreviewTriggerFormulaRequest> {
+        if self.is_formula
+            || self.original_type.is_virtual()
+            || !teabloom_core::supports_trigger_formula(self.col_type)
+        {
+            return None;
+        }
+        let raw = self.trigger_formula_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            return None;
+        }
+        let mut options = ColumnOptions {
+            trigger_formula: Some(raw.clone()),
+            trigger_watch_columns: self.trigger_watch_columns.clone(),
+            trigger_on_create: self.trigger_on_create,
+            ..Default::default()
+        };
+        if matches!(self.col_type, ColType::SingleSelect | ColType::MultiSelect) {
+            options.choices = self.choices.clone();
+        }
+        let sample_value = sample_row
+            .get(&self.col_name)
+            .cloned()
+            .unwrap_or(CellValue::Null);
+        Some(teabloom_core::protocol::PreviewTriggerFormulaRequest {
+            col_name: self.col_name.clone(),
+            col_type: self.col_type,
+            formula_expr: raw,
+            options,
+            sample_row: sample_row.clone(),
+            sample_old: Some(sample_row.clone()),
+            sample_value,
+            local_date: Some(teabloom_core::FormulaClock::now().local_date_string()),
+        })
+    }
+
+    pub fn preview_trigger_formula_with(
+        &self,
+        schema: &teabloom_core::TableSchema,
+        sample_row: &std::collections::BTreeMap<String, CellValue>,
+        formula: &teabloom_core::FormulaEngine,
+        cx: &App,
+    ) -> Option<Result<String, String>> {
+        let req = self.build_trigger_formula_preview_request(sample_row, cx)?;
+        Some(preview_trigger_formula_locally(schema, &req, formula))
+    }
+
     pub fn build_patch(&self, cx: &App) -> Result<ColumnUpdatePatch, String> {
         let locale = current_locale(cx);
         let title = self.display_name_input.read(cx).value().trim().to_string();
@@ -1182,6 +1339,24 @@ impl EditColumnForm {
                     }
                 }
             }
+            if teabloom_core::supports_trigger_formula(self.col_type) {
+                let raw_trigger = self.trigger_formula_input.read(cx).value().trim().to_string();
+                if !raw_trigger.is_empty() {
+                    teabloom_core::validate_trigger_formula_static(
+                        &self.col_name,
+                        self.col_type,
+                        &raw_trigger,
+                        &self.trigger_watch_columns,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if let Some(Err(err_msg)) = &self.trigger_formula_preview {
+                        return Err(err_msg.clone());
+                    }
+                    options.trigger_formula = Some(raw_trigger);
+                    options.trigger_watch_columns = self.trigger_watch_columns.clone();
+                    options.trigger_on_create = self.trigger_on_create;
+                }
+            }
         }
         Ok(ColumnUpdatePatch {
             display_name: Some(title),
@@ -1194,6 +1369,67 @@ impl EditColumnForm {
             width_px: None,
         })
     }
+}
+
+fn preview_trigger_formula_locally(
+    schema: &teabloom_core::TableSchema,
+    req: &teabloom_core::protocol::PreviewTriggerFormulaRequest,
+    formula: &teabloom_core::FormulaEngine,
+) -> Result<String, String> {
+    teabloom_core::validate_trigger_formula_static(
+        &req.col_name,
+        req.col_type,
+        &req.formula_expr,
+        &req.options.trigger_watch_columns,
+    )
+    .map_err(|e| e.to_string())?;
+    formula
+        .check_syntax(req.formula_expr.trim())
+        .map_err(|e| e.to_string())?;
+    let mut candidate_schema = schema.clone();
+    if let Some(existing) = candidate_schema
+        .columns
+        .iter_mut()
+        .find(|c| c.name == req.col_name)
+    {
+        existing.col_type = req.col_type;
+        existing.options = req.options.clone();
+    } else {
+        candidate_schema.columns.push(ColumnSchema {
+            id: -1,
+            table_id: candidate_schema.id,
+            name: req.col_name.clone(),
+            display_name: req.col_name.clone(),
+            col_type: req.col_type,
+            is_formula: false,
+            formula_expr: None,
+            formula_version: 1,
+            options: req.options.clone(),
+            width_px: 120.0,
+            position: candidate_schema.columns.len() as i32,
+        });
+    }
+    let _ = teabloom_core::TriggerPlan::build(&candidate_schema).map_err(|e| e.to_string())?;
+    let clock = teabloom_core::FormulaClock::now();
+    formula
+        .evaluate_trigger_formula(
+            &req.col_name,
+            req.col_type,
+            &req.options,
+            &req.formula_expr,
+            &req.sample_row,
+            req.sample_old.as_ref(),
+            &req.sample_value,
+            &clock,
+        )
+        .map(|val| {
+            if val.is_null() {
+                "null".to_string()
+            } else {
+                val.display_string()
+            }
+        })
+        .map_err(|e| e.to_string())
 }
 
 /// Move `choices[idx]` one slot earlier and keep `selected_idx` pointing at the

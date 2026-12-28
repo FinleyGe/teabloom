@@ -108,9 +108,18 @@ pub(crate) struct McpColumnDefParam {
     /// Optional static default cell value for newly created rows (mutually exclusive with `default_formula`).
     #[serde(default)]
     pub(crate) default_value: Option<Value>,
-    /// Optional dynamic default-value formula evaluated once on row creation (e.g. `"today()"`, `"today() + 7"`, `"endOfMonth()"`). Mutually exclusive with `default_value`.
+    /// Optional dynamic default-value formula evaluated once on row creation (e.g. `"today()"`, `"addDays(today(), 7)"`, `"endOfMonth()"`). Mutually exclusive with `default_value`.
     #[serde(default)]
     pub(crate) default_formula: Option<String>,
+    /// Optional QuickJS trigger formula evaluated when watched columns change (or on create). Uses read-only `row`, `old`, `value`, and `today()`/`now()`/`addDays()` helpers.
+    #[serde(default)]
+    pub(crate) trigger_formula: Option<String>,
+    /// Physical column names whose changes fire `trigger_formula` (cannot include self or virtual columns).
+    #[serde(default)]
+    pub(crate) trigger_watch_columns: Vec<String>,
+    /// Whether `trigger_formula` also runs on row creation (default `false`).
+    #[serde(default)]
+    pub(crate) trigger_on_create: bool,
     /// Optional initial column width in pixels (defaults to 160).
     #[serde(default)]
     pub(crate) width_px: Option<f32>,
@@ -139,6 +148,8 @@ impl McpColumnDefParam {
             unit: self.unit,
             stepper: self.stepper,
             markdown: self.markdown,
+            trigger_watch_columns: self.trigger_watch_columns,
+            trigger_on_create: self.trigger_on_create,
             ..Default::default()
         };
         if let Some(raw_default) = &self.default_value {
@@ -149,6 +160,12 @@ impl McpColumnDefParam {
             let trimmed = raw_formula.trim();
             if !trimmed.is_empty() {
                 options.default_formula = Some(trimmed.to_string());
+            }
+        }
+        if let Some(raw_trigger) = self.trigger_formula.as_deref() {
+            let trimmed = raw_trigger.trim();
+            if !trimmed.is_empty() {
+                options.trigger_formula = Some(trimmed.to_string());
             }
         }
         teabloom_core::validate_column_options(&self.name, col_type, &options)
@@ -226,6 +243,15 @@ pub(crate) struct UpdateColumnParams {
     /// Optional dynamic default-value formula (pass empty string `""` to clear; setting a non-empty formula clears `default_value`).
     #[serde(default)]
     pub(crate) default_formula: Option<String>,
+    /// Optional QuickJS trigger formula (pass empty string `""` to clear).
+    #[serde(default)]
+    pub(crate) trigger_formula: Option<String>,
+    /// Optional replacement list of physical column names watched by `trigger_formula`.
+    #[serde(default)]
+    pub(crate) trigger_watch_columns: Option<Vec<String>>,
+    /// Optional toggle for whether `trigger_formula` also runs on row creation.
+    #[serde(default)]
+    pub(crate) trigger_on_create: Option<bool>,
     /// Optional column width in pixels.
     #[serde(default)]
     pub(crate) width_px: Option<f32>,

@@ -42,6 +42,7 @@ use crate::protocol::{
     ListTablesResponse, ListViewsResponse, ListWidgetLinksResponse, LoadPageLayoutResponse,
     MoveNodeRequest, PasteRowsAtomicRequest, PreviewDefaultFormulaRequest,
     PreviewDefaultFormulaResponse, PreviewFormulaRequest, PreviewFormulaResponse,
+    PreviewTriggerFormulaRequest, PreviewTriggerFormulaResponse,
     QuerySubtreeIdsResponse, ReorderViewsRequest, ReplaceWidgetLinksRequest, RestoreRowsRequest,
     RollbackRowRequest, SavePageLayoutRequest, SeedSampleTablesResponse, SeedStressTableRequest,
     SeedStressTableResponse, SseEvent, TableSchemaResponse, TableSnapshotResponse,
@@ -395,6 +396,25 @@ impl RemoteHttpStore {
             .await
     }
 
+    /// Request server-side QuickJS validation & preview for a column `trigger_formula`
+    /// (`POST /api/v1/tables/{table}/formulas/preview-trigger`).
+    pub async fn preview_trigger_formula_remote(
+        &self,
+        table_name: &str,
+        req: &PreviewTriggerFormulaRequest,
+    ) -> Result<PreviewTriggerFormulaResponse> {
+        let path = format!(
+            "{API_PREFIX}/tables/{}/formulas/preview-trigger",
+            encode_segment(table_name)
+        );
+        let mut req_with_date = req.clone();
+        if req_with_date.local_date.is_none() {
+            req_with_date.local_date = Some(FormulaClock::now().local_date_string());
+        }
+        self.request_json(HttpMethod::Post, &path, Some(&req_with_date), None)
+            .await
+    }
+
     // -----------------------------------------------------------------------
     // Internal request / response pipeline
     // -----------------------------------------------------------------------
@@ -692,6 +712,18 @@ impl WorkspaceStore for RemoteHttpStore {
         parent_id: Option<RowId>,
         sort_order: f64,
     ) -> Result<RowData> {
+        self.create_row_with_options(schema, values, parent_id, sort_order, false)
+            .await
+    }
+
+    async fn create_row_with_options(
+        &self,
+        schema: &TableSchema,
+        values: &BTreeMap<String, CellValue>,
+        parent_id: Option<RowId>,
+        sort_order: f64,
+        skip_triggers: bool,
+    ) -> Result<RowData> {
         let path = format!(
             "{API_PREFIX}/tables/{}/rows",
             encode_segment(&schema.name)
@@ -702,6 +734,7 @@ impl WorkspaceStore for RemoteHttpStore {
             sort_order,
             audit: Some(self.config.audit_context.clone()),
             local_date: Some(FormulaClock::now().local_date_string()),
+            skip_triggers,
         };
         self.request_json(HttpMethod::Post, &path, Some(&req), None)
             .await
@@ -714,6 +747,18 @@ impl WorkspaceStore for RemoteHttpStore {
         patch: &BTreeMap<String, CellValue>,
         expected_row_version: i64,
     ) -> Result<RowData> {
+        self.update_row_with_options(schema, row_id, patch, expected_row_version, false)
+            .await
+    }
+
+    async fn update_row_with_options(
+        &self,
+        schema: &TableSchema,
+        row_id: RowId,
+        patch: &BTreeMap<String, CellValue>,
+        expected_row_version: i64,
+        skip_triggers: bool,
+    ) -> Result<RowData> {
         let path = format!(
             "{API_PREFIX}/tables/{}/rows/{row_id}",
             encode_segment(&schema.name)
@@ -722,6 +767,8 @@ impl WorkspaceStore for RemoteHttpStore {
             patch: patch.clone(),
             expected_row_version,
             audit: Some(self.config.audit_context.clone()),
+            local_date: Some(FormulaClock::now().local_date_string()),
+            skip_triggers,
         };
         self.request_json(HttpMethod::Patch, &path, Some(&req), None)
             .await
@@ -746,6 +793,7 @@ impl WorkspaceStore for RemoteHttpStore {
             min_value,
             max_value,
             audit: Some(self.config.audit_context.clone()),
+            local_date: Some(FormulaClock::now().local_date_string()),
         };
         self.request_json(HttpMethod::Post, &path, Some(&req), None)
             .await
@@ -906,6 +954,17 @@ impl WorkspaceStore for RemoteHttpStore {
         ops: &[BatchRowOp],
         audit_override: Option<&AuditContext>,
     ) -> Result<BatchWriteResult> {
+        self.batch_write_rows_with_options(table_name, ops, audit_override, false)
+            .await
+    }
+
+    async fn batch_write_rows_with_options(
+        &self,
+        table_name: &str,
+        ops: &[BatchRowOp],
+        audit_override: Option<&AuditContext>,
+        skip_triggers: bool,
+    ) -> Result<BatchWriteResult> {
         let path = format!(
             "{API_PREFIX}/tables/{}/rows/batch",
             encode_segment(table_name)
@@ -915,6 +974,7 @@ impl WorkspaceStore for RemoteHttpStore {
             ops: ops.to_vec(),
             audit_override: Some(audit.clone()),
             local_date: Some(FormulaClock::now().local_date_string()),
+            skip_triggers,
         };
         self.request_json(HttpMethod::Post, &path, Some(&req), Some(&audit))
             .await
@@ -1225,6 +1285,15 @@ impl WorkspaceStore for RemoteHttpStore {
         req: &PreviewDefaultFormulaRequest,
     ) -> Result<Option<CellValue>> {
         let resp = self.preview_default_formula_remote(table_name, req).await?;
+        Ok(Some(resp.value))
+    }
+
+    async fn preview_trigger_formula(
+        &self,
+        table_name: &str,
+        req: &PreviewTriggerFormulaRequest,
+    ) -> Result<Option<CellValue>> {
+        let resp = self.preview_trigger_formula_remote(table_name, req).await?;
         Ok(Some(resp.value))
     }
 }

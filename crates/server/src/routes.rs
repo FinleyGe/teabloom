@@ -24,7 +24,8 @@ use teabloom_core::protocol::{
     FetchRowsResponse, ImportRowsAtomicRequest, ImportRowsAtomicResponse, ListTablesResponse,
     ListViewsResponse, ListWidgetLinksResponse, LoadPageLayoutResponse, MoveNodeRequest,
     PasteRowsAtomicRequest, PasteRowsAtomicResponse, PreviewDefaultFormulaRequest,
-    PreviewDefaultFormulaResponse, PreviewFormulaRequest, PreviewFormulaResponse, QuerySubtreeIdsQuery, QuerySubtreeIdsResponse, ReorderViewsRequest,
+    PreviewDefaultFormulaResponse, PreviewFormulaRequest, PreviewFormulaResponse,
+    PreviewTriggerFormulaRequest, PreviewTriggerFormulaResponse, QuerySubtreeIdsQuery, QuerySubtreeIdsResponse, ReorderViewsRequest,
     ReplaceWidgetLinksRequest, RestoreRowsRequest,
     RollbackRowRequest, RollbackRowResponse, RowResponse, SavePageLayoutRequest,
     SavePageLayoutResponse, SeedSampleTablesResponse, SeedStressTableRequest,
@@ -151,6 +152,10 @@ pub fn build_router(state: AppState, mcp_config: StreamableHttpServerConfig) -> 
         .route(
             "/api/v1/tables/{table}/formulas/preview-default",
             post(preview_default_formula),
+        )
+        .route(
+            "/api/v1/tables/{table}/formulas/preview-trigger",
+            post(preview_trigger_formula),
         )
         // Rows CRUD, Tree & Atomic Bulk Ops
         .route("/api/v1/tables/{table}/rows", post(create_row))
@@ -515,6 +520,16 @@ async fn preview_default_formula(
     Ok(Json(PreviewDefaultFormulaResponse { value }))
 }
 
+async fn preview_trigger_formula(
+    State(state): State<AppState>,
+    Path(table): Path<String>,
+    Json(req): Json<PreviewTriggerFormulaRequest>,
+) -> AppResult<Json<PreviewTriggerFormulaResponse>> {
+    let _ = state.core.describe_table(&table).await?;
+    let value = state.core.preview_trigger_formula(&table, &req).await?;
+    Ok(Json(PreviewTriggerFormulaResponse { value }))
+}
+
 // ===========================================================================
 // Rows CRUD, Tree & Atomic Bulk Operations
 // ===========================================================================
@@ -528,12 +543,13 @@ async fn create_row(
     let schema = state.core.describe_table(&table).await?;
     let row = state
         .core
-        .create_row_with_schema_and_clock(
+        .create_row_with_schema_and_options(
             &schema,
             &req.values,
             req.parent_id,
             req.sort_order,
             Some(&clock),
+            req.skip_triggers,
         )
         .await?;
     Ok((StatusCode::CREATED, Json(row)))
@@ -553,10 +569,18 @@ async fn update_row(
     Path((table, row_id)): Path<(String, RowId)>,
     Json(req): Json<UpdateRowRequest>,
 ) -> AppResult<Json<RowResponse>> {
+    let clock = FormulaClock::from_optional_local_date(req.local_date.as_deref())?;
     let schema = state.core.describe_table(&table).await?;
     let row = state
         .core
-        .update_row(&schema, row_id, &req.patch, req.expected_row_version)
+        .update_row_with_options(
+            &schema,
+            row_id,
+            &req.patch,
+            req.expected_row_version,
+            Some(&clock),
+            req.skip_triggers,
+        )
         .await?;
     Ok(Json(row))
 }
@@ -575,15 +599,17 @@ async fn adjust_numeric(
     Path((table, row_id)): Path<(String, RowId)>,
     Json(req): Json<AdjustNumericRequest>,
 ) -> AppResult<Json<RowResponse>> {
+    let clock = FormulaClock::from_optional_local_date(req.local_date.as_deref())?;
     let row = state
         .core
-        .adjust_numeric(
+        .adjust_numeric_with_clock(
             &table,
             row_id,
             &req.column_name,
             req.delta,
             req.min_value,
             req.max_value,
+            Some(&clock),
         )
         .await?;
     Ok(Json(row))
@@ -655,7 +681,13 @@ async fn batch_write_rows(
     let clock = FormulaClock::from_optional_local_date(req.local_date.as_deref())?;
     let res = state
         .core
-        .batch_write_rows_with_clock(&table, &req.ops, req.audit_override.as_ref(), Some(&clock))
+        .batch_write_rows_with_options(
+            &table,
+            &req.ops,
+            req.audit_override.as_ref(),
+            Some(&clock),
+            req.skip_triggers,
+        )
         .await?;
     Ok(Json(res))
 }

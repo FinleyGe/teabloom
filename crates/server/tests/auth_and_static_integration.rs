@@ -1309,5 +1309,62 @@ async fn reorder_views_enforces_auth_401_and_csrf_403() {
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
     }
 
+    // 6e. preview-trigger requires auth (401 without cookie) and succeeds with cookie + CSRF
+    let unauth_trigger = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/tables/csrf_views_tbl/formulas/preview-trigger")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "col_name": "title",
+                        "col_type": "text",
+                        "formula_expr": "row.title ? row.title : 'empty'",
+                        "sample_row": { "title": { "kind": "text", "value": "hi" } }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_trigger.status(), StatusCode::UNAUTHORIZED);
+
+    let auth_trigger = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/tables/csrf_views_tbl/formulas/preview-trigger")
+                .header(header::HOST, "localhost")
+                .header(header::ORIGIN, "http://localhost")
+                .header(header::COOKIE, &cookie_pair)
+                .header(HEADER_CSRF_TOKEN, &csrf_token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "col_name": "title",
+                        "col_type": "text",
+                        "formula_expr": "row.title ? concat('Done: ', row.title) : value",
+                        "sample_row": { "title": { "kind": "text", "value": "Ship" } }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auth_trigger.status(), StatusCode::OK);
+    let trg_bytes = axum::body::to_bytes(auth_trigger.into_body(), 1024 * 64)
+        .await
+        .unwrap();
+    let trg_json: serde_json::Value = serde_json::from_slice(&trg_bytes).unwrap();
+    assert_eq!(
+        trg_json["value"],
+        serde_json::json!({ "kind": "text", "value": "Done: Ship" })
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

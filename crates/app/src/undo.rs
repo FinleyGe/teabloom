@@ -1,8 +1,64 @@
 use std::collections::{BTreeMap, HashMap};
 
-use teabloom_core::{CellValue, ChildDeletePolicy, RowData, RowId};
+use teabloom_core::{CellValue, ChildDeletePolicy, RowData, RowId, TableSchema};
 
 pub const MAX_UNDO_DEPTH: usize = 100;
+
+/// Compute the physical-column diff `(old_values, new_values)` between two snapshots of the same
+/// row. Captures both explicitly edited columns and any columns written by `trigger_formula`.
+pub fn diff_row_physical_values(
+    schema: &TableSchema,
+    old_row: &RowData,
+    new_row: &RowData,
+) -> (BTreeMap<String, CellValue>, BTreeMap<String, CellValue>) {
+    let mut old_values = BTreeMap::new();
+    let mut new_values = BTreeMap::new();
+    for col in &schema.columns {
+        if col.is_virtual() {
+            continue;
+        }
+        let old_v = old_row.get(&col.name);
+        let new_v = new_row.get(&col.name);
+        if old_v != new_v {
+            old_values.insert(col.name.clone(), old_v.clone());
+            new_values.insert(col.name.clone(), new_v.clone());
+        }
+    }
+    (old_values, new_values)
+}
+
+/// Build the minimal [`UndoEntry`] capturing all physical-column changes between `old_row` and
+/// `new_row` (`CellEdit` for 1 changed column, `RowFieldsEdit` for 2+ changed columns).
+pub fn build_row_undo_entry(
+    schema: &TableSchema,
+    old_row: &RowData,
+    new_row: &RowData,
+) -> Option<UndoEntry> {
+    let (old_values, new_values) = diff_row_physical_values(schema, old_row, new_row);
+    if old_values.is_empty() {
+        return None;
+    }
+    if old_values.len() == 1 {
+        let (col_name, old_value) = old_values.into_iter().next()?;
+        let new_value = new_values
+            .into_iter()
+            .next()
+            .map(|(_, v)| v)
+            .unwrap_or(CellValue::Null);
+        Some(UndoEntry::CellEdit {
+            row_id: new_row.id,
+            col_name,
+            old_value,
+            new_value,
+        })
+    } else {
+        Some(UndoEntry::RowFieldsEdit {
+            row_id: new_row.id,
+            old_values,
+            new_values,
+        })
+    }
+}
 
 /// Reversible mutation recorded for per-table Undo / Redo.
 #[derive(Debug, Clone)]
@@ -57,6 +113,11 @@ pub enum UndoEntry {
         /// `(row_id, old_value, new_value)`
         changes: Vec<(RowId, CellValue, CellValue)>,
     },
+    /// Multi-row, multi-column batch edit (e.g., batch edit / fill handle that also fired triggers).
+    BatchRowFieldsEdit {
+        /// `(row_id, old_values, new_values)` across all affected physical columns.
+        changes: Vec<PasteRowDiff>,
+    },
     BatchRowsCreated {
         rows: Vec<RowData>,
         is_import: bool,
@@ -85,11 +146,11 @@ impl UndoEntry {
     pub fn label(&self) -> &'static str {
         match self {
             Self::CellEdit { .. } => "cell edit",
-            Self::RowFieldsEdit { .. } => "update dates",
+            Self::RowFieldsEdit { .. } => "edit row",
             Self::RowCreated { .. } => "add row",
             Self::RowsDeleted { .. } => "delete row",
             Self::RowMoved { .. } => "move row",
-            Self::BatchCellEdit { .. } => "batch edit",
+            Self::BatchCellEdit { .. } | Self::BatchRowFieldsEdit { .. } => "batch edit",
             Self::BatchRowsCreated { is_import, .. } => {
                 if *is_import {
                     "import rows"

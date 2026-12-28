@@ -13,7 +13,9 @@ use gpui_kit::{
     AnyElement, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, px,
 };
-use teabloom_core::{ColType, StyleConditionOp, StyleTarget, supports_default_formula};
+use teabloom_core::{
+    ColType, StyleConditionOp, StyleTarget, supports_default_formula, supports_trigger_formula,
+};
 
 use crate::i18n::{Locale, current_locale};
 use crate::sheets::{
@@ -352,6 +354,188 @@ fn render_default_value_section(
     container.into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_trigger_formula_section(
+    id_prefix: &'static str,
+    col_type: ColType,
+    trigger_formula_input: &Entity<InputState>,
+    watch_columns: &[String],
+    available_watch_cols: &[(String, String)],
+    trigger_on_create: bool,
+    trigger_preview: Option<Result<String, String>>,
+    locale: Locale,
+    is_dark: bool,
+    on_toggle_watch: impl Fn(String, &mut Window, &mut Context<PopoverState>) + Clone + 'static,
+    on_toggle_create: impl Fn(bool, &mut Window, &mut Context<PopoverState>) + Clone + 'static,
+    on_preset: impl Fn(&'static str, Option<String>, &mut Window, &mut Context<PopoverState>)
+        + Clone
+        + 'static,
+    cx: &mut Context<PopoverState>,
+) -> AnyElement {
+    let theme = cx.theme().clone();
+    let err_color = theme::error_color(is_dark);
+
+    let mut container = v_flex()
+        .w_full()
+        .gap(px(5.0))
+        .pt(px(4.0))
+        .border_t_1()
+        .border_color(theme.border.opacity(0.5))
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(locale.field_trigger_formula()),
+        );
+
+    // Watch columns multi-select pills
+    container = container.child(
+        v_flex()
+            .w_full()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(locale.trigger_watch_columns_label()),
+            )
+            .child(if available_watch_cols.is_empty() {
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(locale.trigger_no_watchable_cols())
+                    .into_any_element()
+            } else {
+                let mut pills = h_flex().w_full().flex_wrap().items_center().gap(px(4.0));
+                for (idx, (cname, label)) in available_watch_cols.iter().enumerate() {
+                    let selected = watch_columns.iter().any(|w| w == cname);
+                    let cname_c = cname.clone();
+                    let on_toggle_c = on_toggle_watch.clone();
+                    pills = pills.child(
+                        div()
+                            .id((id_prefix, 200usize + idx))
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(if selected {
+                                theme.primary
+                            } else {
+                                theme.border
+                            })
+                            .bg(if selected {
+                                theme.primary.opacity(0.12)
+                            } else {
+                                theme.background
+                            })
+                            .text_xs()
+                            .text_color(if selected {
+                                theme.primary
+                            } else {
+                                theme.foreground
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                on_toggle_c(cname_c.clone(), window, cx);
+                            }))
+                            .child(label.clone()),
+                    );
+                }
+                pills.into_any_element()
+            }),
+    );
+
+    // Also trigger on new rows checkbox
+    container = container.child(
+        Checkbox::new((id_prefix, 300usize))
+            .checked(trigger_on_create)
+            .label(locale.trigger_on_create_label())
+            .on_click(cx.listener(move |_, checked, window, cx| {
+                on_toggle_create(*checked, window, cx);
+            })),
+    );
+
+    // Formula input (monospace)
+    container = container.child(
+        div()
+            .w_full()
+            .font_family(theme.mono_font_family.clone())
+            .child(Input::new(trigger_formula_input).small()),
+    );
+
+    // Quick example chips for Date columns when a status column exists
+    if col_type == ColType::Date
+        && let Some((status_col, _)) = available_watch_cols
+            .iter()
+            .find(|(name, _)| name == "status")
+    {
+        let presets: [(&str, &'static str); 2] = [
+            (
+                locale.preset_trigger_done_keep(),
+                "row.status === 'Done' ? (value ?? today()) : value",
+            ),
+            (
+                locale.preset_trigger_done_clear(),
+                "row.status === 'Done' ? today() : null",
+            ),
+        ];
+        let mut chip_row = h_flex().w_full().flex_wrap().gap(px(4.0));
+        for (idx, (label, expr)) in presets.into_iter().enumerate() {
+            let on_preset_c = on_preset.clone();
+            let watch_col = status_col.clone();
+            chip_row = chip_row.child(
+                div()
+                    .id((id_prefix, 400usize + idx))
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .hover(|s| s.border_color(theme.primary).bg(theme.primary.opacity(0.08)))
+                    .text_xs()
+                    .text_color(theme.foreground)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        on_preset_c(expr, Some(watch_col.clone()), window, cx);
+                    }))
+                    .child(label),
+            );
+        }
+        container = container.child(chip_row);
+    }
+
+    // Live preview / error line
+    if let Some(preview_res) = trigger_preview {
+        match preview_res {
+            Ok(val) => {
+                container = container.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(theme.primary)
+                        .child(locale.trigger_formula_preview(&val)),
+                );
+            }
+            Err(msg) => {
+                container = container.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_xs()
+                        .text_color(err_color)
+                        .child(msg),
+                );
+            }
+        }
+    }
+
+    container.into_any_element()
+}
+
 pub(super) fn render_quick_add_col_popover(
     ws: &WeakEntity<WorkspaceView>,
     cx: &mut Context<PopoverState>,
@@ -367,6 +551,11 @@ pub(super) fn render_quick_add_col_popover(
         default_value_input,
         default_formula_input,
         formula_preview,
+        trigger_formula_input,
+        trigger_watch_columns,
+        trigger_on_create,
+        trigger_preview,
+        available_watch_cols,
         cur_type,
         cur_ref,
         cur_stepper,
@@ -387,6 +576,11 @@ pub(super) fn render_quick_add_col_popover(
             form.default_value_input.clone(),
             form.default_formula_input.clone(),
             form.default_formula_preview.clone(),
+            form.trigger_formula_input.clone(),
+            form.trigger_watch_columns.clone(),
+            form.trigger_on_create,
+            form.trigger_formula_preview.clone(),
+            ws_ref.available_trigger_watch_columns(None, cx),
             form.col_type,
             form.ref_table.clone(),
             form.stepper,
@@ -396,7 +590,8 @@ pub(super) fn render_quick_add_col_popover(
             ws_ref.available_table_names(),
         )
     };
-    let formula_invalid = matches!(&formula_preview, Some(Err(_)));
+    let formula_invalid =
+        matches!(&formula_preview, Some(Err(_))) || matches!(&trigger_preview, Some(Err(_)));
 
     let theme = cx.theme().clone();
     let is_dark = theme.is_dark();
@@ -440,6 +635,44 @@ pub(super) fn render_quick_add_col_popover(
             move |expr, window, cx| {
                 let _ = ws_def_preset.update(cx, |ws, cx| {
                     ws.apply_quick_add_col_default_preset(expr, window, cx);
+                });
+                cx.notify();
+            },
+            cx,
+        ))
+    } else {
+        None
+    };
+
+    let ws_trg_watch = ws.clone();
+    let ws_trg_create = ws.clone();
+    let ws_trg_preset = ws.clone();
+    let trigger_section = if supports_trigger_formula(cur_type) {
+        Some(render_trigger_formula_section(
+            "qac-trg",
+            cur_type,
+            &trigger_formula_input,
+            &trigger_watch_columns,
+            &available_watch_cols,
+            trigger_on_create,
+            trigger_preview,
+            locale,
+            is_dark,
+            move |cname, window, cx| {
+                let _ = ws_trg_watch.update(cx, |ws, cx| {
+                    ws.toggle_quick_add_col_trigger_watch(cname, window, cx);
+                });
+                cx.notify();
+            },
+            move |on_create, window, cx| {
+                let _ = ws_trg_create.update(cx, |ws, cx| {
+                    ws.set_quick_add_col_trigger_on_create(on_create, window, cx);
+                });
+                cx.notify();
+            },
+            move |expr, watch_col, window, cx| {
+                let _ = ws_trg_preset.update(cx, |ws, cx| {
+                    ws.apply_quick_add_col_trigger_preset(expr, watch_col, window, cx);
                 });
                 cx.notify();
             },
@@ -615,6 +848,7 @@ pub(super) fn render_quick_add_col_popover(
             )
         })
         .when_some(default_section, |el, section| el.child(section))
+        .when_some(trigger_section, |el, section| el.child(section))
         .when_some(error_text, |el, msg| {
             el.child(
                 div()
@@ -687,6 +921,11 @@ pub(super) fn render_edit_col_popover(
         default_value_input,
         default_formula_input,
         formula_preview,
+        trigger_formula_input,
+        trigger_watch_columns,
+        trigger_on_create,
+        trigger_preview,
+        available_watch_cols,
         cur_type,
         cur_ref,
         cur_stepper,
@@ -722,6 +961,11 @@ pub(super) fn render_edit_col_popover(
             form.default_value_input.clone(),
             form.default_formula_input.clone(),
             form.default_formula_preview.clone(),
+            form.trigger_formula_input.clone(),
+            form.trigger_watch_columns.clone(),
+            form.trigger_on_create,
+            form.trigger_formula_preview.clone(),
+            ws_ref.available_trigger_watch_columns(Some(&form.col_name), cx),
             form.col_type,
             form.ref_table.clone(),
             form.stepper,
@@ -746,7 +990,8 @@ pub(super) fn render_edit_col_popover(
     let locale = current_locale(cx);
     let err_color = theme::error_color(is_dark);
     let warn_color = theme::warning_color(is_dark);
-    let formula_invalid = matches!(&formula_preview, Some(Err(_)));
+    let formula_invalid =
+        matches!(&formula_preview, Some(Err(_))) || matches!(&trigger_preview, Some(Err(_)));
     let is_system_ts = cur_type.is_system_timestamp() || original_type.is_system_timestamp();
     let is_locked_type = is_formula || is_system_ts;
     let type_changed = !is_locked_type && cur_type != original_type;
@@ -1009,6 +1254,41 @@ pub(super) fn render_edit_col_popover(
                         move |expr, window, cx| {
                             let _ = ws_def_preset.update(cx, |ws, cx| {
                                 ws.apply_edit_col_default_preset(expr, window, cx);
+                            });
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                })
+                .when(!is_locked_type && supports_trigger_formula(cur_type), |el| {
+                    let ws_trg_watch = ws.clone();
+                    let ws_trg_create = ws.clone();
+                    let ws_trg_preset = ws.clone();
+                    el.child(render_trigger_formula_section(
+                        "ec-trg",
+                        cur_type,
+                        &trigger_formula_input,
+                        &trigger_watch_columns,
+                        &available_watch_cols,
+                        trigger_on_create,
+                        trigger_preview,
+                        locale,
+                        is_dark,
+                        move |cname, window, cx| {
+                            let _ = ws_trg_watch.update(cx, |ws, cx| {
+                                ws.toggle_edit_col_trigger_watch(cname, window, cx);
+                            });
+                            cx.notify();
+                        },
+                        move |on_create, window, cx| {
+                            let _ = ws_trg_create.update(cx, |ws, cx| {
+                                ws.set_edit_col_trigger_on_create(on_create, window, cx);
+                            });
+                            cx.notify();
+                        },
+                        move |expr, watch_col, window, cx| {
+                            let _ = ws_trg_preset.update(cx, |ws, cx| {
+                                ws.apply_edit_col_trigger_preset(expr, watch_col, window, cx);
                             });
                             cx.notify();
                         },

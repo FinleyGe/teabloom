@@ -2196,6 +2196,44 @@ impl Locale {
         }
     }
 
+    pub fn field_trigger_formula(self) -> &'static str {
+        self.pick("Trigger formula", "触发公式")
+    }
+
+    pub fn trigger_watch_columns_label(self) -> &'static str {
+        self.pick("Watch columns", "监听列")
+    }
+
+    pub fn trigger_on_create_label(self) -> &'static str {
+        self.pick("Also trigger on new rows", "新建行时也触发")
+    }
+
+    pub fn ph_trigger_formula(self) -> &'static str {
+        self.pick(
+            "e.g. row.status === 'Done' ? (value ?? today()) : value",
+            "例如 row.status === 'Done' ? (value ?? today()) : value",
+        )
+    }
+
+    pub fn preset_trigger_done_keep(self) -> &'static str {
+        self.pick("Done → today (keep)", "完成填今天（保留原值）")
+    }
+
+    pub fn preset_trigger_done_clear(self) -> &'static str {
+        self.pick("Done → today / clear", "完成填今天 / 否则清空")
+    }
+
+    pub fn trigger_formula_preview(self, value: &str) -> String {
+        match self {
+            Self::En => format!("Preview: {value}"),
+            Self::ZhCn => format!("试算：{value}"),
+        }
+    }
+
+    pub fn trigger_no_watchable_cols(self) -> &'static str {
+        self.pick("No other physical columns", "无其他可监听物理列")
+    }
+
     pub fn ph_search_or_create_option(self) -> &'static str {
         self.pick("Search or create option…", "搜索或输入新选项…")
     }

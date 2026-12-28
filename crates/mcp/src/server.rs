@@ -183,7 +183,7 @@ impl TeabloomMcpServer {
 
     #[tool(
         name = "update_column",
-        description = "Partially update an existing column's display_name, col_type, select choices, reference options, unit, stepper, markdown, default_value, default_formula, or width_px."
+        description = "Partially update an existing column's display_name, col_type, select choices, reference options, unit, stepper, markdown, default_value, default_formula, trigger_formula, trigger_watch_columns, trigger_on_create, or width_px."
     )]
     async fn update_column(
         &self,
@@ -203,7 +203,10 @@ impl TeabloomMcpServer {
             || params.stepper.is_some()
             || params.markdown.is_some()
             || params.default_value.is_some()
-            || params.default_formula.is_some();
+            || params.default_formula.is_some()
+            || params.trigger_formula.is_some()
+            || params.trigger_watch_columns.is_some()
+            || params.trigger_on_create.is_some();
 
         let merged_options = if has_option_changes {
             let schema = self
@@ -298,6 +301,31 @@ impl TeabloomMcpServer {
                     .is_err()
             {
                 opts.default_formula = None;
+            }
+            if let Some(raw_trigger) = params.trigger_formula {
+                let trimmed = raw_trigger.trim().to_string();
+                if trimmed.is_empty() {
+                    opts.trigger_formula = None;
+                    if params.trigger_watch_columns.is_none() {
+                        opts.trigger_watch_columns.clear();
+                    }
+                    if params.trigger_on_create.is_none() {
+                        opts.trigger_on_create = false;
+                    }
+                } else {
+                    opts.trigger_formula = Some(trimmed);
+                }
+            }
+            if let Some(watch_cols) = params.trigger_watch_columns {
+                opts.trigger_watch_columns = watch_cols;
+            }
+            if let Some(on_create) = params.trigger_on_create {
+                opts.trigger_on_create = on_create;
+            }
+            if col_type.is_some() && !teabloom_core::supports_trigger_formula(next_type) {
+                opts.trigger_formula = None;
+                opts.trigger_watch_columns.clear();
+                opts.trigger_on_create = false;
             }
             Some(opts)
         } else {
@@ -1727,5 +1755,107 @@ mod tests {
         let clr_json: serde_json::Value =
             serde_json::from_str(clr_res.content[0].as_text().unwrap().text.as_str()).unwrap();
         assert!(clr_json["options"].get("default_formula").is_none());
+    }
+
+    #[tokio::test]
+    async fn mcp_trigger_formula_column_and_row_lifecycle() {
+        let store = teabloom_core::InMemoryStore::new();
+        let core = std::sync::Arc::new(CoreService::from_store(
+            store,
+            teabloom_core::FormulaEngine::new(),
+        ));
+        let server = TeabloomMcpServer::new(core);
+
+        let create_tbl: crate::params::CreateTableParams = serde_json::from_value(json!({
+            "name": "mcp_tasks",
+            "display_name": "MCP Tasks",
+            "columns": [
+                { "name": "title", "col_type": "text" },
+                { "name": "status", "col_type": "single_select", "choices": [{ "value": "Todo" }, { "value": "Done" }] }
+            ]
+        }))
+        .unwrap();
+        server
+            .create_table(Parameters(create_tbl))
+            .await
+            .expect("create_table");
+
+        // Add finish_date with trigger_formula via MCP add_column
+        let add_col: crate::params::AddColumnParams = serde_json::from_value(json!({
+            "table": "mcp_tasks",
+            "column": {
+                "name": "finish_date",
+                "col_type": "date",
+                "trigger_formula": "row.status === 'Done' ? (value ?? today()) : value",
+                "trigger_watch_columns": ["status"],
+                "trigger_on_create": true
+            }
+        }))
+        .unwrap();
+        let added = server
+            .add_column(Parameters(add_col))
+            .await
+            .expect("add_column with trigger_formula");
+        let added_json: serde_json::Value =
+            serde_json::from_str(added.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(
+            added_json["options"]["trigger_formula"],
+            json!("row.status === 'Done' ? (value ?? today()) : value")
+        );
+        assert_eq!(
+            added_json["options"]["trigger_watch_columns"],
+            json!(["status"])
+        );
+        assert_eq!(added_json["options"]["trigger_on_create"], json!(true));
+
+        // Create Todo row, then update status -> Done via MCP update_row -> finish_date auto-filled
+        let create_row: crate::params::CreateRowParams = serde_json::from_value(json!({
+            "table": "mcp_tasks",
+            "values": { "title": "T1", "status": "Todo" }
+        }))
+        .unwrap();
+        let created = server
+            .create_row(Parameters(create_row))
+            .await
+            .expect("create_row");
+        let created_json: serde_json::Value =
+            serde_json::from_str(created.content[0].as_text().unwrap().text.as_str()).unwrap();
+        let row_id = created_json["id"].as_i64().unwrap();
+        assert!(created_json["values"].get("finish_date").is_none_or(|v| v.is_null()));
+
+        let update_row: crate::params::UpdateRowParams = serde_json::from_value(json!({
+            "table": "mcp_tasks",
+            "id": row_id,
+            "patch": { "status": "Done" }
+        }))
+        .unwrap();
+        let updated = server
+            .update_row(Parameters(update_row))
+            .await
+            .expect("update_row triggers finish_date");
+        let updated_json: serde_json::Value =
+            serde_json::from_str(updated.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(
+            updated_json["values"]["finish_date"],
+            json!({
+                "kind": "date",
+                "value": teabloom_core::FormulaClock::now().local_date_string()
+            })
+        );
+
+        // Clear trigger_formula via update_column("")
+        let clear_trg: crate::params::UpdateColumnParams = serde_json::from_value(json!({
+            "table": "mcp_tasks",
+            "column": "finish_date",
+            "trigger_formula": ""
+        }))
+        .unwrap();
+        let cleared = server
+            .update_column(Parameters(clear_trg))
+            .await
+            .expect("clear trigger_formula");
+        let cleared_json: serde_json::Value =
+            serde_json::from_str(cleared.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert!(cleared_json["options"].get("trigger_formula").is_none());
     }
 }

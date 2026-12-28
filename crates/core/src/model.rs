@@ -610,6 +610,9 @@ fn compare_cell_with_str(cell: &CellValue, target: &str) -> Option<Ordering> {
 /// Maximum default-value formula length in bytes to prevent pathological inputs.
 pub const MAX_DEFAULT_FORMULA_LEN: usize = 2048;
 
+/// Maximum trigger-formula length in bytes to prevent pathological inputs.
+pub const MAX_TRIGGER_FORMULA_LEN: usize = 2048;
+
 /// Returns `true` if `col_type` is allowed to configure `ColumnOptions::default_formula`.
 ///
 /// Virtual/read-only columns (`Formula`, `CreatedAt`, `UpdatedAt`), `Attachment`, and
@@ -628,6 +631,25 @@ pub fn supports_default_formula(col_type: ColType) -> bool {
     )
 }
 
+/// Returns `true` if `col_type` is allowed to configure `ColumnOptions::trigger_formula`.
+///
+/// Only editable physical columns are allowed; virtual/read-only columns (`Formula`,
+/// `CreatedAt`, `UpdatedAt`) and `Attachment` are disallowed.
+pub fn supports_trigger_formula(col_type: ColType) -> bool {
+    matches!(
+        col_type,
+        ColType::Date
+            | ColType::Text
+            | ColType::Url
+            | ColType::Number
+            | ColType::Integer
+            | ColType::Boolean
+            | ColType::SingleSelect
+            | ColType::MultiSelect
+            | ColType::Reference
+    )
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ColumnOptions {
     #[serde(default)]
@@ -641,6 +663,16 @@ pub struct ColumnOptions {
     /// (e.g. `today()`, `addDays(today(), 7)`, `startOfMonth()`). Mutually exclusive with `default_value`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_formula: Option<String>,
+    /// QuickJS trigger formula evaluated on row writes when watched columns change (or on create).
+    /// May coexist with `default_value` / `default_formula` on editable physical columns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_formula: Option<String>,
+    /// Physical column names whose value changes fire `trigger_formula`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trigger_watch_columns: Vec<String>,
+    /// Whether `trigger_formula` also runs on row creation (after defaults, with `old === null`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub trigger_on_create: bool,
     /// Target physical table name for `ColType::Reference`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ref_table: Option<String>,
@@ -661,15 +693,25 @@ pub struct ColumnOptions {
     pub style_rules: Vec<ConditionalStyleRule>,
 }
 
+impl ColumnOptions {
+    pub fn has_trigger_formula(&self) -> bool {
+        self.trigger_formula
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    }
+}
+
 /// Validate `ColumnOptions` structural invariants for a column of `col_type`.
 ///
 /// Pure synchronous structural validation (never invokes QuickJS `FormulaEngine`; full QuickJS
-/// syntax & evaluation validation is performed in `CoreService` on `create_table`, `add_column`,
-/// and `update_column`):
+/// syntax, schema-level watch-column & DAG validation is performed in `CoreService` on
+/// `create_table`, `add_column`, and `update_column`):
 /// - `options.markdown` may only be `true` on `ColType::Text` columns.
 /// - `options.default_formula` and non-null `options.default_value` are mutually exclusive.
 /// - `options.default_formula` (when set) must be on a supported column type, non-empty, within
 ///   `MAX_DEFAULT_FORMULA_LEN`, and statically row-context-free.
+/// - `options.trigger_formula` (when set) must be on a supported editable physical column type,
+///   non-empty, within `MAX_TRIGGER_FORMULA_LEN`, and must not watch itself or use tree/ref helpers.
 pub fn validate_column_options(
     column_name: &str,
     col_type: ColType,
@@ -701,6 +743,25 @@ pub fn validate_column_options(
         }
         crate::formula::validate_default_formula_static(column_name, col_type, expr)?;
     }
+    if let Some(expr) = options.trigger_formula.as_deref() {
+        crate::formula::validate_trigger_formula_static(
+            column_name,
+            col_type,
+            expr,
+            &options.trigger_watch_columns,
+        )?;
+    } else if !supports_trigger_formula(col_type)
+        && (!options.trigger_watch_columns.is_empty() || options.trigger_on_create)
+    {
+        return Err(CoreError::InvalidValue {
+            column: column_name.to_string(),
+            expected: "column type supporting trigger_formula".to_string(),
+            detail: format!(
+                "`trigger_formula` is not supported on `{}` column `{column_name}`",
+                col_type.as_str()
+            ),
+        });
+    }
     Ok(())
 }
 
@@ -708,8 +769,9 @@ pub fn validate_column_options(
 ///
 /// - When `patch_options` is `Some(opts)`, validates `opts` structurally against `next_type`.
 /// - When `patch_options` is `None`, inherits `cur_opts` and automatically clears
-///   `markdown = false` if `next_type != ColType::Text` and clears `default_formula` if
-///   `next_type` does not support default formulas.
+///   `markdown = false` if `next_type != ColType::Text`, clears `default_formula` if
+///   `next_type` does not support default formulas, and clears `trigger_formula` config if
+///   `next_type` does not support trigger formulas.
 pub fn resolve_updated_column_options(
     column_name: &str,
     cur_opts: &ColumnOptions,
@@ -731,6 +793,11 @@ pub fn resolve_updated_column_options(
                     .is_err()
             {
                 next.default_formula = None;
+            }
+            if !supports_trigger_formula(next_type) {
+                next.trigger_formula = None;
+                next.trigger_watch_columns.clear();
+                next.trigger_on_create = false;
             }
             Ok(next)
         }

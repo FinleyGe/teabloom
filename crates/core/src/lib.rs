@@ -53,8 +53,9 @@ pub use filter::{
 };
 pub use formula::{
     DEFAULT_BATCH_TIMEOUT_MS, DEFAULT_CELL_TIMEOUT_MS, FormulaClock, FormulaColPlan, FormulaDeps,
-    FormulaEngine, FormulaPlan, MAX_DESCENDANT_DEPTH, MAX_DESCENDANTS_PER_ROW, RefTableIndex,
-    analyze_formula_deps, validate_default_formula_static,
+    FormulaEngine, FormulaPlan, MAX_DESCENDANT_DEPTH, MAX_DESCENDANTS_PER_ROW,
+    MAX_TRIGGER_CASCADE_DEPTH, RefTableIndex, TriggerColPlan, TriggerPlan, analyze_formula_deps,
+    validate_default_formula_static, validate_trigger_formula_static,
 };
 pub use gantt::{
     GANTT_HEADER_HEIGHT_PX, GANTT_RESIZE_HANDLE_PX, GANTT_ROW_HEIGHT_PX, GanttBoardState,
@@ -93,15 +94,15 @@ pub use model::{
     FilterOp, FilterRule, FormulaError, GanttScale, GanttViewConfig, GetTreeOptions, GroupAggOp,
     GroupByConfig, KanbanViewConfig, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_CELL,
     MAX_BATCH_ROW_OPS, MAX_COLUMN_WIDTH_PX, MAX_DEFAULT_FORMULA_LEN, MAX_SORT_SPECS,
-    MIN_COLUMN_WIDTH_PX, NewColumnDef, NewTableDef, PREVIEWABLE_IMAGE_MIMES, PageLayout,
+    MAX_TRIGGER_FORMULA_LEN, MIN_COLUMN_WIDTH_PX, NewColumnDef, NewTableDef, PREVIEWABLE_IMAGE_MIMES, PageLayout,
     QueryRowsOptions, RollbackResult, RowAuditEntry, RowData, RowId, SelectOption, SortDirection,
     SortSpec, StyleConditionOp, StyleTarget, TableSchema, TableSummary, TimestampFilterRange,
     ViewConfig, ViewDef, ViewType, WidgetLink, WidgetLinkKind, build_default_row_values,
     clamp_column_width, display_url_text, duplicate_view_name, is_previewable_image_mime,
     is_safe_url, is_valid_sha256_hex, normalize_sort_specs, parse_timestamp_filter_range,
     resolve_updated_column_options, sanitize_column_widths, supports_default_formula,
-    validate_and_normalize_url, validate_attachments, validate_batch_ops_structure,
-    validate_column_options,
+    supports_trigger_formula, validate_and_normalize_url, validate_attachments,
+    validate_batch_ops_structure, validate_column_options,
 };
 #[cfg(feature = "native")]
 pub use pg::PgStore;
