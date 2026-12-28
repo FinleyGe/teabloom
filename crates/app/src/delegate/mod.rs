@@ -393,6 +393,18 @@ impl TreeGridDelegate {
         self.show_add_column && col_ix == self.data_col_offset() + self.visible_col_indices.len()
     }
 
+    pub fn is_column_movable(&self, col_ix: usize) -> bool {
+        if self.view_locked
+            || self.read_only
+            || self.is_gutter_col(col_ix)
+            || self.is_primary_data_col(col_ix)
+            || self.is_add_column_slot(col_ix)
+        {
+            return false;
+        }
+        self.visible_column(col_ix).is_some()
+    }
+
     pub fn is_editing_cell(&self, row_id: RowId, col_name: &str) -> bool {
         self.active_edit
             .as_ref()
@@ -2540,12 +2552,13 @@ impl TableDelegate for TreeGridDelegate {
         };
 
         let resolved_width = self.resolved_column_width(col);
+        let can_move = self.is_column_movable(col_ix);
         let mut c = Column::new(col.name.clone(), col.display_name.clone())
             .width(px(resolved_width))
             .min_width(px(MIN_COLUMN_WIDTH_PX))
             .max_width(px(MAX_COLUMN_WIDTH_PX))
             .resizable(!self.view_locked)
-            .movable(false);
+            .movable(can_move);
 
         if self.freeze_first_column && self.is_primary_data_col(col_ix) {
             c = c.fixed_left();
@@ -3952,6 +3965,160 @@ impl TableDelegate for TreeGridDelegate {
         );
         Some(px(width))
     }
+
+    fn move_column(
+        &mut self,
+        col_ix: usize,
+        to_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let table_ent = cx.entity().downgrade();
+        if self.view_locked || self.read_only {
+            window.defer(cx, move |_window, cx| {
+                let _ = table_ent.update(cx, |table, cx| {
+                    table.refresh(cx);
+                });
+            });
+            return;
+        }
+
+        let schema_names: Vec<String> = self
+            .snapshot
+            .schema
+            .columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        let Some(plan) = compute_column_move_plan(
+            &schema_names,
+            &self.column_order,
+            &self.hidden_columns,
+            self.data_col_offset(),
+            col_ix,
+            to_ix,
+        ) else {
+            // Invalid or clamped-to-same-position move: TableState::move_column
+            // will still mutate `col_groups` right after this callback returns,
+            // so defer a refresh to immediately restore `col_groups` from delegate.
+            window.defer(cx, move |_window, cx| {
+                let _ = table_ent.update(cx, |table, cx| {
+                    table.refresh(cx);
+                });
+            });
+            return;
+        };
+
+        self.column_order = plan.next_column_order.clone();
+        self.rebuild_visible_columns();
+
+        let ws = self.workspace.clone();
+        let needs_table_refresh = plan.clamped_to_ix != to_ix;
+        let next_order = plan.next_column_order;
+        window.defer(cx, move |window, cx| {
+            if ws
+                .update(cx, |ws, cx| {
+                    ws.apply_reordered_column_order(next_order, window, cx);
+                })
+                .is_err()
+                && needs_table_refresh
+            {
+                let _ = table_ent.update(cx, |table, cx| {
+                    table.refresh(cx);
+                });
+            }
+        });
+    }
+}
+
+/// Result of computing a column reorder from `TableDelegate::move_column`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ColumnMovePlan {
+    /// Updated full `ViewConfig.column_order` containing all schema columns in
+    /// their new order (preserving hidden columns' relative positions).
+    pub next_column_order: Vec<String>,
+    /// The clamped destination `TableDelegate` column index actually applied.
+    pub clamped_to_ix: usize,
+}
+
+/// Pure function mapping a `TableDelegate::move_column(col_ix, to_ix)` request
+/// into an updated `ViewConfig.column_order` while enforcing fixed-column safety:
+/// - Gutter columns (`__select__`, `#`), the primary data column (`data_col_offset`),
+///   and the trailing `+` column (`>= data_col_offset + visible.len()`) cannot be moved.
+/// - `to_ix` is clamped to `[data_col_offset + 1, data_col_offset + visible.len() - 1]`
+///   so the primary column stays pinned first and `+` stays pinned last.
+/// - Hidden columns retain their relative positions inside `column_order`.
+/// - Newly-added schema columns missing from `current_column_order` are appended
+///   in schema order; stale or duplicate names are pruned.
+/// - Returns `None` when the move is invalid or a no-op after clamping.
+pub(crate) fn compute_column_move_plan(
+    schema_col_names: &[String],
+    current_column_order: &[String],
+    hidden_columns: &HashSet<String>,
+    data_col_offset: usize,
+    col_ix: usize,
+    to_ix: usize,
+) -> Option<ColumnMovePlan> {
+    if schema_col_names.len() <= 2 {
+        return None;
+    }
+
+    let schema_set: HashSet<&str> = schema_col_names.iter().map(String::as_str).collect();
+    let mut full_order: Vec<String> = Vec::with_capacity(schema_col_names.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(schema_col_names.len());
+    for name in current_column_order {
+        let s = name.as_str();
+        if schema_set.contains(s) && seen.insert(s) {
+            full_order.push(name.clone());
+        }
+    }
+    for name in schema_col_names {
+        if seen.insert(name.as_str()) {
+            full_order.push(name.clone());
+        }
+    }
+
+    let mut visible: Vec<String> = full_order
+        .iter()
+        .filter(|name| !hidden_columns.contains(*name))
+        .cloned()
+        .collect();
+    if visible.is_empty() && !schema_col_names.is_empty() {
+        visible.push(schema_col_names[0].clone());
+    }
+    if visible.len() <= 2 {
+        return None;
+    }
+
+    let data_from = col_ix.checked_sub(data_col_offset)?;
+    if data_from == 0 || data_from >= visible.len() {
+        return None;
+    }
+
+    let min_to_ix = data_col_offset + 1;
+    let max_to_ix = data_col_offset + visible.len() - 1;
+    let clamped_to_ix = to_ix.clamp(min_to_ix, max_to_ix);
+    let data_to = clamped_to_ix - data_col_offset;
+    if data_from == data_to {
+        return None;
+    }
+
+    let moved_name = visible[data_from].clone();
+    let target_name = visible[data_to].clone();
+    let full_from = full_order.iter().position(|n| n == &moved_name)?;
+    full_order.remove(full_from);
+    let target_pos = full_order.iter().position(|n| n == &target_name)?;
+    let insert_pos = if data_from < data_to {
+        target_pos + 1
+    } else {
+        target_pos
+    };
+    full_order.insert(insert_pos, moved_name);
+
+    Some(ColumnMovePlan {
+        next_column_order: full_order,
+        clamped_to_ix,
+    })
 }
 
 const FIT_COLUMN_MAX_SAMPLE_ROWS: usize = 500;
@@ -4399,5 +4566,212 @@ mod tests {
         assert!(full.starts_with(&short), "full `{full}` should start with `{short}`");
         assert!(full.contains(" (UTC"), "full `{full}` should include UTC offset");
         assert!(full.ends_with(')'), "full `{full}` should close offset paren");
+    }
+
+    #[test]
+    fn column_move_plan_drag_left_and_right_from_empty_order() {
+        let schema: Vec<String> = ["title", "status", "priority", "hours"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let hidden = HashSet::new();
+        let offset = 2; // __select__ (0), # (1); data starts at 2: title=2, status=3, priority=4, hours=5
+
+        // Drag status (3) right to hours (5) -> [title, priority, hours, status]
+        let plan = compute_column_move_plan(&schema, &[], &hidden, offset, 3, 5).unwrap();
+        assert_eq!(plan.clamped_to_ix, 5);
+        assert_eq!(
+            plan.next_column_order,
+            vec!["title", "priority", "hours", "status"]
+        );
+
+        // Drag hours (5) left to status (3) -> [title, hours, status, priority]
+        let plan = compute_column_move_plan(&schema, &[], &hidden, offset, 5, 3).unwrap();
+        assert_eq!(plan.clamped_to_ix, 3);
+        assert_eq!(
+            plan.next_column_order,
+            vec!["title", "hours", "status", "priority"]
+        );
+
+        // Drag back to same position -> silent No-op
+        assert!(compute_column_move_plan(&schema, &[], &hidden, offset, 4, 4).is_none());
+    }
+
+    #[test]
+    fn column_move_plan_preserves_hidden_columns_relative_positions() {
+        let schema: Vec<String> = ["title", "a", "h1", "b", "h2", "c"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let hidden: HashSet<String> = ["h1", "h2"].into_iter().map(String::from).collect();
+        let offset = 2; // visible: title=2, a=3, b=4, c=5
+
+        // Drag a (3) right to b (4) -> visible [title, b, a, c], full [title, h1, b, a, h2, c]
+        let right = compute_column_move_plan(&schema, &[], &hidden, offset, 3, 4).unwrap();
+        assert_eq!(right.clamped_to_ix, 4);
+        assert_eq!(
+            right.next_column_order,
+            vec!["title", "h1", "b", "a", "h2", "c"]
+        );
+
+        // Drag c (5) left to a (3) -> visible [title, c, a, b], full [title, c, a, h1, b, h2]
+        let left = compute_column_move_plan(&schema, &[], &hidden, offset, 5, 3).unwrap();
+        assert_eq!(left.clamped_to_ix, 3);
+        assert_eq!(
+            left.next_column_order,
+            vec!["title", "c", "a", "h1", "b", "h2"]
+        );
+    }
+
+    #[test]
+    fn column_move_plan_clamps_fixed_boundaries_and_rejects_fixed_sources() {
+        let schema: Vec<String> = ["title", "status", "priority", "hours"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let hidden = HashSet::new();
+        let offset = 2; // select=0, #=1, title=2, status=3, priority=4, hours=5, +=6
+
+        // Source is selection, row-num, primary, or '+' -> rejected
+        assert!(compute_column_move_plan(&schema, &[], &hidden, offset, 0, 4).is_none());
+        assert!(compute_column_move_plan(&schema, &[], &hidden, offset, 1, 4).is_none());
+        assert!(compute_column_move_plan(&schema, &[], &hidden, offset, 2, 4).is_none());
+        assert!(compute_column_move_plan(&schema, &[], &hidden, offset, 6, 4).is_none());
+
+        // Dragging hours (5) onto primary (2) or gutter (0) clamps to first non-primary (3)
+        let clamped_left = compute_column_move_plan(&schema, &[], &hidden, offset, 5, 0).unwrap();
+        assert_eq!(clamped_left.clamped_to_ix, 3);
+        assert_eq!(
+            clamped_left.next_column_order,
+            vec!["title", "hours", "status", "priority"]
+        );
+
+        // Dragging status (3) onto primary (2) clamps to 3 == col_ix -> silent No-op
+        assert!(compute_column_move_plan(&schema, &[], &hidden, offset, 3, 2).is_none());
+
+        // Dragging status (3) onto '+' (6) clamps to last data col (5)
+        let clamped_right = compute_column_move_plan(&schema, &[], &hidden, offset, 3, 6).unwrap();
+        assert_eq!(clamped_right.clamped_to_ix, 5);
+        assert_eq!(
+            clamped_right.next_column_order,
+            vec!["title", "priority", "hours", "status"]
+        );
+
+        // Dragging hours (5) onto '+' (6) clamps to 5 == col_ix -> silent No-op
+        assert!(compute_column_move_plan(&schema, &[], &hidden, offset, 5, 6).is_none());
+    }
+
+    #[test]
+    fn column_move_plan_handles_newly_added_columns_and_prunes_stale_entries() {
+        let schema: Vec<String> = ["title", "status", "priority", "hours", "notes"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        // Existing order misses newly added "notes", has a stale "deleted_col", and duplicates "hours".
+        let existing: Vec<String> = ["title", "deleted_col", "hours", "hours", "priority"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let hidden = HashSet::new();
+        let offset = 1; // row numbers hidden -> select=0, title=1, hours=2, priority=3, status=4, notes=5
+
+        // Drag newly added "notes" (5) left to "hours" (2)
+        let plan = compute_column_move_plan(&schema, &existing, &hidden, offset, 5, 2).unwrap();
+        assert_eq!(plan.clamped_to_ix, 2);
+        assert_eq!(
+            plan.next_column_order,
+            vec!["title", "notes", "hours", "priority", "status"]
+        );
+    }
+
+    #[test]
+    fn column_move_plan_noop_when_two_or_fewer_visible_columns() {
+        let schema: Vec<String> = ["title", "status", "hidden_col"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let hidden: HashSet<String> = ["hidden_col"].into_iter().map(String::from).collect();
+        assert!(compute_column_move_plan(&schema, &[], &hidden, 2, 3, 2).is_none());
+    }
+
+    #[test]
+    fn delegate_is_column_movable_respects_fixed_locked_and_read_only() {
+        let schema = TableSchema {
+            id: 1,
+            name: "tasks".into(),
+            display_name: "Tasks".into(),
+            tree_enabled: true,
+            primary_col_id: Some(1),
+            columns: vec![
+                ColumnSchema {
+                    id: 1,
+                    table_id: 1,
+                    name: "title".into(),
+                    display_name: "Title".into(),
+                    col_type: ColType::Text,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 0,
+                    options: ColumnOptions::default(),
+                    width_px: 180.0,
+                    position: 0,
+                },
+                ColumnSchema {
+                    id: 2,
+                    table_id: 1,
+                    name: "status".into(),
+                    display_name: "Status".into(),
+                    col_type: ColType::Text,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 0,
+                    options: ColumnOptions::default(),
+                    width_px: 140.0,
+                    position: 1,
+                },
+                ColumnSchema {
+                    id: 3,
+                    table_id: 1,
+                    name: "hours".into(),
+                    display_name: "Hours".into(),
+                    col_type: ColType::Number,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 0,
+                    options: ColumnOptions::default(),
+                    width_px: 120.0,
+                    position: 2,
+                },
+            ],
+        };
+        let snap = TableSnapshot::new(schema, Vec::new());
+        let mut delegate = TreeGridDelegate::new(
+            snap,
+            RefTableIndex::default(),
+            HashMap::new(),
+            WeakEntity::new_invalid(),
+        );
+        // Columns: 0=__select__, 1=#, 2=title (primary), 3=status, 4=hours, 5=+
+        assert!(!delegate.is_column_movable(0));
+        assert!(!delegate.is_column_movable(1));
+        assert!(!delegate.is_column_movable(2));
+        assert!(delegate.is_column_movable(3));
+        assert!(delegate.is_column_movable(4));
+        assert!(!delegate.is_column_movable(5));
+
+        // Locking view disables all column movement immediately
+        delegate.set_view_projection(&[], &[], true, true, &BTreeMap::new(), false, true);
+        assert!(!delegate.is_column_movable(3));
+        assert!(!delegate.is_column_movable(4));
+
+        // Unlocking restores movability; read-only disables it
+        delegate.set_view_projection(&[], &[], true, true, &BTreeMap::new(), true, false);
+        assert!(!delegate.is_column_movable(3));
+        assert!(!delegate.is_column_movable(4));
+
+        // Writable & unlocked restores movability
+        delegate.set_read_only(false);
+        assert!(delegate.is_column_movable(3));
+        assert!(delegate.is_column_movable(4));
     }
 }

@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Column Header Drag-to-Reorder**:
+  - Enabled native column header drag-and-drop reordering in TreeGrid and Flat Grid views for all non-primary business columns, keeping the selection checkbox, `#` row-number gutter, primary tree column, and trailing `+` column fixed and protected against crossing.
+  - Persisted reordered column sequences through `ViewConfig.column_order` while preserving hidden columns' relative positions, keeping column widths, inline editing, context menus, and formula cells aligned, and immediately disabling dragging when the view is locked or offline/read-only.
+  - Added a **Reset column order** (`重置列顺序`) action in the toolbar **Fields** menu to restore the default schema column order.
 - **View Tab Drag-to-Reorder**:
   - Added single-transaction `reorder_views(table, view_ids)` across `WorkspaceStore` / `CoreService` (PostgreSQL, SQLite, InMemory, and `RemoteHttpStore`), wire protocol (`ReorderViewsRequest`), and `teabloom-server` (`PUT /api/v1/tables/{table}/views/reorder` behind session/PAT auth and CSRF guards), enforcing strict exact-set validation, preserving locked-view reorderability, updating only changed PostgreSQL rows (`WHERE position IS DISTINCT FROM $1`) to avoid spurious `teabloom_views_notify_trg` events, and broadcasting live `ViewsChanged` sync events.
   - Added native GPUI mouse drag-to-reorder on the view tab bar (unified across desktop and Web/WASM) with a themed drag ghost, left/right vertical insertion indicator, silent no-op on original slot, `Esc` cancel, locked-view reordering without active-view jumps, automatic rollback + refetch on persistence/concurrency failure, and EN/`zh-CN` localization.

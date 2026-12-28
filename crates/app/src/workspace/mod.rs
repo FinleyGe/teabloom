@@ -621,6 +621,7 @@ impl WorkspaceView {
                 .row_header(false)
                 .select_on_modifier_click(false)
                 .col_resizable(true)
+                .col_movable(true)
                 .sortable(false)
         });
 
@@ -882,8 +883,9 @@ impl WorkspaceView {
         #[cfg(target_family = "wasm")]
         let (views_by_table, active_view_id_by_table) = build_initial_views(&initial_summaries);
 
-        table_state.update(cx, |table, _| {
+        table_state.update(cx, |table, cx| {
             table.delegate_mut().set_read_only(should_connect_pg);
+            table.refresh(cx);
         });
 
         #[cfg(not(target_family = "wasm"))]

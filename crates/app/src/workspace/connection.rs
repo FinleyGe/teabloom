@@ -303,8 +303,9 @@ impl WorkspaceView {
             hydrated_from_cache,
             offline_error: None,
         });
-        self.table_state.update(cx, |table, _| {
+        self.table_state.update(cx, |table, cx| {
             table.delegate_mut().set_read_only(true);
+            table.refresh(cx);
         });
         self.suppress_layout_save = true;
         self.loading_phase = if hydrated_from_cache {
@@ -421,8 +422,9 @@ impl WorkspaceView {
                                 None
                             },
                         });
-                        this.table_state.update(cx, |table, _| {
+                        this.table_state.update(cx, |table, cx| {
                             table.delegate_mut().set_read_only(false);
+                            table.refresh(cx);
                         });
                         this.tables = tables;
                         this.loading_phase = LoadingPhase::Idle;

@@ -1055,6 +1055,9 @@ impl WorkspaceView {
                                 let has_custom_widths = self
                                     .active_view()
                                     .is_some_and(|v| !v.config.column_widths.is_empty());
+                                let has_custom_order = self
+                                    .active_view()
+                                    .is_some_and(|v| !v.config.column_order.is_empty());
                                 let ws_fields = ws_weak.clone();
                                 el.child(
                                     Button::new("btn-fields-visibility")
@@ -1127,18 +1130,38 @@ impl WorkspaceView {
                                                 );
                                             }
                                             let ws_reset_all = ws_fields.clone();
-                                            menu = menu.separator().item(
-                                                PopupMenuItem::new(
-                                                    locale.menu_reset_all_column_widths(),
+                                            let ws_reset_order = ws_fields.clone();
+                                            menu = menu
+                                                .separator()
+                                                .item(
+                                                    PopupMenuItem::new(
+                                                        locale.menu_reset_all_column_widths(),
+                                                    )
+                                                    .icon(IconName::RefreshCw)
+                                                    .disabled(!has_custom_widths)
+                                                    .on_click(move |_, window, cx| {
+                                                        let _ = ws_reset_all.update(cx, |ws, cx| {
+                                                            ws.reset_all_column_widths(window, cx);
+                                                        });
+                                                    }),
                                                 )
-                                                .icon(IconName::RefreshCw)
-                                                .disabled(!has_custom_widths)
-                                                .on_click(move |_, window, cx| {
-                                                    let _ = ws_reset_all.update(cx, |ws, cx| {
-                                                        ws.reset_all_column_widths(window, cx);
-                                                    });
-                                                }),
-                                            );
+                                                .item(
+                                                    PopupMenuItem::new(
+                                                        locale.menu_reset_column_order(),
+                                                    )
+                                                    .icon(IconName::RefreshCw)
+                                                    .disabled(
+                                                        !has_custom_order
+                                                            || is_view_locked
+                                                            || write_disabled,
+                                                    )
+                                                    .on_click(move |_, window, cx| {
+                                                        let _ =
+                                                            ws_reset_order.update(cx, |ws, cx| {
+                                                                ws.reset_column_order(window, cx);
+                                                            });
+                                                    }),
+                                                );
                                             menu
                                         }),
                                 )

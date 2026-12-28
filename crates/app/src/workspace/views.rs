@@ -329,6 +329,55 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    pub fn apply_reordered_column_order(
+        &mut self,
+        column_order: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_read_only()
+            || self.is_active_view_locked()
+            || self
+                .active_view()
+                .is_none_or(|v| matches!(v.view_type, ViewType::Kanban | ViewType::Gantt))
+        {
+            self.apply_active_view_to_grid(cx);
+            return;
+        }
+        let changed = {
+            let Some(view) = self.active_view_mut() else {
+                return;
+            };
+            if view.config.column_order == column_order {
+                false
+            } else {
+                view.config.column_order = column_order;
+                true
+            }
+        };
+        self.apply_active_view_to_grid(cx);
+        if changed {
+            self.schedule_active_view_save(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn reset_column_order(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) || !self.guard_view_unlocked(cx) {
+            return;
+        }
+        let Some(view) = self.active_view_mut() else {
+            return;
+        };
+        if view.config.column_order.is_empty() {
+            return;
+        }
+        view.config.column_order.clear();
+        self.apply_active_view_to_grid(cx);
+        self.schedule_active_view_save(window, cx);
+        cx.notify();
+    }
+
     pub(super) fn handle_column_widths_changed(
         &mut self,
         widths: &[gpui_kit::Pixels],

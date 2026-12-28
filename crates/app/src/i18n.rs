@@ -521,6 +521,10 @@ impl Locale {
         self.pick("Reset all column widths", "重置全部列宽")
     }
 
+    pub fn menu_reset_column_order(self) -> &'static str {
+        self.pick("Reset column order", "重置列顺序")
+    }
+
     pub fn col_menu_delete(self) -> &'static str {
         self.pick("Delete column", "删除列")
     }
