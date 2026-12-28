@@ -2543,3 +2543,105 @@ async fn pg_column_type_alter_cached_plan_and_safe_conversion() {
     })
     .await;
 }
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL via TEABLOOM_TEST_ADMIN_URL"]
+async fn pg_reorder_views_atomic_locked_and_distinct_notify() {
+    with_temp_db("reorder_views", |db_url| async move {
+        let store = PgStore::connect(&db_url).await.expect("connect pg store");
+        let core = CoreService::from_store(store.clone(), FormulaEngine::new());
+        core.create_table(&NewTableDef {
+            name: "pg_reorder_tbl".into(),
+            display_name: "PG Reorder".into(),
+            tree_enabled: true,
+            primary_column_name: Some("title".into()),
+            columns: vec![NewColumnDef {
+                name: "title".into(),
+                display_name: "Title".into(),
+                col_type: ColType::Text,
+                is_formula: false,
+                formula_expr: None,
+                options: Default::default(),
+                width_px: 180.0,
+            }],
+        })
+        .await
+        .expect("create pg_reorder_tbl");
+
+        let v1 = core.list_views("pg_reorder_tbl").await.unwrap()[0].clone();
+        let v2 = core
+            .create_view(
+                "pg_reorder_tbl",
+                "Board",
+                ViewType::Grid,
+                &ViewConfig::default(),
+            )
+            .await
+            .unwrap();
+        let v3 = core
+            .create_view(
+                "pg_reorder_tbl",
+                "Locked",
+                ViewType::TreeGrid,
+                &ViewConfig {
+                    locked: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // Capture v1 updated_at before reordering only v2 and v3.
+        let v1_updated_before: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar("SELECT updated_at FROM teabloom_meta.views WHERE id = $1")
+                .bind(v1.id)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+        // Swap v2 and v3 while keeping v1 at position 0 (including locked v3).
+        let reordered = core
+            .reorder_views("pg_reorder_tbl", &[v1.id, v3.id, v2.id])
+            .await
+            .expect("reorder_views should succeed for locked view");
+        assert_eq!(
+            reordered.iter().map(|v| (v.id, v.position)).collect::<Vec<_>>(),
+            vec![(v1.id, 0), (v3.id, 1), (v2.id, 2)]
+        );
+
+        // v1 stayed at position 0 so WHERE position IS DISTINCT FROM $1 must NOT touch v1.
+        let v1_updated_after: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar("SELECT updated_at FROM teabloom_meta.views WHERE id = $1")
+                .bind(v1.id)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            v1_updated_before, v1_updated_after,
+            "unchanged view row must not be updated to avoid spurious notify trigger"
+        );
+
+        // Duplicate / missing / extra IDs must fail atomically and preserve [v1, v3, v2].
+        assert!(core
+            .reorder_views("pg_reorder_tbl", &[v1.id, v1.id, v2.id])
+            .await
+            .is_err());
+        assert!(core
+            .reorder_views("pg_reorder_tbl", &[v1.id, v3.id])
+            .await
+            .is_err());
+        assert!(core
+            .reorder_views("pg_reorder_tbl", &[v1.id, v3.id, v2.id, 999_999])
+            .await
+            .is_err());
+
+        let listed = core.list_views("pg_reorder_tbl").await.unwrap();
+        assert_eq!(
+            listed.iter().map(|v| v.id).collect::<Vec<_>>(),
+            vec![v1.id, v3.id, v2.id]
+        );
+    })
+    .await;
+}

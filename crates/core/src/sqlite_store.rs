@@ -1609,6 +1609,33 @@ impl WorkspaceStore for SqliteStore {
         Ok(())
     }
 
+    async fn reorder_views(&self, table_name: &str, view_ids: &[i64]) -> Result<Vec<ViewDef>> {
+        validate_table_name(table_name)?;
+        let mut tx = self.begin_immediate().await?;
+        let schema = load_table_schema_conn(&mut tx, table_name).await?;
+        let existing = load_views_conn(&mut tx, schema.id).await?;
+        let existing_ids: Vec<i64> = existing.iter().map(|v| v.id).collect();
+        crate::store::validate_view_reorder_ids(table_name, &existing_ids, view_ids)?;
+
+        for (pos, &vid) in view_ids.iter().enumerate() {
+            let pos_i32 = i32::try_from(pos).map_err(|_| {
+                CoreError::ConstraintViolation("view position overflow".to_string())
+            })?;
+            sqlx::query(
+                "UPDATE _tb_views SET position = ?1 WHERE id = ?2 AND table_id = ?3 AND position != ?1",
+            )
+            .bind(pos_i32)
+            .bind(vid)
+            .bind(schema.id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        let updated = load_views_conn(&mut tx, schema.id).await?;
+        tx.commit().await?;
+        Ok(updated)
+    }
+
     // -----------------------------------------------------------------------
     // Page Layouts & Widget Links
     // -----------------------------------------------------------------------

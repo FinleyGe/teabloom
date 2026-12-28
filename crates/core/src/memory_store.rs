@@ -1350,6 +1350,36 @@ impl WorkspaceStore for InMemoryStore {
         )))
     }
 
+    async fn reorder_views(&self, table_name: &str, view_ids: &[i64]) -> Result<Vec<ViewDef>> {
+        validate_table_name(table_name)?;
+        let mut st = self.write_state();
+        let tbl = st
+            .tables
+            .get_mut(table_name)
+            .ok_or_else(|| CoreError::UnknownTable(table_name.to_string()))?;
+        let existing_ids: Vec<i64> = tbl.views.iter().map(|v| v.id).collect();
+        crate::store::validate_view_reorder_ids(table_name, &existing_ids, view_ids)?;
+
+        let pos_by_id: HashMap<i64, i32> = view_ids
+            .iter()
+            .enumerate()
+            .map(|(pos, &vid)| {
+                let pos_i32 = i32::try_from(pos).map_err(|_| {
+                    CoreError::ConstraintViolation("view position overflow".to_string())
+                })?;
+                Ok((vid, pos_i32))
+            })
+            .collect::<Result<_>>()?;
+
+        for v in &mut tbl.views {
+            if let Some(&pos) = pos_by_id.get(&v.id) {
+                v.position = pos;
+            }
+        }
+        tbl.views.sort_by_key(|v| (v.position, v.id));
+        Ok(tbl.views.clone())
+    }
+
     async fn save_page_layout(
         &self,
         name: &str,

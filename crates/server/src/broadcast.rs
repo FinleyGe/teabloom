@@ -555,6 +555,14 @@ impl WorkspaceStore for BroadcastingStore {
         Ok(())
     }
 
+    async fn reorder_views(&self, table_name: &str, view_ids: &[i64]) -> Result<Vec<ViewDef>> {
+        let views = self.inner.reorder_views(table_name, view_ids).await?;
+        self.emit(RealtimeEvent::ViewsChanged {
+            table: table_name.to_string(),
+        });
+        Ok(views)
+    }
+
     async fn save_page_layout(
         &self,
         name: &str,

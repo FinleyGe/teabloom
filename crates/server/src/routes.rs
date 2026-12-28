@@ -24,7 +24,8 @@ use teabloom_core::protocol::{
     FetchRowsResponse, ImportRowsAtomicRequest, ImportRowsAtomicResponse, ListTablesResponse,
     ListViewsResponse, ListWidgetLinksResponse, LoadPageLayoutResponse, MoveNodeRequest,
     PasteRowsAtomicRequest, PasteRowsAtomicResponse, PreviewFormulaRequest, PreviewFormulaResponse,
-    QuerySubtreeIdsQuery, QuerySubtreeIdsResponse, ReplaceWidgetLinksRequest, RestoreRowsRequest,
+    QuerySubtreeIdsQuery, QuerySubtreeIdsResponse, ReorderViewsRequest, ReplaceWidgetLinksRequest,
+    RestoreRowsRequest,
     RollbackRowRequest, RollbackRowResponse, RowResponse, SavePageLayoutRequest,
     SavePageLayoutResponse, SeedSampleTablesResponse, SeedStressTableRequest,
     SeedStressTableResponse, SubtreeIdEntry, TableSchemaResponse, TableSnapshotResponse,
@@ -182,6 +183,7 @@ pub fn build_router(state: AppState, mcp_config: StreamableHttpServerConfig) -> 
             "/api/v1/tables/{table}/views",
             get(list_views).post(create_view),
         )
+        .route("/api/v1/tables/{table}/views/reorder", put(reorder_views))
         .route(
             "/api/v1/views/{view_id}",
             get(get_view).patch(update_view).delete(delete_view),
@@ -750,6 +752,15 @@ async fn delete_view(
 ) -> AppResult<StatusCode> {
     state.core.delete_view(view_id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn reorder_views(
+    State(state): State<AppState>,
+    Path(table): Path<String>,
+    Json(req): Json<ReorderViewsRequest>,
+) -> AppResult<Json<ListViewsResponse>> {
+    let views = state.core.reorder_views(&table, &req.view_ids).await?;
+    Ok(Json(ListViewsResponse { views }))
 }
 
 // ===========================================================================

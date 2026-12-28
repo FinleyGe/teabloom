@@ -1,9 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::import_export::{
     ImportCommitPlan, ImportCommitResult, PasteCommitPlan, PasteCommitResult, PasteUndoRedoResult,
 };
@@ -429,6 +429,7 @@ pub trait WorkspaceStore: ChangeSubscriber + MaybeSendSync {
         config: Option<&ViewConfig>,
     ) -> Result<ViewDef>;
     async fn delete_view(&self, view_id: i64) -> Result<()>;
+    async fn reorder_views(&self, table_name: &str, view_ids: &[i64]) -> Result<Vec<ViewDef>>;
 
     // -----------------------------------------------------------------------
     // Page Layouts & Widget Links
@@ -478,4 +479,30 @@ pub trait WorkspaceStore: ChangeSubscriber + MaybeSendSync {
 
     async fn seed_sample_tables(&self) -> Result<Vec<String>>;
     async fn seed_stress_table(&self, table_name: &str, total_rows: usize) -> Result<usize>;
+}
+
+/// Strictly validate that `requested_ids` contains no duplicates and is an exact set match
+/// for `existing_ids` on `table_name`.
+pub fn validate_view_reorder_ids(
+    table_name: &str,
+    existing_ids: &[i64],
+    requested_ids: &[i64],
+) -> Result<()> {
+    let mut seen = HashSet::with_capacity(requested_ids.len());
+    for &id in requested_ids {
+        if !seen.insert(id) {
+            return Err(CoreError::ConstraintViolation(format!(
+                "duplicate view id {id} in reorder request for table `{table_name}`"
+            )));
+        }
+    }
+    let existing_set: HashSet<i64> = existing_ids.iter().copied().collect();
+    if seen != existing_set {
+        return Err(CoreError::ConstraintViolation(format!(
+            "view_ids do not match current views of table `{table_name}` (expected {} views, got {})",
+            existing_set.len(),
+            seen.len()
+        )));
+    }
+    Ok(())
 }

@@ -1521,6 +1521,65 @@ impl PgStore {
         Ok(())
     }
 
+    pub async fn reorder_views(&self, table_name: &str, view_ids: &[i64]) -> Result<Vec<ViewDef>> {
+        validate_table_name(table_name)?;
+        let mut tx = self.pool.begin().await?;
+        let table_id: i64 =
+            sqlx::query_scalar("SELECT id FROM teabloom_meta.tables WHERE name = $1")
+                .bind(table_name)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| CoreError::UnknownTable(table_name.to_string()))?;
+
+        let existing_ids: Vec<i64> = sqlx::query_scalar(
+            r#"
+            SELECT id
+            FROM teabloom_meta.views
+            WHERE table_id = $1
+            ORDER BY position ASC, id ASC
+            FOR UPDATE
+            "#,
+        )
+        .bind(table_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        crate::store::validate_view_reorder_ids(table_name, &existing_ids, view_ids)?;
+
+        for (pos, &vid) in view_ids.iter().enumerate() {
+            let pos_i32 = i32::try_from(pos).map_err(|_| {
+                CoreError::ConstraintViolation("view position overflow".to_string())
+            })?;
+            sqlx::query(
+                r#"
+                UPDATE teabloom_meta.views
+                SET position = $1, updated_at = now()
+                WHERE id = $2 AND table_id = $3 AND position IS DISTINCT FROM $1
+                "#,
+            )
+            .bind(pos_i32)
+            .bind(vid)
+            .bind(table_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        let rows = sqlx::query(
+            r#"
+            SELECT id, table_id, name, view_type, config_json, position
+            FROM teabloom_meta.views
+            WHERE table_id = $1
+            ORDER BY position ASC, id ASC
+            "#,
+        )
+        .bind(table_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        rows.iter().map(decode_view_row).collect()
+    }
+
     /// Persist a DockArea layout JSON under `name` in `teabloom_meta.pages`.
     pub async fn save_page_layout(
         &self,
@@ -3807,6 +3866,10 @@ impl crate::store::WorkspaceStore for PgStore {
 
     async fn delete_view(&self, view_id: i64) -> Result<()> {
         PgStore::delete_view(self, view_id).await
+    }
+
+    async fn reorder_views(&self, table_name: &str, view_ids: &[i64]) -> Result<Vec<ViewDef>> {
+        PgStore::reorder_views(self, table_name, view_ids).await
     }
 
     async fn save_page_layout(

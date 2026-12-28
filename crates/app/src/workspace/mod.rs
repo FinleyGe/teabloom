@@ -332,6 +332,8 @@ pub struct WorkspaceView {
     undo: UndoManager,
     views_by_table: HashMap<String, Vec<ViewDef>>,
     active_view_id_by_table: HashMap<String, i64>,
+    view_list_seq_by_table: HashMap<String, u64>,
+    view_tab_drop_target: Option<views::ViewTabDropTarget>,
     suppress_filter_sync: bool,
     view_save_seq: u64,
     _view_save_task: Option<Task<()>>,
@@ -961,6 +963,8 @@ impl WorkspaceView {
             undo: UndoManager::new(),
             views_by_table,
             active_view_id_by_table,
+            view_list_seq_by_table: HashMap::new(),
+            view_tab_drop_target: None,
             suppress_filter_sync: false,
             view_save_seq: 0,
             _view_save_task: None,
@@ -1308,7 +1312,9 @@ impl Render for WorkspaceView {
             }))
             .on_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
-                    if matches!(this.active_sheet, Some(ActiveSheet::MarkdownFocus(_))) {
+                    if this.cancel_view_tab_drag(window, cx) {
+                        cx.stop_propagation();
+                    } else if matches!(this.active_sheet, Some(ActiveSheet::MarkdownFocus(_))) {
                         this.close_markdown_focus_modal(window, cx);
                         cx.stop_propagation();
                     } else if this.has_attachment_lightbox() {
@@ -1331,6 +1337,9 @@ impl Render for WorkspaceView {
                 cx.listener(|this, event: &gpui_kit::MouseUpEvent, window, cx| {
                     if this.has_active_fill_drag(cx) {
                         this.finish_fill_drag(event.modifiers.alt, window, cx);
+                    }
+                    if !cx.has_active_drag() {
+                        this.clear_view_tab_drag_target(cx);
                     }
                 }),
             )

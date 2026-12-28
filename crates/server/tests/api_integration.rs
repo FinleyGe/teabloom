@@ -1246,3 +1246,126 @@ async fn remote_http_store_end_to_end_compatibility_with_server() {
     server_handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn reorder_views_remote_http_store_validation_and_sse() {
+    let dir = std::env::temp_dir().join(format!(
+        "teabloom-server-reorder-views-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("workspace.sqlite");
+    let db_url = TeabloomConfig::sqlite_url_for_path(&db_path);
+    let sqlite = Arc::new(SqliteStore::connect(&db_url).await.unwrap());
+    let state = build_app_state_from_store(sqlite)
+        .expect("build sqlite app state")
+        .with_sse_heartbeat_interval(Duration::from_millis(100));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(state, build_mcp_config(addr));
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let config = RemoteStoreConfig::new(format!("http://{addr}")).expect("valid remote base_url");
+    let remote = RemoteHttpStore::from_config(config).expect("construct RemoteHttpStore");
+    let mut sse_rx = remote
+        .subscribe_changes()
+        .expect("subscribe SSE")
+        .expect("SSE enabled");
+    // Give SSE connection a moment to attach before mutating.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    remote
+        .create_table(&NewTableDef {
+            name: "view_tabs".into(),
+            display_name: "View Tabs".into(),
+            tree_enabled: true,
+            primary_column_name: Some("title".into()),
+            columns: vec![NewColumnDef {
+                name: "title".into(),
+                display_name: "Title".into(),
+                col_type: ColType::Text,
+                is_formula: false,
+                formula_expr: None,
+                options: Default::default(),
+                width_px: 180.0,
+            }],
+        })
+        .await
+        .expect("create_table");
+
+    let v1 = remote.list_views("view_tabs").await.unwrap()[0].clone();
+    let v2 = remote
+        .create_view("view_tabs", "Grid", ViewType::Grid, &ViewConfig::default())
+        .await
+        .unwrap();
+    let v3 = remote
+        .create_view(
+            "view_tabs",
+            "Locked",
+            ViewType::TreeGrid,
+            &ViewConfig {
+                locked: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Drain any earlier creation events so we verify the reorder specifically emits ViewsChanged.
+    while sse_rx.try_recv().is_ok() {}
+
+    let reordered = remote
+        .reorder_views("view_tabs", &[v3.id, v2.id, v1.id])
+        .await
+        .expect("RemoteHttpStore::reorder_views");
+    assert_eq!(
+        reordered.iter().map(|v| (v.id, v.position)).collect::<Vec<_>>(),
+        vec![(v3.id, 0), (v2.id, 1), (v1.id, 2)]
+    );
+
+    // Verify SSE emitted ViewsChanged for view_tabs.
+    let mut saw_views_changed = false;
+    let deadline = tokio::time::sleep(Duration::from_secs(3));
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            _ = &mut deadline => break,
+            ev = sse_rx.recv() => {
+                match ev {
+                    Some(RealtimeEvent::ViewsChanged { table }) if table == "view_tabs" => {
+                        saw_views_changed = true;
+                        break;
+                    }
+                    Some(_) => continue,
+                    None => break,
+                }
+            }
+        }
+    }
+    assert!(
+        saw_views_changed,
+        "RemoteHttpStore SSE should receive ViewsChanged after reorder_views"
+    );
+
+    // Concurrent mismatch (missing / duplicate / extra) must fail cleanly and keep order intact.
+    assert!(remote
+        .reorder_views("view_tabs", &[v3.id, v2.id])
+        .await
+        .is_err());
+    assert!(remote
+        .reorder_views("view_tabs", &[v3.id, v3.id, v1.id])
+        .await
+        .is_err());
+    let listed = remote.list_views("view_tabs").await.unwrap();
+    assert_eq!(
+        listed.iter().map(|v| v.id).collect::<Vec<_>>(),
+        vec![v3.id, v2.id, v1.id]
+    );
+
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

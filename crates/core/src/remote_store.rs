@@ -40,7 +40,8 @@ use crate::protocol::{
     HEADER_REQUEST_ID, HEALTH_PATH, HealthResponse, ImportRowsAtomicRequest, ListTablesResponse,
     ListViewsResponse, ListWidgetLinksResponse, LoadPageLayoutResponse, MoveNodeRequest,
     PasteRowsAtomicRequest, PreviewFormulaRequest, PreviewFormulaResponse, QuerySubtreeIdsResponse,
-    ReplaceWidgetLinksRequest, RestoreRowsRequest, RollbackRowRequest, SavePageLayoutRequest,
+    ReorderViewsRequest, ReplaceWidgetLinksRequest, RestoreRowsRequest, RollbackRowRequest,
+    SavePageLayoutRequest,
     SeedSampleTablesResponse, SeedStressTableRequest, SeedStressTableResponse, SseEvent,
     TableSchemaResponse, TableSnapshotResponse, UpdateColumnRequest, UpdateRowRequest,
     UpdateTableMetaRequest, UpdateViewRequest, UpsertFormulaColumnRequest, AdjustNumericRequest,
@@ -1036,6 +1037,20 @@ impl WorkspaceStore for RemoteHttpStore {
         let path = format!("{API_PREFIX}/views/{view_id}");
         self.request_empty(HttpMethod::Delete, &path, None::<&()>, None)
             .await
+    }
+
+    async fn reorder_views(&self, table_name: &str, view_ids: &[i64]) -> Result<Vec<ViewDef>> {
+        let path = format!(
+            "{API_PREFIX}/tables/{}/views/reorder",
+            encode_segment(table_name)
+        );
+        let req = ReorderViewsRequest {
+            view_ids: view_ids.to_vec(),
+        };
+        let resp: ListViewsResponse = self
+            .request_json(HttpMethod::Put, &path, Some(&req), None)
+            .await?;
+        Ok(resp.views)
     }
 
     // -----------------------------------------------------------------------

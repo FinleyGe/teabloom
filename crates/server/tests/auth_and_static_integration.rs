@@ -1034,3 +1034,170 @@ async fn static_files_precompressed_br_gz_mime_cache_and_spa_fallback() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn reorder_views_enforces_auth_401_and_csrf_403() {
+    let dir = std::env::temp_dir().join(format!(
+        "teabloom-auth-reorder-views-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let auth_cfg = AuthConfig::default()
+        .with_plaintext_password("reorder-auth-pass-1234")
+        .expect("hash password");
+    let store = Arc::new(
+        InMemoryStore::new().with_audit_context(AuditContext::desktop_with_actor(Some("Admin"))),
+    );
+    let auth = Arc::new(AuthState::new(auth_cfg).expect("init auth state"));
+    let state = build_app_state_from_store(store)
+        .expect("build app state")
+        .with_auth(auth);
+    let core = state.core.clone();
+    let app = build_router(state, build_mcp_config(test_bind_addr()));
+
+    // Seed a table with two views directly in core.
+    core.create_table(&teabloom_core::NewTableDef {
+        name: "csrf_views_tbl".into(),
+        display_name: "CSRF Views".into(),
+        tree_enabled: true,
+        primary_column_name: Some("title".into()),
+        columns: vec![teabloom_core::NewColumnDef {
+            name: "title".into(),
+            display_name: "Title".into(),
+            col_type: teabloom_core::ColType::Text,
+            is_formula: false,
+            formula_expr: None,
+            options: Default::default(),
+            width_px: 180.0,
+        }],
+    })
+    .await
+    .unwrap();
+    let v1 = core.list_views("csrf_views_tbl").await.unwrap()[0].clone();
+    let v2 = core
+        .create_view(
+            "csrf_views_tbl",
+            "Second",
+            teabloom_core::ViewType::Grid,
+            &teabloom_core::ViewConfig::default(),
+        )
+        .await
+        .unwrap();
+    let body = serde_json::to_vec(&json!({ "view_ids": [v2.id, v1.id] })).unwrap();
+
+    // 1. Unauthenticated -> 401 Unauthorized
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/tables/csrf_views_tbl/views/reorder")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Login to obtain session cookie + CSRF token
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "password": "reorder-auth-pass-1234" })).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let session_tok = extract_session_cookie(login_resp.headers()).expect("session cookie");
+    let cookie_pair = format!("{SESSION_COOKIE_NAME}={session_tok}");
+    let me_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/auth/me")
+                .header(header::COOKIE, &cookie_pair)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let me_bytes = axum::body::to_bytes(me_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let me: AuthMeResponse = serde_json::from_slice(&me_bytes).unwrap();
+    let csrf_token = me.csrf_token.expect("csrf_token");
+
+    // 3. Missing CSRF token -> 403 Forbidden
+    let no_csrf = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/tables/csrf_views_tbl/views/reorder")
+                .header(header::HOST, "localhost")
+                .header(header::ORIGIN, "http://localhost")
+                .header(header::COOKIE, &cookie_pair)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+    // 4. Forged CSRF token -> 403 Forbidden
+    let bad_csrf = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/tables/csrf_views_tbl/views/reorder")
+                .header(header::HOST, "localhost")
+                .header(header::ORIGIN, "http://localhost")
+                .header(header::COOKIE, &cookie_pair)
+                .header(HEADER_CSRF_TOKEN, "wrong-csrf")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_csrf.status(), StatusCode::FORBIDDEN);
+
+    // 5. Valid CSRF token + same-origin -> 200 OK with persisted order
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/tables/csrf_views_tbl/views/reorder")
+                .header(header::HOST, "localhost")
+                .header(header::ORIGIN, "http://localhost")
+                .header(header::COOKIE, &cookie_pair)
+                .header(HEADER_CSRF_TOKEN, &csrf_token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let listed = core.list_views("csrf_views_tbl").await.unwrap();
+    assert_eq!(
+        listed.iter().map(|v| v.id).collect::<Vec<_>>(),
+        vec![v2.id, v1.id]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

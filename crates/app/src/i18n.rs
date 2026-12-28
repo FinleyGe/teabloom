@@ -404,6 +404,13 @@ impl Locale {
         }
     }
 
+    pub fn banner_view_reorder_failed(self, err: &str) -> String {
+        match self {
+            Locale::En => format!("Failed to reorder views: {err}"),
+            Locale::ZhCn => format!("调整视图顺序失败：{err}"),
+        }
+    }
+
     pub fn menu_lock_view(self) -> &'static str {
         self.pick("Lock view", "锁定视图")
     }

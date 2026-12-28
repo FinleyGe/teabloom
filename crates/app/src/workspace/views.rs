@@ -15,6 +15,63 @@ use crate::sheets::{
 
 use super::*;
 
+/// Horizontal drop side relative to a target view tab during drag-to-reorder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewTabDropSide {
+    Before,
+    After,
+}
+
+/// Drag payload carried by GPUI's native `on_drag` / `on_drag_move` / `on_drop` pipeline
+/// for reordering view tabs in the view bar.
+#[derive(Debug, Clone)]
+pub struct ViewTabDragPayload {
+    pub view_id: i64,
+    pub label: String,
+    pub view_type: ViewType,
+    pub locked: bool,
+}
+
+/// Resolved view tab drop target previewed during drag and committed on drop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewTabDropTarget {
+    pub dragged_view_id: i64,
+    pub target_view_id: i64,
+    pub side: ViewTabDropSide,
+}
+
+/// Pure helper computing the reordered view ID sequence when `dragged_id` is dropped
+/// `Before` or `After` `target_id`. Returns `None` when either ID is missing or the
+/// drop would leave the view order unchanged (silent no-op).
+pub fn compute_reordered_view_ids(
+    views: &[ViewDef],
+    dragged_id: i64,
+    target_id: i64,
+    side: ViewTabDropSide,
+) -> Option<Vec<i64>> {
+    if dragged_id == target_id || views.len() <= 1 {
+        return None;
+    }
+    let src_idx = views.iter().position(|v| v.id == dragged_id)?;
+    let dst_idx = views.iter().position(|v| v.id == target_id)?;
+    let insert_at = match side {
+        ViewTabDropSide::Before => dst_idx,
+        ViewTabDropSide::After => dst_idx + 1,
+    };
+    if insert_at == src_idx || insert_at == src_idx + 1 {
+        return None;
+    }
+    let mut ids: Vec<i64> = views.iter().map(|v| v.id).collect();
+    let moved = ids.remove(src_idx);
+    let final_idx = if src_idx < insert_at {
+        insert_at - 1
+    } else {
+        insert_at
+    };
+    ids.insert(final_idx, moved);
+    Some(ids)
+}
+
 impl WorkspaceView {
     // -----------------------------------------------------------------------
     // Multi-View Management (TreeGrid / Flat Grid, Filter, Sort, Hidden Cols)
@@ -372,6 +429,15 @@ impl WorkspaceView {
         self._view_save_task = Some(task);
     }
 
+    pub(super) fn bump_view_list_seq(&mut self, table_name: &str) -> u64 {
+        let entry = self
+            .view_list_seq_by_table
+            .entry(table_name.to_string())
+            .or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    }
+
     pub(super) fn load_views_for_table(
         &mut self,
         table_name: String,
@@ -384,6 +450,7 @@ impl WorkspaceView {
         if table_name.is_empty() {
             return;
         }
+        let seq = self.bump_view_list_seq(&table_name);
         let target = table_name.clone();
         let rx = self
             .tokio
@@ -391,9 +458,13 @@ impl WorkspaceView {
         cx.spawn_in(window, async move |weak, cx| {
             if let Ok(Ok(views)) = rx.await {
                 let _ = weak.update_in(cx, |this, window, cx| {
+                    if this.view_list_seq_by_table.get(&table_name).copied() != Some(seq) {
+                        return;
+                    }
                     if views.is_empty() {
                         return;
                     }
+                    let prev_active = this.active_view_for(&table_name).cloned();
                     let prev_id = this.active_view_id_by_table.get(&table_name).copied();
                     let next_id = prev_id
                         .filter(|id| views.iter().any(|v| v.id == *id))
@@ -401,10 +472,194 @@ impl WorkspaceView {
                     this.views_by_table.insert(table_name.clone(), views);
                     this.active_view_id_by_table
                         .insert(table_name.clone(), next_id);
-                    if this.active_table_name == table_name {
+                    let next_active = this.active_view_for(&table_name);
+                    let active_view_changed = match (prev_active.as_ref(), next_active) {
+                        (Some(a), Some(b)) => {
+                            a.id != b.id
+                                || a.name != b.name
+                                || a.view_type != b.view_type
+                                || a.config != b.config
+                        }
+                        _ => true,
+                    };
+                    if this.active_table_name == table_name && active_view_changed {
                         this.sync_filter_input_from_active_view(window, cx);
                         this.apply_active_view_to_grid(cx);
                     }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn update_view_tab_drag_target(
+        &mut self,
+        dragged_view_id: i64,
+        target_view_id: i64,
+        x_ratio: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_read_only() || self.views_for_active_table().len() <= 1 {
+            if self.view_tab_drop_target.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+        let side = if x_ratio < 0.5 {
+            ViewTabDropSide::Before
+        } else {
+            ViewTabDropSide::After
+        };
+        let next = if compute_reordered_view_ids(
+            self.views_for_active_table(),
+            dragged_view_id,
+            target_view_id,
+            side,
+        )
+        .is_some()
+        {
+            Some(ViewTabDropTarget {
+                dragged_view_id,
+                target_view_id,
+                side,
+            })
+        } else {
+            None
+        };
+        if self.view_tab_drop_target != next {
+            self.view_tab_drop_target = next;
+            cx.notify();
+        }
+    }
+
+    pub fn clear_view_tab_drag_target_if(&mut self, target_view_id: i64, cx: &mut Context<Self>) {
+        if self
+            .view_tab_drop_target
+            .is_some_and(|t| t.target_view_id == target_view_id)
+        {
+            self.view_tab_drop_target = None;
+            cx.notify();
+        }
+    }
+
+    pub fn clear_view_tab_drag_target(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.view_tab_drop_target.take().is_some() {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cancel_view_tab_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let had_target = self.view_tab_drop_target.take().is_some();
+        let stopped = if had_target || cx.has_active_drag() {
+            cx.stop_active_drag(window)
+        } else {
+            false
+        };
+        if had_target || stopped {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn commit_view_tab_drag_drop(
+        &mut self,
+        dragged_view_id: i64,
+        target_view_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.view_tab_drop_target.take();
+        cx.notify();
+        if self.is_read_only() || self.active_table_name.is_empty() {
+            return;
+        }
+        let Some(target) = target.filter(|t| {
+            t.dragged_view_id == dragged_view_id && t.target_view_id == target_view_id
+        }) else {
+            return;
+        };
+        let Some(new_ids) = compute_reordered_view_ids(
+            self.views_for_active_table(),
+            dragged_view_id,
+            target_view_id,
+            target.side,
+        ) else {
+            return;
+        };
+
+        let active_table = self.active_table_name.clone();
+        let previous_views = self.views_for_active_table().to_vec();
+        if let Some(views) = self.views_by_table.get_mut(&active_table) {
+            let by_id: HashMap<i64, ViewDef> =
+                views.drain(..).map(|v| (v.id, v)).collect();
+            for (pos, &vid) in new_ids.iter().enumerate() {
+                if let Some(mut v) = by_id.get(&vid).cloned() {
+                    v.position = pos as i32;
+                    views.push(v);
+                }
+            }
+        }
+        let seq = self.bump_view_list_seq(&active_table);
+        cx.notify();
+
+        let Some(core) = self.active_core() else {
+            return;
+        };
+        let table_for_req = active_table.clone();
+        let ids_for_req = new_ids.clone();
+        let rx = self
+            .tokio
+            .spawn(async move { core.reorder_views(&table_for_req, &ids_for_req).await });
+        cx.spawn_in(window, async move |weak, cx| match rx.await {
+            Ok(Ok(updated_views)) => {
+                let _ = weak.update_in(cx, |this, _window, cx| {
+                    if this.view_list_seq_by_table.get(&active_table).copied() != Some(seq)
+                        || updated_views.is_empty()
+                    {
+                        return;
+                    }
+                    let prev_id = this.active_view_id_by_table.get(&active_table).copied();
+                    let next_id = prev_id
+                        .filter(|id| updated_views.iter().any(|v| v.id == *id))
+                        .unwrap_or_else(|| updated_views[0].id);
+                    this.views_by_table
+                        .insert(active_table.clone(), updated_views);
+                    this.active_view_id_by_table
+                        .insert(active_table.clone(), next_id);
+                    cx.notify();
+                });
+            }
+            Ok(Err(err)) => {
+                let _ = weak.update_in(cx, |this, window, cx| {
+                    if this.view_list_seq_by_table.get(&active_table).copied() == Some(seq) {
+                        this.views_by_table
+                            .insert(active_table.clone(), previous_views);
+                    }
+                    this.banner = Some(BannerMessage {
+                        kind: BannerKind::Error,
+                        text: current_locale(cx).banner_view_reorder_failed(&err.to_string()),
+                    });
+                    this.load_views_for_table(active_table, window, cx);
+                    cx.notify();
+                });
+            }
+            Err(_) => {
+                let _ = weak.update_in(cx, |this, window, cx| {
+                    if this.view_list_seq_by_table.get(&active_table).copied() == Some(seq) {
+                        this.views_by_table
+                            .insert(active_table.clone(), previous_views);
+                    }
+                    this.banner = Some(BannerMessage {
+                        kind: BannerKind::Error,
+                        text: current_locale(cx).banner_view_reorder_failed("task canceled"),
+                    });
+                    this.load_views_for_table(active_table, window, cx);
                     cx.notify();
                 });
             }
@@ -1562,6 +1817,74 @@ mod sort_interaction_tests {
             !zh.contains("Shift") && !zh.contains("或点击列头"),
             "zh-CN sort_empty_hint must not advertise header left-click sorting: {zh}"
         );
+    }
+
+    #[test]
+    fn view_tab_reorder_computes_target_order_and_detects_noops() {
+        let make_view = |id: i64, name: &str, locked: bool, pos: i32| ViewDef {
+            id,
+            table_id: 1,
+            name: name.to_string(),
+            view_type: ViewType::TreeGrid,
+            config: ViewConfig {
+                locked,
+                ..Default::default()
+            },
+            position: pos,
+        };
+        let views = vec![
+            make_view(10, "Default", false, 0),
+            make_view(20, "Board", true, 1),
+            make_view(30, "Timeline", false, 2),
+            make_view(40, "Summary", false, 3),
+        ];
+
+        // Drag first after second -> [20, 10, 30, 40]
+        assert_eq!(
+            compute_reordered_view_ids(&views, 10, 20, ViewTabDropSide::After),
+            Some(vec![20, 10, 30, 40])
+        );
+        // Drag locked view (20) to end -> [10, 30, 40, 20]
+        assert_eq!(
+            compute_reordered_view_ids(&views, 20, 40, ViewTabDropSide::After),
+            Some(vec![10, 30, 40, 20])
+        );
+        // Drag last before first -> [40, 10, 20, 30]
+        assert_eq!(
+            compute_reordered_view_ids(&views, 40, 10, ViewTabDropSide::Before),
+            Some(vec![40, 10, 20, 30])
+        );
+        // Drag 30 before 20 -> [10, 30, 20, 40]
+        assert_eq!(
+            compute_reordered_view_ids(&views, 30, 20, ViewTabDropSide::Before),
+            Some(vec![10, 30, 20, 40])
+        );
+
+        // Silent no-ops: drop on self, before immediate next, after immediate prev, single view, unknown ID
+        assert_eq!(
+            compute_reordered_view_ids(&views, 20, 20, ViewTabDropSide::Before),
+            None
+        );
+        assert_eq!(
+            compute_reordered_view_ids(&views, 10, 20, ViewTabDropSide::Before),
+            None
+        );
+        assert_eq!(
+            compute_reordered_view_ids(&views, 20, 10, ViewTabDropSide::After),
+            None
+        );
+        assert_eq!(
+            compute_reordered_view_ids(&views[..1], 10, 10, ViewTabDropSide::After),
+            None
+        );
+        assert_eq!(
+            compute_reordered_view_ids(&views, 999, 20, ViewTabDropSide::Before),
+            None
+        );
+
+        // Bilingual error banner check
+        assert!(Locale::En.banner_view_reorder_failed("boom").contains("boom"));
+        assert!(Locale::ZhCn.banner_view_reorder_failed("boom").contains("boom"));
     }
 
     #[test]

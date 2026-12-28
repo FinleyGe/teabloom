@@ -15,8 +15,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    AppContext as _, Context, DragMoveEvent, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    div, px,
 };
 #[cfg(not(target_family = "wasm"))]
 use teabloom_core::display_database_target;
@@ -34,6 +35,51 @@ use crate::sheets::SettingsSection;
 use crate::theme;
 
 use super::*;
+
+/// Floating ghost preview rendered under the cursor while dragging a view tab.
+struct ViewTabDragGhost {
+    label: String,
+    view_type: ViewType,
+    locked: bool,
+}
+
+impl Render for ViewTabDragGhost {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let icon = match self.view_type {
+            ViewType::TreeGrid => IconName::ListTree,
+            ViewType::Grid => IconName::Table2,
+            ViewType::Kanban => IconName::Kanban,
+            ViewType::Gantt => IconName::Calendar,
+        };
+        h_flex()
+            .px_2()
+            .py(px(3.0))
+            .gap_1()
+            .items_center()
+            .rounded(px(6.0))
+            .bg(theme.background)
+            .border_1()
+            .border_color(theme.primary)
+            .shadow_md()
+            .child(Icon::new(icon).size(px(12.0)).text_color(theme.foreground))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(theme.foreground)
+                    .whitespace_nowrap()
+                    .child(self.label.clone()),
+            )
+            .when(self.locked, |el| {
+                el.child(
+                    Icon::new(IconName::Lock)
+                        .size(px(12.0))
+                        .text_color(theme::live_accent(theme.is_dark())),
+                )
+            })
+    }
+}
 
 impl WorkspaceView {
     // -----------------------------------------------------------------------
@@ -1332,6 +1378,13 @@ impl WorkspaceView {
         };
         let can_delete = views.len() > 1;
         let write_disabled = self.is_read_only();
+        let can_reorder =
+            !write_disabled && views.len() > 1 && views.iter().all(|v| v.id > 0);
+        let active_drop_target = if can_reorder && cx.has_active_drag() {
+            self.view_tab_drop_target
+        } else {
+            None
+        };
         let ws_weak = cx.entity().downgrade();
 
         Some(
@@ -1364,13 +1417,27 @@ impl WorkspaceView {
                     };
                     let ws_ctx = ws_weak.clone();
                     let ws_m = ws_weak.clone();
+                    let ws_drag_move = ws_weak.clone();
+                    let ws_drop = ws_weak.clone();
                     let lock_icon_color = if is_active {
                         theme::live_accent(theme.is_dark())
                     } else {
                         theme.muted_foreground
                     };
+                    let is_being_dragged =
+                        active_drop_target.is_some_and(|t| t.dragged_view_id == vid);
+                    let drop_indicator_side = active_drop_target
+                        .filter(|t| t.target_view_id == vid)
+                        .map(|t| t.side);
+                    let drag_payload = can_reorder.then(|| views::ViewTabDragPayload {
+                        view_id: vid,
+                        label: view_label.clone(),
+                        view_type: vtype,
+                        locked: is_locked,
+                    });
                     h_flex()
                         .id(("view-pill", vid as usize))
+                        .relative()
                         .px_2()
                         .py(px(3.0))
                         .gap_1()
@@ -1387,12 +1454,44 @@ impl WorkspaceView {
                         } else {
                             gpui_kit::transparent_black()
                         })
+                        .when(is_being_dragged, |el| el.opacity(0.45))
                         .hover(|s| {
                             if is_active {
                                 s
                             } else {
                                 s.bg(theme.secondary.opacity(0.6))
                             }
+                        })
+                        .when(can_reorder, |el| {
+                            el.on_drag_move::<views::ViewTabDragPayload>(
+                                move |e: &DragMoveEvent<views::ViewTabDragPayload>, _window, cx| {
+                                    if e.bounds.contains(&e.event.position)
+                                        && e.bounds.size.width > px(0.0)
+                                    {
+                                        let x_ratio = ((e.event.position.x - e.bounds.origin.x)
+                                            / e.bounds.size.width)
+                                            .clamp(0.0, 1.0);
+                                        let dragged_id = e.drag(cx).view_id;
+                                        let _ = ws_drag_move.update(cx, |ws, cx| {
+                                            ws.update_view_tab_drag_target(
+                                                dragged_id, vid, x_ratio, cx,
+                                            );
+                                        });
+                                    } else {
+                                        let _ = ws_drag_move.update(cx, |ws, cx| {
+                                            ws.clear_view_tab_drag_target_if(vid, cx);
+                                        });
+                                    }
+                                },
+                            )
+                            .on_drop::<views::ViewTabDragPayload>(
+                                move |payload, window, cx| {
+                                    let dragged_id = payload.view_id;
+                                    let _ = ws_drop.update(cx, |ws, cx| {
+                                        ws.commit_view_tab_drag_drop(dragged_id, vid, window, cx);
+                                    });
+                                },
+                            )
                         })
                         .context_menu(move |menu, _window, cx| {
                             build_view_pill_menu(
@@ -1418,6 +1517,15 @@ impl WorkspaceView {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.select_view(vid, window, cx);
                                 }))
+                                .when_some(drag_payload, |el, payload| {
+                                    el.on_drag(payload, |payload, _pos, _window, cx| {
+                                        cx.new(|_| ViewTabDragGhost {
+                                            label: payload.label.clone(),
+                                            view_type: payload.view_type,
+                                            locked: payload.locked,
+                                        })
+                                    })
+                                })
                                 .child(Icon::new(icon).size(px(12.0)).text_color(if is_active {
                                     theme.foreground
                                 } else {
@@ -1470,6 +1578,19 @@ impl WorkspaceView {
                                         )
                                     }),
                             )
+                        })
+                        .when_some(drop_indicator_side, |el, side| {
+                            let bar = div()
+                                .absolute()
+                                .top(px(2.0))
+                                .bottom(px(2.0))
+                                .w(px(2.0))
+                                .rounded_full()
+                                .bg(theme.primary);
+                            el.child(match side {
+                                views::ViewTabDropSide::Before => bar.left(px(-3.0)),
+                                views::ViewTabDropSide::After => bar.right(px(-3.0)),
+                            })
                         })
                 }))
                 .child(

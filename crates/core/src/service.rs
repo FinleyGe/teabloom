@@ -590,6 +590,14 @@ impl CoreService {
         self.store.delete_view(view_id).await
     }
 
+    /// Atomically reorder all views of `table` according to `view_ids` (`position = 0..N`).
+    ///
+    /// Intentionally does **not** reject locked views because reordering tabs does not mutate
+    /// any view's internal configuration.
+    pub async fn reorder_views(&self, table: &str, view_ids: &[i64]) -> Result<Vec<ViewDef>> {
+        self.store.reorder_views(table, view_ids).await
+    }
+
     /// Load `table` plus any tables referenced by its `ColType::Reference` columns,
     /// evaluate all QuickJS formulas, and return `(snapshot, ref_index, ref_schemas)`.
     pub async fn load_evaluated_snapshot(
@@ -1845,5 +1853,156 @@ mod tests {
             })
             .collect();
         assert!(validate_batch_ops_structure(&too_many).is_err());
+    }
+
+    async fn assert_reorder_views_contract(core: &CoreService) {
+        use crate::model::{ColType, NewColumnDef, NewTableDef, ViewConfig, ViewType};
+
+        core.create_table(&NewTableDef {
+            name: "reorder_tbl".into(),
+            display_name: "Reorder Table".into(),
+            tree_enabled: true,
+            primary_column_name: Some("title".into()),
+            columns: vec![NewColumnDef {
+                name: "title".into(),
+                display_name: "Title".into(),
+                col_type: ColType::Text,
+                is_formula: false,
+                formula_expr: None,
+                options: Default::default(),
+                width_px: 180.0,
+            }],
+        })
+        .await
+        .expect("create reorder_tbl");
+
+        core.create_table(&NewTableDef {
+            name: "other_tbl".into(),
+            display_name: "Other Table".into(),
+            tree_enabled: true,
+            primary_column_name: Some("title".into()),
+            columns: vec![NewColumnDef {
+                name: "title".into(),
+                display_name: "Title".into(),
+                col_type: ColType::Text,
+                is_formula: false,
+                formula_expr: None,
+                options: Default::default(),
+                width_px: 180.0,
+            }],
+        })
+        .await
+        .expect("create other_tbl");
+
+        let v1 = core
+            .list_views("reorder_tbl")
+            .await
+            .expect("list default view")[0]
+            .clone();
+        let v2 = core
+            .create_view("reorder_tbl", "Flat", ViewType::Grid, &ViewConfig::default())
+            .await
+            .expect("create v2");
+        let v3 = core
+            .create_view(
+                "reorder_tbl",
+                "Locked View",
+                ViewType::TreeGrid,
+                &ViewConfig {
+                    locked: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create locked v3");
+        let other_view = core
+            .list_views("other_tbl")
+            .await
+            .expect("list other_tbl views")[0]
+            .clone();
+
+        // Reordering including a locked view must succeed (locked only protects view config).
+        let reordered = core
+            .reorder_views("reorder_tbl", &[v3.id, v1.id, v2.id])
+            .await
+            .expect("reorder including locked view should succeed");
+        let ids: Vec<i64> = reordered.iter().map(|v| v.id).collect();
+        let positions: Vec<i32> = reordered.iter().map(|v| v.position).collect();
+        assert_eq!(ids, vec![v3.id, v1.id, v2.id]);
+        assert_eq!(positions, vec![0, 1, 2]);
+        assert!(reordered[0].config.locked);
+
+        // Verify persisted order via list_views.
+        let listed = core.list_views("reorder_tbl").await.expect("list_views");
+        assert_eq!(
+            listed.iter().map(|v| v.id).collect::<Vec<_>>(),
+            vec![v3.id, v1.id, v2.id]
+        );
+
+        // Duplicate IDs must be rejected atomically without altering existing order.
+        let dup_err = core
+            .reorder_views("reorder_tbl", &[v3.id, v3.id, v2.id])
+            .await
+            .expect_err("duplicate view_ids must fail");
+        assert!(matches!(dup_err, CoreError::ConstraintViolation(_)));
+
+        // Missing ID must be rejected.
+        let missing_err = core
+            .reorder_views("reorder_tbl", &[v3.id, v1.id])
+            .await
+            .expect_err("missing view_id must fail");
+        assert!(matches!(missing_err, CoreError::ConstraintViolation(_)));
+
+        // Extra / unknown ID must be rejected.
+        let extra_err = core
+            .reorder_views("reorder_tbl", &[v3.id, v1.id, v2.id, 999_999])
+            .await
+            .expect_err("extra view_id must fail");
+        assert!(matches!(extra_err, CoreError::ConstraintViolation(_)));
+
+        // Cross-table view ID must be rejected.
+        let cross_err = core
+            .reorder_views("reorder_tbl", &[v3.id, v1.id, other_view.id])
+            .await
+            .expect_err("cross-table view_id must fail");
+        assert!(matches!(cross_err, CoreError::ConstraintViolation(_)));
+
+        // Unknown table must return UnknownTable.
+        let unknown_tbl_err = core
+            .reorder_views("no_such_table", &[v1.id])
+            .await
+            .expect_err("unknown table must fail");
+        assert!(matches!(unknown_tbl_err, CoreError::UnknownTable(_)));
+
+        // Existing order must remain completely intact after all rejected calls.
+        let after_errors = core.list_views("reorder_tbl").await.expect("list_views");
+        assert_eq!(
+            after_errors.iter().map(|v| v.id).collect::<Vec<_>>(),
+            vec![v3.id, v1.id, v2.id]
+        );
+    }
+
+    #[tokio::test]
+    async fn reorder_views_contract_in_memory_and_sqlite() {
+        let mem = CoreService::from_store(
+            crate::memory_store::InMemoryStore::new(),
+            FormulaEngine::new(),
+        );
+        assert_reorder_views_contract(&mem).await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "teabloom-reorder-views-sqlite-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.sqlite");
+        let db_url = crate::config::TeabloomConfig::sqlite_url_for_path(&db_path);
+        let sqlite_store = crate::sqlite_store::SqliteStore::connect(&db_url)
+            .await
+            .expect("connect_sqlite");
+        let sqlite = CoreService::from_store(sqlite_store, FormulaEngine::new());
+        assert_reorder_views_contract(&sqlite).await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

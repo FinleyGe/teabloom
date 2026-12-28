@@ -671,6 +671,11 @@ pub struct UpdateViewRequest {
     pub config: Option<ViewConfig>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReorderViewsRequest {
+    pub view_ids: Vec<i64>,
+}
+
 // ===========================================================================
 // Page Layouts & Widget Links
 // ===========================================================================
@@ -1216,6 +1221,17 @@ mod tests {
             serde_json::from_str::<CreateViewRequest>(&serde_json::to_string(&view_req).unwrap())
                 .unwrap(),
             view_req
+        );
+
+        let reorder_req = ReorderViewsRequest {
+            view_ids: vec![3, 1, 2],
+        };
+        assert_eq!(
+            serde_json::from_str::<ReorderViewsRequest>(
+                &serde_json::to_string(&reorder_req).unwrap()
+            )
+            .unwrap(),
+            reorder_req
         );
 
         let links_req = ReplaceWidgetLinksRequest {
