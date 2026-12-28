@@ -221,6 +221,7 @@ async fn healthz_and_table_column_formula_lifecycle() {
                 parent_id: None,
                 sort_order: 1000.0,
                 audit: None,
+                local_date: None,
             })
             .unwrap(),
         ),
@@ -367,6 +368,7 @@ async fn row_crud_optimistic_lock_conflict_tree_ops_and_views_and_pages() {
                 parent_id: None,
                 sort_order: 9999.0,
                 audit: None,
+                local_date: None,
             })
             .unwrap(),
         ),
@@ -386,6 +388,7 @@ async fn row_crud_optimistic_lock_conflict_tree_ops_and_views_and_pages() {
                 parent_id: Some(parent.id),
                 sort_order: 1000.0,
                 audit: None,
+                local_date: None,
             })
             .unwrap(),
         ),
@@ -537,6 +540,7 @@ async fn row_crud_optimistic_lock_conflict_tree_ops_and_views_and_pages() {
                     sort_order: None,
                 }],
                 audit_override: None,
+                local_date: None,
             })
             .unwrap(),
         ),
@@ -564,6 +568,7 @@ async fn row_crud_optimistic_lock_conflict_tree_ops_and_views_and_pages() {
                     }],
                 },
                 audit_override: None,
+                local_date: None,
             })
             .unwrap(),
         ),
@@ -785,6 +790,7 @@ async fn sqlite_sse_multi_tab_push_audit_rollback_and_mcp_unified_mount() {
                 parent_id: None,
                 sort_order: 5000.0,
                 audit: None,
+                local_date: None,
             })
             .unwrap(),
         ),
@@ -1364,6 +1370,178 @@ async fn reorder_views_remote_http_store_validation_and_sse() {
     assert_eq!(
         listed.iter().map(|v| v.id).collect::<Vec<_>>(),
         vec![v3.id, v2.id, v1.id]
+    );
+
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn remote_http_store_delegates_default_formula_preview_and_row_eval_to_server() {
+    let dir = std::env::temp_dir().join(format!(
+        "teabloom-server-remote-default-formula-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("workspace.sqlite");
+    let db_url = TeabloomConfig::sqlite_url_for_path(&db_path);
+    let sqlite = Arc::new(SqliteStore::connect(&db_url).await.unwrap());
+    let state = build_app_state_from_store(sqlite).expect("build sqlite app state");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(state, build_mcp_config(addr));
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let config = RemoteStoreConfig::new(format!("http://{addr}")).unwrap();
+    let remote = RemoteHttpStore::from_config(config).unwrap();
+    let remote_core = teabloom_core::CoreService::from_store(remote, teabloom_core::FormulaEngine::new());
+
+    let table_def = NewTableDef {
+        name: "remote_tasks".into(),
+        display_name: "Remote Tasks".into(),
+        tree_enabled: false,
+        primary_column_name: Some("title".into()),
+        columns: vec![
+            NewColumnDef {
+                name: "title".into(),
+                display_name: "Title".into(),
+                col_type: ColType::Text,
+                is_formula: false,
+                formula_expr: None,
+                options: ColumnOptions::default(),
+                width_px: 200.0,
+            },
+            NewColumnDef {
+                name: "due_date".into(),
+                display_name: "Due Date".into(),
+                col_type: ColType::Date,
+                is_formula: false,
+                formula_expr: None,
+                options: ColumnOptions {
+                    default_formula: Some("addDays(today(), 7)".into()),
+                    ..Default::default()
+                },
+                width_px: 120.0,
+            },
+        ],
+    };
+    let schema = remote_core
+        .create_table(&table_def)
+        .await
+        .expect("create remote table with default_formula");
+
+    // 1. CoreService::preview_default_formula delegates over HTTP to teabloom-server
+    let preview = remote_core
+        .preview_default_formula(
+            "remote_tasks",
+            &teabloom_core::protocol::PreviewDefaultFormulaRequest {
+                col_name: "due_date".into(),
+                col_type: ColType::Date,
+                formula_expr: "addDays(today(), 7)".into(),
+                options: ColumnOptions::default(),
+                local_date: Some("2026-12-28".into()),
+            },
+        )
+        .await
+        .expect("remote preview_default_formula");
+    assert_eq!(
+        preview,
+        CellValue::Date(chrono::NaiveDate::from_ymd_opt(2027, 1, 4).unwrap())
+    );
+
+    // 2. Omitting due_date on create_row_with_schema evaluates authoritatively on server
+    let expected_plus_7 =
+        teabloom_core::FormulaClock::now().today() + chrono::Duration::days(7);
+    let mut vals = BTreeMap::new();
+    vals.insert("title".into(), CellValue::Text("From Remote".into()));
+    let created = remote_core
+        .create_row_with_schema(&schema, &vals, None, 1000.0)
+        .await
+        .expect("remote create_row");
+    assert_eq!(
+        created.values.get("due_date"),
+        Some(&CellValue::Date(expected_plus_7))
+    );
+
+    // 3. Explicit null on create_row_with_schema stays Null
+    let mut null_vals = BTreeMap::new();
+    null_vals.insert("title".into(), CellValue::Text("Explicit Null".into()));
+    null_vals.insert("due_date".into(), CellValue::Null);
+    let created_null = remote_core
+        .create_row_with_schema(&schema, &null_vals, None, 2000.0)
+        .await
+        .expect("remote create_row explicit null");
+    assert!(
+        created_null
+            .values
+            .get("due_date")
+            .is_none_or(CellValue::is_null)
+    );
+
+    // 4. Import & Paste with omitted due_date (WASM planner behavior) get server-evaluated defaults
+    let mut imp_vals = BTreeMap::new();
+    imp_vals.insert("title".into(), CellValue::Text("Imported Remote".into()));
+    let imp_res = remote_core
+        .import_rows_with_audit(
+            "remote_tasks",
+            &ImportCommitPlan {
+                restore_hierarchy: false,
+                rows: vec![PlannedImportRow {
+                    source_line: 2,
+                    source_key: None,
+                    parent_source_key: None,
+                    depth: 0,
+                    values: imp_vals,
+                }],
+            },
+            None,
+        )
+        .await
+        .expect("remote import_rows");
+    assert_eq!(imp_res.inserted_rows.len(), 1);
+    let imp_row = remote_core
+        .fetch_row_by_id(&schema, imp_res.inserted_rows[0].id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        imp_row.values.get("due_date"),
+        Some(&CellValue::Date(expected_plus_7))
+    );
+
+    let mut paste_vals = BTreeMap::new();
+    paste_vals.insert("title".into(), CellValue::Text("Pasted Remote".into()));
+    let paste_res = remote_core
+        .paste_rows_with_audit(
+            "remote_tasks",
+            &teabloom_core::PasteCommitPlan {
+                updates: vec![],
+                inserts: vec![teabloom_core::PlannedPasteInsert {
+                    source_line: 1,
+                    values: paste_vals,
+                }],
+                skipped_header: false,
+                skipped_formula_cells: 0,
+                ignored_overflow_columns: 0,
+                target_cell_count: 1,
+            },
+            None,
+        )
+        .await
+        .expect("remote paste_rows");
+    assert_eq!(paste_res.inserted_rows.len(), 1);
+    let paste_row = remote_core
+        .fetch_row_by_id(&schema, paste_res.inserted_rows[0].id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        paste_row.values.get("due_date"),
+        Some(&CellValue::Date(expected_plus_7))
     );
 
     server_handle.abort();

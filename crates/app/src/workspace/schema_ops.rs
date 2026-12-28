@@ -115,6 +115,7 @@ impl WorkspaceView {
                     });
                 }
             }
+            self.refresh_quick_add_default_formula_preview(window, cx);
             self.table_state.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
@@ -164,6 +165,7 @@ impl WorkspaceView {
                 DefaultValueMode::Formula => form.default_formula_input.clone(),
             };
             focus_target.update(cx, |s, cx| s.focus(window, cx));
+            self.refresh_quick_add_default_formula_preview(window, cx);
             self.table_state.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
@@ -181,6 +183,7 @@ impl WorkspaceView {
             form.default_formula_input.update(cx, |input, cx| {
                 input.set_value(expr, window, cx);
             });
+            self.refresh_quick_add_default_formula_preview(window, cx);
             self.table_state.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
@@ -202,6 +205,7 @@ impl WorkspaceView {
             form.default_formula_input.update(cx, |input, cx| {
                 input.set_placeholder(ph, window, cx);
             });
+            self.refresh_edit_col_default_formula_preview(window, cx);
             self.table_state.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
@@ -226,6 +230,7 @@ impl WorkspaceView {
                 DefaultValueMode::Formula => form.default_formula_input.clone(),
             };
             focus_target.update(cx, |s, cx| s.focus(window, cx));
+            self.refresh_edit_col_default_formula_preview(window, cx);
             self.table_state.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
@@ -243,9 +248,108 @@ impl WorkspaceView {
             form.default_formula_input.update(cx, |input, cx| {
                 input.set_value(expr, window, cx);
             });
+            self.refresh_edit_col_default_formula_preview(window, cx);
             self.table_state.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
+    }
+
+    pub(super) fn refresh_quick_add_default_formula_preview(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = &mut self.quick_add_col_popover else {
+            return;
+        };
+        form.default_formula_preview_seq = form.default_formula_preview_seq.wrapping_add(1);
+        let seq = form.default_formula_preview_seq;
+        let Some(req) = form.build_default_formula_preview_request(cx) else {
+            form.default_formula_preview = None;
+            return;
+        };
+        let DbBackend::Ready { core, .. } = &self.db else {
+            return;
+        };
+        if !core.backend_kind().is_remote() {
+            form.default_formula_preview = form.preview_default_formula_with(core.formula(), cx);
+            return;
+        }
+        let core = core.clone();
+        let table = self.active_table_name.clone();
+        let rx = self.tokio.spawn(async move {
+            core.preview_default_formula(&table, &req).await
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = rx.await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(form) = &mut this.quick_add_col_popover
+                    && form.default_formula_preview_seq == seq
+                {
+                    form.default_formula_preview = match res {
+                        Ok(Ok(val)) => Some(Ok(if val.is_null() {
+                            "null".to_string()
+                        } else {
+                            val.display_string()
+                        })),
+                        Ok(Err(err)) => Some(Err(err.to_string())),
+                        Err(_) => None,
+                    };
+                    this.table_state.update(cx, |_, cx| cx.notify());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn refresh_edit_col_default_formula_preview(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = &mut self.edit_col_popover else {
+            return;
+        };
+        form.default_formula_preview_seq = form.default_formula_preview_seq.wrapping_add(1);
+        let seq = form.default_formula_preview_seq;
+        let Some(req) = form.build_default_formula_preview_request(cx) else {
+            form.default_formula_preview = None;
+            return;
+        };
+        let DbBackend::Ready { core, .. } = &self.db else {
+            return;
+        };
+        if !core.backend_kind().is_remote() {
+            form.default_formula_preview = form.preview_default_formula_with(core.formula(), cx);
+            return;
+        }
+        let core = core.clone();
+        let table = self.active_table_name.clone();
+        let rx = self.tokio.spawn(async move {
+            core.preview_default_formula(&table, &req).await
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = rx.await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(form) = &mut this.edit_col_popover
+                    && form.default_formula_preview_seq == seq
+                {
+                    form.default_formula_preview = match res {
+                        Ok(Ok(val)) => Some(Ok(if val.is_null() {
+                            "null".to_string()
+                        } else {
+                            val.display_string()
+                        })),
+                        Ok(Err(err)) => Some(Err(err.to_string())),
+                        Err(_) => None,
+                    };
+                    this.table_state.update(cx, |_, cx| cx.notify());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn set_edit_col_ref_table(&mut self, table: String, cx: &mut Context<Self>) {
@@ -594,6 +698,7 @@ impl WorkspaceView {
                         if let Some(f) = &mut this.quick_add_col_popover {
                             f.error = None;
                         }
+                        this.refresh_quick_add_default_formula_preview(window, cx);
                         this.table_state.update(cx, |_, cx| cx.notify());
                         cx.notify();
                     }
@@ -669,6 +774,7 @@ impl WorkspaceView {
                         if let Some(f) = &mut this.edit_col_popover {
                             f.error = None;
                         }
+                        this.refresh_edit_col_default_formula_preview(window, cx);
                         this.table_state.update(cx, |_, cx| cx.notify());
                         cx.notify();
                     }
@@ -710,6 +816,7 @@ impl WorkspaceView {
         let table_handle = self.table_state.read(cx).focus_handle(cx);
         window.focus(&table_handle, cx);
         self.edit_col_popover = Some(form);
+        self.refresh_edit_col_default_formula_preview(window, cx);
         self.table_state.update(cx, |_, cx| cx.notify());
         cx.notify();
     }

@@ -22,6 +22,7 @@ use serde::de::DeserializeOwned;
 use url::{Url, form_urlencoded};
 
 use crate::error::{CoreError, Result};
+use crate::formula::FormulaClock;
 use crate::import_export::{
     ImportCommitPlan, ImportCommitResult, PasteCommitPlan, PasteCommitResult, PasteUndoRedoResult,
 };
@@ -32,19 +33,20 @@ use crate::model::{
     WidgetLink,
 };
 use crate::protocol::{
-    API_PREFIX, AddColumnRequest, ApiError, ApplyPasteUndoRedoRequest, AuditEntriesResponse,
-    AuditEntryResponse, BatchWriteRowsRequest, CreateRowRequest, CreateTableRequest,
-    CreateViewRequest, DeleteFormulaColumnResponse, DeleteRowsByIdsRequest, DeleteRowsResponse,
-    EVENTS_PATH, EvaluateFormulasRequest, EvaluateFormulasResponse, FetchRowResponse,
-    FetchRowsByIdsRequest, FetchRowsResponse, HEADER_ACTOR_DETAIL, HEADER_ACTOR_SOURCE,
-    HEADER_REQUEST_ID, HEALTH_PATH, HealthResponse, ImportRowsAtomicRequest, ListTablesResponse,
-    ListViewsResponse, ListWidgetLinksResponse, LoadPageLayoutResponse, MoveNodeRequest,
-    PasteRowsAtomicRequest, PreviewFormulaRequest, PreviewFormulaResponse, QuerySubtreeIdsResponse,
-    ReorderViewsRequest, ReplaceWidgetLinksRequest, RestoreRowsRequest, RollbackRowRequest,
-    SavePageLayoutRequest,
-    SeedSampleTablesResponse, SeedStressTableRequest, SeedStressTableResponse, SseEvent,
-    TableSchemaResponse, TableSnapshotResponse, UpdateColumnRequest, UpdateRowRequest,
-    UpdateTableMetaRequest, UpdateViewRequest, UpsertFormulaColumnRequest, AdjustNumericRequest,
+    API_PREFIX, AddColumnRequest, AdjustNumericRequest, ApiError, ApplyPasteUndoRedoRequest,
+    AuditEntriesResponse, AuditEntryResponse, BatchWriteRowsRequest, CreateRowRequest,
+    CreateTableRequest, CreateViewRequest, DeleteFormulaColumnResponse, DeleteRowsByIdsRequest,
+    DeleteRowsResponse, EVENTS_PATH, EvaluateFormulasRequest, EvaluateFormulasResponse,
+    FetchRowResponse, FetchRowsByIdsRequest, FetchRowsResponse, HEADER_ACTOR_DETAIL,
+    HEADER_ACTOR_SOURCE, HEADER_REQUEST_ID, HEALTH_PATH, HealthResponse, ImportRowsAtomicRequest,
+    ListTablesResponse, ListViewsResponse, ListWidgetLinksResponse, LoadPageLayoutResponse,
+    MoveNodeRequest, PasteRowsAtomicRequest, PreviewDefaultFormulaRequest,
+    PreviewDefaultFormulaResponse, PreviewFormulaRequest, PreviewFormulaResponse,
+    QuerySubtreeIdsResponse, ReorderViewsRequest, ReplaceWidgetLinksRequest, RestoreRowsRequest,
+    RollbackRowRequest, SavePageLayoutRequest, SeedSampleTablesResponse, SeedStressTableRequest,
+    SeedStressTableResponse, SseEvent, TableSchemaResponse, TableSnapshotResponse,
+    UpdateColumnRequest, UpdateRowRequest, UpdateTableMetaRequest, UpdateViewRequest,
+    UpsertFormulaColumnRequest,
 };
 use crate::realtime::RealtimeEvent;
 use crate::store::{ChangeReceiver, ChangeSubscriber, MaybeSendSync, StoreKind, WorkspaceStore};
@@ -374,6 +376,25 @@ impl RemoteHttpStore {
             .await
     }
 
+    /// Request server-side QuickJS validation & preview for a column `default_formula`
+    /// (`POST /api/v1/tables/{table}/formulas/preview-default`).
+    pub async fn preview_default_formula_remote(
+        &self,
+        table_name: &str,
+        req: &PreviewDefaultFormulaRequest,
+    ) -> Result<PreviewDefaultFormulaResponse> {
+        let path = format!(
+            "{API_PREFIX}/tables/{}/formulas/preview-default",
+            encode_segment(table_name)
+        );
+        let mut req_with_date = req.clone();
+        if req_with_date.local_date.is_none() {
+            req_with_date.local_date = Some(FormulaClock::now().local_date_string());
+        }
+        self.request_json(HttpMethod::Post, &path, Some(&req_with_date), None)
+            .await
+    }
+
     // -----------------------------------------------------------------------
     // Internal request / response pipeline
     // -----------------------------------------------------------------------
@@ -680,6 +701,7 @@ impl WorkspaceStore for RemoteHttpStore {
             parent_id,
             sort_order,
             audit: Some(self.config.audit_context.clone()),
+            local_date: Some(FormulaClock::now().local_date_string()),
         };
         self.request_json(HttpMethod::Post, &path, Some(&req), None)
             .await
@@ -892,6 +914,7 @@ impl WorkspaceStore for RemoteHttpStore {
         let req = BatchWriteRowsRequest {
             ops: ops.to_vec(),
             audit_override: Some(audit.clone()),
+            local_date: Some(FormulaClock::now().local_date_string()),
         };
         self.request_json(HttpMethod::Post, &path, Some(&req), Some(&audit))
             .await
@@ -911,6 +934,7 @@ impl WorkspaceStore for RemoteHttpStore {
         let req = ImportRowsAtomicRequest {
             plan: plan.clone(),
             audit_override: Some(audit.clone()),
+            local_date: Some(FormulaClock::now().local_date_string()),
         };
         self.request_json(HttpMethod::Post, &path, Some(&req), Some(&audit))
             .await
@@ -953,6 +977,7 @@ impl WorkspaceStore for RemoteHttpStore {
         let req = PasteRowsAtomicRequest {
             plan: plan.clone(),
             audit_override: Some(audit.clone()),
+            local_date: Some(FormulaClock::now().local_date_string()),
         };
         self.request_json(HttpMethod::Post, &path, Some(&req), Some(&audit))
             .await
@@ -1192,6 +1217,15 @@ impl WorkspaceStore for RemoteHttpStore {
             .request_json(HttpMethod::Post, &path, Some(&req), None)
             .await?;
         Ok(resp.inserted_rows)
+    }
+
+    async fn preview_default_formula(
+        &self,
+        table_name: &str,
+        req: &PreviewDefaultFormulaRequest,
+    ) -> Result<Option<CellValue>> {
+        let resp = self.preview_default_formula_remote(table_name, req).await?;
+        Ok(Some(resp.value))
     }
 }
 

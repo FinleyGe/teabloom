@@ -23,9 +23,9 @@ use teabloom_core::protocol::{
     EvaluateFormulasRequest, EvaluateFormulasResponse, FetchRowResponse, FetchRowsByIdsRequest,
     FetchRowsResponse, ImportRowsAtomicRequest, ImportRowsAtomicResponse, ListTablesResponse,
     ListViewsResponse, ListWidgetLinksResponse, LoadPageLayoutResponse, MoveNodeRequest,
-    PasteRowsAtomicRequest, PasteRowsAtomicResponse, PreviewFormulaRequest, PreviewFormulaResponse,
-    QuerySubtreeIdsQuery, QuerySubtreeIdsResponse, ReorderViewsRequest, ReplaceWidgetLinksRequest,
-    RestoreRowsRequest,
+    PasteRowsAtomicRequest, PasteRowsAtomicResponse, PreviewDefaultFormulaRequest,
+    PreviewDefaultFormulaResponse, PreviewFormulaRequest, PreviewFormulaResponse, QuerySubtreeIdsQuery, QuerySubtreeIdsResponse, ReorderViewsRequest,
+    ReplaceWidgetLinksRequest, RestoreRowsRequest,
     RollbackRowRequest, RollbackRowResponse, RowResponse, SavePageLayoutRequest,
     SavePageLayoutResponse, SeedSampleTablesResponse, SeedStressTableRequest,
     SeedStressTableResponse, SubtreeIdEntry, TableSchemaResponse, TableSnapshotResponse,
@@ -33,8 +33,8 @@ use teabloom_core::protocol::{
     UpsertFormulaColumnRequest, ViewResponse,
 };
 use teabloom_core::{
-    CoreError, CoreService, EVENTS_PATH, HEALTH_PATH, HealthResponse, RealtimeEvent, RowId,
-    SortOrderPlan, SseEvent, current_app_version,
+    CoreError, CoreService, EVENTS_PATH, FormulaClock, HEALTH_PATH, HealthResponse, RealtimeEvent,
+    RowId, SortOrderPlan, SseEvent, current_app_version,
 };
 use teabloom_mcp::TeabloomMcpServer;
 use tokio::sync::broadcast;
@@ -147,6 +147,10 @@ pub fn build_router(state: AppState, mcp_config: StreamableHttpServerConfig) -> 
         .route(
             "/api/v1/tables/{table}/formulas/preview",
             post(preview_formula),
+        )
+        .route(
+            "/api/v1/tables/{table}/formulas/preview-default",
+            post(preview_default_formula),
         )
         // Rows CRUD, Tree & Atomic Bulk Ops
         .route("/api/v1/tables/{table}/rows", post(create_row))
@@ -501,6 +505,16 @@ async fn preview_formula(
     Ok(Json(PreviewFormulaResponse { samples }))
 }
 
+async fn preview_default_formula(
+    State(state): State<AppState>,
+    Path(table): Path<String>,
+    Json(req): Json<PreviewDefaultFormulaRequest>,
+) -> AppResult<Json<PreviewDefaultFormulaResponse>> {
+    let _ = state.core.describe_table(&table).await?;
+    let value = state.core.preview_default_formula(&table, &req).await?;
+    Ok(Json(PreviewDefaultFormulaResponse { value }))
+}
+
 // ===========================================================================
 // Rows CRUD, Tree & Atomic Bulk Operations
 // ===========================================================================
@@ -510,10 +524,17 @@ async fn create_row(
     Path(table): Path<String>,
     Json(req): Json<CreateRowRequest>,
 ) -> AppResult<(StatusCode, Json<RowResponse>)> {
+    let clock = FormulaClock::from_optional_local_date(req.local_date.as_deref())?;
     let schema = state.core.describe_table(&table).await?;
     let row = state
         .core
-        .create_row_with_schema(&schema, &req.values, req.parent_id, req.sort_order)
+        .create_row_with_schema_and_clock(
+            &schema,
+            &req.values,
+            req.parent_id,
+            req.sort_order,
+            Some(&clock),
+        )
         .await?;
     Ok((StatusCode::CREATED, Json(row)))
 }
@@ -631,9 +652,10 @@ async fn batch_write_rows(
     Path(table): Path<String>,
     Json(req): Json<BatchWriteRowsRequest>,
 ) -> AppResult<Json<BatchWriteRowsResponse>> {
+    let clock = FormulaClock::from_optional_local_date(req.local_date.as_deref())?;
     let res = state
         .core
-        .batch_write_rows(&table, &req.ops, req.audit_override.as_ref())
+        .batch_write_rows_with_clock(&table, &req.ops, req.audit_override.as_ref(), Some(&clock))
         .await?;
     Ok(Json(res))
 }
@@ -643,9 +665,15 @@ async fn import_rows_atomic(
     Path(table): Path<String>,
     Json(req): Json<ImportRowsAtomicRequest>,
 ) -> AppResult<Json<ImportRowsAtomicResponse>> {
+    let clock = FormulaClock::from_optional_local_date(req.local_date.as_deref())?;
     let res = state
         .core
-        .import_rows_with_audit(&table, &req.plan, req.audit_override.as_ref())
+        .import_rows_with_audit_and_clock(
+            &table,
+            &req.plan,
+            req.audit_override.as_ref(),
+            Some(&clock),
+        )
         .await?;
     Ok(Json(res))
 }
@@ -672,9 +700,15 @@ async fn paste_rows_atomic(
     Path(table): Path<String>,
     Json(req): Json<PasteRowsAtomicRequest>,
 ) -> AppResult<Json<PasteRowsAtomicResponse>> {
+    let clock = FormulaClock::from_optional_local_date(req.local_date.as_deref())?;
     let res = state
         .core
-        .paste_rows_with_audit(&table, &req.plan, req.audit_override.as_ref())
+        .paste_rows_with_audit_and_clock(
+            &table,
+            &req.plan,
+            req.audit_override.as_ref(),
+            Some(&clock),
+        )
         .await?;
     Ok(Json(res))
 }

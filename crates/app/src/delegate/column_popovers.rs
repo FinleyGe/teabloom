@@ -292,9 +292,9 @@ fn render_default_value_section(
         if col_type == ColType::Date {
             let presets: [(&str, &'static str); 4] = [
                 (locale.preset_date_today(), "today()"),
-                (locale.preset_date_tomorrow(), "today() + 1"),
-                (locale.preset_date_plus_7d(), "today() + 7"),
-                (locale.preset_date_end_of_month(), "endOfMonth()"),
+                (locale.preset_date_tomorrow(), "addDays(today(), 1)"),
+                (locale.preset_date_plus_7d(), "addDays(today(), 7)"),
+                (locale.preset_date_start_of_month(), "startOfMonth()"),
             ];
             let mut chip_row = h_flex().w_full().flex_wrap().gap(px(4.0));
             for (idx, (label, expr)) in presets.into_iter().enumerate() {
@@ -386,7 +386,7 @@ pub(super) fn render_quick_add_col_popover(
             form.default_mode,
             form.default_value_input.clone(),
             form.default_formula_input.clone(),
-            form.preview_default_formula(cx),
+            form.default_formula_preview.clone(),
             form.col_type,
             form.ref_table.clone(),
             form.stepper,
@@ -721,7 +721,7 @@ pub(super) fn render_edit_col_popover(
             form.default_mode,
             form.default_value_input.clone(),
             form.default_formula_input.clone(),
-            form.preview_default_formula(cx),
+            form.default_formula_preview.clone(),
             form.col_type,
             form.ref_table.clone(),
             form.stepper,

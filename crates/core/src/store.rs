@@ -13,6 +13,7 @@ use crate::model::{
     RowAuditEntry, RowData, RowId, TableSchema, TableSummary, ViewConfig, ViewDef, ViewType,
     WidgetLink,
 };
+use crate::protocol::PreviewDefaultFormulaRequest;
 #[cfg(feature = "native")]
 use crate::realtime::RealtimeEvent;
 use crate::tree::TableSnapshot;
@@ -479,6 +480,21 @@ pub trait WorkspaceStore: ChangeSubscriber + MaybeSendSync {
 
     async fn seed_sample_tables(&self) -> Result<Vec<String>>;
     async fn seed_stress_table(&self, table_name: &str, total_rows: usize) -> Result<usize>;
+
+    // -----------------------------------------------------------------------
+    // Optional Remote Authoritative Formula Preview
+    // -----------------------------------------------------------------------
+
+    /// Optional server-side preview for `default_formula` expressions (implemented by
+    /// `RemoteHttpStore` so WASM and remote desktop clients delegate preview to `teabloom-server`).
+    /// Local stores return `Ok(None)` and `CoreService` evaluates via its local `FormulaEngine`.
+    async fn preview_default_formula(
+        &self,
+        _table_name: &str,
+        _req: &PreviewDefaultFormulaRequest,
+    ) -> Result<Option<CellValue>> {
+        Ok(None)
+    }
 }
 
 /// Strictly validate that `requested_ids` contains no duplicates and is an exact set match

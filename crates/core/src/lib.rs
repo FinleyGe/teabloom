@@ -3,7 +3,6 @@ pub mod cache;
 pub mod changelog;
 #[cfg(feature = "native")]
 pub mod config;
-pub mod default_formula;
 pub mod error;
 pub mod filter;
 pub mod formula;
@@ -46,10 +45,6 @@ pub use config::{
     ConfigSource, TeabloomConfig, UpdatePreferences, WorkspaceKind, WorkspaceProfile,
     display_database_target, redact_database_url, sanitize_database_error, validate_postgres_url,
 };
-pub use default_formula::{
-    DefaultFormulaContext, MAX_DEFAULT_FORMULA_LEN, evaluate_default_formula,
-    evaluate_default_formula_with_context, supports_default_formula, validate_default_formula,
-};
 pub use error::{CoreError, Result};
 pub use filter::{
     FilterRuleStatus, allowed_filter_ops, check_filter_rule_status, count_active_filter_rules,
@@ -57,9 +52,9 @@ pub use filter::{
     is_cell_empty,
 };
 pub use formula::{
-    DEFAULT_BATCH_TIMEOUT_MS, DEFAULT_CELL_TIMEOUT_MS, FormulaColPlan, FormulaDeps, FormulaEngine,
-    FormulaPlan, MAX_DESCENDANT_DEPTH, MAX_DESCENDANTS_PER_ROW, RefTableIndex,
-    analyze_formula_deps,
+    DEFAULT_BATCH_TIMEOUT_MS, DEFAULT_CELL_TIMEOUT_MS, FormulaClock, FormulaColPlan, FormulaDeps,
+    FormulaEngine, FormulaPlan, MAX_DESCENDANT_DEPTH, MAX_DESCENDANTS_PER_ROW, RefTableIndex,
+    analyze_formula_deps, validate_default_formula_static,
 };
 pub use gantt::{
     GANTT_HEADER_HEIGHT_PX, GANTT_RESIZE_HANDLE_PX, GANTT_ROW_HEIGHT_PX, GanttBoardState,
@@ -97,17 +92,16 @@ pub use model::{
     ColumnSortKey, ColumnUpdatePatch, ConditionalStyleRule, FilterCombinator, FilterGroup,
     FilterOp, FilterRule, FormulaError, GanttScale, GanttViewConfig, GetTreeOptions, GroupAggOp,
     GroupByConfig, KanbanViewConfig, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_CELL,
-    MAX_BATCH_ROW_OPS, MAX_COLUMN_WIDTH_PX, MAX_SORT_SPECS, MIN_COLUMN_WIDTH_PX, NewColumnDef,
-    NewTableDef, PREVIEWABLE_IMAGE_MIMES, PageLayout, QueryRowsOptions, RollbackResult,
-    RowAuditEntry, RowData, RowId, SelectOption, SortDirection, SortSpec, StyleConditionOp,
-    StyleTarget, TableSchema, TableSummary, TimestampFilterRange, ViewConfig, ViewDef, ViewType,
-    WidgetLink, WidgetLinkKind, apply_configured_column_defaults, build_default_row_values,
-    build_default_row_values_with_context, clamp_column_width, display_url_text,
-    duplicate_view_name, evaluate_configured_column_default,
-    evaluate_configured_column_default_with_context, is_previewable_image_mime, is_safe_url,
-    is_valid_sha256_hex, normalize_sort_specs, parse_timestamp_filter_range,
-    resolve_updated_column_options, sanitize_column_widths, validate_and_normalize_url,
-    validate_attachments, validate_batch_ops_structure, validate_column_options,
+    MAX_BATCH_ROW_OPS, MAX_COLUMN_WIDTH_PX, MAX_DEFAULT_FORMULA_LEN, MAX_SORT_SPECS,
+    MIN_COLUMN_WIDTH_PX, NewColumnDef, NewTableDef, PREVIEWABLE_IMAGE_MIMES, PageLayout,
+    QueryRowsOptions, RollbackResult, RowAuditEntry, RowData, RowId, SelectOption, SortDirection,
+    SortSpec, StyleConditionOp, StyleTarget, TableSchema, TableSummary, TimestampFilterRange,
+    ViewConfig, ViewDef, ViewType, WidgetLink, WidgetLinkKind, build_default_row_values,
+    clamp_column_width, display_url_text, duplicate_view_name, is_previewable_image_mime,
+    is_safe_url, is_valid_sha256_hex, normalize_sort_specs, parse_timestamp_filter_range,
+    resolve_updated_column_options, sanitize_column_widths, supports_default_formula,
+    validate_and_normalize_url, validate_attachments, validate_batch_ops_structure,
+    validate_column_options,
 };
 #[cfg(feature = "native")]
 pub use pg::PgStore;
@@ -745,6 +739,7 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap_err(), ChangeTryRecvError::Disconnected);
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn column_options_default_formula_serde_validation_and_degradation() {
         use chrono::NaiveDate;
@@ -765,7 +760,7 @@ mod tests {
         let rt: ColumnOptions = serde_json::from_value(serialized).unwrap();
         assert_eq!(rt.default_formula.as_deref(), Some("today()"));
 
-        // Validation: mutual exclusion with default_value
+        // Structural validation: mutual exclusion with default_value
         let both = ColumnOptions {
             default_value: Some(CellValue::Date(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap())),
             default_formula: Some("today()".to_string()),
@@ -773,20 +768,21 @@ mod tests {
         };
         assert!(validate_column_options("due", ColType::Date, &both).is_err());
 
-        // Validation: SingleSelect must evaluate to a configured choice
+        // QuickJS validation: SingleSelect must evaluate to a configured choice
+        let engine = FormulaEngine::new();
         let sel_opts = ColumnOptions {
             choices: vec![SelectOption::new("Todo", None), SelectOption::new("Done", None)],
             default_formula: Some("'Unknown'".to_string()),
             ..Default::default()
         };
-        assert!(validate_column_options("status", ColType::SingleSelect, &sel_opts).is_err());
-
-        // Type conversion via resolve_updated_column_options safely clears incompatible default_formula
-        let cleared = resolve_updated_column_options("due", &opts, ColType::Integer, None).unwrap();
-        assert!(cleared.default_formula.is_none());
+        assert!(
+            engine
+                .validate_default_formula("status", ColType::SingleSelect, &sel_opts, "'Unknown'")
+                .is_err()
+        );
 
         // Runtime safe degradation: SingleSelect choice later removed -> degrades to Null (not first choice!)
-        let ctx = DefaultFormulaContext::from_local_date(NaiveDate::from_ymd_opt(2026, 12, 24).unwrap());
+        let clock = FormulaClock::from_local_date(NaiveDate::from_ymd_opt(2026, 12, 24).unwrap());
         let schema = TableSchema {
             id: 1,
             name: "t".into(),
@@ -826,7 +822,10 @@ mod tests {
                 },
             ],
         };
-        let defaults = build_default_row_values_with_context(&schema, Some("New"), ctx);
+        // build_default_row_values omits default_formula columns (never fills UI fallback)
+        let mut defaults = build_default_row_values(&schema, Some("New"));
+        assert!(!defaults.contains_key("status"));
+        engine.apply_configured_column_defaults(&schema, &mut defaults, &clock);
         assert!(
             !defaults.contains_key("status"),
             "degraded SingleSelect default_formula must stay Null, not fall back to first choice"
@@ -872,7 +871,7 @@ mod tests {
             ],
         };
         let schema = core.create_table(&table_def).await.expect("create table");
-        let expected_today = DefaultFormulaContext::now().today();
+        let expected_today = FormulaClock::now().today();
 
         // 1. create_row_json omits due_date -> evaluated to local today()
         let mut r1_vals = serde_json::Map::new();
@@ -904,16 +903,26 @@ mod tests {
             .expect("manual edit r1");
         assert_eq!(r1_edited.values.get("due_date"), Some(&CellValue::Date(manual_date)));
 
-        let col_patch = ColumnUpdatePatch {
+        // Non-standard `today() + 7` is rejected by CoreService QuickJS validation
+        let bad_patch = ColumnUpdatePatch {
             options: Some(ColumnOptions {
                 default_formula: Some("today() + 7".to_string()),
                 ..Default::default()
             }),
             ..Default::default()
         };
+        assert!(core.update_column("tasks", "due_date", &bad_patch).await.is_err());
+
+        let col_patch = ColumnUpdatePatch {
+            options: Some(ColumnOptions {
+                default_formula: Some("addDays(today(), 7)".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
         core.update_column("tasks", "due_date", &col_patch)
             .await
-            .expect("update default_formula to today() + 7");
+            .expect("update default_formula to addDays(today(), 7)");
 
         // Existing r1 stays 2027-05-15
         let snap_after = core.load_table_snapshot("tasks").await.expect("reload");
@@ -922,7 +931,7 @@ mod tests {
             Some(&CellValue::Date(manual_date))
         );
 
-        // 4. batch_write_rows Create fills omitted key with new default_formula (today() + 7),
+        // 4. batch_write_rows Create fills omitted key with new default_formula (addDays(today(), 7)),
         // while preserving explicit null (e.g. duplicate row with empty date).
         let expected_plus_7 = expected_today + chrono::Duration::days(7);
         let mut b_auto = serde_json::Map::new();

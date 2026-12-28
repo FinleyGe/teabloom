@@ -2143,7 +2143,10 @@ impl Locale {
     pub fn ph_default_formula(self, col_type: teabloom_core::ColType) -> &'static str {
         match col_type {
             teabloom_core::ColType::Date => {
-                self.pick("e.g. today() or today() + 7", "例如 today() 或 today() + 7")
+                self.pick(
+                    "e.g. today() or addDays(today(), 7)",
+                    "例如 today() 或 addDays(today(), 7)",
+                )
             }
             teabloom_core::ColType::Number | teabloom_core::ColType::Integer => {
                 self.pick("e.g. year() or 100", "例如 year() 或 100")
@@ -2164,8 +2167,8 @@ impl Locale {
                 )
             }
             _ => self.pick(
-                "e.g. concat('Task-', formatDate(today(), 'YYYYMMDD'))",
-                "例如 concat('任务-', formatDate(today(), 'YYYYMMDD'))",
+                "e.g. 'Task-' + formatDate(today(), 'YYYYMMDD')",
+                "例如 '任务-' + formatDate(today(), 'YYYYMMDD')",
             ),
         }
     }
@@ -2182,8 +2185,8 @@ impl Locale {
         self.pick("+7 Days", "7天后")
     }
 
-    pub fn preset_date_end_of_month(self) -> &'static str {
-        self.pick("End of Month", "本月末")
+    pub fn preset_date_start_of_month(self) -> &'static str {
+        self.pick("Start of Month", "本月初")
     }
 
     pub fn default_formula_preview(self, value: &str) -> String {

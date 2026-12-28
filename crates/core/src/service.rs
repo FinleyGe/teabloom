@@ -6,7 +6,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
-use crate::formula::{FormulaEngine, RefTableIndex};
+use crate::formula::{FormulaClock, FormulaEngine, RefTableIndex};
 use crate::import_export::{
     DataFileFormat, ImportCommitPlan, ImportCommitResult, PasteCommitPlan, PasteCommitResult,
     PasteUndoRedoResult,
@@ -15,8 +15,9 @@ use crate::model::{
     ActorSource, AuditContext, BatchRowOp, BatchWriteResult, CellValue, ChildDeletePolicy, ColType,
     ColumnOptions, ColumnSchema, ColumnUpdatePatch, GetTreeOptions, NewColumnDef, NewTableDef,
     PageLayout, QueryRowsOptions, RollbackResult, RowAuditEntry, RowData, RowId, SortSpec,
-    TableSchema, TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink,
+    TableSchema, TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink, validate_column_options,
 };
+use crate::protocol::PreviewDefaultFormulaRequest;
 use crate::store::{ChangeReceiver, MaybeSendSync, StoreKind, WorkspaceStore};
 use crate::tree::{SortOrderPlan, TableSnapshot};
 
@@ -170,8 +171,14 @@ impl CoreService {
     }
 
     pub async fn create_table(&self, def: &NewTableDef) -> Result<TableSchema> {
-        // Validate any inline formula expressions before mutating the database.
+        // Validate any inline formula expressions and default_formula configs before mutating the database.
         for col in &def.columns {
+            let effective_type = if col.is_formula {
+                ColType::Formula
+            } else {
+                col.col_type
+            };
+            validate_column_options(&col.name, effective_type, &col.options)?;
             if col.is_formula || col.col_type == ColType::Formula {
                 let expr = col.formula_expr.as_deref().unwrap_or("").trim();
                 if expr.is_empty() {
@@ -181,12 +188,30 @@ impl CoreService {
                     });
                 }
                 self.formula.check_syntax(expr)?;
+            } else if !self.store.kind().is_remote()
+                && let Some(expr) = col.options.default_formula.as_deref()
+            {
+                self.formula
+                    .validate_default_formula(&col.name, effective_type, &col.options, expr)?;
             }
         }
         self.store.create_table(def).await
     }
 
     pub async fn add_column(&self, table: &str, def: &NewColumnDef) -> Result<ColumnSchema> {
+        let effective_type = if def.is_formula {
+            ColType::Formula
+        } else {
+            def.col_type
+        };
+        validate_column_options(&def.name, effective_type, &def.options)?;
+        if !self.store.kind().is_remote()
+            && !def.is_formula
+            && let Some(expr) = def.options.default_formula.as_deref()
+        {
+            self.formula
+                .validate_default_formula(&def.name, effective_type, &def.options, expr)?;
+        }
         self.store.add_column(table, def).await
     }
 
@@ -196,6 +221,41 @@ impl CoreService {
         column: &str,
         patch: &ColumnUpdatePatch,
     ) -> Result<ColumnSchema> {
+        if self.store.kind().is_remote() {
+            return self.store.update_column(table, column, patch).await;
+        }
+        let schema = self.store.load_table_schema(table).await?;
+        let Some(cur_col) = schema.column_by_name(column) else {
+            return self.store.update_column(table, column, patch).await;
+        };
+        let next_type = patch.col_type.unwrap_or(cur_col.col_type);
+        if let Some(opts) = &patch.options {
+            validate_column_options(column, next_type, opts)?;
+            if let Some(expr) = opts.default_formula.as_deref() {
+                self.formula
+                    .validate_default_formula(column, next_type, opts, expr)?;
+            }
+            return self.store.update_column(table, column, patch).await;
+        }
+        if patch.col_type.is_some()
+            && let Some(expr) = cur_col.options.default_formula.as_deref()
+            && self
+                .formula
+                .validate_default_formula(column, next_type, &cur_col.options, expr)
+                .is_err()
+        {
+            let mut next_opts = cur_col.options.clone();
+            if next_type != ColType::Text {
+                next_opts.markdown = false;
+            }
+            next_opts.default_formula = None;
+            let mut effective_patch = patch.clone();
+            effective_patch.options = Some(next_opts);
+            return self
+                .store
+                .update_column(table, column, &effective_patch)
+                .await;
+        }
         self.store.update_column(table, column, patch).await
     }
 
@@ -238,6 +298,25 @@ impl CoreService {
         ops: &[BatchRowOp],
         audit_override: Option<&AuditContext>,
     ) -> Result<BatchWriteResult> {
+        self.batch_write_rows_with_clock(table, ops, audit_override, None)
+            .await
+    }
+
+    pub async fn batch_write_rows_with_clock(
+        &self,
+        table: &str,
+        ops: &[BatchRowOp],
+        audit_override: Option<&AuditContext>,
+        clock_override: Option<&FormulaClock>,
+    ) -> Result<BatchWriteResult> {
+        // Remote clients (WASM or remote Desktop) never evaluate defaults locally;
+        // `teabloom-server` is the single authoritative evaluator.
+        if self.store.kind().is_remote() {
+            return self
+                .store
+                .batch_write_rows(table, ops, audit_override)
+                .await;
+        }
         let has_create = ops
             .iter()
             .any(|op| matches!(op, BatchRowOp::Create { .. }));
@@ -248,7 +327,9 @@ impl CoreService {
                 .await;
         }
         let schema = self.store.load_table_schema(table).await?;
-        let ctx = crate::default_formula::DefaultFormulaContext::now();
+        let clock = clock_override
+            .cloned()
+            .unwrap_or_else(FormulaClock::now);
         let enriched: Vec<BatchRowOp> = ops
             .iter()
             .map(|op| match op {
@@ -265,7 +346,7 @@ impl CoreService {
                             continue;
                         }
                         if let Some(val) =
-                            crate::model::evaluate_configured_column_default_with_context(col, ctx)
+                            self.formula.evaluate_configured_column_default(col, &clock)
                         {
                             filled.insert(col.name.clone(), val.to_plain_json());
                         }
@@ -308,6 +389,17 @@ impl CoreService {
         plan: &ImportCommitPlan,
         audit_override: Option<&AuditContext>,
     ) -> Result<ImportCommitResult> {
+        self.import_rows_with_audit_and_clock(table, plan, audit_override, None)
+            .await
+    }
+
+    pub async fn import_rows_with_audit_and_clock(
+        &self,
+        table: &str,
+        plan: &ImportCommitPlan,
+        audit_override: Option<&AuditContext>,
+        clock_override: Option<&FormulaClock>,
+    ) -> Result<ImportCommitResult> {
         let schema = self.store.load_table_schema(table).await?;
         for row in &plan.rows {
             for col_name in row.values.keys() {
@@ -332,6 +424,18 @@ impl CoreService {
                     }
                 }
             }
+        }
+        if !self.store.kind().is_remote() && schema_has_configured_defaults(&schema) {
+            let clock = clock_override.cloned().unwrap_or_else(FormulaClock::now);
+            let mut enriched = plan.clone();
+            for row in &mut enriched.rows {
+                self.formula
+                    .apply_configured_column_defaults(&schema, &mut row.values, &clock);
+            }
+            return self
+                .store
+                .import_rows_atomic(&schema, &enriched, audit_override)
+                .await;
         }
         self.store
             .import_rows_atomic(&schema, plan, audit_override)
@@ -389,6 +493,17 @@ impl CoreService {
         plan: &PasteCommitPlan,
         audit_override: Option<&AuditContext>,
     ) -> Result<PasteCommitResult> {
+        self.paste_rows_with_audit_and_clock(table, plan, audit_override, None)
+            .await
+    }
+
+    pub async fn paste_rows_with_audit_and_clock(
+        &self,
+        table: &str,
+        plan: &PasteCommitPlan,
+        audit_override: Option<&AuditContext>,
+        clock_override: Option<&FormulaClock>,
+    ) -> Result<PasteCommitResult> {
         let schema = self.store.load_table_schema(table).await?;
         let validate_cols = |keys: std::collections::btree_map::Keys<'_, String, CellValue>| -> Result<()> {
             for col_name in keys {
@@ -421,6 +536,22 @@ impl CoreService {
         }
         for ins in &plan.inserts {
             validate_cols(ins.values.keys())?;
+        }
+
+        if !self.store.kind().is_remote()
+            && !plan.inserts.is_empty()
+            && schema_has_configured_defaults(&schema)
+        {
+            let clock = clock_override.cloned().unwrap_or_else(FormulaClock::now);
+            let mut enriched = plan.clone();
+            for ins in &mut enriched.inserts {
+                self.formula
+                    .apply_configured_column_defaults(&schema, &mut ins.values, &clock);
+            }
+            return self
+                .store
+                .paste_rows_atomic(&schema, &enriched, audit_override)
+                .await;
         }
 
         self.store
@@ -957,11 +1088,10 @@ impl CoreService {
     ) -> Result<RowData> {
         let schema = self.store.load_table_schema(table).await?;
         let mut typed = parse_json_values(&schema, values)?;
-        crate::model::apply_configured_column_defaults(
-            &schema,
-            &mut typed,
-            crate::default_formula::DefaultFormulaContext::now(),
-        );
+        if !self.store.kind().is_remote() {
+            self.formula
+                .apply_configured_column_defaults(&schema, &mut typed, &FormulaClock::now());
+        }
 
         // Verify parent_id exists if specified.
         if let Some(pid) = parent_id
@@ -1029,12 +1159,28 @@ impl CoreService {
         parent_id: Option<RowId>,
         sort_order: f64,
     ) -> Result<RowData> {
+        self.create_row_with_schema_and_clock(schema, values, parent_id, sort_order, None)
+            .await
+    }
+
+    pub async fn create_row_with_schema_and_clock(
+        &self,
+        schema: &TableSchema,
+        values: &BTreeMap<String, CellValue>,
+        parent_id: Option<RowId>,
+        sort_order: f64,
+        clock_override: Option<&FormulaClock>,
+    ) -> Result<RowData> {
+        if self.store.kind().is_remote() {
+            return self
+                .store
+                .create_row(schema, values, parent_id, sort_order)
+                .await;
+        }
         let mut filled = values.clone();
-        crate::model::apply_configured_column_defaults(
-            schema,
-            &mut filled,
-            crate::default_formula::DefaultFormulaContext::now(),
-        );
+        let clock = clock_override.cloned().unwrap_or_else(FormulaClock::now);
+        self.formula
+            .apply_configured_column_defaults(schema, &mut filled, &clock);
         self.store
             .create_row(schema, &filled, parent_id, sort_order)
             .await
@@ -1287,6 +1433,40 @@ impl CoreService {
             sample_limit.clamp(1, 50),
         )
     }
+
+    /// Validate and preview a column `default_formula` expression via QuickJS (locally on native
+    /// stores, or authoritatively via `teabloom-server` when backed by `RemoteHttpStore`).
+    pub async fn preview_default_formula(
+        &self,
+        table: &str,
+        req: &PreviewDefaultFormulaRequest,
+    ) -> Result<CellValue> {
+        if self.store.kind().is_remote()
+            && let Some(val) = self.store.preview_default_formula(table, req).await?
+        {
+            return Ok(val);
+        }
+        let clock = FormulaClock::from_optional_local_date(req.local_date.as_deref())?;
+        self.formula.evaluate_default_formula(
+            &req.col_name,
+            req.col_type,
+            &req.options,
+            &req.formula_expr,
+            &clock,
+        )
+    }
+}
+
+fn schema_has_configured_defaults(schema: &TableSchema) -> bool {
+    schema.columns.iter().any(|c| {
+        !c.is_virtual()
+            && (c
+                .options
+                .default_formula
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || c.options.default_value.as_ref().is_some_and(|v| !v.is_null()))
+    })
 }
 
 fn parse_json_values(

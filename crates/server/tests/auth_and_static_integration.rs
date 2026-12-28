@@ -1199,5 +1199,115 @@ async fn reorder_views_enforces_auth_401_and_csrf_403() {
         vec![v2.id, v1.id]
     );
 
+    // 6. POST /api/v1/tables/{table}/formulas/preview-default enforces 401 auth, 403 CSRF,
+    //    200 valid preview with local_date, and 400 on invalid / timeout formulas.
+    let preview_body = serde_json::json!({
+        "col_name": "due_date",
+        "col_type": "date",
+        "formula_expr": "addDays(today(), 1)",
+        "local_date": "2024-02-28"
+    })
+    .to_string();
+
+    // 6a. Unauthenticated -> 401
+    let unauth_preview = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/tables/csrf_views_tbl/formulas/preview-default")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(preview_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_preview.status(), StatusCode::UNAUTHORIZED);
+
+    // 6b. Cookie session without CSRF token -> 403
+    let no_csrf_preview = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/tables/csrf_views_tbl/formulas/preview-default")
+                .header(header::HOST, "localhost")
+                .header(header::ORIGIN, "http://localhost")
+                .header(header::COOKIE, &cookie_pair)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(preview_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_csrf_preview.status(), StatusCode::FORBIDDEN);
+
+    // 6c. Valid CSRF + local_date=2024-02-28 -> 200 OK with leap day 2024-02-29
+    let ok_preview = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/tables/csrf_views_tbl/formulas/preview-default")
+                .header(header::HOST, "localhost")
+                .header(header::ORIGIN, "http://localhost")
+                .header(header::COOKIE, &cookie_pair)
+                .header(HEADER_CSRF_TOKEN, &csrf_token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(preview_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_preview.status(), StatusCode::OK);
+    let ok_bytes = axum::body::to_bytes(ok_preview.into_body(), 1024 * 64)
+        .await
+        .unwrap();
+    let ok_json: serde_json::Value = serde_json::from_slice(&ok_bytes).unwrap();
+    assert_eq!(
+        ok_json["value"],
+        serde_json::json!({ "kind": "date", "value": "2024-02-29" })
+    );
+
+    // 6d. Invalid formula (`today() + 7` on Date), malformed local_date, and infinite loop -> 400
+    for bad_payload in [
+        serde_json::json!({
+            "col_name": "due_date",
+            "col_type": "date",
+            "formula_expr": "today() + 7",
+            "local_date": "2026-12-28"
+        }),
+        serde_json::json!({
+            "col_name": "due_date",
+            "col_type": "date",
+            "formula_expr": "today()",
+            "local_date": "2026-02-30"
+        }),
+        serde_json::json!({
+            "col_name": "due_date",
+            "col_type": "date",
+            "formula_expr": "while (true) {}",
+            "local_date": "2026-12-28"
+        }),
+    ] {
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/tables/csrf_views_tbl/formulas/preview-default")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::COOKIE, &cookie_pair)
+                    .header(HEADER_CSRF_TOKEN, &csrf_token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bad_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

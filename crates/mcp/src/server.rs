@@ -291,7 +291,10 @@ impl TeabloomMcpServer {
                 }
             } else if col_type.is_some()
                 && let Some(expr) = opts.default_formula.as_deref()
-                && teabloom_core::validate_default_formula(&params.column, next_type, &opts, expr)
+                && self
+                    .core
+                    .formula()
+                    .validate_default_formula(&params.column, next_type, &opts, expr)
                     .is_err()
             {
                 opts.default_formula = None;
@@ -1575,7 +1578,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_default_formula_and_default_value_lifecycle() {
-        use teabloom_core::{CoreService, DefaultFormulaContext, FormulaEngine, InMemoryStore};
+        use teabloom_core::{CoreService, FormulaClock, FormulaEngine, InMemoryStore};
 
         let store = InMemoryStore::new();
         let core = std::sync::Arc::new(CoreService::from_store(store, FormulaEngine::new()));
@@ -1606,10 +1609,7 @@ mod tests {
         assert_eq!(log_date_col["options"]["default_formula"], json!("today()"));
 
         // 2. create_row omitting log_date & title fills both defaults; explicit null respects Null
-        let expected_today = DefaultFormulaContext::now()
-            .today()
-            .format("%Y-%m-%d")
-            .to_string();
+        let expected_today = FormulaClock::now().local_date_string();
         let r1: crate::params::CreateRowParams = serde_json::from_value(json!({
             "table": "daily_logs",
             "values": {}
@@ -1647,7 +1647,7 @@ mod tests {
             "expected null date, got {r2_date}"
         );
 
-        // 3. add_column rejects invalid formula and disallowed column types
+        // 3. add_column rejects invalid formula (row context, non-standard today() + 7) and disallowed column types
         let bad_formula: crate::params::AddColumnParams = serde_json::from_value(json!({
             "table": "daily_logs",
             "column": {
@@ -1658,6 +1658,31 @@ mod tests {
         }))
         .unwrap();
         assert!(server.add_column(Parameters(bad_formula)).await.is_err());
+
+        let bad_overload: crate::params::AddColumnParams = serde_json::from_value(json!({
+            "table": "daily_logs",
+            "column": {
+                "name": "bad_overload",
+                "col_type": "date",
+                "default_formula": "today() + 7"
+            }
+        }))
+        .unwrap();
+        assert!(server.add_column(Parameters(bad_overload)).await.is_err());
+
+        let good_js_date: crate::params::AddColumnParams = serde_json::from_value(json!({
+            "table": "daily_logs",
+            "column": {
+                "name": "next_week",
+                "col_type": "date",
+                "default_formula": "addDays(today(), 7)"
+            }
+        }))
+        .unwrap();
+        server
+            .add_column(Parameters(good_js_date))
+            .await
+            .expect("add_column with addDays(today(), 7)");
 
         let bad_type: crate::params::AddColumnParams = serde_json::from_value(json!({
             "table": "daily_logs",

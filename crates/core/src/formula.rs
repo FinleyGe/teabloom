@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 #[cfg(feature = "native")]
 use std::sync::Arc;
 #[cfg(feature = "native")]
@@ -10,13 +10,17 @@ use std::thread;
 #[cfg(feature = "native")]
 use std::time::{Duration, Instant};
 
+use chrono::NaiveDate;
 #[cfg(feature = "native")]
 use rquickjs::{CatchResultExt, CaughtError, Context as JsContext, Ctx, Function, Object, Runtime, Value as JsValue};
 
 use crate::error::{CoreError, Result};
 #[cfg(feature = "native")]
-use crate::model::{ColType, FormulaError, RowData};
-use crate::model::{CellValue, ColId, ColumnSchema, RowId, TableSchema};
+use crate::model::{FormulaError, RowData, validate_and_normalize_url};
+use crate::model::{
+    CellValue, ColId, ColType, ColumnOptions, ColumnSchema, MAX_DEFAULT_FORMULA_LEN, RowId,
+    TableSchema, supports_default_formula,
+};
 use crate::tree::TableSnapshot;
 
 pub const DEFAULT_CELL_TIMEOUT_MS: u64 = 50;
@@ -25,6 +29,160 @@ pub const QUICKJS_STACK_LIMIT_BYTES: usize = 256 * 1024;
 pub const QUICKJS_MEMORY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_DESCENDANT_DEPTH: usize = 64;
 pub const MAX_DESCENDANTS_PER_ROW: usize = 10_000;
+
+/// Explicit per-evaluation clock injected into QuickJS formula jobs so `today()` and `now()`
+/// never read ambient `new Date()` or leak global state across jobs on the shared worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormulaClock {
+    /// Local calendar date returned by `today()` as `"YYYY-MM-DD"`.
+    pub local_date: NaiveDate,
+    /// RFC 3339 timestamp string returned by `now()`.
+    pub local_datetime: String,
+}
+
+impl FormulaClock {
+    /// Capture current local calendar date & RFC 3339 timestamp (`chrono::Local::now()` on native,
+    /// `js_sys::Date` local components on `wasm32`).
+    pub fn now() -> Self {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let local = chrono::Local::now();
+            Self {
+                local_date: local.date_naive(),
+                local_datetime: local.to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+            }
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let d = js_sys::Date::new_0();
+            let year = d.get_full_year() as i32;
+            let month = d.get_month() + 1;
+            let day = d.get_date();
+            let date = NaiveDate::from_ymd_opt(year, month, day)
+                .unwrap_or_else(|| NaiveDate::from_ymd_opt(1970, 1, 1).expect("unix epoch"));
+            let iso = d.to_iso_string().as_string().unwrap_or_else(|| {
+                format!("{}T00:00:00Z", date.format("%Y-%m-%d"))
+            });
+            Self {
+                local_date: date,
+                local_datetime: iso,
+            }
+        }
+    }
+
+    /// Construct a deterministic clock anchored to a specific local calendar date.
+    pub fn from_local_date(local_date: NaiveDate) -> Self {
+        Self {
+            local_date,
+            local_datetime: format!("{}T00:00:00Z", local_date.format("%Y-%m-%d")),
+        }
+    }
+
+    /// Construct a deterministic clock with both explicit local date and RFC 3339 timestamp.
+    pub fn from_parts(local_date: NaiveDate, local_datetime: impl Into<String>) -> Self {
+        Self {
+            local_date,
+            local_datetime: local_datetime.into(),
+        }
+    }
+
+    pub fn today(&self) -> NaiveDate {
+        self.local_date
+    }
+
+    pub fn local_date_string(&self) -> String {
+        self.local_date.format("%Y-%m-%d").to_string()
+    }
+
+    /// Strictly parse a client-supplied `"YYYY-MM-DD"` local date string.
+    pub fn parse_local_date(raw: &str) -> Result<NaiveDate> {
+        let trimmed = raw.trim();
+        if trimmed.len() != 10 {
+            return Err(CoreError::InvalidValue {
+                column: "local_date".to_string(),
+                expected: "YYYY-MM-DD".to_string(),
+                detail: format!("invalid local_date `{raw}`, expected strict YYYY-MM-DD"),
+            });
+        }
+        NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").map_err(|_| CoreError::InvalidValue {
+            column: "local_date".to_string(),
+            expected: "YYYY-MM-DD".to_string(),
+            detail: format!("invalid local_date `{raw}`, expected valid calendar date YYYY-MM-DD"),
+        })
+    }
+
+    /// Build a clock from an optional client-supplied `"YYYY-MM-DD"` local date string, falling
+    /// back to the server/host local clock when `None`.
+    pub fn from_optional_local_date(local_date: Option<&str>) -> Result<Self> {
+        match local_date.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let date = Self::parse_local_date(raw)?;
+                let mut clock = Self::now();
+                clock.local_date = date;
+                Ok(clock)
+            }
+            None => Ok(Self::now()),
+        }
+    }
+}
+
+/// Pure synchronous structural validation for `ColumnOptions.default_formula` (no QuickJS runtime).
+///
+/// Checks supported `ColType`, non-empty expression, max byte length, and rejects row-context
+/// identifiers (`row`, `children`, `parent`, `descendants`, `ref`) that do not exist at row
+/// creation time.
+pub fn validate_default_formula_static(
+    column_name: &str,
+    col_type: ColType,
+    expr: &str,
+) -> Result<()> {
+    if !supports_default_formula(col_type) {
+        return Err(CoreError::InvalidValue {
+            column: column_name.to_string(),
+            expected: "column type supporting default_formula".to_string(),
+            detail: format!(
+                "`default_formula` is not supported on `{}` column `{column_name}`",
+                col_type.as_str()
+            ),
+        });
+    }
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidValue {
+            column: column_name.to_string(),
+            expected: "non-empty default formula".to_string(),
+            detail: "default formula cannot be empty".to_string(),
+        });
+    }
+    if trimmed.len() > MAX_DEFAULT_FORMULA_LEN {
+        return Err(CoreError::InvalidValue {
+            column: column_name.to_string(),
+            expected: format!("formula length <= {MAX_DEFAULT_FORMULA_LEN} bytes"),
+            detail: format!("default formula is too long ({} bytes)", trimmed.len()),
+        });
+    }
+    let tokens = tokenize_js(trimmed);
+    for (idx, tok) in tokens.iter().enumerate() {
+        if let JsToken::Ident(ident) = tok
+            && matches!(
+                ident.as_str(),
+                "row" | "children" | "parent" | "descendants" | "ref"
+            )
+        {
+            let preceded_by_dot = idx > 0 && tokens[idx - 1] == JsToken::Dot;
+            if !preceded_by_dot {
+                return Err(CoreError::InvalidValue {
+                    column: column_name.to_string(),
+                    expected: "row-context-free default formula".to_string(),
+                    detail: format!(
+                        "`default_formula` cannot reference `{ident}` (no row context at row creation)"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
 
 #[cfg(feature = "native")]
 const HELPER_PRELUDE: &str = r#"
@@ -97,23 +255,249 @@ function clamp(v, lo, hi) {
     return Math.min(hi, Math.max(lo, v));
 }
 
+function concat() {
+    let out = "";
+    for (let i = 0; i < arguments.length; i++) {
+        const v = arguments[i];
+        if (v !== null && v !== undefined) out += String(v);
+    }
+    return out;
+}
+
+function __tb_pad2(n) {
+    return String(n).padStart(2, "0");
+}
+
+function __tb_pad4(y) {
+    if (y < 0) return "-" + String(-y).padStart(4, "0");
+    return String(y).padStart(4, "0");
+}
+
+function __tb_days_in_month(y, m) {
+    return new Date(Date.UTC(y, m, 0)).getUTCDate();
+}
+
+function __tb_fmt_ymd(y, m, d) {
+    return __tb_pad4(y) + "-" + __tb_pad2(m) + "-" + __tb_pad2(d);
+}
+
+function __tb_parse_ymd(input) {
+    if (input === null || input === undefined) return null;
+    const s = String(input).trim();
+    if (!s) return null;
+    const m = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])/.exec(s);
+    if (!m) return null;
+    const y = Number(m[1]);
+    const mo = Number(m[2]);
+    const d = Number(m[3]);
+    if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+    const dt = new Date(Date.UTC(y, mo - 1, d));
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) {
+        return null;
+    }
+    return { y: y, m: mo, d: d, dt: dt };
+}
+
+function __tb_require_ymd(input, fnName) {
+    const p = __tb_parse_ymd(input);
+    if (!p) {
+        throw new Error(fnName + ": invalid date '" + String(input) + "' (expected YYYY-MM-DD)");
+    }
+    return p;
+}
+
+function __tb_resolve_date(input, fnName) {
+    if (input === undefined || input === null) {
+        return __tb_require_ymd(today(), fnName);
+    }
+    return __tb_require_ymd(input, fnName);
+}
+
+function today() {
+    const clk = globalThis.__teabloom_clock;
+    if (!clk || typeof clk.localDate !== "string") {
+        throw new Error("today(): evaluation clock is not initialized");
+    }
+    return clk.localDate;
+}
+
+function now() {
+    const clk = globalThis.__teabloom_clock;
+    if (!clk || typeof clk.localDateTime !== "string") {
+        throw new Error("now(): evaluation clock is not initialized");
+    }
+    return clk.localDateTime;
+}
+
+function addDays(date, days) {
+    if (date === null || date === undefined) return null;
+    const p = __tb_require_ymd(date, "addDays");
+    if (typeof days !== "number" || !Number.isFinite(days)) {
+        throw new Error("addDays: days must be a finite number");
+    }
+    const delta = Math.trunc(days);
+    if (Math.abs(delta) > 3650000) {
+        throw new Error("addDays: day offset out of range");
+    }
+    const ms = Date.UTC(p.y, p.m - 1, p.d + delta);
+    if (!Number.isFinite(ms)) {
+        throw new Error("addDays: resulting date out of range");
+    }
+    const dt = new Date(ms);
+    const y = dt.getUTCFullYear();
+    if (y < 1 || y > 9999) {
+        throw new Error("addDays: resulting year out of range");
+    }
+    return __tb_fmt_ymd(y, dt.getUTCMonth() + 1, dt.getUTCDate());
+}
+
+function dateAdd(date, amount, unit) {
+    if (date === null || date === undefined) return null;
+    const p = __tb_require_ymd(date, "dateAdd");
+    if (typeof amount !== "number" || !Number.isFinite(amount)) {
+        throw new Error("dateAdd: amount must be a finite number");
+    }
+    const n = Math.trunc(amount);
+    const u = String(unit || "").trim().toLowerCase();
+    if (u === "day" || u === "days" || u === "d") {
+        return addDays(date, n);
+    }
+    if (u === "week" || u === "weeks" || u === "w") {
+        return addDays(date, n * 7);
+    }
+    if (u === "month" || u === "months" || u === "m") {
+        if (Math.abs(n) > 120000) {
+            throw new Error("dateAdd: month offset out of range");
+        }
+        const totalMonths = p.y * 12 + (p.m - 1) + n;
+        const newY = Math.floor(totalMonths / 12);
+        const newM = totalMonths - newY * 12 + 1;
+        if (newY < 1 || newY > 9999) {
+            throw new Error("dateAdd: resulting year out of range");
+        }
+        const newD = Math.min(p.d, __tb_days_in_month(newY, newM));
+        return __tb_fmt_ymd(newY, newM, newD);
+    }
+    if (u === "year" || u === "years" || u === "y") {
+        if (Math.abs(n) > 10000) {
+            throw new Error("dateAdd: year offset out of range");
+        }
+        const newY = p.y + n;
+        if (newY < 1 || newY > 9999) {
+            throw new Error("dateAdd: resulting year out of range");
+        }
+        const newD = Math.min(p.d, __tb_days_in_month(newY, p.m));
+        return __tb_fmt_ymd(newY, p.m, newD);
+    }
+    throw new Error("dateAdd: unsupported unit '" + String(unit) + "' (expected 'day', 'week', 'month', or 'year')");
+}
+
+function startOfWeek(date) {
+    const p = __tb_resolve_date(date, "startOfWeek");
+    const dow = p.dt.getUTCDay();
+    const mondayOffset = (dow + 6) % 7;
+    return addDays(__tb_fmt_ymd(p.y, p.m, p.d), -mondayOffset);
+}
+
+function endOfWeek(date) {
+    return addDays(startOfWeek(date), 6);
+}
+
+function startOfMonth(date) {
+    const p = __tb_resolve_date(date, "startOfMonth");
+    return __tb_fmt_ymd(p.y, p.m, 1);
+}
+
+function endOfMonth(date) {
+    const p = __tb_resolve_date(date, "endOfMonth");
+    return __tb_fmt_ymd(p.y, p.m, __tb_days_in_month(p.y, p.m));
+}
+
+function startOfYear(date) {
+    const p = __tb_resolve_date(date, "startOfYear");
+    return __tb_fmt_ymd(p.y, 1, 1);
+}
+
+function endOfYear(date) {
+    const p = __tb_resolve_date(date, "endOfYear");
+    return __tb_fmt_ymd(p.y, 12, 31);
+}
+
+function year(date) {
+    return __tb_resolve_date(date, "year").y;
+}
+
+function month(date) {
+    return __tb_resolve_date(date, "month").m;
+}
+
+function day(date) {
+    return __tb_resolve_date(date, "day").d;
+}
+
+function weekday(date) {
+    const p = __tb_resolve_date(date, "weekday");
+    const dow = p.dt.getUTCDay();
+    return dow === 0 ? 7 : dow;
+}
+
 function daysBetween(a, b) {
     if (!a || !b) return null;
+    const pa = __tb_parse_ymd(a);
+    const pb = __tb_parse_ymd(b);
+    if (pa && pb) {
+        return Math.round((pb.dt.getTime() - pa.dt.getTime()) / 86400000);
+    }
     const ta = Date.parse(String(a));
     const tb = Date.parse(String(b));
     if (!Number.isFinite(ta) || !Number.isFinite(tb)) return null;
     return Math.round((tb - ta) / 86400000);
 }
 
-function formatDate(d) {
+function formatDate(d, fmt) {
     if (!d) return "";
-    const dt = new Date(String(d));
-    if (Number.isNaN(dt.getTime())) return String(d);
-    const y = dt.getUTCFullYear();
-    const m = String(dt.getUTCMonth() + 1).padStart(2, "0");
-    const day = String(dt.getUTCDate()).padStart(2, "0");
-    return y + "-" + m + "-" + day;
+    const s = String(d).trim();
+    const p = __tb_parse_ymd(s);
+    let yStr, mStr, dStr, hStr = "00", minStr = "00";
+    if (p) {
+        yStr = __tb_pad4(p.y);
+        mStr = __tb_pad2(p.m);
+        dStr = __tb_pad2(p.d);
+        const tm = /[T\s](\d{2}):(\d{2})/.exec(s);
+        if (tm) {
+            hStr = tm[1];
+            minStr = tm[2];
+        }
+    } else {
+        const dt = new Date(s);
+        if (Number.isNaN(dt.getTime())) return String(d);
+        yStr = __tb_pad4(dt.getUTCFullYear());
+        mStr = __tb_pad2(dt.getUTCMonth() + 1);
+        dStr = __tb_pad2(dt.getUTCDate());
+        hStr = __tb_pad2(dt.getUTCHours());
+        minStr = __tb_pad2(dt.getUTCMinutes());
+    }
+    if (fmt === undefined || fmt === null || fmt === "") {
+        return yStr + "-" + mStr + "-" + dStr;
+    }
+    return String(fmt)
+        .replace(/YYYY/g, yStr)
+        .replace(/MM/g, mStr)
+        .replace(/DD/g, dStr)
+        .replace(/HH/g, hStr)
+        .replace(/mm/g, minStr);
 }
+
+// Lightweight compatibility aliases for persisted snake_case configs.
+var add_days = addDays;
+var date_add = dateAdd;
+var start_of_week = startOfWeek;
+var end_of_week = endOfWeek;
+var start_of_month = startOfMonth;
+var end_of_month = endOfMonth;
+var start_of_year = startOfYear;
+var end_of_year = endOfYear;
+var format_date = formatDate;
 
 var __teabloom_empty_arr = Object.freeze([]);
 
@@ -123,6 +507,25 @@ function __teabloom_compile(expr) {
     } catch (e1) {
         return new Function("row", "children", "parent", "ref", "descendants", expr);
     }
+}
+
+function __teabloom_compile_default(expr) {
+    try {
+        return new Function("return (\n" + expr + "\n);");
+    } catch (e1) {
+        return new Function(expr);
+    }
+}
+
+function __teabloom_set_clock(localDate, localDateTime) {
+    globalThis.__teabloom_clock = Object.freeze({
+        localDate: localDate,
+        localDateTime: localDateTime
+    });
+}
+
+function __teabloom_clear_clock() {
+    globalThis.__teabloom_clock = undefined;
 }
 
 function __teabloom_make_ref(refMap) {
@@ -820,9 +1223,20 @@ struct EvalBatchRequest {
     /// Rows to evaluate in bottom-up (post-order) sequence
     eval_row_order: Vec<RowId>,
     refs: Arc<RefTableIndex>,
+    clock: FormulaClock,
     cell_timeout_ms: u64,
     batch_timeout_ms: u64,
     reply: mpsc::Sender<Result<HashMap<(RowId, ColId), CellValue>>>,
+}
+
+struct EvalDefaultFormulaRequest {
+    column_name: String,
+    col_type: ColType,
+    options: ColumnOptions,
+    expr: String,
+    clock: FormulaClock,
+    cell_timeout_ms: u64,
+    reply: mpsc::Sender<Result<CellValue>>,
 }
 
 struct SyntaxCheckRequest {
@@ -835,6 +1249,7 @@ type EvalBatchReply = mpsc::Sender<Result<ComputedMap>>;
 
 enum WorkerJob {
     EvalBatch(Box<EvalBatchRequest>),
+    EvalDefaultFormula(Box<EvalDefaultFormulaRequest>),
     CheckSyntax(SyntaxCheckRequest),
 }
 
@@ -895,12 +1310,22 @@ impl FormulaEngine {
         }
     }
 
-    /// Evaluate all formula columns across the entire snapshot.
+    /// Evaluate all formula columns across the entire snapshot using the current local clock.
     /// Zero-cost short-circuit when the table has no formula columns.
     pub fn evaluate_snapshot(
         &self,
         snapshot: &mut TableSnapshot,
         refs: &RefTableIndex,
+    ) -> Result<()> {
+        self.evaluate_snapshot_with_clock(snapshot, refs, &FormulaClock::now())
+    }
+
+    /// Evaluate all formula columns across the entire snapshot using an explicit [`FormulaClock`].
+    pub fn evaluate_snapshot_with_clock(
+        &self,
+        snapshot: &mut TableSnapshot,
+        refs: &RefTableIndex,
+        clock: &FormulaClock,
     ) -> Result<()> {
         if !snapshot.schema.has_formula_columns() {
             snapshot.computed.clear();
@@ -921,6 +1346,7 @@ impl FormulaEngine {
             eval_order,
             HashMap::new(),
             refs,
+            clock.clone(),
         )?;
         snapshot.computed = computed;
         // Re-apply sort/filter if sorting or filtering touches formula values.
@@ -944,6 +1370,17 @@ impl FormulaEngine {
         snapshot: &mut TableSnapshot,
         changed_row_ids: &[RowId],
         refs: &RefTableIndex,
+    ) -> Result<()> {
+        self.recompute_incremental_with_clock(snapshot, changed_row_ids, refs, &FormulaClock::now())
+    }
+
+    /// Incrementally recompute formula values with an explicit [`FormulaClock`].
+    pub fn recompute_incremental_with_clock(
+        &self,
+        snapshot: &mut TableSnapshot,
+        changed_row_ids: &[RowId],
+        refs: &RefTableIndex,
+        clock: &FormulaClock,
     ) -> Result<()> {
         if !snapshot.schema.has_formula_columns() || changed_row_ids.is_empty() {
             return Ok(());
@@ -983,6 +1420,7 @@ impl FormulaEngine {
             eval_order,
             snapshot.computed.clone(),
             refs,
+            clock.clone(),
         )?;
         for (k, v) in patch {
             snapshot.computed.insert(k, v);
@@ -999,6 +1437,124 @@ impl FormulaEngine {
             snapshot.rebuild_index();
         }
         Ok(())
+    }
+
+    /// Validate and evaluate a column `default_formula` expression via QuickJS using an explicit
+    /// [`FormulaClock`], coercing and validating the result against `col_type` and `options`.
+    pub fn evaluate_default_formula(
+        &self,
+        column_name: &str,
+        col_type: ColType,
+        options: &ColumnOptions,
+        expr: &str,
+        clock: &FormulaClock,
+    ) -> Result<CellValue> {
+        validate_default_formula_static(column_name, col_type, expr)?;
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(WorkerJob::EvalDefaultFormula(Box::new(
+                EvalDefaultFormulaRequest {
+                    column_name: column_name.to_string(),
+                    col_type,
+                    options: options.clone(),
+                    expr: expr.trim().to_string(),
+                    clock: clock.clone(),
+                    cell_timeout_ms: self.cell_timeout_ms,
+                    reply: reply_tx,
+                },
+            )))
+            .map_err(|_| CoreError::FormulaError {
+                column: column_name.to_string(),
+                detail: "QuickJS worker thread terminated".to_string(),
+            })?;
+        reply_rx.recv().map_err(|_| CoreError::FormulaError {
+            column: column_name.to_string(),
+            detail: "QuickJS worker failed to respond".to_string(),
+        })?
+    }
+
+    /// Validate a column `default_formula` expression against `col_type` and `options` using the
+    /// current local clock (or explicit `clock`), returning the preview [`CellValue`].
+    pub fn validate_default_formula(
+        &self,
+        column_name: &str,
+        col_type: ColType,
+        options: &ColumnOptions,
+        expr: &str,
+    ) -> Result<CellValue> {
+        self.evaluate_default_formula(column_name, col_type, options, expr, &FormulaClock::now())
+    }
+
+    /// Evaluate a single column's configured default (`default_formula` or static `default_value`)
+    /// using an explicit [`FormulaClock`]. Runtime formula errors are logged and safely degraded
+    /// to `None` (or legacy static `default_value` if present) so row creation is never blocked.
+    pub fn evaluate_configured_column_default(
+        &self,
+        col: &ColumnSchema,
+        clock: &FormulaClock,
+    ) -> Option<CellValue> {
+        if col.is_virtual() {
+            return None;
+        }
+        if let Some(expr) = col
+            .options
+            .default_formula
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match self.evaluate_default_formula(
+                &col.name,
+                col.col_type,
+                &col.options,
+                expr,
+                clock,
+            ) {
+                Ok(val) if !val.is_null() => return Some(val),
+                Ok(_) => return None,
+                Err(err) => {
+                    tracing::warn!(
+                        column = %col.name,
+                        formula = %expr,
+                        error = %err,
+                        "default_formula evaluation failed at row creation; degrading safely"
+                    );
+                    if let Some(dv) = &col.options.default_value
+                        && !dv.is_null()
+                    {
+                        return Some(dv.clone());
+                    }
+                    return None;
+                }
+            }
+        }
+        if let Some(dv) = &col.options.default_value
+            && !dv.is_null()
+        {
+            return Some(dv.clone());
+        }
+        None
+    }
+
+    /// Populate omitted physical column keys in `values` with each column's configured default
+    /// (`default_formula` via QuickJS or static `default_value`).
+    ///
+    /// Keys already present in `values` — including explicit [`CellValue::Null`] — are strictly
+    /// preserved and never overwritten.
+    pub fn apply_configured_column_defaults(
+        &self,
+        schema: &TableSchema,
+        values: &mut BTreeMap<String, CellValue>,
+        clock: &FormulaClock,
+    ) {
+        for col in &schema.columns {
+            if col.is_virtual() || values.contains_key(&col.name) {
+                continue;
+            }
+            if let Some(val) = self.evaluate_configured_column_default(col, clock) {
+                values.insert(col.name.clone(), val);
+            }
+        }
     }
 
     /// Validate syntax, check DAG acyclicity, and dry-run a candidate formula column on sample rows.
@@ -1056,6 +1612,7 @@ impl FormulaEngine {
         Ok(samples)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_eval_job(
         &self,
         snapshot: &TableSnapshot,
@@ -1064,6 +1621,7 @@ impl FormulaEngine {
         eval_row_order: Vec<RowId>,
         existing_computed: HashMap<(RowId, ColId), CellValue>,
         refs: &RefTableIndex,
+        clock: FormulaClock,
     ) -> Result<HashMap<(RowId, ColId), CellValue>> {
         let mut rows = HashMap::with_capacity(snapshot.rows.len());
         for (&id, row) in &snapshot.rows {
@@ -1086,6 +1644,7 @@ impl FormulaEngine {
                 children_by_parent: logical_tree.children_by_parent,
                 eval_row_order,
                 refs: Arc::new(refs.clone()),
+                clock,
                 cell_timeout_ms: self.cell_timeout_ms,
                 batch_timeout_ms: self.batch_timeout_ms,
                 reply: reply_tx,
@@ -1147,6 +1706,30 @@ impl WorkerState {
     fn now_ms(&self) -> u64 {
         self.epoch.elapsed().as_millis() as u64
     }
+    fn set_clock(&mut self, clock: &FormulaClock) -> std::result::Result<(), String> {
+        self.deadline_ms.store(0, AtomicOrdering::Relaxed);
+        let date_str = clock.local_date_string();
+        let dt_str = clock.local_datetime.as_str();
+        self.context.with(|ctx| {
+            let set_fn: Function = ctx
+                .globals()
+                .get("__teabloom_set_clock")
+                .map_err(|e| e.to_string())?;
+            set_fn
+                .call::<_, ()>((date_str.as_str(), dt_str))
+                .catch(&ctx)
+                .map_err(|e| format_caught_error(&e))
+        })
+    }
+
+    fn clear_clock(&mut self) {
+        self.deadline_ms.store(0, AtomicOrdering::Relaxed);
+        self.context.with(|ctx| {
+            if let Ok(clear_fn) = ctx.globals().get::<_, Function>("__teabloom_clear_clock") {
+                let _ = clear_fn.call::<_, ()>(());
+            }
+        });
+    }
 }
 
 fn run_quickjs_worker(rx: mpsc::Receiver<WorkerJob>) {
@@ -1164,6 +1747,365 @@ fn run_quickjs_worker(rx: mpsc::Receiver<WorkerJob>) {
                 let res = eval_batch_in_worker(&mut state, *req);
                 let _ = res.1.send(res.0);
             }
+            WorkerJob::EvalDefaultFormula(req) => {
+                let res = eval_default_formula_in_worker(&mut state, *req);
+                let _ = res.1.send(res.0);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+enum DefaultJsValue {
+    Null,
+    Bool(bool),
+    Integer(i64),
+    Number(f64),
+    String(String),
+    Array(Vec<DefaultJsValue>),
+    Object,
+    InvalidNumber,
+}
+
+fn extract_default_js_value(val: JsValue<'_>) -> std::result::Result<DefaultJsValue, String> {
+    if val.is_null() || val.is_undefined() {
+        return Ok(DefaultJsValue::Null);
+    }
+    if let Some(b) = val.as_bool() {
+        return Ok(DefaultJsValue::Bool(b));
+    }
+    if let Some(i) = val.as_int() {
+        return Ok(DefaultJsValue::Integer(i as i64));
+    }
+    if let Some(f) = val.as_float() {
+        if !f.is_finite() {
+            return Ok(DefaultJsValue::InvalidNumber);
+        }
+        if f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_991.0 {
+            return Ok(DefaultJsValue::Integer(f as i64));
+        }
+        return Ok(DefaultJsValue::Number(f));
+    }
+    if let Some(s) = val.as_string() {
+        return s
+            .to_string()
+            .map(DefaultJsValue::String)
+            .map_err(|e| e.to_string());
+    }
+    if let Some(arr) = val.as_array() {
+        let mut items = Vec::with_capacity(arr.len());
+        for idx in 0..arr.len() {
+            let elem: JsValue = arr.get(idx).map_err(|e| e.to_string())?;
+            items.push(extract_default_js_value(elem)?);
+        }
+        return Ok(DefaultJsValue::Array(items));
+    }
+    if val.is_object() {
+        return Ok(DefaultJsValue::Object);
+    }
+    Ok(DefaultJsValue::Null)
+}
+
+fn parse_strict_date_or_rfc3339(raw: &str) -> Option<NaiveDate> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 10 {
+        return NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").ok();
+    }
+    chrono::DateTime::parse_from_rfc3339(trimmed)
+        .ok()
+        .map(|dt| dt.date_naive())
+}
+
+fn coerce_default_js_value(
+    column_name: &str,
+    col_type: ColType,
+    options: &ColumnOptions,
+    val: DefaultJsValue,
+) -> Result<CellValue> {
+    match val {
+        DefaultJsValue::Null => return Ok(CellValue::Null),
+        DefaultJsValue::InvalidNumber => {
+            return Err(CoreError::InvalidValue {
+                column: column_name.to_string(),
+                expected: col_type.as_str().to_string(),
+                detail: "formula evaluated to NaN or Infinity".to_string(),
+            });
+        }
+        _ => {}
+    }
+
+    match col_type {
+        ColType::Date => match val {
+            DefaultJsValue::String(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    Ok(CellValue::Null)
+                } else if let Some(d) = parse_strict_date_or_rfc3339(trimmed) {
+                    Ok(CellValue::Date(d))
+                } else {
+                    Err(CoreError::InvalidValue {
+                        column: column_name.to_string(),
+                        expected: "YYYY-MM-DD".to_string(),
+                        detail: format!(
+                            "formula evaluated to `{s}`, which is not a valid YYYY-MM-DD date"
+                        ),
+                    })
+                }
+            }
+            other => Err(CoreError::InvalidValue {
+                column: column_name.to_string(),
+                expected: "date (YYYY-MM-DD)".to_string(),
+                detail: format!(
+                    "formula evaluated to incompatible value `{other:?}` for date column"
+                ),
+            }),
+        },
+        ColType::Integer => match val {
+            DefaultJsValue::Integer(i) => Ok(CellValue::Integer(i)),
+            DefaultJsValue::Number(n)
+                if n.is_finite()
+                    && n.fract() == 0.0
+                    && n >= i64::MIN as f64
+                    && n < (i64::MAX as f64) =>
+            {
+                Ok(CellValue::Integer(n as i64))
+            }
+            other => Err(CoreError::InvalidValue {
+                column: column_name.to_string(),
+                expected: "integer".to_string(),
+                detail: format!("formula evaluated to `{other:?}`, expected integer"),
+            }),
+        },
+        ColType::Number => match val {
+            DefaultJsValue::Integer(i) => Ok(CellValue::Number(i as f64)),
+            DefaultJsValue::Number(n) if n.is_finite() => Ok(CellValue::Number(n)),
+            other => Err(CoreError::InvalidValue {
+                column: column_name.to_string(),
+                expected: "finite number".to_string(),
+                detail: format!("formula evaluated to `{other:?}`, expected finite number"),
+            }),
+        },
+        ColType::Boolean => match val {
+            DefaultJsValue::Bool(b) => Ok(CellValue::Boolean(b)),
+            other => Err(CoreError::InvalidValue {
+                column: column_name.to_string(),
+                expected: "boolean".to_string(),
+                detail: format!("formula evaluated to `{other:?}`, expected boolean"),
+            }),
+        },
+        ColType::Url => match val {
+            DefaultJsValue::String(s) => Ok(validate_and_normalize_url(column_name, &s)?
+                .map(CellValue::Text)
+                .unwrap_or(CellValue::Null)),
+            other => Err(CoreError::InvalidValue {
+                column: column_name.to_string(),
+                expected: "URL string".to_string(),
+                detail: format!("formula evaluated to `{other:?}`, expected URL string"),
+            }),
+        },
+        ColType::Text => match val {
+            DefaultJsValue::String(s) => {
+                if s.is_empty() {
+                    Ok(CellValue::Null)
+                } else {
+                    Ok(CellValue::Text(s))
+                }
+            }
+            DefaultJsValue::Integer(i) => Ok(CellValue::Text(i.to_string())),
+            DefaultJsValue::Number(n) => Ok(CellValue::Text(CellValue::Number(n).display_string())),
+            DefaultJsValue::Bool(b) => Ok(CellValue::Text(b.to_string())),
+            DefaultJsValue::Array(_) | DefaultJsValue::Object => Err(CoreError::InvalidValue {
+                column: column_name.to_string(),
+                expected: "text".to_string(),
+                detail: format!("formula evaluated to `{val:?}`, expected text"),
+            }),
+            DefaultJsValue::Null | DefaultJsValue::InvalidNumber => unreachable!(),
+        },
+        ColType::SingleSelect => match val {
+            DefaultJsValue::String(s) => {
+                CellValue::parse_from_input(column_name, ColType::SingleSelect, &s, options)
+            }
+            other => Err(CoreError::InvalidValue {
+                column: column_name.to_string(),
+                expected: "single_select choice string".to_string(),
+                detail: format!("formula evaluated to `{other:?}`, expected string choice"),
+            }),
+        },
+        ColType::MultiSelect => match val {
+            DefaultJsValue::Array(items) => {
+                let mut selected = Vec::new();
+                for item in items {
+                    let s = match item {
+                        DefaultJsValue::String(s) => s.trim().to_string(),
+                        other => {
+                            return Err(CoreError::InvalidValue {
+                                column: column_name.to_string(),
+                                expected: "array of choice strings".to_string(),
+                                detail: format!(
+                                    "multi_select formula array element must be string, got `{other:?}`"
+                                ),
+                            });
+                        }
+                    };
+                    if s.is_empty() {
+                        continue;
+                    }
+                    if !options.choices.is_empty()
+                        && !options.choices.iter().any(|c| c.value == s)
+                    {
+                        let valid = options
+                            .choices
+                            .iter()
+                            .map(|c| c.value.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(CoreError::InvalidValue {
+                            column: column_name.to_string(),
+                            expected: format!("choices from [{valid}]"),
+                            detail: format!("`{s}` is not a configured choice"),
+                        });
+                    }
+                    if !selected.contains(&s) {
+                        selected.push(s);
+                    }
+                }
+                if selected.is_empty() {
+                    Ok(CellValue::Null)
+                } else {
+                    Ok(CellValue::MultiSelect(selected))
+                }
+            }
+            other => Err(CoreError::InvalidValue {
+                column: column_name.to_string(),
+                expected: "array of choice strings".to_string(),
+                detail: format!("formula evaluated to `{other:?}`, expected string array"),
+            }),
+        },
+        _ => Err(CoreError::InvalidValue {
+            column: column_name.to_string(),
+            expected: "column type supporting default_formula".to_string(),
+            detail: format!(
+                "`default_formula` is not supported on `{}` column `{column_name}`",
+                col_type.as_str()
+            ),
+        }),
+    }
+}
+
+fn eval_default_formula_in_worker(
+    state: &mut WorkerState,
+    req: EvalDefaultFormulaRequest,
+) -> (Result<CellValue>, mpsc::Sender<Result<CellValue>>) {
+    let EvalDefaultFormulaRequest {
+        column_name,
+        col_type,
+        options,
+        expr,
+        clock,
+        cell_timeout_ms,
+        reply,
+    } = req;
+
+    if let Err(msg) = state.set_clock(&clock) {
+        return (
+            Err(CoreError::FormulaError {
+                column: column_name,
+                detail: msg,
+            }),
+            reply,
+        );
+    }
+
+    let eval_res: std::result::Result<DefaultJsValue, (CoreError, bool)> = state.context.with(|ctx| {
+        state.deadline_ms.store(0, AtomicOrdering::Relaxed);
+        let compile_fn: Function = ctx.globals().get("__teabloom_compile_default").map_err(|e| {
+            (
+                CoreError::FormulaError {
+                    column: column_name.clone(),
+                    detail: e.to_string(),
+                },
+                false,
+            )
+        })?;
+        let compiled = compile_fn
+            .call::<_, Function>((expr.as_str(),))
+            .catch(&ctx)
+            .map_err(|e| {
+                (
+                    CoreError::InvalidValue {
+                        column: column_name.clone(),
+                        expected: "valid JS default formula".to_string(),
+                        detail: format_caught_error(&e),
+                    },
+                    false,
+                )
+            })?;
+
+        let deadline = state.now_ms().saturating_add(cell_timeout_ms).max(1);
+        state.deadline_ms.store(deadline, AtomicOrdering::Relaxed);
+        let call_result = compiled.call::<_, JsValue>(()).catch(&ctx);
+        let timed_out = state.now_ms() >= deadline;
+        state.deadline_ms.store(0, AtomicOrdering::Relaxed);
+
+        match call_result {
+            Ok(val) => extract_default_js_value(val).map_err(|e| {
+                (
+                    CoreError::InvalidValue {
+                        column: column_name.clone(),
+                        expected: col_type.as_str().to_string(),
+                        detail: e,
+                    },
+                    false,
+                )
+            }),
+            Err(caught) => {
+                let msg = format_caught_error(&caught);
+                let lower = msg.to_lowercase();
+                if timed_out || lower.contains("interrupted") {
+                    Err((
+                        CoreError::FormulaError {
+                            column: column_name.clone(),
+                            detail: format!("default formula timed out (> {cell_timeout_ms}ms)"),
+                        },
+                        false,
+                    ))
+                } else if lower.contains("out of memory") {
+                    Err((
+                        CoreError::FormulaError {
+                            column: column_name.clone(),
+                            detail: "default formula exceeded memory limit".to_string(),
+                        },
+                        true,
+                    ))
+                } else {
+                    Err((
+                        CoreError::InvalidValue {
+                            column: column_name.clone(),
+                            expected: "valid JS default formula".to_string(),
+                            detail: msg,
+                        },
+                        false,
+                    ))
+                }
+            }
+        }
+    });
+
+    match eval_res {
+        Ok(js_val) => {
+            state.clear_clock();
+            state.runtime.run_gc();
+            let coerced = coerce_default_js_value(&column_name, col_type, &options, js_val);
+            (coerced, reply)
+        }
+        Err((err, reset_needed)) => {
+            if reset_needed {
+                state.reset();
+            } else {
+                state.clear_clock();
+                state.runtime.run_gc();
+            }
+            (Err(err), reply)
         }
     }
 }
@@ -1200,10 +2142,21 @@ fn eval_batch_in_worker(
         children_by_parent,
         eval_row_order,
         refs,
+        clock,
         cell_timeout_ms,
         batch_timeout_ms,
         reply,
     } = req;
+
+    if let Err(msg) = state.set_clock(&clock) {
+        return (
+            Err(CoreError::FormulaError {
+                column: "<clock>".to_string(),
+                detail: msg,
+            }),
+            reply,
+        );
+    }
 
     let mut computed = existing_computed;
     let mut updated_entries: HashMap<(RowId, ColId), CellValue> =
@@ -1225,6 +2178,7 @@ fn eval_batch_in_worker(
     for col_plan in &plan.ordered {
         if needs_runtime_reset {
             state.reset();
+            let _ = state.set_clock(&clock);
             needs_runtime_reset = false;
         }
 
@@ -1287,6 +2241,7 @@ fn eval_batch_in_worker(
 
             if needs_runtime_reset {
                 state.reset();
+                let _ = state.set_clock(&clock);
                 needs_runtime_reset = false;
                 cached_descendant_rows.clear();
                 descendant_views_since_gc = 0;
@@ -1539,6 +2494,7 @@ fn eval_batch_in_worker(
         state.runtime.run_gc();
     }
 
+    state.clear_clock();
     (Ok(updated_entries), reply)
 }
 
@@ -1749,6 +2705,15 @@ impl FormulaEngine {
         Ok(())
     }
 
+    pub fn evaluate_snapshot_with_clock(
+        &self,
+        _snapshot: &mut TableSnapshot,
+        _refs: &RefTableIndex,
+        _clock: &FormulaClock,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     pub fn recompute_incremental(
         &self,
         _snapshot: &mut TableSnapshot,
@@ -1756,6 +2721,78 @@ impl FormulaEngine {
         _refs: &RefTableIndex,
     ) -> Result<()> {
         Ok(())
+    }
+
+    pub fn recompute_incremental_with_clock(
+        &self,
+        _snapshot: &mut TableSnapshot,
+        _changed_row_ids: &[RowId],
+        _refs: &RefTableIndex,
+        _clock: &FormulaClock,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn evaluate_default_formula(
+        &self,
+        column_name: &str,
+        col_type: ColType,
+        _options: &ColumnOptions,
+        expr: &str,
+        _clock: &FormulaClock,
+    ) -> Result<CellValue> {
+        validate_default_formula_static(column_name, col_type, expr)?;
+        Ok(CellValue::Null)
+    }
+
+    pub fn validate_default_formula(
+        &self,
+        column_name: &str,
+        col_type: ColType,
+        options: &ColumnOptions,
+        expr: &str,
+    ) -> Result<CellValue> {
+        self.evaluate_default_formula(column_name, col_type, options, expr, &FormulaClock::now())
+    }
+
+    pub fn evaluate_configured_column_default(
+        &self,
+        col: &ColumnSchema,
+        _clock: &FormulaClock,
+    ) -> Option<CellValue> {
+        if col.is_virtual() {
+            return None;
+        }
+        if col
+            .options
+            .default_formula
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return None;
+        }
+        if let Some(dv) = &col.options.default_value
+            && !dv.is_null()
+        {
+            return Some(dv.clone());
+        }
+        None
+    }
+
+    pub fn apply_configured_column_defaults(
+        &self,
+        schema: &TableSchema,
+        values: &mut BTreeMap<String, CellValue>,
+        clock: &FormulaClock,
+    ) {
+        for col in &schema.columns {
+            if col.is_virtual() || values.contains_key(&col.name) {
+                continue;
+            }
+            if let Some(val) = self.evaluate_configured_column_default(col, clock) {
+                values.insert(col.name.clone(), val);
+            }
+        }
     }
 
     pub fn validate_and_dry_run(
@@ -2609,5 +3646,261 @@ mod tests {
             .evaluate_snapshot(&mut expected, &RefTableIndex::default())
             .unwrap();
         assert_eq!(mut_snap.computed, expected.computed);
+    }
+
+    #[test]
+    fn quickjs_date_helpers_handle_leap_year_month_end_clock_isolation_and_compat_aliases() {
+        use crate::model::SelectOption;
+
+        let engine = FormulaEngine::new();
+        let opts = ColumnOptions::default();
+
+        // Leap year 2024-02-28 (Wednesday)
+        let leap_clock = FormulaClock::from_parts(
+            NaiveDate::from_ymd_opt(2024, 2, 28).unwrap(),
+            "2024-02-28T23:30:00+08:00",
+        );
+        // Non-leap 2026-12-31 (Thursday) — tests cross-year & clock isolation on same worker
+        let nye_clock = FormulaClock::from_parts(
+            NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+            "2026-12-31T10:15:00+08:00",
+        );
+
+        let d = |y, m, day| CellValue::Date(NaiveDate::from_ymd_opt(y, m, day).unwrap());
+
+        assert_eq!(
+            engine
+                .evaluate_default_formula("d", ColType::Date, &opts, "today()", &leap_clock)
+                .unwrap(),
+            d(2024, 2, 28)
+        );
+        assert_eq!(
+            engine
+                .evaluate_default_formula("d", ColType::Date, &opts, "addDays(today(), 1)", &leap_clock)
+                .unwrap(),
+            d(2024, 2, 29)
+        );
+        assert_eq!(
+            engine
+                .evaluate_default_formula("d", ColType::Date, &opts, "addDays(today(), 2)", &leap_clock)
+                .unwrap(),
+            d(2024, 3, 1)
+        );
+        assert_eq!(
+            engine
+                .evaluate_default_formula("d", ColType::Date, &opts, "endOfMonth()", &leap_clock)
+                .unwrap(),
+            d(2024, 2, 29)
+        );
+        assert_eq!(
+            engine
+                .evaluate_default_formula("d", ColType::Date, &opts, "startOfMonth()", &leap_clock)
+                .unwrap(),
+            d(2024, 2, 1)
+        );
+        // ISO 8601 Monday: 2024-02-28 is Wed -> Monday is 2024-02-26, Sunday is 2024-03-03
+        assert_eq!(
+            engine
+                .evaluate_default_formula("d", ColType::Date, &opts, "startOfWeek()", &leap_clock)
+                .unwrap(),
+            d(2024, 2, 26)
+        );
+        assert_eq!(
+            engine
+                .evaluate_default_formula("d", ColType::Date, &opts, "endOfWeek()", &leap_clock)
+                .unwrap(),
+            d(2024, 3, 3)
+        );
+        // Month-end & leap-year clamping in dateAdd
+        assert_eq!(
+            engine
+                .evaluate_default_formula("d", ColType::Date, &opts, "dateAdd('2024-01-31', 1, 'month')", &leap_clock)
+                .unwrap(),
+            d(2024, 2, 29)
+        );
+        assert_eq!(
+            engine
+                .evaluate_default_formula("d", ColType::Date, &opts, "dateAdd('2025-01-31', 1, 'month')", &leap_clock)
+                .unwrap(),
+            d(2025, 2, 28)
+        );
+        assert_eq!(
+            engine
+                .evaluate_default_formula("d", ColType::Date, &opts, "dateAdd('2024-02-29', 1, 'year')", &leap_clock)
+                .unwrap(),
+            d(2025, 2, 28)
+        );
+        assert_eq!(
+            engine
+                .evaluate_default_formula("d", ColType::Date, &opts, "dateAdd('2026-01-15', -2, 'month')", &leap_clock)
+                .unwrap(),
+            d(2025, 11, 15)
+        );
+        // Clock isolation: second clock on same worker produces 2026-12-31 -> +1 day = 2027-01-01
+        assert_eq!(
+            engine
+                .evaluate_default_formula("d", ColType::Date, &opts, "today()", &nye_clock)
+                .unwrap(),
+            d(2026, 12, 31)
+        );
+        assert_eq!(
+            engine
+                .evaluate_default_formula("d", ColType::Date, &opts, "addDays(today(), 1)", &nye_clock)
+                .unwrap(),
+            d(2027, 1, 1)
+        );
+        // now() returns injected RFC 3339 timestamp; formatDate has no UTC shift
+        assert_eq!(
+            engine
+                .evaluate_default_formula("t", ColType::Text, &opts, "now()", &leap_clock)
+                .unwrap(),
+            CellValue::Text("2024-02-28T23:30:00+08:00".into())
+        );
+        assert_eq!(
+            engine
+                .evaluate_default_formula("t", ColType::Text, &opts, "formatDate(today(), 'YYYYMMDD')", &leap_clock)
+                .unwrap(),
+            CellValue::Text("20240228".into())
+        );
+        // Snake_case compatibility aliases for persisted configs
+        assert_eq!(
+            engine
+                .evaluate_default_formula("d", ColType::Date, &opts, "add_days(today(), 1)", &leap_clock)
+                .unwrap(),
+            d(2024, 2, 29)
+        );
+        assert_eq!(
+            engine
+                .evaluate_default_formula("d", ColType::Date, &opts, "start_of_week()", &leap_clock)
+                .unwrap(),
+            d(2024, 2, 26)
+        );
+        assert_eq!(
+            engine
+                .evaluate_default_formula("d", ColType::Date, &opts, "start_of_month()", &leap_clock)
+                .unwrap(),
+            d(2024, 2, 1)
+        );
+
+        // Formula column directly calling today() / addDays() with deterministic clock
+        let schema = TableSchema {
+            id: 1,
+            name: "milestones".into(),
+            display_name: "Milestones".into(),
+            tree_enabled: false,
+            primary_col_id: Some(1),
+            columns: vec![
+                col(1, "due", ColType::Date),
+                formula_col(2, "next_week", "addDays(today(), 7)"),
+                formula_col(3, "days_left", "daysBetween(today(), row.due)"),
+            ],
+        };
+        let mut snap = TableSnapshot::new(
+            schema,
+            vec![row(
+                1,
+                None,
+                vec![("due", d(2024, 3, 2))],
+            )],
+        );
+        engine
+            .evaluate_snapshot_with_clock(&mut snap, &RefTableIndex::default(), &leap_clock)
+            .unwrap();
+        assert_eq!(
+            snap.computed.get(&(1, 2)),
+            Some(&CellValue::Text("2024-03-06".into()))
+        );
+        assert_eq!(snap.computed.get(&(1, 3)), Some(&CellValue::Integer(3)));
+
+        // Strict coercion & JS implicit-type trap rejection
+        assert!(
+            engine
+                .evaluate_default_formula("d", ColType::Date, &opts, "today() + 7", &leap_clock)
+                .is_err(),
+            "JS string concat `today() + 7` -> '2024-02-287' must be rejected for Date column"
+        );
+        assert!(
+            engine
+                .evaluate_default_formula("d", ColType::Date, &opts, "'2026-02-30'", &leap_clock)
+                .is_err()
+        );
+        assert!(
+            engine
+                .evaluate_default_formula("i", ColType::Integer, &opts, "3.14", &leap_clock)
+                .is_err()
+        );
+        assert_eq!(
+            engine
+                .evaluate_default_formula("i", ColType::Integer, &opts, "year()", &leap_clock)
+                .unwrap(),
+            CellValue::Integer(2024)
+        );
+        assert_eq!(
+            engine
+                .evaluate_default_formula("b", ColType::Boolean, &opts, "weekday() <= 5", &leap_clock)
+                .unwrap(),
+            CellValue::Boolean(true)
+        );
+        assert_eq!(
+            engine
+                .evaluate_default_formula("u", ColType::Url, &opts, "'example.com/' + formatDate(today())", &leap_clock)
+                .unwrap(),
+            CellValue::Text("https://example.com/2024-02-28".into())
+        );
+        assert!(
+            engine
+                .evaluate_default_formula("u", ColType::Url, &opts, "'javascript:alert(1)'", &leap_clock)
+                .is_err()
+        );
+        let sel_opts = ColumnOptions {
+            choices: vec![
+                SelectOption::new("Todo", None),
+                SelectOption::new("Done", None),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            engine
+                .evaluate_default_formula("s", ColType::SingleSelect, &sel_opts, "'Todo'", &leap_clock)
+                .unwrap(),
+            CellValue::Text("Todo".into())
+        );
+        assert!(
+            engine
+                .evaluate_default_formula("s", ColType::SingleSelect, &sel_opts, "'Invalid'", &leap_clock)
+                .is_err()
+        );
+        assert_eq!(
+            engine
+                .evaluate_default_formula("m", ColType::MultiSelect, &sel_opts, "['Todo', 'Done', 'Todo']", &leap_clock)
+                .unwrap(),
+            CellValue::MultiSelect(vec!["Todo".into(), "Done".into()])
+        );
+        assert!(
+            engine
+                .evaluate_default_formula("m", ColType::MultiSelect, &sel_opts, "[123]", &leap_clock)
+                .is_err()
+        );
+        // Forbidden row context rejected statically
+        for forbidden in ["row.title", "children.length", "parent.id", "descendants.length", "ref('a')"] {
+            assert!(
+                engine
+                    .evaluate_default_formula("t", ColType::Text, &opts, forbidden, &leap_clock)
+                    .is_err(),
+                "expected `{forbidden}` to be rejected in default_formula"
+            );
+        }
+        // Infinite loop times out safely and worker remains usable afterwards
+        assert!(
+            engine
+                .evaluate_default_formula("i", ColType::Integer, &opts, "while (true) {}", &leap_clock)
+                .is_err()
+        );
+        assert_eq!(
+            engine
+                .evaluate_default_formula("i", ColType::Integer, &opts, "1 + 2", &leap_clock)
+                .unwrap(),
+            CellValue::Integer(3)
+        );
     }
 }

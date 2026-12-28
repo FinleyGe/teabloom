@@ -96,6 +96,7 @@ impl WorkspaceView {
             DbBackend::Connecting { .. } => {}
             DbBackend::Ready { core, .. } => {
                 let core = core.clone();
+                let schema_c = schema.clone();
                 let target_table = schema.name.clone();
                 let values_c = values.clone();
                 let mut json_map = serde_json::Map::new();
@@ -120,6 +121,9 @@ impl WorkspaceView {
                     let id = item.row_id.ok_or_else(|| {
                         CoreError::ConstraintViolation("create_row returned no row_id".to_string())
                     })?;
+                    if let Some(authoritative) = core.fetch_row_by_id(&schema_c, id).await? {
+                        return Ok::<RowData, CoreError>(authoritative);
+                    }
                     let now = Utc::now();
                     Ok::<RowData, CoreError>(RowData {
                         id,

@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::import_export::{ImportCommitPlan, PasteCommitPlan};
 use crate::model::{
-    ActorSource, AuditContext, BatchRowOp, CellValue, ChildDeletePolicy, ColumnUpdatePatch,
-    NewColumnDef, NewTableDef, PageLayout, RowAuditEntry, RowData, RowId, TableSchema,
-    TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink,
+    ActorSource, AuditContext, BatchRowOp, CellValue, ChildDeletePolicy, ColType, ColumnOptions,
+    ColumnUpdatePatch, NewColumnDef, NewTableDef, PageLayout, RowAuditEntry, RowData, RowId,
+    TableSchema, TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink,
 };
 use crate::realtime::RealtimeEvent;
 use crate::store::StoreKind;
@@ -483,6 +483,10 @@ pub struct CreateRowRequest {
     pub sort_order: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit: Option<AuditContext>,
+    /// Optional client local calendar date (`"YYYY-MM-DD"`) so server-side `today()` matches the
+    /// caller's local calendar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_date: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -578,6 +582,9 @@ pub struct BatchWriteRowsRequest {
     pub ops: Vec<BatchRowOp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_override: Option<AuditContext>,
+    /// Optional client local calendar date (`"YYYY-MM-DD"`) for `today()` evaluation on `Create` ops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_date: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -585,6 +592,9 @@ pub struct ImportRowsAtomicRequest {
     pub plan: ImportCommitPlan,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_override: Option<AuditContext>,
+    /// Optional client local calendar date (`"YYYY-MM-DD"`) for `default_formula` evaluation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_date: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -600,6 +610,9 @@ pub struct PasteRowsAtomicRequest {
     pub plan: PasteCommitPlan,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_override: Option<AuditContext>,
+    /// Optional client local calendar date (`"YYYY-MM-DD"`) for `default_formula` evaluation on inserts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_date: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -643,6 +656,25 @@ pub struct PreviewFormulaRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PreviewFormulaResponse {
     pub samples: Vec<(RowId, CellValue)>,
+}
+
+/// Request body for `POST /api/v1/tables/{table}/formulas/preview-default`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreviewDefaultFormulaRequest {
+    pub col_name: String,
+    pub col_type: ColType,
+    pub formula_expr: String,
+    #[serde(default)]
+    pub options: ColumnOptions,
+    /// Optional client local calendar date (`"YYYY-MM-DD"`) so `today()` matches the caller's calendar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_date: Option<String>,
+}
+
+/// Response body for `POST /api/v1/tables/{table}/formulas/preview-default`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreviewDefaultFormulaResponse {
+    pub value: CellValue,
 }
 
 // ===========================================================================
@@ -1145,6 +1177,7 @@ mod tests {
             parent_id: Some(1),
             sort_order: 1500.0,
             audit: Some(AuditContext::desktop_with_actor(Some("Finley"))),
+            local_date: Some("2026-12-28".into()),
         };
         assert_eq!(
             serde_json::from_str::<CreateRowRequest>(&serde_json::to_string(&create_row).unwrap())
@@ -1176,6 +1209,7 @@ mod tests {
                 }],
             },
             audit_override: Some(AuditContext::desktop()),
+            local_date: None,
         };
         assert_eq!(
             serde_json::from_str::<ImportRowsAtomicRequest>(
@@ -1203,6 +1237,7 @@ mod tests {
                 target_cell_count: 4,
             },
             audit_override: None,
+            local_date: Some("2026-12-28".into()),
         };
         assert_eq!(
             serde_json::from_str::<PasteRowsAtomicRequest>(
