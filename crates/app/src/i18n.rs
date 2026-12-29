@@ -2231,6 +2231,32 @@ impl Locale {
         }
     }
 
+    pub fn trigger_preview_sample_row(self, row_num: usize, pairs: &str) -> String {
+        match self {
+            Self::En => {
+                if pairs.is_empty() {
+                    format!("Based on sample row #{row_num}")
+                } else {
+                    format!("Based on sample row #{row_num}: {pairs}")
+                }
+            }
+            Self::ZhCn => {
+                if pairs.is_empty() {
+                    format!("基于样本行 #{row_num}")
+                } else {
+                    format!("基于样本行 #{row_num}：{pairs}")
+                }
+            }
+        }
+    }
+
+    pub fn trigger_preview_sample_empty(self) -> &'static str {
+        self.pick(
+            "Based on empty sample row (no rows yet)",
+            "基于空样本行（表暂无数据）",
+        )
+    }
+
     pub fn trigger_preview_keep_empty(self) -> &'static str {
         self.pick("Keep existing (empty)", "保留原值（空）")
     }

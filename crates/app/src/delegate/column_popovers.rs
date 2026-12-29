@@ -17,6 +17,7 @@ use teabloom_core::{
     ColType, StyleConditionOp, StyleTarget, supports_default_formula, supports_trigger_formula,
 };
 
+use crate::formula_autocomplete::FormulaAutocompleteState;
 use crate::i18n::{Locale, current_locale};
 use crate::sheets::{
     ADDABLE_COL_TYPES, DefaultValueMode, EditColumnTab, PHYSICAL_COL_TYPES, col_type_label,
@@ -178,7 +179,7 @@ fn render_default_value_section(
     col_type: ColType,
     default_mode: DefaultValueMode,
     default_value_input: &Entity<InputState>,
-    default_formula_input: &Entity<InputState>,
+    default_formula_ac: &Entity<FormulaAutocompleteState>,
     formula_preview: Option<Result<String, String>>,
     locale: Locale,
     is_dark: bool,
@@ -284,12 +285,7 @@ fn render_default_value_section(
     if effective_mode == DefaultValueMode::Fixed {
         container = container.child(Input::new(default_value_input).small());
     } else {
-        container = container.child(
-            div()
-                .w_full()
-                .font_family(theme.mono_font_family.clone())
-                .child(Input::new(default_formula_input).small()),
-        );
+        container = container.child(default_formula_ac.clone());
 
         if col_type == ColType::Date {
             let presets: [(&str, &'static str); 4] = [
@@ -357,11 +353,12 @@ fn render_default_value_section(
 #[allow(clippy::too_many_arguments)]
 fn render_trigger_formula_section(
     id_prefix: &'static str,
-    trigger_formula_input: &Entity<InputState>,
+    trigger_formula_ac: &Entity<FormulaAutocompleteState>,
     watch_columns: &[String],
     available_watch_cols: &[(String, String)],
     trigger_on_create: bool,
     trigger_preview: Option<Result<String, String>>,
+    trigger_preview_context: Option<String>,
     trigger_ref_issues: &[teabloom_core::TriggerColumnRefIssue],
     dynamic_presets: &[crate::sheets::DynamicTriggerPreset],
     show_trigger_help: bool,
@@ -581,13 +578,8 @@ fn render_trigger_formula_section(
             })),
     );
 
-    // Formula input (monospace)
-    container = container.child(
-        div()
-            .w_full()
-            .font_family(theme.mono_font_family.clone())
-            .child(Input::new(trigger_formula_input).small()),
-    );
+    // Formula input (monospace + context-aware autocomplete)
+    container = container.child(trigger_formula_ac.clone());
 
     // Dynamic schema-aware preset chips
     if !dynamic_presets.is_empty() {
@@ -684,7 +676,7 @@ fn render_trigger_formula_section(
         }
     }
 
-    // Live preview / error line
+    // Live preview / error line + AC-12 sample row context
     if let Some(preview_res) = trigger_preview {
         match preview_res {
             Ok(val) => {
@@ -710,6 +702,17 @@ fn render_trigger_formula_section(
                 );
             }
         }
+        if let Some(sample_ctx) = trigger_preview_context {
+            container = container.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(px(10.5))
+                    .text_color(theme.muted_foreground)
+                    .child(sample_ctx),
+            );
+        }
     }
 
     container.into_any_element()
@@ -728,12 +731,13 @@ pub(super) fn render_quick_add_col_popover(
         unit_input,
         default_mode,
         default_value_input,
-        default_formula_input,
+        default_formula_ac,
         formula_preview,
-        trigger_formula_input,
+        trigger_formula_ac,
         trigger_watch_columns,
         trigger_on_create,
         trigger_preview,
+        trigger_preview_context,
         trigger_ref_issues,
         show_trigger_help,
         dynamic_presets,
@@ -756,12 +760,13 @@ pub(super) fn render_quick_add_col_popover(
             form.unit_input.clone(),
             form.default_mode,
             form.default_value_input.clone(),
-            form.default_formula_input.clone(),
+            form.default_formula_ac.clone(),
             form.default_formula_preview.clone(),
-            form.trigger_formula_input.clone(),
+            form.trigger_formula_ac.clone(),
             form.trigger_watch_columns.clone(),
             form.trigger_on_create,
             form.trigger_formula_preview.clone(),
+            form.trigger_preview_context.clone(),
             form.trigger_ref_issues.clone(),
             form.show_trigger_help,
             ws_ref.dynamic_trigger_presets_for_quick_add(cx),
@@ -807,7 +812,7 @@ pub(super) fn render_quick_add_col_popover(
             cur_type,
             default_mode,
             &default_value_input,
-            &default_formula_input,
+            &default_formula_ac,
             formula_preview,
             locale,
             is_dark,
@@ -838,11 +843,12 @@ pub(super) fn render_quick_add_col_popover(
     let trigger_section = if supports_trigger_formula(cur_type) {
         Some(render_trigger_formula_section(
             "qac-trg",
-            &trigger_formula_input,
+            &trigger_formula_ac,
             &trigger_watch_columns,
             &available_watch_cols,
             trigger_on_create,
             trigger_preview,
+            trigger_preview_context,
             &trigger_ref_issues,
             &dynamic_presets,
             show_trigger_help,
@@ -1127,12 +1133,13 @@ pub(super) fn render_edit_col_popover(
         unit_input,
         default_mode,
         default_value_input,
-        default_formula_input,
+        default_formula_ac,
         formula_preview,
-        trigger_formula_input,
+        trigger_formula_ac,
         trigger_watch_columns,
         trigger_on_create,
         trigger_preview,
+        trigger_preview_context,
         trigger_ref_issues,
         show_trigger_help,
         dynamic_presets,
@@ -1170,12 +1177,13 @@ pub(super) fn render_edit_col_popover(
             form.unit_input.clone(),
             form.default_mode,
             form.default_value_input.clone(),
-            form.default_formula_input.clone(),
+            form.default_formula_ac.clone(),
             form.default_formula_preview.clone(),
-            form.trigger_formula_input.clone(),
+            form.trigger_formula_ac.clone(),
             form.trigger_watch_columns.clone(),
             form.trigger_on_create,
             form.trigger_formula_preview.clone(),
+            form.trigger_preview_context.clone(),
             form.trigger_ref_issues.clone(),
             form.show_trigger_help,
             ws_ref.dynamic_trigger_presets_for_edit_col(cx),
@@ -1455,7 +1463,7 @@ pub(super) fn render_edit_col_popover(
                         cur_type,
                         default_mode,
                         &default_value_input,
-                        &default_formula_input,
+                        &default_formula_ac,
                         formula_preview,
                         locale,
                         is_dark,
@@ -1483,11 +1491,12 @@ pub(super) fn render_edit_col_popover(
                     let ws_trg_fix = ws.clone();
                     el.child(render_trigger_formula_section(
                         "ec-trg",
-                        &trigger_formula_input,
+                        &trigger_formula_ac,
                         &trigger_watch_columns,
                         &available_watch_cols,
                         trigger_on_create,
                         trigger_preview,
+                        trigger_preview_context,
                         &trigger_ref_issues,
                         &dynamic_presets,
                         show_trigger_help,

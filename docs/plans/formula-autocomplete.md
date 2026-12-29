@@ -1,6 +1,6 @@
 # Formula Autocomplete — Core Contract & `InputState` Research
 
-> Status: Core layer & UI capability research completed on branch `feat/formula-autocomplete`. App popover UI deferred to the follow-up iteration.
+> Status: Core layer, CTO core polish, App formula autocomplete popover (AC-F4~F8), and AC-11~14 UX polish completed on branch `feat/formula-autocomplete`.
 
 ---
 

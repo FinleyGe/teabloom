@@ -125,7 +125,11 @@ impl WorkspaceView {
     fn sample_physical_row_for_trigger_preview(
         &self,
         cx: &gpui_kit::App,
-    ) -> (teabloom_core::TableSchema, std::collections::BTreeMap<String, CellValue>) {
+    ) -> (
+        teabloom_core::TableSchema,
+        Option<usize>,
+        std::collections::BTreeMap<String, CellValue>,
+    ) {
         let snap = &self.table_state.read(cx).delegate().snapshot;
         let mut row_map = std::collections::BTreeMap::new();
         let first_row = snap
@@ -134,6 +138,7 @@ impl WorkspaceView {
             .first()
             .and_then(|vr| snap.row(vr.row_id))
             .or_else(|| snap.rows.values().next());
+        let sample_row_num = first_row.map(|_| 1usize);
         for col in &snap.schema.columns {
             if col.is_virtual() {
                 continue;
@@ -143,7 +148,7 @@ impl WorkspaceView {
                 .unwrap_or(CellValue::Null);
             row_map.insert(col.name.clone(), val);
         }
-        (snap.schema.clone(), row_map)
+        (snap.schema.clone(), sample_row_num, row_map)
     }
 
     pub fn close_quick_add_column(&mut self, cx: &mut Context<Self>) {
@@ -265,6 +270,7 @@ impl WorkspaceView {
         if let Some(form) = &mut self.quick_add_col_popover {
             form.default_mode = DefaultValueMode::Formula;
             form.error = None;
+            form.default_formula_ac.update(cx, |ac, cx| ac.close(cx));
             form.default_formula_input.update(cx, |input, cx| {
                 input.set_value(expr, window, cx);
             });
@@ -333,6 +339,7 @@ impl WorkspaceView {
         if let Some(form) = &mut self.edit_col_popover {
             form.default_mode = DefaultValueMode::Formula;
             form.error = None;
+            form.default_formula_ac.update(cx, |ac, cx| ac.close(cx));
             form.default_formula_input.update(cx, |input, cx| {
                 input.set_value(expr, window, cx);
             });
@@ -495,6 +502,7 @@ impl WorkspaceView {
             }
             form.trigger_on_create = trigger_on_create;
             form.error = None;
+            form.trigger_formula_ac.update(cx, |ac, cx| ac.close(cx));
             form.trigger_formula_input.update(cx, |input, cx| {
                 input.set_value(expr, window, cx);
             });
@@ -519,14 +527,12 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if let Some(form) = &mut self.quick_add_col_popover {
-            let current = form.trigger_formula_input.read(cx).value().to_string();
-            let next = if current.trim().is_empty() {
-                snippet.to_string()
-            } else {
-                format!("{current}{snippet}")
-            };
+            form.trigger_formula_ac.update(cx, |ac, cx| {
+                ac.suppress_next_change();
+                ac.close(cx);
+            });
             form.trigger_formula_input.update(cx, |input, cx| {
-                input.set_value(next, window, cx);
+                input.replace(snippet.to_string(), window, cx);
                 input.focus(window, cx);
             });
             self.refresh_quick_add_trigger_formula_preview(false, window, cx);
@@ -546,6 +552,7 @@ impl WorkspaceView {
         if let Some(form) = &mut self.quick_add_col_popover {
             let current = form.trigger_formula_input.read(cx).value().to_string();
             let fixed = crate::sheets::replace_trigger_column_ref(&current, root, wrong, correct);
+            form.trigger_formula_ac.update(cx, |ac, cx| ac.close(cx));
             form.trigger_formula_input.update(cx, |input, cx| {
                 input.set_value(fixed, window, cx);
             });
@@ -609,6 +616,7 @@ impl WorkspaceView {
             }
             form.trigger_on_create = trigger_on_create;
             form.error = None;
+            form.trigger_formula_ac.update(cx, |ac, cx| ac.close(cx));
             form.trigger_formula_input.update(cx, |input, cx| {
                 input.set_value(expr, window, cx);
             });
@@ -633,14 +641,12 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if let Some(form) = &mut self.edit_col_popover {
-            let current = form.trigger_formula_input.read(cx).value().to_string();
-            let next = if current.trim().is_empty() {
-                snippet.to_string()
-            } else {
-                format!("{current}{snippet}")
-            };
+            form.trigger_formula_ac.update(cx, |ac, cx| {
+                ac.suppress_next_change();
+                ac.close(cx);
+            });
             form.trigger_formula_input.update(cx, |input, cx| {
-                input.set_value(next, window, cx);
+                input.replace(snippet.to_string(), window, cx);
                 input.focus(window, cx);
             });
             self.refresh_edit_col_trigger_formula_preview(false, window, cx);
@@ -660,6 +666,7 @@ impl WorkspaceView {
         if let Some(form) = &mut self.edit_col_popover {
             let current = form.trigger_formula_input.read(cx).value().to_string();
             let fixed = crate::sheets::replace_trigger_column_ref(&current, root, wrong, correct);
+            form.trigger_formula_ac.update(cx, |ac, cx| ac.close(cx));
             form.trigger_formula_input.update(cx, |input, cx| {
                 input.set_value(fixed, window, cx);
             });
@@ -675,7 +682,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (schema, sample_row) = self.sample_physical_row_for_trigger_preview(cx);
+        let (schema, sample_row_num, sample_row) = self.sample_physical_row_for_trigger_preview(cx);
         let locale = current_locale(cx);
         let Some(form) = &mut self.quick_add_col_popover else {
             return;
@@ -688,9 +695,18 @@ impl WorkspaceView {
         let mut known_cols = teabloom_core::trigger_addressable_column_names(&schema);
         let Some(req) = form.build_trigger_formula_preview_request(&sample_row, cx) else {
             form.trigger_formula_preview = None;
+            form.trigger_preview_context = None;
             form.trigger_ref_issues.clear();
             return;
         };
+        form.trigger_preview_context = Some(crate::sheets::format_trigger_preview_sample_context(
+            &schema,
+            sample_row_num,
+            &sample_row,
+            &form.trigger_watch_columns,
+            &raw_expr,
+            locale,
+        ));
         if !known_cols.contains(&req.col_name) {
             known_cols.push(req.col_name.clone());
         }
@@ -762,7 +778,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (schema, sample_row) = self.sample_physical_row_for_trigger_preview(cx);
+        let (schema, sample_row_num, sample_row) = self.sample_physical_row_for_trigger_preview(cx);
         let locale = current_locale(cx);
         let Some(form) = &mut self.edit_col_popover else {
             return;
@@ -775,9 +791,18 @@ impl WorkspaceView {
         let known_cols = teabloom_core::trigger_addressable_column_names(&schema);
         let Some(req) = form.build_trigger_formula_preview_request(&sample_row, cx) else {
             form.trigger_formula_preview = None;
+            form.trigger_preview_context = None;
             form.trigger_ref_issues.clear();
             return;
         };
+        form.trigger_preview_context = Some(crate::sheets::format_trigger_preview_sample_context(
+            &schema,
+            sample_row_num,
+            &sample_row,
+            &form.trigger_watch_columns,
+            &raw_expr,
+            locale,
+        ));
         form.trigger_ref_issues =
             teabloom_core::diagnose_trigger_column_refs(&raw_expr, &known_cols);
 
@@ -1166,6 +1191,23 @@ impl WorkspaceView {
             .or_else(|| self.tables.first())
             .map(|t| t.name.clone());
         let mut form = QuickAddColumnForm::new(default_ref, window, cx);
+        let weak_table = self.table_state.downgrade();
+        form.default_formula_ac.update(cx, |ac, _| {
+            let wt = weak_table.clone();
+            ac.set_columns_provider(move |cx| {
+                wt.upgrade()
+                    .map(|t| t.read(cx).delegate().snapshot.schema.columns.clone())
+                    .unwrap_or_default()
+            });
+        });
+        form.trigger_formula_ac.update(cx, |ac, _| {
+            let wt = weak_table.clone();
+            ac.set_columns_provider(move |cx| {
+                wt.upgrade()
+                    .map(|t| t.read(cx).delegate().snapshot.schema.columns.clone())
+                    .unwrap_or_default()
+            });
+        });
         for input in [
             &form.display_name_input,
             &form.choices_input,
@@ -1250,6 +1292,23 @@ impl WorkspaceView {
             .or_else(|| self.tables.first())
             .map(|t| t.name.clone());
         let mut form = EditColumnForm::from_schema(&col, default_ref, initial_tab, window, cx);
+        let weak_table = self.table_state.downgrade();
+        form.default_formula_ac.update(cx, |ac, _| {
+            let wt = weak_table.clone();
+            ac.set_columns_provider(move |cx| {
+                wt.upgrade()
+                    .map(|t| t.read(cx).delegate().snapshot.schema.columns.clone())
+                    .unwrap_or_default()
+            });
+        });
+        form.trigger_formula_ac.update(cx, |ac, _| {
+            let wt = weak_table.clone();
+            ac.set_columns_provider(move |cx| {
+                wt.upgrade()
+                    .map(|t| t.read(cx).delegate().snapshot.schema.columns.clone())
+                    .unwrap_or_default()
+            });
+        });
         for input in [
             &form.display_name_input,
             &form.unit_input,

@@ -18,6 +18,7 @@ use gpui_kit::{
 use teabloom_core::{CellValue, RowId};
 
 use crate::delegate::format_formula_display;
+use crate::formula_autocomplete::FormulaAutocompleteState;
 use crate::i18n::{Locale, current_locale, format_usize};
 use crate::theme;
 use crate::widgets::{WidgetFactory, WidgetHostContext};
@@ -42,6 +43,7 @@ pub struct SummaryBarPanel {
     display_name_input: Entity<InputState>,
     unit_input: Entity<InputState>,
     expr_input: Entity<InputState>,
+    expr_ac: Entity<FormulaAutocompleteState>,
     cached_locale: Locale,
     feedback: Option<FormulaFeedback>,
     _subscriptions: Vec<Subscription>,
@@ -58,6 +60,21 @@ impl SummaryBarPanel {
             cx.new(|cx| InputState::new(window, cx).placeholder(locale.formula_unit_placeholder()));
         let expr_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(locale.formula_expr_placeholder()));
+        let weak_table = host.table_state.downgrade();
+        let expr_ac = cx.new(|cx| {
+            FormulaAutocompleteState::new(
+                expr_input.clone(),
+                teabloom_core::FormulaAutocompleteContext::Summary,
+                move |cx| {
+                    weak_table
+                        .upgrade()
+                        .map(|t| t.read(cx).delegate().snapshot.schema.columns.clone())
+                        .unwrap_or_default()
+                },
+                window,
+                cx,
+            )
+        });
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.observe(&host.table_state, |_, _, cx| {
@@ -79,6 +96,7 @@ impl SummaryBarPanel {
             display_name_input,
             unit_input,
             expr_input,
+            expr_ac,
             cached_locale: locale,
             feedback: None,
             _subscriptions: subscriptions,
@@ -120,6 +138,7 @@ impl SummaryBarPanel {
             .update(cx, |s, cx| s.set_value(display_name, window, cx));
         self.unit_input
             .update(cx, |s, cx| s.set_value(unit, window, cx));
+        self.expr_ac.update(cx, |ac, cx| ac.close(cx));
         self.expr_input
             .update(cx, |s, cx| s.set_value(expr, window, cx));
         self.feedback = None;
@@ -595,7 +614,7 @@ impl Render for SummaryBarPanel {
                                     .text_color(theme.muted_foreground)
                                     .child(locale.formula_expr_label()),
                             )
-                            .child(Input::new(&self.expr_input).small()),
+                            .child(self.expr_ac.clone()),
                     )
                     .child(
                         h_flex()

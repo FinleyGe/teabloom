@@ -2148,18 +2148,24 @@ fn is_root_not_chained(tokens: &[SpannedJsToken], root_idx: usize) -> bool {
     root_idx == 0 || tokens[root_idx - 1].kind != JsToken::Dot
 }
 
-/// Extract `(root, col_name)` if `tokens` ends with a column access followed by `==`/`===`/`!=`/`!==`.
-/// Supports `row.col ==`, `row?.col ===`, `row["col"] !=`, `row?.['col'] !==`, and same for `old`/`parent`.
-fn extract_comparison_column_before_quote(
+/// Kind of quote-enclosed option completion context discovered immediately before an
+/// unclosed `'...'` or `"..."` string literal.
+enum SelectQuoteMatch {
+    /// `row.col == "..."`, `row["col"] !== '...'`, `old?.col === "..."`, etc.
+    /// Applies to both `SingleSelect` and `MultiSelect` columns.
+    Comparison(String),
+    /// `row.tags.includes("...")`, `row.tags?.includes('...')`, `(row.tags ?? []).includes("...")`, etc.
+    /// Applies to `MultiSelect` columns.
+    MultiSelectIncludes(String),
+}
+
+/// Extract the column name if `tokens[..expr_end]` ends with a valid `<root>.<col>`,
+/// `<root>["<col>"]`, or `<root>?.["<col>"]` member access for `ctx`.
+fn extract_column_access_ending_at(
     tokens: &[SpannedJsToken],
+    expr_end: usize,
     ctx: FormulaAutocompleteContext,
 ) -> Option<String> {
-    let len = tokens.len();
-    if len < 4 || tokens[len - 1].kind != JsToken::EqOp {
-        return None;
-    }
-    let expr_end = len - 1; // exclusive index of the LHS expression
-
     // Pattern 1: `<root> . <ident>` (3 tokens)
     if expr_end >= 3
         && let JsToken::Ident(root) = &tokens[expr_end - 3].kind
@@ -2194,6 +2200,53 @@ fn extract_comparison_column_before_quote(
         && is_root_not_chained(tokens, expr_end - 5)
     {
         return Some(col_name.clone());
+    }
+
+    None
+}
+
+/// Extract column context if `tokens` ends with:
+/// - a column access followed by `==`/`===`/`!=`/`!==` (e.g. `row.col ==`, `row?.col ===`,
+///   `row["col"] !=`, `old?.['col'] !==`), OR
+/// - a MultiSelect `.includes(` / `?.includes(` call (e.g. `row.tags.includes(`,
+///   `row.tags?.includes(`, `row["my-tags"].includes(`, `(row.tags ?? []).includes(`).
+fn extract_comparison_column_before_quote(
+    tokens: &[SpannedJsToken],
+    ctx: FormulaAutocompleteContext,
+) -> Option<SelectQuoteMatch> {
+    let len = tokens.len();
+
+    // Case 1: `<col_access> ==/===/!=/!==`
+    if len >= 4 && tokens[len - 1].kind == JsToken::EqOp {
+        return extract_column_access_ending_at(tokens, len - 1, ctx)
+            .map(SelectQuoteMatch::Comparison);
+    }
+
+    // Case 2: `<col_access>.includes(` or `<col_access>?.includes(` or `(<col_access> ?? []).includes(`
+    if len >= 6
+        && tokens[len - 1].kind == JsToken::LParen
+        && matches!(&tokens[len - 2].kind, JsToken::Ident(m) if m == "includes")
+        && tokens[len - 3].kind == JsToken::Dot
+    {
+        let receiver_end = len - 3;
+        if let Some(col_name) = extract_column_access_ending_at(tokens, receiver_end, ctx) {
+            return Some(SelectQuoteMatch::MultiSelectIncludes(col_name));
+        }
+
+        // Pattern: `(<col_access> ?? []).includes(` or `(<col_access> || []).includes(`
+        // Token tail before `.includes(`: `Other`, `Other`, `LBracket`, `RBracket`, `RParen` (5 tokens)
+        if receiver_end >= 9
+            && tokens[receiver_end - 1].kind == JsToken::RParen
+            && tokens[receiver_end - 2].kind == JsToken::RBracket
+            && tokens[receiver_end - 3].kind == JsToken::LBracket
+            && tokens[receiver_end - 4].kind == JsToken::Other
+            && tokens[receiver_end - 5].kind == JsToken::Other
+        {
+            let col_end = receiver_end - 5;
+            if let Some(col_name) = extract_column_access_ending_at(tokens, col_end, ctx) {
+                return Some(SelectQuoteMatch::MultiSelectIncludes(col_name));
+            }
+        }
     }
 
     None
@@ -2433,21 +2486,30 @@ pub fn formula_autocomplete_for_columns(
             content_start,
             content,
         } => {
-            // Only single/double quotes immediately after `row.<col> ==/===/!=/!==` complete options.
+            // Only single/double quotes immediately after `row.<col> ==/===/!=/!==`
+            // or MultiSelect `row.<col>.includes(` complete select options.
             if quote != b'\'' && quote != b'"' {
                 return Vec::new();
             }
-            let Some(col_name) = extract_comparison_column_before_quote(&scan.tokens, ctx) else {
+            let Some(quote_match) = extract_comparison_column_before_quote(&scan.tokens, ctx)
+            else {
                 return Vec::new();
+            };
+            let (col_name, multiselect_only) = match quote_match {
+                SelectQuoteMatch::Comparison(name) => (name, false),
+                SelectQuoteMatch::MultiSelectIncludes(name) => (name, true),
             };
             let Some(col) = columns.iter().find(|c| {
                 c.name == col_name && (ctx.allows_virtual_columns() || !c.is_virtual())
             }) else {
                 return Vec::new();
             };
-            if !matches!(col.col_type, ColType::SingleSelect | ColType::MultiSelect)
-                || col.options.choices.is_empty()
-            {
+            let type_ok = if multiselect_only {
+                col.col_type == ColType::MultiSelect
+            } else {
+                matches!(col.col_type, ColType::SingleSelect | ColType::MultiSelect)
+            };
+            if !type_ok || col.options.choices.is_empty() {
                 return Vec::new();
             }
             let quote_char = quote as char;
@@ -7449,5 +7511,191 @@ mod autocomplete_tests {
                 .iter()
                 .any(|i| i.insert_text == "today()")
         );
+    }
+
+    #[test]
+    fn autocomplete_multiselect_includes_option_values() {
+        let mut schema = autocomplete_test_schema();
+        // Add a non-JS-identifier MultiSelect column to test bracket + `.includes(`
+        schema.columns.push(ColumnSchema {
+            id: 20,
+            table_id: 1,
+            name: "my-labels".to_string(),
+            display_name: "自定义标签".to_string(),
+            col_type: ColType::MultiSelect,
+            is_formula: false,
+            formula_expr: None,
+            formula_version: 0,
+            options: ColumnOptions {
+                choices: vec![
+                    SelectOption::new("Frontend", None),
+                    SelectOption::new("Backend", None),
+                    SelectOption::new("Q&A", None),
+                ],
+                ..Default::default()
+            },
+            width_px: 140.0,
+            position: 20,
+        });
+
+        // Double & single quotes with `.includes(` and optional chaining `?.includes(`
+        for before in [
+            r#"row.tags.includes(""#,
+            "row.tags.includes('",
+            r#"row.tags?.includes(""#,
+            "row?.tags?.includes('",
+            r#"(row.tags ?? []).includes(""#,
+            "(row.tags || []).includes('",
+        ] {
+            let items = formula_autocomplete_candidates(
+                &schema,
+                FormulaAutocompleteContext::Trigger,
+                before,
+            );
+            let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+            assert_eq!(
+                labels,
+                vec!["Urgent", "Backend", "Frontend"],
+                "unexpected candidates for `{before}`"
+            );
+            assert!(items.iter().all(|i| i.kind == FormulaCompletionKind::SelectOption));
+        }
+
+        // Fuzzy filter inside `.includes(...)`
+        let fuzzy = formula_autocomplete_candidates(
+            &schema,
+            FormulaAutocompleteContext::Formula,
+            r#"row.tags.includes("ba"#,
+        );
+        assert_eq!(fuzzy.len(), 1);
+        assert_eq!(fuzzy[0].insert_text, "Backend");
+        assert_eq!(
+            format!("{}{}\")", &r#"row.tags.includes("ba"#[..fuzzy[0].replace_start], fuzzy[0].insert_text),
+            r#"row.tags.includes("Backend")"#
+        );
+
+        // Bracket-notation MultiSelect column with `.includes(` and `?.includes(`
+        for before in [
+            r#"row["my-labels"].includes(""#,
+            r#"row?.["my-labels"]?.includes('"#,
+        ] {
+            let items = formula_autocomplete_candidates(
+                &schema,
+                FormulaAutocompleteContext::Trigger,
+                before,
+            );
+            let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+            assert_eq!(labels, vec!["Frontend", "Backend", "Q&A"]);
+        }
+
+        // Context isolation: `old.tags.includes("` works in Trigger, rejected in Formula/Default;
+        // `parent.tags.includes("` works in Formula/Summary, rejected in Trigger/Unit
+        assert!(!formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Trigger, r#"old.tags.includes(""#).is_empty());
+        assert!(formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Formula, r#"old.tags.includes(""#).is_empty());
+        assert!(formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Default, r#"row.tags.includes(""#).is_empty());
+        assert!(!formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Formula, r#"parent.tags.includes(""#).is_empty());
+        assert!(!formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Summary, r#"parent.tags.includes(""#).is_empty());
+        assert!(formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Trigger, r#"parent.tags.includes(""#).is_empty());
+        assert!(formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Unit, r#"parent.tags.includes(""#).is_empty());
+
+        // Non-MultiSelect columns (SingleSelect/Text), chained roots, second argument, or closed quotes must NOT trigger
+        for no_popup in [
+            r#"row.status.includes(""#,
+            r#"row.title.includes(""#,
+            r#"foo.row.tags.includes(""#,
+            r#"row.tags.includes("Urgent", ""#,
+            r#"row.tags.includes("Urgent")"#,
+            "row.tags.includes(`",
+        ] {
+            assert!(
+                formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Trigger, no_popup).is_empty(),
+                "expected no popup for `{no_popup}`"
+            );
+        }
+    }
+
+    #[test]
+    fn autocomplete_and_trigger_helper_catalogs_are_consistent() {
+        use std::collections::BTreeSet;
+
+        // 1. AUTOCOMPLETE_SANDBOX_FUNCTIONS has unique names
+        let mut ac_all = BTreeSet::new();
+        let mut ac_non_agg = BTreeSet::new();
+        for spec in AUTOCOMPLETE_SANDBOX_FUNCTIONS {
+            assert!(
+                ac_all.insert(spec.name),
+                "duplicate function `{}` in AUTOCOMPLETE_SANDBOX_FUNCTIONS",
+                spec.name
+            );
+            if !spec.aggregate_only {
+                ac_non_agg.insert(spec.name);
+            }
+        }
+
+        // 2. Every function referenced by TRIGGER_FORMULA_HELPERS (signatures & snippets)
+        // must exist in non-aggregate AUTOCOMPLETE_SANDBOX_FUNCTIONS (no aggregate leak).
+        let mut trigger_fns = BTreeSet::new();
+        for helper in TRIGGER_FORMULA_HELPERS {
+            for part in helper.signature.split('/') {
+                let fn_name = part
+                    .trim()
+                    .split('(')
+                    .next()
+                    .expect("signature must contain `(`")
+                    .trim();
+                assert!(
+                    ac_non_agg.contains(fn_name),
+                    "TRIGGER_FORMULA_HELPERS signature `{}` references `{fn_name}`, missing from non-aggregate AUTOCOMPLETE_SANDBOX_FUNCTIONS",
+                    helper.signature
+                );
+                trigger_fns.insert(fn_name);
+            }
+            let snippet_fn = helper
+                .snippet
+                .trim()
+                .split('(')
+                .next()
+                .expect("snippet must contain `(`")
+                .trim();
+            assert!(
+                ac_non_agg.contains(snippet_fn),
+                "TRIGGER_FORMULA_HELPERS snippet `{}` references `{snippet_fn}`, missing from non-aggregate AUTOCOMPLETE_SANDBOX_FUNCTIONS",
+                helper.snippet
+            );
+        }
+        assert!(!trigger_fns.is_empty());
+
+        // 3. Under `native`, verify exact 1-to-1 parity between AUTOCOMPLETE_SANDBOX_FUNCTIONS
+        // and the public (non-`__`) top-level `function <name>(` set defined in HELPER_PRELUDE.
+        #[cfg(feature = "native")]
+        {
+            let mut prelude_public_fns = BTreeSet::new();
+            for line in HELPER_PRELUDE.lines() {
+                let trimmed = line.trim_start();
+                if let Some(rest) = trimmed.strip_prefix("function ") {
+                    let name = rest
+                        .split('(')
+                        .next()
+                        .expect("function declaration must contain `(`")
+                        .trim();
+                    if !name.is_empty() && !name.starts_with("__") {
+                        assert!(
+                            prelude_public_fns.insert(name),
+                            "duplicate public function `{name}` in HELPER_PRELUDE"
+                        );
+                    }
+                }
+            }
+            assert_eq!(
+                ac_all, prelude_public_fns,
+                "AUTOCOMPLETE_SANDBOX_FUNCTIONS must stay strictly in sync with HELPER_PRELUDE public functions"
+            );
+            for fn_name in &trigger_fns {
+                assert!(
+                    prelude_public_fns.contains(fn_name),
+                    "TRIGGER_FORMULA_HELPERS function `{fn_name}` missing from HELPER_PRELUDE"
+                );
+            }
+        }
     }
 }

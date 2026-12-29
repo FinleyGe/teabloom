@@ -1,6 +1,7 @@
 mod command_palette;
 mod date_picker;
 mod delegate;
+mod formula_autocomplete;
 mod i18n;
 #[cfg(not(target_family = "wasm"))]
 mod macos_icon;

@@ -12,6 +12,7 @@ use teabloom_core::{
 };
 
 use crate::date_picker::DatePickerState;
+use crate::formula_autocomplete::FormulaAutocompleteState;
 use crate::i18n::{Locale, current_locale};
 use crate::markdown_editor::TeabloomMarkdownEditor;
 
@@ -619,12 +620,15 @@ pub struct QuickAddColumnForm {
     pub default_mode: DefaultValueMode,
     pub default_value_input: Entity<InputState>,
     pub default_formula_input: Entity<InputState>,
+    pub default_formula_ac: Entity<FormulaAutocompleteState>,
     pub default_formula_preview: Option<Result<String, String>>,
     pub default_formula_preview_seq: u64,
     pub trigger_formula_input: Entity<InputState>,
+    pub trigger_formula_ac: Entity<FormulaAutocompleteState>,
     pub trigger_watch_columns: Vec<String>,
     pub trigger_on_create: bool,
     pub trigger_formula_preview: Option<Result<String, String>>,
+    pub trigger_preview_context: Option<String>,
     pub trigger_formula_preview_seq: u64,
     pub trigger_formula_preview_task: Option<Task<()>>,
     pub trigger_ref_issues: Vec<teabloom_core::TriggerColumnRefIssue>,
@@ -654,8 +658,26 @@ impl QuickAddColumnForm {
         let default_formula_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale.ph_default_formula(ColType::Text))
         });
+        let default_formula_ac = cx.new(|cx| {
+            FormulaAutocompleteState::new(
+                default_formula_input.clone(),
+                teabloom_core::FormulaAutocompleteContext::Default,
+                |_| Vec::new(),
+                window,
+                cx,
+            )
+        });
         let trigger_formula_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale.ph_trigger_formula())
+        });
+        let trigger_formula_ac = cx.new(|cx| {
+            FormulaAutocompleteState::new(
+                trigger_formula_input.clone(),
+                teabloom_core::FormulaAutocompleteContext::Trigger,
+                |_| Vec::new(),
+                window,
+                cx,
+            )
         });
         Self {
             display_name_input,
@@ -665,12 +687,15 @@ impl QuickAddColumnForm {
             default_mode: DefaultValueMode::Fixed,
             default_value_input,
             default_formula_input,
+            default_formula_ac,
             default_formula_preview: None,
             default_formula_preview_seq: 0,
             trigger_formula_input,
+            trigger_formula_ac,
             trigger_watch_columns: Vec::new(),
             trigger_on_create: false,
             trigger_formula_preview: None,
+            trigger_preview_context: None,
             trigger_formula_preview_seq: 0,
             trigger_formula_preview_task: None,
             trigger_ref_issues: Vec::new(),
@@ -940,12 +965,15 @@ pub struct EditColumnForm {
     pub default_mode: DefaultValueMode,
     pub default_value_input: Entity<InputState>,
     pub default_formula_input: Entity<InputState>,
+    pub default_formula_ac: Entity<FormulaAutocompleteState>,
     pub default_formula_preview: Option<Result<String, String>>,
     pub default_formula_preview_seq: u64,
     pub trigger_formula_input: Entity<InputState>,
+    pub trigger_formula_ac: Entity<FormulaAutocompleteState>,
     pub trigger_watch_columns: Vec<String>,
     pub trigger_on_create: bool,
     pub trigger_formula_preview: Option<Result<String, String>>,
+    pub trigger_preview_context: Option<String>,
     pub trigger_formula_preview_seq: u64,
     pub trigger_formula_preview_task: Option<Task<()>>,
     pub trigger_ref_issues: Vec<teabloom_core::TriggerColumnRefIssue>,
@@ -1022,6 +1050,15 @@ impl EditColumnForm {
             }
             s
         });
+        let default_formula_ac = cx.new(|cx| {
+            FormulaAutocompleteState::new(
+                default_formula_input.clone(),
+                teabloom_core::FormulaAutocompleteContext::Default,
+                |_| Vec::new(),
+                window,
+                cx,
+            )
+        });
         let trigger_formula_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder(locale.ph_trigger_formula());
             if let Some(tf) = &col.options.trigger_formula
@@ -1030,6 +1067,15 @@ impl EditColumnForm {
                 s.set_value(tf, window, cx);
             }
             s
+        });
+        let trigger_formula_ac = cx.new(|cx| {
+            FormulaAutocompleteState::new(
+                trigger_formula_input.clone(),
+                teabloom_core::FormulaAutocompleteContext::Trigger,
+                |_| Vec::new(),
+                window,
+                cx,
+            )
         });
         let draft_rule_value_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale.ph_style_rule_value())
@@ -1059,12 +1105,15 @@ impl EditColumnForm {
             default_mode,
             default_value_input,
             default_formula_input,
+            default_formula_ac,
             default_formula_preview: None,
             default_formula_preview_seq: 0,
             trigger_formula_input,
+            trigger_formula_ac,
             trigger_watch_columns: col.options.trigger_watch_columns.clone(),
             trigger_on_create: col.options.trigger_on_create,
             trigger_formula_preview: None,
+            trigger_preview_context: None,
             trigger_formula_preview_seq: 0,
             trigger_formula_preview_task: None,
             trigger_ref_issues: Vec::new(),
@@ -1364,10 +1413,130 @@ impl EditColumnForm {
 /// Debounce interval for live trigger formula trial preview (<= 150ms per PRD §5).
 pub const TRIGGER_PREVIEW_DEBOUNCE_MS: u64 = 120;
 
-/// Format a physical column pill label as `展示名(物理名)` so users immediately see the exact
-/// `row.<physical_name>` identifier alongside the human-readable display name.
+/// Format a physical column pill label as `展示名(物理名)` when display name differs from the
+/// physical identifier, or single `物理名` when they match (avoiding `status(status)`).
 pub fn format_trigger_column_label(display_name: &str, physical_name: &str) -> String {
-    format!("{display_name}({physical_name})")
+    let disp = display_name.trim();
+    if disp.is_empty() || disp == physical_name {
+        physical_name.to_string()
+    } else {
+        format!("{disp}({physical_name})")
+    }
+}
+
+fn format_sample_cell_js(val: &CellValue) -> String {
+    const MAX_STR_CHARS: usize = 20;
+    match val {
+        CellValue::Null => "null".to_string(),
+        CellValue::Boolean(b) => b.to_string(),
+        CellValue::Integer(i) => i.to_string(),
+        CellValue::Number(n) => {
+            if n.fract().abs() < 1e-9 {
+                format!("{}", *n as i64)
+            } else {
+                format!("{n}")
+            }
+        }
+        CellValue::Text(s) => {
+            let truncated: String = s.chars().take(MAX_STR_CHARS).collect();
+            let suffix = if s.chars().count() > MAX_STR_CHARS {
+                "…"
+            } else {
+                ""
+            };
+            let escaped = truncated.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("\"{escaped}{suffix}\"")
+        }
+        CellValue::Date(d) => format!("\"{d}\""),
+        CellValue::MultiSelect(items) => {
+            let shown: Vec<String> = items
+                .iter()
+                .take(2)
+                .map(|s| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
+                .collect();
+            if items.len() > 2 {
+                format!("[{}, …]", shown.join(", "))
+            } else {
+                format!("[{}]", shown.join(", "))
+            }
+        }
+        _ => {
+            let s = val.display_string();
+            if s.is_empty() {
+                "null".to_string()
+            } else {
+                format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+            }
+        }
+    }
+}
+
+/// Format a concise sample-row context hint for AC-12 live trigger formula preview,
+/// e.g. `基于样本行 #1：status = "todo"` / `Based on sample row #1: status = "todo"`.
+pub fn format_trigger_preview_sample_context(
+    schema: &teabloom_core::TableSchema,
+    sample_row_num: Option<usize>,
+    sample_row: &std::collections::BTreeMap<String, CellValue>,
+    watch_columns: &[String],
+    raw_expr: &str,
+    locale: Locale,
+) -> String {
+    let Some(row_num) = sample_row_num else {
+        return locale.trigger_preview_sample_empty().to_string();
+    };
+
+    let physical_names: Vec<&str> = schema
+        .columns
+        .iter()
+        .filter(|c| !c.is_virtual())
+        .map(|c| c.name.as_str())
+        .collect();
+
+    // Prioritize watched columns, then columns referenced in the formula, then non-null columns.
+    let mut picked: Vec<&str> = Vec::new();
+    fn push_unique<'a>(
+        picked: &mut Vec<&'a str>,
+        sample_row: &std::collections::BTreeMap<String, CellValue>,
+        name: &'a str,
+    ) {
+        if picked.len() < 3 && !picked.contains(&name) && sample_row.contains_key(name) {
+            picked.push(name);
+        }
+    }
+
+    for w in watch_columns {
+        if let Some(&col_name) = physical_names.iter().find(|&&n| n == w) {
+            push_unique(&mut picked, sample_row, col_name);
+        }
+    }
+    for &col_name in &physical_names {
+        if raw_expr.contains(col_name) {
+            push_unique(&mut picked, sample_row, col_name);
+        }
+    }
+    if picked.is_empty() {
+        for &col_name in &physical_names {
+            if sample_row.get(col_name).is_some_and(|v| !v.is_null()) {
+                push_unique(&mut picked, sample_row, col_name);
+            }
+        }
+    }
+    if picked.is_empty()
+        && let Some(&first) = physical_names.first()
+    {
+        push_unique(&mut picked, sample_row, first);
+    }
+
+    let pairs = picked
+        .into_iter()
+        .map(|name| {
+            let val = sample_row.get(name).unwrap_or(&CellValue::Null);
+            format!("{name} = {}", format_sample_cell_js(val))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    locale.trigger_preview_sample_row(row_num, &pairs)
 }
 
 /// Format a [`teabloom_core::TriggerEvalOutcome`] into a localized trial preview string.
@@ -2801,7 +2970,7 @@ mod tests {
             assert!(TRIGGER_PREVIEW_DEBOUNCE_MS <= 150);
         }
 
-        // 2. Column display label uses 展示名(物理名)
+        // 2. Column display label uses 展示名(物理名) when distinct, single 物理名 when equal
         assert_eq!(
             format_trigger_column_label("状态", "status"),
             "状态(status)"
@@ -2810,6 +2979,9 @@ mod tests {
             format_trigger_column_label("Finish Date", "finish_date"),
             "Finish Date(finish_date)"
         );
+        assert_eq!(format_trigger_column_label("status", "status"), "status");
+        assert_eq!(format_trigger_column_label("", "status"), "status");
+        assert_eq!(format_trigger_column_label("  status  ", "status"), "status");
 
         // 3. row.<unknown> case correction replacement respects word boundaries & bracket forms
         assert_eq!(
@@ -2935,6 +3107,46 @@ mod tests {
                 .iter()
                 .any(|p| p.expr == "(row.qty ?? 0) * (row.price ?? 0)"
                     && p.watch_columns == vec!["qty".to_string(), "price".to_string()])
+        );
+
+        // 5. AC-12 sample row context summary
+        let sample_row = std::collections::BTreeMap::from([
+            ("stage".to_string(), CellValue::Text("待办".to_string())),
+            ("qty".to_string(), CellValue::Integer(3)),
+            ("price".to_string(), CellValue::Number(19.5)),
+        ]);
+        assert_eq!(
+            format_trigger_preview_sample_context(
+                &schema,
+                Some(1),
+                &sample_row,
+                &["stage".to_string()],
+                "row.stage === '已完成' ? today() : undefined",
+                Locale::ZhCn,
+            ),
+            "基于样本行 #1：stage = \"待办\""
+        );
+        assert_eq!(
+            format_trigger_preview_sample_context(
+                &schema,
+                Some(1),
+                &sample_row,
+                &[],
+                "(row.qty ?? 0) * (row.price ?? 0)",
+                Locale::En,
+            ),
+            "Based on sample row #1: qty = 3, price = 19.5"
+        );
+        assert_eq!(
+            format_trigger_preview_sample_context(
+                &schema,
+                None,
+                &std::collections::BTreeMap::new(),
+                &[],
+                "today()",
+                Locale::ZhCn,
+            ),
+            "基于空样本行（表暂无数据）"
         );
     }
 }
