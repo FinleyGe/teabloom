@@ -261,6 +261,8 @@ pub struct ImportCommitResult {
     pub batch_id: String,
     pub inserted_count: usize,
     pub inserted_rows: Vec<RowData>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trigger_warnings: Vec<crate::formula::TriggerWarning>,
 }
 
 /// Export a `TableSnapshot` to CSV or JSON bytes according to `options`.

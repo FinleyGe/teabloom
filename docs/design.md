@@ -346,7 +346,7 @@ ref("supplier_id")?.name ?? "未指定"
   - **三类公式统一收口于唯一 QuickJS `FormulaEngine`**（已移除独立纯 Rust 表达式求值器，避免语义分叉）：
     1. **虚拟公式列（`ColType::Formula`）**：`(row, children, parent, ref, descendants)` 只读批量/增量求值；
     2. **列默认值公式（`ColumnOptions.default_formula`）**：无行上下文，建行时由 `CoreService` 按每任务注入的 `FormulaClock` 求值一次并严格按目标列类型强转校验（Web/远程客户端委托 `teabloom-server` 权威预览与落库）；
-    3. **列触发公式（`ColumnOptions.trigger_formula`）**：接收只读 `(row, old, value)`，监听 `trigger_watch_columns` 变更（或 `trigger_on_create` 建行），经 `TriggerPlan` 拓扑无环校验后在 `CoreService` 单事务内级联执行并安全降级运行时异常。
+    3. **列触发公式（`ColumnOptions.trigger_formula`）**：接收只读 `(row, old, value)`，区分返回语义（`undefined` → `TriggerEvalOutcome::Keep` 保留原值，`null` → `TriggerEvalOutcome::Set(CellValue::Null)` 清空），监听 `trigger_watch_columns` 变更（或 `trigger_on_create` 建行），经 `TriggerPlan` 拓扑无环校验后在 `CoreService` 单事务内级联执行；单次写入上限 `MAX_TRIGGER_EVALS_PER_WRITE = 32`（达上限整批放弃触发结果避免半结果并写 `trigger_warning` 审计），`TriggerPlan::build` 或单列求值失败写审计并在 REST/MCP 写响应返回 `trigger_warnings`。
   - **共享纯函数辅助库**（公式列、默认值公式与触发公式共用）：
     - 聚合与数学：`sum(arr)`, `avg(arr)`, `count(arr)`, `min(arr | ...nums)`, `max(arr | ...nums)`, `round(n, digits?)`, `floor(n)`, `ceil(n)`, `abs(n)`, `clamp(v, lo, hi)`；
     - 字符串：`concat(...vals)`, `upper(s)`, `lower(s)`, `trim(s)`；

@@ -652,7 +652,7 @@ impl TeabloomMcpServer {
     ) -> Result<CallToolResult, McpError> {
         let row = self
             .core
-            .create_row_json(
+            .create_row_json_detailed(
                 &params.table,
                 &params.values,
                 params.parent_id,
@@ -673,7 +673,7 @@ impl TeabloomMcpServer {
     ) -> Result<CallToolResult, McpError> {
         match self
             .core
-            .update_row_json(
+            .update_row_json_detailed(
                 &params.table,
                 params.id,
                 &params.patch,
@@ -751,13 +751,14 @@ impl TeabloomMcpServer {
     ) -> Result<CallToolResult, McpError> {
         let row = self
             .core
-            .adjust_numeric(
+            .adjust_numeric_with_clock_detailed(
                 &params.table,
                 params.id,
                 &params.column,
                 params.delta,
                 params.min_value,
                 params.max_value,
+                None,
             )
             .await
             .map_err(map_core_error)?;
@@ -1858,5 +1859,88 @@ mod tests {
         let cleared_json: serde_json::Value =
             serde_json::from_str(cleared.content[0].as_text().unwrap().text.as_str()).unwrap();
         assert!(cleared_json["options"].get("trigger_formula").is_none());
+    }
+
+    #[tokio::test]
+    async fn mcp_write_responses_include_trigger_warnings_and_audit_log() {
+        let store = teabloom_core::InMemoryStore::new();
+        let core = Arc::new(CoreService::from_store(
+            store,
+            teabloom_core::FormulaEngine::new(),
+        ));
+        let server = TeabloomMcpServer::new(core);
+
+        let create_tbl: crate::params::CreateTableParams = serde_json::from_value(json!({
+            "name": "mcp_warn_tasks",
+            "display_name": "MCP Warn Tasks",
+            "tree_enabled": false,
+            "columns": [
+                { "name": "status", "display_name": "Status", "col_type": "text" },
+                {
+                    "name": "bad_date",
+                    "display_name": "Bad Date",
+                    "col_type": "date",
+                    "trigger_formula": "row.status === 'Done' ? 'bad-date' : undefined",
+                    "trigger_watch_columns": ["status"],
+                    "trigger_on_create": true
+                }
+            ]
+        }))
+        .unwrap();
+        server
+            .create_table(Parameters(create_tbl))
+            .await
+            .expect("create_table");
+
+        // create_row returns trigger_warnings on eval failure
+        let create_row: crate::params::CreateRowParams = serde_json::from_value(json!({
+            "table": "mcp_warn_tasks",
+            "values": { "status": "Done" }
+        }))
+        .unwrap();
+        let created = server
+            .create_row(Parameters(create_row))
+            .await
+            .expect("create_row");
+        let created_json: serde_json::Value =
+            serde_json::from_str(created.content[0].as_text().unwrap().text.as_str()).unwrap();
+        let row_id = created_json["id"].as_i64().unwrap();
+        assert_eq!(created_json["trigger_warnings"][0]["kind"], json!("eval_failed"));
+        assert_eq!(created_json["trigger_warnings"][0]["column"], json!("bad_date"));
+
+        // batch_write_rows also returns trigger_warnings
+        let batch_params: crate::params::BatchWriteRowsParams = serde_json::from_value(json!({
+            "table": "mcp_warn_tasks",
+            "ops": [
+                { "op": "create", "values": { "status": "Done" } }
+            ]
+        }))
+        .unwrap();
+        let batch_res = server
+            .batch_write_rows(Parameters(batch_params))
+            .await
+            .expect("batch_write_rows");
+        let batch_json: serde_json::Value =
+            serde_json::from_str(batch_res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(batch_json["trigger_warnings"][0]["kind"], json!("eval_failed"));
+
+        // list_row_history contains persisted trigger_warning audit record
+        let hist_params: crate::params::ListRowHistoryParams = serde_json::from_value(json!({
+            "table": "mcp_warn_tasks",
+            "row_id": row_id
+        }))
+        .unwrap();
+        let hist = server
+            .list_row_history(Parameters(hist_params))
+            .await
+            .expect("list_row_history");
+        let hist_json: serde_json::Value =
+            serde_json::from_str(hist.content[0].as_text().unwrap().text.as_str()).unwrap();
+        let entries = hist_json["entries"].as_array().unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|e| e["op"] == json!(teabloom_core::AUDIT_OP_TRIGGER_WARNING))
+        );
     }
 }

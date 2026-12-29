@@ -1743,3 +1743,246 @@ async fn trigger_formula_preview_and_remote_authoritative_execution() {
             .is_none_or(CellValue::is_null)
     );
 }
+
+#[tokio::test]
+async fn trigger_warnings_returned_in_rest_writes_and_persisted_to_audit() {
+    let app = build_in_memory_app();
+
+    // Table with 1 failing trigger + 1 healthy trigger
+    let (status, _tbl): (StatusCode, TableSchemaResponse) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/tables",
+        Some(
+            serde_json::to_value(CreateTableRequest {
+                def: NewTableDef {
+                    name: "warn_tasks".into(),
+                    display_name: "Warn Tasks".into(),
+                    tree_enabled: false,
+                    primary_column_name: Some("status".into()),
+                    columns: vec![
+                        NewColumnDef {
+                            name: "status".into(),
+                            display_name: "Status".into(),
+                            col_type: ColType::Text,
+                            is_formula: false,
+                            formula_expr: None,
+                            options: ColumnOptions::default(),
+                            width_px: 120.0,
+                        },
+                        NewColumnDef {
+                            name: "bad_date".into(),
+                            display_name: "Bad Date".into(),
+                            col_type: ColType::Date,
+                            is_formula: false,
+                            formula_expr: None,
+                            options: ColumnOptions {
+                                trigger_formula: Some(
+                                    "row.status === 'Done' ? 'invalid-date' : undefined".into(),
+                                ),
+                                trigger_watch_columns: vec!["status".into()],
+                                trigger_on_create: true,
+                                ..Default::default()
+                            },
+                            width_px: 120.0,
+                        },
+                        NewColumnDef {
+                            name: "note".into(),
+                            display_name: "Note".into(),
+                            col_type: ColType::Text,
+                            is_formula: false,
+                            formula_expr: None,
+                            options: ColumnOptions {
+                                trigger_formula: Some(
+                                    "row.status === 'Done' ? 'ok' : undefined".into(),
+                                ),
+                                trigger_watch_columns: vec!["status".into()],
+                                trigger_on_create: true,
+                                ..Default::default()
+                            },
+                            width_px: 120.0,
+                        },
+                    ],
+                },
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // 1. Preview undefined -> keep_existing: true
+    let (status, preview): (StatusCode, teabloom_core::protocol::PreviewTriggerFormulaResponse) =
+        send_json(
+            &app,
+            Method::POST,
+            "/api/v1/tables/warn_tasks/formulas/preview-trigger",
+            Some(
+                serde_json::to_value(teabloom_core::protocol::PreviewTriggerFormulaRequest {
+                    col_name: "note".into(),
+                    col_type: ColType::Text,
+                    formula_expr: "row.status === 'Done' ? 'ok' : undefined".into(),
+                    options: ColumnOptions {
+                        trigger_watch_columns: vec!["status".into()],
+                        ..Default::default()
+                    },
+                    sample_row: BTreeMap::from([("status".into(), CellValue::Text("Todo".into()))]),
+                    sample_old: None,
+                    sample_value: CellValue::Text("keep-me".into()),
+                    local_date: Some("2026-12-29".into()),
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(preview.keep_existing);
+    assert_eq!(preview.value, CellValue::Text("keep-me".into()));
+
+    // 2. Create row with status=Done -> bad_date fails (EvalFailed warning), note succeeds
+    let (status, created): (StatusCode, teabloom_core::protocol::RowWriteResponse) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/tables/warn_tasks/rows",
+        Some(
+            serde_json::to_value(CreateRowRequest {
+                values: BTreeMap::from([("status".into(), CellValue::Text("Done".into()))]),
+                parent_id: None,
+                sort_order: 1000.0,
+                audit: None,
+                local_date: Some("2026-12-29".into()),
+                skip_triggers: false,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        created.row.values.get("note"),
+        Some(&CellValue::Text("ok".into()))
+    );
+    assert_eq!(created.trigger_warnings.len(), 1);
+    assert_eq!(
+        created.trigger_warnings[0].kind,
+        teabloom_core::TriggerWarningKind::EvalFailed
+    );
+    assert_eq!(
+        created.trigger_warnings[0].column.as_deref(),
+        Some("bad_date")
+    );
+    assert_eq!(created.trigger_warnings[0].row_id, Some(created.row.id));
+
+    // 3. Audit history includes trigger_warning entry and rejects rollback on it
+    let (status, history): (StatusCode, AuditEntriesResponse) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/tables/warn_tasks/rows/{}/history", created.row.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let warn_entry = history
+        .entries
+        .iter()
+        .find(|e| e.op == teabloom_core::AUDIT_OP_TRIGGER_WARNING)
+        .expect("trigger_warning audit entry must be persisted");
+    assert_eq!(warn_entry.changed_fields, vec!["bad_date".to_string()]);
+
+    let (rb_status, _rb_err): (StatusCode, ApiError) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/audit/{}/rollback", warn_entry.id),
+        Some(serde_json::to_value(RollbackRowRequest::default()).unwrap()),
+    )
+    .await;
+    assert_eq!(rb_status, StatusCode::CONFLICT);
+
+    // 4. Table with MAX_TRIGGER_EVALS_PER_WRITE + 1 triggers aborts entire trigger batch,
+    // writes audit log, and returns EvalLimitExceeded warning in REST response
+    let mut cap_cols = vec![NewColumnDef {
+        name: "src".into(),
+        display_name: "Src".into(),
+        col_type: ColType::Text,
+        is_formula: false,
+        formula_expr: None,
+        options: ColumnOptions::default(),
+        width_px: 120.0,
+    }];
+    for i in 0..=teabloom_core::MAX_TRIGGER_EVALS_PER_WRITE {
+        cap_cols.push(NewColumnDef {
+            name: format!("c_{i}"),
+            display_name: format!("C {i}"),
+            col_type: ColType::Text,
+            is_formula: false,
+            formula_expr: None,
+            options: ColumnOptions {
+                trigger_formula: Some(format!("row.src + '_{i}'")),
+                trigger_watch_columns: vec!["src".into()],
+                trigger_on_create: true,
+                ..Default::default()
+            },
+            width_px: 100.0,
+        });
+    }
+    let (status, _): (StatusCode, TableSchemaResponse) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/tables",
+        Some(
+            serde_json::to_value(CreateTableRequest {
+                def: NewTableDef {
+                    name: "cap_table".into(),
+                    display_name: "Cap Table".into(),
+                    tree_enabled: false,
+                    primary_column_name: Some("src".into()),
+                    columns: cap_cols,
+                },
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, cap_res): (StatusCode, teabloom_core::protocol::RowWriteResponse) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/tables/cap_table/rows",
+        Some(
+            serde_json::to_value(CreateRowRequest {
+                values: BTreeMap::from([("src".into(), CellValue::Text("x".into()))]),
+                parent_id: None,
+                sort_order: 1000.0,
+                audit: None,
+                local_date: Some("2026-12-29".into()),
+                skip_triggers: false,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(cap_res.trigger_warnings.len(), 1);
+    assert_eq!(
+        cap_res.trigger_warnings[0].kind,
+        teabloom_core::TriggerWarningKind::EvalLimitExceeded
+    );
+    // Entire batch discarded: c_0 must NOT have partial value
+    assert!(cap_res.row.values.get("c_0").is_none_or(CellValue::is_null));
+
+    let (status, cap_hist): (StatusCode, AuditEntriesResponse) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/tables/cap_table/rows/{}/history", cap_res.row.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        cap_hist
+            .entries
+            .iter()
+            .any(|e| e.op == teabloom_core::AUDIT_OP_TRIGGER_WARNING)
+    );
+}

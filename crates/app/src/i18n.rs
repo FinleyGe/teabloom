@@ -1496,6 +1496,7 @@ impl Locale {
             "update" => self.pick("Updated", "更新"),
             "delete" => self.pick("Deleted", "删除"),
             "rollback" => self.pick("Rolled back", "已回滚"),
+            "trigger_warning" => self.pick("Trigger warning", "触发公式告警"),
             _ => self.pick("Changed", "变更"),
         }
     }
@@ -2227,6 +2228,161 @@ impl Locale {
         match self {
             Self::En => format!("Preview: {value}"),
             Self::ZhCn => format!("试算：{value}"),
+        }
+    }
+
+    pub fn trigger_preview_keep_empty(self) -> &'static str {
+        self.pick("Keep existing (empty)", "保留原值（空）")
+    }
+
+    pub fn trigger_preview_keep_value(self, value: &str) -> String {
+        match self {
+            Self::En => format!("Keep existing ({value})"),
+            Self::ZhCn => format!("保留原值（{value}）"),
+        }
+    }
+
+    pub fn trigger_preview_clear(self) -> &'static str {
+        self.pick("null (clear)", "null（清空）")
+    }
+
+    pub fn trigger_help_toggle(self, open: bool) -> &'static str {
+        if open {
+            self.pick("Functions ▴", "函数速查 ▴")
+        } else {
+            self.pick("Functions ▾", "函数速查 ▾")
+        }
+    }
+
+    pub fn trigger_help_context(self) -> &'static str {
+        self.pick(
+            "Vars: row.<col> (new), old.<col> (prev), value (self) · undefined = keep, null = clear",
+            "变量：row.<列>（改后）、old.<列>（改前）、value（本列旧值）· undefined 保留原值，null 清空",
+        )
+    }
+
+    pub fn trigger_help_category(self, category: teabloom_core::FormulaHelperCategory) -> &'static str {
+        match category {
+            teabloom_core::FormulaHelperCategory::Date => self.pick("Date", "日期"),
+            teabloom_core::FormulaHelperCategory::Text => self.pick("Text", "文本"),
+            teabloom_core::FormulaHelperCategory::Math => self.pick("Math", "数值"),
+        }
+    }
+
+    pub fn trigger_unknown_col_suggest(self, root: &str, wrong: &str, right: &str) -> String {
+        match self {
+            Self::En => format!("Unknown `{root}.{wrong}` — did you mean `{root}.{right}`?"),
+            Self::ZhCn => format!("未找到列 `{root}.{wrong}`，是否应为 `{root}.{right}`？"),
+        }
+    }
+
+    pub fn trigger_unknown_col_hint(self, root: &str, wrong: &str) -> String {
+        match self {
+            Self::En => format!("Unknown column `{root}.{wrong}` (evaluates to undefined)"),
+            Self::ZhCn => format!("未找到物理列 `{root}.{wrong}`（将返回 undefined）"),
+        }
+    }
+
+    pub fn trigger_fix_btn(self) -> &'static str {
+        self.pick("Fix", "修正")
+    }
+
+    pub fn preset_trigger_choice_today_keep(self, col_display: &str, choice: &str) -> String {
+        match self {
+            Self::En => format!("{col_display} = {choice} → today (keep)"),
+            Self::ZhCn => format!("{col_display}为「{choice}」填今天（保留）"),
+        }
+    }
+
+    pub fn preset_trigger_choice_today_clear(self, col_display: &str, choice: &str) -> String {
+        match self {
+            Self::En => format!("{col_display} = {choice} → today / clear"),
+            Self::ZhCn => format!("{col_display}为「{choice}」填今天 / 清空"),
+        }
+    }
+
+    pub fn preset_trigger_flag_today_keep(self, col_display: &str) -> String {
+        match self {
+            Self::En => format!("{col_display} → today (keep)"),
+            Self::ZhCn => format!("{col_display}勾选填今天（保留）"),
+        }
+    }
+
+    pub fn preset_trigger_flag_today_clear(self, col_display: &str) -> String {
+        match self {
+            Self::En => format!("{col_display} → today / clear"),
+            Self::ZhCn => format!("{col_display}勾选填今天 / 清空"),
+        }
+    }
+
+    pub fn preset_trigger_date_plus_7d(self, col_display: &str) -> String {
+        match self {
+            Self::En => format!("{col_display} + 7d"),
+            Self::ZhCn => format!("{col_display} + 7天"),
+        }
+    }
+
+    pub fn preset_trigger_choice_bool(self, col_display: &str, choice: &str) -> String {
+        match self {
+            Self::En => format!("{col_display} = {choice} → true"),
+            Self::ZhCn => format!("{col_display}为「{choice}」则勾选"),
+        }
+    }
+
+    pub fn preset_trigger_date_filled_bool(self, col_display: &str) -> String {
+        match self {
+            Self::En => format!("{col_display} filled → true"),
+            Self::ZhCn => format!("{col_display}非空则勾选"),
+        }
+    }
+
+    pub fn preset_trigger_days_between(self, start_display: &str, end_display: &str) -> String {
+        match self {
+            Self::En => format!("Days({start_display} → {end_display})"),
+            Self::ZhCn => format!("间隔天数({start_display}→{end_display})"),
+        }
+    }
+
+    pub fn preset_trigger_choice_score(self, col_display: &str, choice: &str) -> String {
+        match self {
+            Self::En => format!("{col_display} = {choice} → 100"),
+            Self::ZhCn => format!("{col_display}为「{choice}」设 100"),
+        }
+    }
+
+    pub fn preset_trigger_trim_text(self, col_display: &str) -> String {
+        match self {
+            Self::En => format!("Trim {col_display}"),
+            Self::ZhCn => format!("清洗 {col_display} 空格"),
+        }
+    }
+
+    pub fn preset_trigger_status_log(self, col_display: &str) -> String {
+        match self {
+            Self::En => format!("{col_display} + today()"),
+            Self::ZhCn => format!("{col_display} 变更记日期"),
+        }
+    }
+
+    pub fn preset_trigger_flag_select(
+        self,
+        col_display: &str,
+        choice: &str,
+    ) -> String {
+        match self {
+            Self::En => format!("{col_display} → {choice}"),
+            Self::ZhCn => format!("{col_display}勾选设为「{choice}」"),
+        }
+    }
+
+    pub fn preset_trigger_date_select(
+        self,
+        col_display: &str,
+        choice: &str,
+    ) -> String {
+        match self {
+            Self::En => format!("{col_display} filled → {choice}"),
+            Self::ZhCn => format!("{col_display}非空设为「{choice}」"),
         }
     }
 

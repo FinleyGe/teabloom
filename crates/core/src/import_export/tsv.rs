@@ -89,6 +89,8 @@ pub struct PasteCommitResult {
     pub batch_id: String,
     pub updated_rows: Vec<RowData>,
     pub inserted_rows: Vec<RowData>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trigger_warnings: Vec<crate::formula::TriggerWarning>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -687,5 +689,6 @@ pub fn apply_paste_plan_local(
         batch_id: format!("local-paste-{}", now.timestamp_millis()),
         updated_rows,
         inserted_rows,
+        trigger_warnings: Vec::new(),
     }
 }

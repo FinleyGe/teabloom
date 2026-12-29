@@ -727,6 +727,35 @@ pub struct PreviewTriggerFormulaRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PreviewTriggerFormulaResponse {
     pub value: CellValue,
+    /// `true` when the trigger formula returned `undefined` (keep existing value unchanged).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub keep_existing: bool,
+}
+
+impl PreviewTriggerFormulaResponse {
+    pub fn from_outcome(
+        outcome: crate::formula::TriggerEvalOutcome,
+        sample_value: &CellValue,
+    ) -> Self {
+        match outcome {
+            crate::formula::TriggerEvalOutcome::Keep => Self {
+                value: sample_value.clone(),
+                keep_existing: true,
+            },
+            crate::formula::TriggerEvalOutcome::Set(value) => Self {
+                value,
+                keep_existing: false,
+            },
+        }
+    }
+
+    pub fn into_outcome(self) -> crate::formula::TriggerEvalOutcome {
+        if self.keep_existing {
+            crate::formula::TriggerEvalOutcome::Keep
+        } else {
+            crate::formula::TriggerEvalOutcome::Set(self.value)
+        }
+    }
 }
 
 // ===========================================================================
@@ -937,7 +966,7 @@ pub use crate::import_export::{
 pub use crate::model::{
     BatchWriteResult as BatchWriteRowsResponse, ColumnSchema as ColumnSchemaResponse,
     PageLayout as SavePageLayoutResponse, RollbackResult as RollbackRowResponse,
-    RowData as RowResponse, ViewDef as ViewResponse,
+    RowData as RowResponse, RowWriteResult as RowWriteResponse, ViewDef as ViewResponse,
 };
 
 #[cfg(test)]

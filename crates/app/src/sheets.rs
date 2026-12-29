@@ -1,7 +1,7 @@
 #![cfg_attr(target_family = "wasm", allow(dead_code))]
 
 use gpui_kit::component::input::InputState;
-use gpui_kit::{App, AppContext as _, Entity, Subscription, Window};
+use gpui_kit::{App, AppContext as _, Entity, Subscription, Task, Window};
 #[cfg(not(target_family = "wasm"))]
 use teabloom_core::{StorageConfig, TeabloomConfig};
 use teabloom_core::{
@@ -626,6 +626,9 @@ pub struct QuickAddColumnForm {
     pub trigger_on_create: bool,
     pub trigger_formula_preview: Option<Result<String, String>>,
     pub trigger_formula_preview_seq: u64,
+    pub trigger_formula_preview_task: Option<Task<()>>,
+    pub trigger_ref_issues: Vec<teabloom_core::TriggerColumnRefIssue>,
+    pub show_trigger_help: bool,
     pub ref_table: Option<String>,
     pub stepper: bool,
     pub markdown: bool,
@@ -669,6 +672,9 @@ impl QuickAddColumnForm {
             trigger_on_create: false,
             trigger_formula_preview: None,
             trigger_formula_preview_seq: 0,
+            trigger_formula_preview_task: None,
+            trigger_ref_issues: Vec::new(),
+            show_trigger_help: false,
             ref_table: default_ref,
             stepper: false,
             markdown: false,
@@ -771,17 +777,6 @@ impl QuickAddColumnForm {
             sample_value,
             local_date: Some(teabloom_core::FormulaClock::now().local_date_string()),
         })
-    }
-
-    pub fn preview_trigger_formula_with(
-        &self,
-        schema: &teabloom_core::TableSchema,
-        sample_row: &std::collections::BTreeMap<String, CellValue>,
-        formula: &teabloom_core::FormulaEngine,
-        cx: &App,
-    ) -> Option<Result<String, String>> {
-        let req = self.build_trigger_formula_preview_request(sample_row, cx)?;
-        Some(preview_trigger_formula_locally(schema, &req, formula))
     }
 
     pub fn build_column_def(&self, cx: &App) -> Result<NewColumnDef, String> {
@@ -952,6 +947,9 @@ pub struct EditColumnForm {
     pub trigger_on_create: bool,
     pub trigger_formula_preview: Option<Result<String, String>>,
     pub trigger_formula_preview_seq: u64,
+    pub trigger_formula_preview_task: Option<Task<()>>,
+    pub trigger_ref_issues: Vec<teabloom_core::TriggerColumnRefIssue>,
+    pub show_trigger_help: bool,
     pub ref_table: Option<String>,
     pub stepper: bool,
     pub markdown: bool,
@@ -1068,6 +1066,9 @@ impl EditColumnForm {
             trigger_on_create: col.options.trigger_on_create,
             trigger_formula_preview: None,
             trigger_formula_preview_seq: 0,
+            trigger_formula_preview_task: None,
+            trigger_ref_issues: Vec::new(),
+            show_trigger_help: false,
             ref_table: col.options.ref_table.clone().or(default_ref),
             stepper: col.options.stepper,
             markdown: col.options.markdown,
@@ -1247,17 +1248,6 @@ impl EditColumnForm {
         })
     }
 
-    pub fn preview_trigger_formula_with(
-        &self,
-        schema: &teabloom_core::TableSchema,
-        sample_row: &std::collections::BTreeMap<String, CellValue>,
-        formula: &teabloom_core::FormulaEngine,
-        cx: &App,
-    ) -> Option<Result<String, String>> {
-        let req = self.build_trigger_formula_preview_request(sample_row, cx)?;
-        Some(preview_trigger_formula_locally(schema, &req, formula))
-    }
-
     pub fn build_patch(&self, cx: &App) -> Result<ColumnUpdatePatch, String> {
         let locale = current_locale(cx);
         let title = self.display_name_input.read(cx).value().trim().to_string();
@@ -1371,65 +1361,371 @@ impl EditColumnForm {
     }
 }
 
-fn preview_trigger_formula_locally(
-    schema: &teabloom_core::TableSchema,
-    req: &teabloom_core::protocol::PreviewTriggerFormulaRequest,
-    formula: &teabloom_core::FormulaEngine,
-) -> Result<String, String> {
-    teabloom_core::validate_trigger_formula_static(
-        &req.col_name,
-        req.col_type,
-        &req.formula_expr,
-        &req.options.trigger_watch_columns,
-    )
-    .map_err(|e| e.to_string())?;
-    formula
-        .check_syntax(req.formula_expr.trim())
-        .map_err(|e| e.to_string())?;
-    let mut candidate_schema = schema.clone();
-    if let Some(existing) = candidate_schema
-        .columns
-        .iter_mut()
-        .find(|c| c.name == req.col_name)
-    {
-        existing.col_type = req.col_type;
-        existing.options = req.options.clone();
-    } else {
-        candidate_schema.columns.push(ColumnSchema {
-            id: -1,
-            table_id: candidate_schema.id,
-            name: req.col_name.clone(),
-            display_name: req.col_name.clone(),
-            col_type: req.col_type,
-            is_formula: false,
-            formula_expr: None,
-            formula_version: 1,
-            options: req.options.clone(),
-            width_px: 120.0,
-            position: candidate_schema.columns.len() as i32,
-        });
-    }
-    let _ = teabloom_core::TriggerPlan::build(&candidate_schema).map_err(|e| e.to_string())?;
-    let clock = teabloom_core::FormulaClock::now();
-    formula
-        .evaluate_trigger_formula(
-            &req.col_name,
-            req.col_type,
-            &req.options,
-            &req.formula_expr,
-            &req.sample_row,
-            req.sample_old.as_ref(),
-            &req.sample_value,
-            &clock,
-        )
-        .map(|val| {
+/// Debounce interval for live trigger formula trial preview (<= 150ms per PRD §5).
+pub const TRIGGER_PREVIEW_DEBOUNCE_MS: u64 = 120;
+
+/// Format a physical column pill label as `展示名(物理名)` so users immediately see the exact
+/// `row.<physical_name>` identifier alongside the human-readable display name.
+pub fn format_trigger_column_label(display_name: &str, physical_name: &str) -> String {
+    format!("{display_name}({physical_name})")
+}
+
+/// Format a [`teabloom_core::TriggerEvalOutcome`] into a localized trial preview string.
+pub fn format_trigger_preview_outcome(
+    outcome: &teabloom_core::TriggerEvalOutcome,
+    sample_value: &CellValue,
+    locale: Locale,
+) -> String {
+    match outcome {
+        teabloom_core::TriggerEvalOutcome::Keep => {
+            if sample_value.is_null() {
+                locale.trigger_preview_keep_empty().to_string()
+            } else {
+                locale.trigger_preview_keep_value(&sample_value.display_string())
+            }
+        }
+        teabloom_core::TriggerEvalOutcome::Set(val) => {
             if val.is_null() {
-                "null".to_string()
+                locale.trigger_preview_clear().to_string()
             } else {
                 val.display_string()
             }
-        })
-        .map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// Schema-aware dynamic preset for the Trigger Formula configuration section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicTriggerPreset {
+    pub label: String,
+    pub expr: String,
+    pub watch_columns: Vec<String>,
+    pub trigger_on_create: bool,
+}
+
+fn escape_js_single_quoted(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+fn pick_terminal_choice(choices: &[SelectOption]) -> Option<&str> {
+    if choices.is_empty() {
+        return None;
+    }
+    const TERMINAL_HINTS: &[&str] = &[
+        "done",
+        "complete",
+        "completed",
+        "finished",
+        "closed",
+        "resolved",
+        "已完成",
+        "完成",
+        "已结束",
+        "已关闭",
+    ];
+    if let Some(opt) = choices.iter().find(|c| {
+        let lower = c.value.trim().to_lowercase();
+        TERMINAL_HINTS.iter().any(|h| lower == *h || lower.contains(h))
+    }) {
+        return Some(opt.value.as_str());
+    }
+    choices.last().map(|c| c.value.as_str())
+}
+
+fn pick_status_select_column<'a>(cols: &[&'a ColumnSchema]) -> Option<&'a ColumnSchema> {
+    const STATUS_HINTS: &[&str] = &["status", "state", "stage", "phase", "状态", "阶段", "进度"];
+    let selects: Vec<&ColumnSchema> = cols
+        .iter()
+        .copied()
+        .filter(|c| c.col_type == ColType::SingleSelect && !c.options.choices.is_empty())
+        .collect();
+    if let Some(preferred) = selects.iter().copied().find(|c| {
+        let n = c.name.to_lowercase();
+        let d = c.display_name.to_lowercase();
+        STATUS_HINTS
+            .iter()
+            .any(|h| n.contains(h) || d.contains(h))
+    }) {
+        return Some(preferred);
+    }
+    selects.first().copied()
+}
+
+/// Build up to 3 schema-aware dynamic trigger presets tailored to `target_col_type` and the
+/// actual physical columns (and select choices) present on `schema`.
+pub fn build_dynamic_trigger_presets(
+    schema: &teabloom_core::TableSchema,
+    target_col_name: Option<&str>,
+    target_col_type: ColType,
+    target_choices: &[SelectOption],
+    locale: Locale,
+) -> Vec<DynamicTriggerPreset> {
+    let watchable: Vec<&ColumnSchema> = schema
+        .columns
+        .iter()
+        .filter(|c| !c.is_virtual() && target_col_name != Some(c.name.as_str()))
+        .collect();
+    if watchable.is_empty() {
+        return Vec::new();
+    }
+
+    let status_col = pick_status_select_column(&watchable);
+    let bool_col = watchable
+        .iter()
+        .copied()
+        .find(|c| c.col_type == ColType::Boolean);
+    let date_cols: Vec<&ColumnSchema> = watchable
+        .iter()
+        .copied()
+        .filter(|c| c.col_type == ColType::Date)
+        .collect();
+    let num_cols: Vec<&ColumnSchema> = watchable
+        .iter()
+        .copied()
+        .filter(|c| matches!(c.col_type, ColType::Integer | ColType::Number))
+        .collect();
+    let text_col = watchable
+        .iter()
+        .copied()
+        .find(|c| c.col_type == ColType::Text);
+
+    let mut presets = Vec::new();
+    match target_col_type {
+        ColType::Date => {
+            if let Some(sel) = status_col
+                && let Some(done) = pick_terminal_choice(&sel.options.choices)
+            {
+                let esc = escape_js_single_quoted(done);
+                presets.push(DynamicTriggerPreset {
+                    label: locale.preset_trigger_choice_today_keep(&sel.display_name, done),
+                    expr: format!("row.{} === '{esc}' ? (value ?? today()) : undefined", sel.name),
+                    watch_columns: vec![sel.name.clone()],
+                    trigger_on_create: true,
+                });
+                presets.push(DynamicTriggerPreset {
+                    label: locale.preset_trigger_choice_today_clear(&sel.display_name, done),
+                    expr: format!("row.{} === '{esc}' ? today() : null", sel.name),
+                    watch_columns: vec![sel.name.clone()],
+                    trigger_on_create: true,
+                });
+            } else if let Some(flag) = bool_col {
+                presets.push(DynamicTriggerPreset {
+                    label: locale.preset_trigger_flag_today_keep(&flag.display_name),
+                    expr: format!("row.{} ? (value ?? today()) : undefined", flag.name),
+                    watch_columns: vec![flag.name.clone()],
+                    trigger_on_create: true,
+                });
+                presets.push(DynamicTriggerPreset {
+                    label: locale.preset_trigger_flag_today_clear(&flag.display_name),
+                    expr: format!("row.{} ? today() : null", flag.name),
+                    watch_columns: vec![flag.name.clone()],
+                    trigger_on_create: true,
+                });
+            }
+            if let Some(other_date) = date_cols.first() {
+                presets.push(DynamicTriggerPreset {
+                    label: locale.preset_trigger_date_plus_7d(&other_date.display_name),
+                    expr: format!(
+                        "row.{} ? addDays(row.{}, 7) : undefined",
+                        other_date.name, other_date.name
+                    ),
+                    watch_columns: vec![other_date.name.clone()],
+                    trigger_on_create: true,
+                });
+            }
+        }
+        ColType::Boolean => {
+            if let Some(sel) = status_col
+                && let Some(done) = pick_terminal_choice(&sel.options.choices)
+            {
+                let esc = escape_js_single_quoted(done);
+                presets.push(DynamicTriggerPreset {
+                    label: locale.preset_trigger_choice_bool(&sel.display_name, done),
+                    expr: format!("row.{} === '{esc}'", sel.name),
+                    watch_columns: vec![sel.name.clone()],
+                    trigger_on_create: true,
+                });
+            }
+            if let Some(d) = date_cols.first() {
+                presets.push(DynamicTriggerPreset {
+                    label: locale.preset_trigger_date_filled_bool(&d.display_name),
+                    expr: format!("row.{} != null", d.name),
+                    watch_columns: vec![d.name.clone()],
+                    trigger_on_create: true,
+                });
+            }
+        }
+        ColType::Integer | ColType::Number => {
+            if num_cols.len() >= 2 {
+                let a = num_cols[0];
+                let b = num_cols[1];
+                presets.push(DynamicTriggerPreset {
+                    label: format!("{} × {}", a.display_name, b.display_name),
+                    expr: format!("(row.{} ?? 0) * (row.{} ?? 0)", a.name, b.name),
+                    watch_columns: vec![a.name.clone(), b.name.clone()],
+                    trigger_on_create: true,
+                });
+            }
+            if date_cols.len() >= 2 {
+                let d1 = date_cols[0];
+                let d2 = date_cols[1];
+                presets.push(DynamicTriggerPreset {
+                    label: locale.preset_trigger_days_between(&d1.display_name, &d2.display_name),
+                    expr: format!(
+                        "(row.{} && row.{}) ? daysBetween(row.{}, row.{}) : undefined",
+                        d1.name, d2.name, d1.name, d2.name
+                    ),
+                    watch_columns: vec![d1.name.clone(), d2.name.clone()],
+                    trigger_on_create: true,
+                });
+            }
+            if let Some(sel) = status_col
+                && let Some(done) = pick_terminal_choice(&sel.options.choices)
+            {
+                let esc = escape_js_single_quoted(done);
+                presets.push(DynamicTriggerPreset {
+                    label: locale.preset_trigger_choice_score(&sel.display_name, done),
+                    expr: format!("row.{} === '{esc}' ? 100 : undefined", sel.name),
+                    watch_columns: vec![sel.name.clone()],
+                    trigger_on_create: true,
+                });
+            }
+        }
+        ColType::Text => {
+            if let Some(sel) = status_col {
+                presets.push(DynamicTriggerPreset {
+                    label: locale.preset_trigger_status_log(&sel.display_name),
+                    expr: format!(
+                        "row.{} ? concat(row.{}, ' @ ', today()) : undefined",
+                        sel.name, sel.name
+                    ),
+                    watch_columns: vec![sel.name.clone()],
+                    trigger_on_create: true,
+                });
+            }
+            if let Some(t) = text_col {
+                presets.push(DynamicTriggerPreset {
+                    label: locale.preset_trigger_trim_text(&t.display_name),
+                    expr: format!("row.{} ? trim(row.{}) : undefined", t.name, t.name),
+                    watch_columns: vec![t.name.clone()],
+                    trigger_on_create: true,
+                });
+            }
+        }
+        ColType::SingleSelect => {
+            if let Some(done_c) = pick_terminal_choice(target_choices) {
+                let esc_done = escape_js_single_quoted(done_c);
+                if let Some(flag) = bool_col {
+                    let fallback = target_choices
+                        .first()
+                        .map(|c| c.value.as_str())
+                        .filter(|c| *c != done_c)
+                        .map(|c| format!("'{}'", escape_js_single_quoted(c)))
+                        .unwrap_or_else(|| "undefined".to_string());
+                    presets.push(DynamicTriggerPreset {
+                        label: locale.preset_trigger_flag_select(&flag.display_name, done_c),
+                        expr: format!("row.{} ? '{esc_done}' : {fallback}", flag.name),
+                        watch_columns: vec![flag.name.clone()],
+                        trigger_on_create: true,
+                    });
+                }
+                if let Some(d) = date_cols.first() {
+                    presets.push(DynamicTriggerPreset {
+                        label: locale.preset_trigger_date_select(&d.display_name, done_c),
+                        expr: format!("row.{} ? '{esc_done}' : undefined", d.name),
+                        watch_columns: vec![d.name.clone()],
+                        trigger_on_create: true,
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+
+    presets.truncate(3);
+    presets
+}
+
+fn is_js_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+/// Replace `root.wrong`, `root?.wrong`, `root['wrong']`, and `root["wrong"]` with `correct`
+/// while preserving identifier boundaries (so `row.Status` does not alter `row.StatusCode`).
+pub fn replace_trigger_column_ref(expr: &str, root: &str, wrong: &str, correct: &str) -> String {
+    let bytes = expr.as_bytes();
+    let root_bytes = root.as_bytes();
+    let wrong_bytes = wrong.as_bytes();
+    let mut out = String::with_capacity(expr.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let at_root = i + root_bytes.len() <= bytes.len()
+            && &bytes[i..i + root_bytes.len()] == root_bytes
+            && (i == 0 || (!is_js_ident_byte(bytes[i - 1]) && bytes[i - 1] != b'.'));
+        if at_root {
+            let after_root = i + root_bytes.len();
+            // Dot / optional chaining form: `row.Wrong` or `row?.Wrong`
+            let dot_end = if after_root < bytes.len() && bytes[after_root] == b'.' {
+                Some(after_root + 1)
+            } else if after_root + 1 < bytes.len()
+                && bytes[after_root] == b'?'
+                && bytes[after_root + 1] == b'.'
+            {
+                Some(after_root + 2)
+            } else {
+                None
+            };
+            if let Some(prop_start) = dot_end
+                && prop_start + wrong_bytes.len() <= bytes.len()
+                && &bytes[prop_start..prop_start + wrong_bytes.len()] == wrong_bytes
+            {
+                let prop_end = prop_start + wrong_bytes.len();
+                let boundary_ok = prop_end == bytes.len() || !is_js_ident_byte(bytes[prop_end]);
+                if boundary_ok {
+                    out.push_str(&expr[i..prop_start]);
+                    out.push_str(correct);
+                    i = prop_end;
+                    continue;
+                }
+            }
+            // Bracket string literal form: `row['Wrong']` / `row["Wrong"]` / `row?.['Wrong']`
+            let bracket_pos = if after_root < bytes.len() && bytes[after_root] == b'[' {
+                Some(after_root)
+            } else if after_root + 2 < bytes.len()
+                && bytes[after_root] == b'?'
+                && bytes[after_root + 1] == b'.'
+                && bytes[after_root + 2] == b'['
+            {
+                Some(after_root + 2)
+            } else {
+                None
+            };
+            if let Some(bpos) = bracket_pos
+                && bpos + 2 + wrong_bytes.len() < bytes.len()
+                && matches!(bytes[bpos + 1], b'\'' | b'"')
+            {
+                let quote = bytes[bpos + 1];
+                let prop_start = bpos + 2;
+                let prop_end = prop_start + wrong_bytes.len();
+                if &bytes[prop_start..prop_end] == wrong_bytes
+                    && prop_end + 1 < bytes.len()
+                    && bytes[prop_end] == quote
+                    && bytes[prop_end + 1] == b']'
+                {
+                    out.push_str(&expr[i..prop_start]);
+                    out.push_str(correct);
+                    i = prop_end;
+                    continue;
+                }
+            }
+        }
+        let ch = expr[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
 }
 
 /// Move `choices[idx]` one slot earlier and keep `selected_idx` pointing at the
@@ -2496,5 +2792,149 @@ mod tests {
                 Some("addDays(today(), 7)")
             );
         });
+    }
+
+    #[test]
+    fn trigger_ux_helpers_cover_labels_case_fix_debounce_and_dynamic_presets() {
+        // 1. Debounce budget strictly <= 150ms (enforced at compile time)
+        const {
+            assert!(TRIGGER_PREVIEW_DEBOUNCE_MS <= 150);
+        }
+
+        // 2. Column display label uses 展示名(物理名)
+        assert_eq!(
+            format_trigger_column_label("状态", "status"),
+            "状态(status)"
+        );
+        assert_eq!(
+            format_trigger_column_label("Finish Date", "finish_date"),
+            "Finish Date(finish_date)"
+        );
+
+        // 3. row.<unknown> case correction replacement respects word boundaries & bracket forms
+        assert_eq!(
+            replace_trigger_column_ref(
+                "row.Status === 'Done' && row.StatusCode !== 1 ? row['Status'] : old?.Status",
+                "row",
+                "Status",
+                "status"
+            ),
+            "row.status === 'Done' && row.StatusCode !== 1 ? row['status'] : old?.Status"
+        );
+        assert_eq!(
+            replace_trigger_column_ref(
+                "old?.Status === 'Done' ? old[\"Status\"] : undefined",
+                "old",
+                "Status",
+                "status"
+            ),
+            "old?.status === 'Done' ? old[\"status\"] : undefined"
+        );
+
+        // 4. Dynamic presets adapt to actual schema column names & Chinese choices
+        let schema = teabloom_core::TableSchema {
+            id: 1,
+            name: "proj".into(),
+            display_name: "项目".into(),
+            tree_enabled: false,
+            primary_col_id: Some(1),
+            columns: vec![
+                ColumnSchema {
+                    id: 1,
+                    table_id: 1,
+                    name: "stage".into(),
+                    display_name: "阶段".into(),
+                    col_type: ColType::SingleSelect,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 1,
+                    options: ColumnOptions {
+                        choices: vec![
+                            SelectOption::new("待办", None),
+                            SelectOption::new("进行中", None),
+                            SelectOption::new("已完成", None),
+                        ],
+                        ..Default::default()
+                    },
+                    width_px: 120.0,
+                    position: 0,
+                },
+                ColumnSchema {
+                    id: 2,
+                    table_id: 1,
+                    name: "start_date".into(),
+                    display_name: "开始日期".into(),
+                    col_type: ColType::Date,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 1,
+                    options: ColumnOptions::default(),
+                    width_px: 120.0,
+                    position: 1,
+                },
+                ColumnSchema {
+                    id: 3,
+                    table_id: 1,
+                    name: "qty".into(),
+                    display_name: "数量".into(),
+                    col_type: ColType::Integer,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 1,
+                    options: ColumnOptions::default(),
+                    width_px: 100.0,
+                    position: 2,
+                },
+                ColumnSchema {
+                    id: 4,
+                    table_id: 1,
+                    name: "price".into(),
+                    display_name: "单价".into(),
+                    col_type: ColType::Number,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 1,
+                    options: ColumnOptions::default(),
+                    width_px: 100.0,
+                    position: 3,
+                },
+            ],
+        };
+
+        let date_presets = build_dynamic_trigger_presets(
+            &schema,
+            Some("finish_date"),
+            ColType::Date,
+            &[],
+            Locale::ZhCn,
+        );
+        assert_eq!(date_presets.len(), 3);
+        assert_eq!(
+            date_presets[0].expr,
+            "row.stage === '已完成' ? (value ?? today()) : undefined"
+        );
+        assert_eq!(date_presets[0].watch_columns, vec!["stage".to_string()]);
+        assert_eq!(
+            date_presets[1].expr,
+            "row.stage === '已完成' ? today() : null"
+        );
+        assert_eq!(
+            date_presets[2].expr,
+            "row.start_date ? addDays(row.start_date, 7) : undefined"
+        );
+
+        let num_presets = build_dynamic_trigger_presets(
+            &schema,
+            Some("total"),
+            ColType::Number,
+            &[],
+            Locale::En,
+        );
+        assert!(
+            num_presets
+                .iter()
+                .any(|p| p.expr == "(row.qty ?? 0) * (row.price ?? 0)"
+                    && p.watch_columns == vec!["qty".to_string(), "price".to_string()])
+        );
     }
 }

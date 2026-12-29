@@ -504,6 +504,18 @@ pub trait WorkspaceStore: ChangeSubscriber + MaybeSendSync {
         detail: Option<&str>,
     ) -> Result<RollbackResult>;
 
+    /// Append a non-mutating informational audit entry when trigger formula execution degrades
+    /// (plan build failure, per-column evaluation error, or [`crate::MAX_TRIGGER_EVALS_PER_WRITE`] abort).
+    async fn record_trigger_warnings_audit(
+        &self,
+        _table_name: &str,
+        _row_id: RowId,
+        _warnings: &[crate::formula::TriggerWarning],
+        _audit_override: Option<&AuditContext>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     // -----------------------------------------------------------------------
     // Seeding
     // -----------------------------------------------------------------------
@@ -532,9 +544,74 @@ pub trait WorkspaceStore: ChangeSubscriber + MaybeSendSync {
         &self,
         _table_name: &str,
         _req: &PreviewTriggerFormulaRequest,
-    ) -> Result<Option<CellValue>> {
+    ) -> Result<Option<crate::formula::TriggerEvalOutcome>> {
         Ok(None)
     }
+}
+
+/// Audit `op` tag for non-mutating trigger degradation entries (plan build error, eval error,
+/// or [`crate::MAX_TRIGGER_EVALS_PER_WRITE`] batch abort). Informational only; rejected by rollback.
+pub const AUDIT_OP_TRIGGER_WARNING: &str = "trigger_warning";
+
+/// Build `(actor_detail, after_data, changed_fields)` for a `trigger_warning` audit log entry.
+pub fn build_trigger_warning_audit_payload(
+    warnings: &[crate::formula::TriggerWarning],
+    ctx: &AuditContext,
+) -> (
+    Option<String>,
+    serde_json::Map<String, serde_json::Value>,
+    Vec<String>,
+) {
+    let summary = warnings
+        .iter()
+        .map(|w| w.message.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let mut detail = match ctx
+        .detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(prefix) => format!("{prefix}: {summary}"),
+        None => summary,
+    };
+    if detail.len() > 1000 {
+        let mut cut = 997;
+        while cut > 0 && !detail.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        detail.truncate(cut);
+        detail.push_str("...");
+    }
+
+    let mut after_map = serde_json::Map::new();
+    if let Ok(val) = serde_json::to_value(warnings) {
+        after_map.insert("warnings".to_string(), val);
+    }
+
+    let mut changed_fields: Vec<String> = Vec::new();
+    for w in warnings {
+        if let Some(col) = &w.column
+            && !changed_fields.contains(col)
+        {
+            changed_fields.push(col.clone());
+        }
+    }
+    if changed_fields.is_empty() {
+        changed_fields.push("*".to_string());
+    }
+    changed_fields.sort();
+
+    (
+        if detail.is_empty() {
+            None
+        } else {
+            Some(detail)
+        },
+        after_map,
+        changed_fields,
+    )
 }
 
 /// Strictly validate that `requested_ids` contains no duplicates and is an exact set match

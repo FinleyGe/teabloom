@@ -1671,6 +1671,36 @@ pub struct RowData {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Wire-compatible single-row write response carrying optional non-fatal trigger warnings.
+///
+/// Serializes identically to [`RowData`] when `trigger_warnings` is empty (`#[serde(flatten)]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RowWriteResult {
+    #[serde(flatten)]
+    pub row: RowData,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trigger_warnings: Vec<crate::formula::TriggerWarning>,
+}
+
+impl RowWriteResult {
+    pub fn ok(row: RowData) -> Self {
+        Self {
+            row,
+            trigger_warnings: Vec::new(),
+        }
+    }
+
+    pub fn with_warnings(
+        row: RowData,
+        trigger_warnings: Vec<crate::formula::TriggerWarning>,
+    ) -> Self {
+        Self {
+            row,
+            trigger_warnings,
+        }
+    }
+}
+
 impl RowData {
     pub fn get(&self, col_name: &str) -> &CellValue {
         self.values.get(col_name).unwrap_or(&CellValue::Null)
@@ -2512,6 +2542,8 @@ pub struct BatchWriteResult {
     pub applied_count: usize,
     pub ref_map: BTreeMap<String, RowId>,
     pub results: Vec<BatchOpResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trigger_warnings: Vec<crate::formula::TriggerWarning>,
 }
 
 #[derive(Debug, Clone, Default)]

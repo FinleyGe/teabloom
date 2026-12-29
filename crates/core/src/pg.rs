@@ -2064,6 +2064,7 @@ impl PgStore {
             applied_count: results.len(),
             ref_map,
             results,
+            trigger_warnings: Vec::new(),
         })
     }
 
@@ -2225,6 +2226,7 @@ impl PgStore {
             batch_id,
             inserted_count: inserted_rows.len(),
             inserted_rows,
+            trigger_warnings: Vec::new(),
         })
     }
 
@@ -2405,6 +2407,7 @@ impl PgStore {
             batch_id,
             updated_rows,
             inserted_rows,
+            trigger_warnings: Vec::new(),
         })
     }
 
@@ -2639,6 +2642,43 @@ impl PgStore {
         row.as_ref().map(decode_audit_entry).transpose()
     }
 
+    pub async fn record_trigger_warnings_audit(
+        &self,
+        table_name: &str,
+        row_id: RowId,
+        warnings: &[crate::formula::TriggerWarning],
+        audit_override: Option<&AuditContext>,
+    ) -> Result<()> {
+        if warnings.is_empty() {
+            return Ok(());
+        }
+        validate_table_name(table_name)?;
+        let ctx = audit_override.unwrap_or(&self.default_audit);
+        let (actor_detail, after_map, changed_fields) =
+            crate::store::build_trigger_warning_audit_payload(warnings, ctx);
+        let after_val = serde_json::Value::Object(after_map);
+        let changed_val = serde_json::to_value(&changed_fields)?;
+        sqlx::query(
+            r#"
+            INSERT INTO teabloom_meta.row_audit_log
+                (table_name, row_id, op, actor_source, actor_detail, batch_id, row_version,
+                 before_data, after_data, changed_fields)
+            VALUES ($1, $2, $3, $4, $5, $6, NULL, NULL, $7, $8)
+            "#,
+        )
+        .bind(table_name)
+        .bind(row_id)
+        .bind(crate::store::AUDIT_OP_TRIGGER_WARNING)
+        .bind(ctx.source.as_str())
+        .bind(actor_detail.as_deref())
+        .bind(ctx.batch_id.as_deref().filter(|s| !s.is_empty()))
+        .bind(sqlx::types::Json(after_val))
+        .bind(sqlx::types::Json(changed_val))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Roll back a single row to the state immediately *before* the given `audit_id` entry.
     ///
     /// Handles schema drift gracefully: dropped or type-incompatible columns are skipped and
@@ -2651,6 +2691,12 @@ impl PgStore {
         let entry = self.get_audit_entry(audit_id).await?.ok_or_else(|| {
             CoreError::ConstraintViolation(format!("audit entry {audit_id} not found"))
         })?;
+        if entry.op == crate::store::AUDIT_OP_TRIGGER_WARNING {
+            return Err(CoreError::ConstraintViolation(
+                "trigger_warning audit entries are informational and cannot be rolled back"
+                    .to_string(),
+            ));
+        }
         let schema = self.load_table_schema(&entry.table_name).await?;
         let fq_table = qualified_data_table(&schema.name)?;
         let select_cols = build_select_list(&schema)?;
@@ -3926,6 +3972,17 @@ impl crate::store::WorkspaceStore for PgStore {
         detail: Option<&str>,
     ) -> Result<RollbackResult> {
         PgStore::rollback_row_to_audit(self, audit_id, detail).await
+    }
+
+    async fn record_trigger_warnings_audit(
+        &self,
+        table_name: &str,
+        row_id: RowId,
+        warnings: &[crate::formula::TriggerWarning],
+        audit_override: Option<&AuditContext>,
+    ) -> Result<()> {
+        PgStore::record_trigger_warnings_audit(self, table_name, row_id, warnings, audit_override)
+            .await
     }
 
     async fn seed_sample_tables(&self) -> Result<Vec<String>> {

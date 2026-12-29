@@ -969,6 +969,7 @@ impl WorkspaceStore for InMemoryStore {
             applied_count: results.len(),
             ref_map,
             results,
+            trigger_warnings: Vec::new(),
         })
     }
 
@@ -1044,6 +1045,7 @@ impl WorkspaceStore for InMemoryStore {
             batch_id,
             inserted_count: inserted_rows.len(),
             inserted_rows,
+            trigger_warnings: Vec::new(),
         })
     }
 
@@ -1143,6 +1145,7 @@ impl WorkspaceStore for InMemoryStore {
             batch_id,
             updated_rows,
             inserted_rows,
+            trigger_warnings: Vec::new(),
         })
     }
 
@@ -1501,6 +1504,12 @@ impl WorkspaceStore for InMemoryStore {
             .ok_or_else(|| {
                 CoreError::ConstraintViolation(format!("audit entry {audit_id} not found"))
             })?;
+        if entry.op == crate::store::AUDIT_OP_TRIGGER_WARNING {
+            return Err(CoreError::ConstraintViolation(
+                "trigger_warning audit entries are informational and cannot be rolled back"
+                    .to_string(),
+            ));
+        }
 
         let schema = st
             .tables
@@ -1639,6 +1648,39 @@ impl WorkspaceStore for InMemoryStore {
             skipped_columns,
             parent_reset_to_root,
         })
+    }
+
+    async fn record_trigger_warnings_audit(
+        &self,
+        table_name: &str,
+        row_id: RowId,
+        warnings: &[crate::formula::TriggerWarning],
+        audit_override: Option<&AuditContext>,
+    ) -> Result<()> {
+        if warnings.is_empty() {
+            return Ok(());
+        }
+        let ctx = audit_override.unwrap_or(&self.default_audit);
+        let (actor_detail, after_map, changed_fields) =
+            crate::store::build_trigger_warning_audit_payload(warnings, ctx);
+        let mut st = self.write_state();
+        let id = st.next_audit_id;
+        st.next_audit_id += 1;
+        st.audit_log.push(RowAuditEntry {
+            id,
+            table_name: table_name.to_string(),
+            row_id,
+            op: crate::store::AUDIT_OP_TRIGGER_WARNING.to_string(),
+            actor_source: ctx.source,
+            actor_detail,
+            batch_id: ctx.batch_id.clone().filter(|s| !s.is_empty()),
+            row_version: None,
+            before_data: None,
+            after_data: Some(after_map),
+            changed_fields,
+            created_at: Utc::now(),
+        });
+        Ok(())
     }
 
     async fn seed_sample_tables(&self) -> Result<Vec<String>> {

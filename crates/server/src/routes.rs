@@ -27,7 +27,7 @@ use teabloom_core::protocol::{
     PreviewDefaultFormulaResponse, PreviewFormulaRequest, PreviewFormulaResponse,
     PreviewTriggerFormulaRequest, PreviewTriggerFormulaResponse, QuerySubtreeIdsQuery, QuerySubtreeIdsResponse, ReorderViewsRequest,
     ReplaceWidgetLinksRequest, RestoreRowsRequest,
-    RollbackRowRequest, RollbackRowResponse, RowResponse, SavePageLayoutRequest,
+    RollbackRowRequest, RollbackRowResponse, RowResponse, RowWriteResponse, SavePageLayoutRequest,
     SavePageLayoutResponse, SeedSampleTablesResponse, SeedStressTableRequest,
     SeedStressTableResponse, SubtreeIdEntry, TableSchemaResponse, TableSnapshotResponse,
     UpdateColumnRequest, UpdateRowRequest, UpdateTableMetaRequest, UpdateViewRequest,
@@ -526,8 +526,11 @@ async fn preview_trigger_formula(
     Json(req): Json<PreviewTriggerFormulaRequest>,
 ) -> AppResult<Json<PreviewTriggerFormulaResponse>> {
     let _ = state.core.describe_table(&table).await?;
-    let value = state.core.preview_trigger_formula(&table, &req).await?;
-    Ok(Json(PreviewTriggerFormulaResponse { value }))
+    let outcome = state.core.preview_trigger_formula(&table, &req).await?;
+    Ok(Json(PreviewTriggerFormulaResponse::from_outcome(
+        outcome,
+        &req.sample_value,
+    )))
 }
 
 // ===========================================================================
@@ -538,12 +541,12 @@ async fn create_row(
     State(state): State<AppState>,
     Path(table): Path<String>,
     Json(req): Json<CreateRowRequest>,
-) -> AppResult<(StatusCode, Json<RowResponse>)> {
+) -> AppResult<(StatusCode, Json<RowWriteResponse>)> {
     let clock = FormulaClock::from_optional_local_date(req.local_date.as_deref())?;
     let schema = state.core.describe_table(&table).await?;
     let row = state
         .core
-        .create_row_with_schema_and_options(
+        .create_row_with_schema_and_options_detailed(
             &schema,
             &req.values,
             req.parent_id,
@@ -568,12 +571,12 @@ async fn update_row(
     State(state): State<AppState>,
     Path((table, row_id)): Path<(String, RowId)>,
     Json(req): Json<UpdateRowRequest>,
-) -> AppResult<Json<RowResponse>> {
+) -> AppResult<Json<RowWriteResponse>> {
     let clock = FormulaClock::from_optional_local_date(req.local_date.as_deref())?;
     let schema = state.core.describe_table(&table).await?;
     let row = state
         .core
-        .update_row_with_options(
+        .update_row_with_options_detailed(
             &schema,
             row_id,
             &req.patch,
@@ -598,11 +601,11 @@ async fn adjust_numeric(
     State(state): State<AppState>,
     Path((table, row_id)): Path<(String, RowId)>,
     Json(req): Json<AdjustNumericRequest>,
-) -> AppResult<Json<RowResponse>> {
+) -> AppResult<Json<RowWriteResponse>> {
     let clock = FormulaClock::from_optional_local_date(req.local_date.as_deref())?;
     let row = state
         .core
-        .adjust_numeric_with_clock(
+        .adjust_numeric_with_clock_detailed(
             &table,
             row_id,
             &req.column_name,

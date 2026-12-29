@@ -357,24 +357,35 @@ fn render_default_value_section(
 #[allow(clippy::too_many_arguments)]
 fn render_trigger_formula_section(
     id_prefix: &'static str,
-    col_type: ColType,
     trigger_formula_input: &Entity<InputState>,
     watch_columns: &[String],
     available_watch_cols: &[(String, String)],
     trigger_on_create: bool,
     trigger_preview: Option<Result<String, String>>,
+    trigger_ref_issues: &[teabloom_core::TriggerColumnRefIssue],
+    dynamic_presets: &[crate::sheets::DynamicTriggerPreset],
+    show_trigger_help: bool,
     locale: Locale,
     is_dark: bool,
     on_toggle_watch: impl Fn(String, &mut Window, &mut Context<PopoverState>) + Clone + 'static,
     on_toggle_create: impl Fn(bool, &mut Window, &mut Context<PopoverState>) + Clone + 'static,
-    on_preset: impl Fn(&'static str, Option<String>, &mut Window, &mut Context<PopoverState>)
+    on_preset: impl Fn(String, Vec<String>, bool, &mut Window, &mut Context<PopoverState>)
+        + Clone
+        + 'static,
+    on_toggle_help: impl Fn(&mut Context<PopoverState>) + Clone + 'static,
+    on_insert_snippet: impl Fn(&'static str, &mut Window, &mut Context<PopoverState>)
+        + Clone
+        + 'static,
+    on_fix_ref: impl Fn(String, String, String, &mut Window, &mut Context<PopoverState>)
         + Clone
         + 'static,
     cx: &mut Context<PopoverState>,
 ) -> AnyElement {
     let theme = cx.theme().clone();
     let err_color = theme::error_color(is_dark);
+    let warn_color = theme::warning_color(is_dark);
 
+    let on_toggle_help_c = on_toggle_help.clone();
     let mut container = v_flex()
         .w_full()
         .gap(px(5.0))
@@ -382,13 +393,128 @@ fn render_trigger_formula_section(
         .border_t_1()
         .border_color(theme.border.opacity(0.5))
         .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(locale.field_trigger_formula()),
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(locale.field_trigger_formula()),
+                )
+                .child(
+                    div()
+                        .id((id_prefix, 150usize))
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(if show_trigger_help {
+                            theme.primary
+                        } else {
+                            theme.border
+                        })
+                        .bg(if show_trigger_help {
+                            theme.primary.opacity(0.10)
+                        } else {
+                            theme.secondary
+                        })
+                        .text_xs()
+                        .text_color(if show_trigger_help {
+                            theme.primary
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            on_toggle_help_c(cx);
+                        }))
+                        .child(locale.trigger_help_toggle(show_trigger_help)),
+                ),
         );
 
-    // Watch columns multi-select pills
+    // Collapsible Function Cheat-Sheet (函数速查)
+    if show_trigger_help {
+        let mut help_box = v_flex()
+            .w_full()
+            .gap(px(4.0))
+            .p(px(6.0))
+            .rounded(px(5.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.secondary.opacity(0.55))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(locale.trigger_help_context()),
+            );
+
+        for (cat_idx, cat) in [
+            teabloom_core::FormulaHelperCategory::Date,
+            teabloom_core::FormulaHelperCategory::Text,
+            teabloom_core::FormulaHelperCategory::Math,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut chips = h_flex().w_full().flex_wrap().items_center().gap(px(3.0));
+            for (fn_idx, spec) in teabloom_core::TRIGGER_FORMULA_HELPERS
+                .iter()
+                .filter(|s| s.category == cat)
+                .enumerate()
+            {
+                let snippet = spec.snippet;
+                let on_insert_c = on_insert_snippet.clone();
+                let desc = match locale {
+                    Locale::En => spec.desc_en,
+                    Locale::ZhCn => spec.desc_zh,
+                };
+                chips = chips.child(
+                    div()
+                        .id((id_prefix, 600usize + cat_idx * 50 + fn_idx))
+                        .px(px(5.0))
+                        .py(px(1.5))
+                        .rounded(px(3.5))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .hover(|s| s.border_color(theme.primary).bg(theme.primary.opacity(0.08)))
+                        .text_xs()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(theme.foreground)
+                        .cursor_pointer()
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(desc).build(window, cx)
+                        })
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            on_insert_c(snippet, window, cx);
+                        }))
+                        .child(spec.signature),
+                );
+            }
+            help_box = help_box.child(
+                v_flex()
+                    .w_full()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .child(locale.trigger_help_category(cat)),
+                    )
+                    .child(chips),
+            );
+        }
+        container = container.child(help_box);
+    }
+
+    // Watch columns multi-select pills (displaying `展示名(物理名)`)
     container = container.child(
         v_flex()
             .w_full()
@@ -463,26 +589,15 @@ fn render_trigger_formula_section(
             .child(Input::new(trigger_formula_input).small()),
     );
 
-    // Quick example chips for Date columns when a status column exists
-    if col_type == ColType::Date
-        && let Some((status_col, _)) = available_watch_cols
-            .iter()
-            .find(|(name, _)| name == "status")
-    {
-        let presets: [(&str, &'static str); 2] = [
-            (
-                locale.preset_trigger_done_keep(),
-                "row.status === 'Done' ? (value ?? today()) : value",
-            ),
-            (
-                locale.preset_trigger_done_clear(),
-                "row.status === 'Done' ? today() : null",
-            ),
-        ];
+    // Dynamic schema-aware preset chips
+    if !dynamic_presets.is_empty() {
         let mut chip_row = h_flex().w_full().flex_wrap().gap(px(4.0));
-        for (idx, (label, expr)) in presets.into_iter().enumerate() {
+        for (idx, preset) in dynamic_presets.iter().enumerate() {
             let on_preset_c = on_preset.clone();
-            let watch_col = status_col.clone();
+            let expr = preset.expr.clone();
+            let watch_cols = preset.watch_columns.clone();
+            let on_create = preset.trigger_on_create;
+            let label = preset.label.clone();
             chip_row = chip_row.child(
                 div()
                     .id((id_prefix, 400usize + idx))
@@ -497,12 +612,76 @@ fn render_trigger_formula_section(
                     .text_color(theme.foreground)
                     .cursor_pointer()
                     .on_click(cx.listener(move |_, _, window, cx| {
-                        on_preset_c(expr, Some(watch_col.clone()), window, cx);
+                        on_preset_c(expr.clone(), watch_cols.clone(), on_create, window, cx);
                     }))
                     .child(label),
             );
         }
         container = container.child(chip_row);
+    }
+
+    // row.<unknown> / old.<unknown> case-correction diagnostics (backed by core physical column set)
+    for (idx, issue) in trigger_ref_issues.iter().enumerate() {
+        if let Some(suggestion) = &issue.suggestion {
+            let root_c = issue.root.clone();
+            let wrong_c = issue.referenced.clone();
+            let right_c = suggestion.clone();
+            let on_fix_c = on_fix_ref.clone();
+            container = container.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_xs()
+                            .text_color(warn_color)
+                            .child(locale.trigger_unknown_col_suggest(
+                                &issue.root,
+                                &issue.referenced,
+                                suggestion,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id((id_prefix, 500usize + idx))
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(3.5))
+                            .border_1()
+                            .border_color(warn_color)
+                            .bg(warn_color.opacity(0.12))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(warn_color)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                on_fix_c(
+                                    root_c.clone(),
+                                    wrong_c.clone(),
+                                    right_c.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(locale.trigger_fix_btn()),
+                    ),
+            );
+        } else {
+            container = container.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_xs()
+                    .text_color(warn_color)
+                    .child(locale.trigger_unknown_col_hint(&issue.root, &issue.referenced)),
+            );
+        }
     }
 
     // Live preview / error line
@@ -555,6 +734,9 @@ pub(super) fn render_quick_add_col_popover(
         trigger_watch_columns,
         trigger_on_create,
         trigger_preview,
+        trigger_ref_issues,
+        show_trigger_help,
+        dynamic_presets,
         available_watch_cols,
         cur_type,
         cur_ref,
@@ -580,6 +762,9 @@ pub(super) fn render_quick_add_col_popover(
             form.trigger_watch_columns.clone(),
             form.trigger_on_create,
             form.trigger_formula_preview.clone(),
+            form.trigger_ref_issues.clone(),
+            form.show_trigger_help,
+            ws_ref.dynamic_trigger_presets_for_quick_add(cx),
             ws_ref.available_trigger_watch_columns(None, cx),
             form.col_type,
             form.ref_table.clone(),
@@ -647,15 +832,20 @@ pub(super) fn render_quick_add_col_popover(
     let ws_trg_watch = ws.clone();
     let ws_trg_create = ws.clone();
     let ws_trg_preset = ws.clone();
+    let ws_trg_help = ws.clone();
+    let ws_trg_snippet = ws.clone();
+    let ws_trg_fix = ws.clone();
     let trigger_section = if supports_trigger_formula(cur_type) {
         Some(render_trigger_formula_section(
             "qac-trg",
-            cur_type,
             &trigger_formula_input,
             &trigger_watch_columns,
             &available_watch_cols,
             trigger_on_create,
             trigger_preview,
+            &trigger_ref_issues,
+            &dynamic_presets,
+            show_trigger_help,
             locale,
             is_dark,
             move |cname, window, cx| {
@@ -670,9 +860,27 @@ pub(super) fn render_quick_add_col_popover(
                 });
                 cx.notify();
             },
-            move |expr, watch_col, window, cx| {
+            move |expr, watch_cols, on_create, window, cx| {
                 let _ = ws_trg_preset.update(cx, |ws, cx| {
-                    ws.apply_quick_add_col_trigger_preset(expr, watch_col, window, cx);
+                    ws.apply_quick_add_col_trigger_preset(expr, watch_cols, on_create, window, cx);
+                });
+                cx.notify();
+            },
+            move |cx| {
+                let _ = ws_trg_help.update(cx, |ws, cx| {
+                    ws.toggle_quick_add_trigger_help(cx);
+                });
+                cx.notify();
+            },
+            move |snippet, window, cx| {
+                let _ = ws_trg_snippet.update(cx, |ws, cx| {
+                    ws.insert_quick_add_trigger_snippet(snippet, window, cx);
+                });
+                cx.notify();
+            },
+            move |root, wrong, right, window, cx| {
+                let _ = ws_trg_fix.update(cx, |ws, cx| {
+                    ws.fix_quick_add_trigger_column_ref(&root, &wrong, &right, window, cx);
                 });
                 cx.notify();
             },
@@ -925,6 +1133,9 @@ pub(super) fn render_edit_col_popover(
         trigger_watch_columns,
         trigger_on_create,
         trigger_preview,
+        trigger_ref_issues,
+        show_trigger_help,
+        dynamic_presets,
         available_watch_cols,
         cur_type,
         cur_ref,
@@ -965,6 +1176,9 @@ pub(super) fn render_edit_col_popover(
             form.trigger_watch_columns.clone(),
             form.trigger_on_create,
             form.trigger_formula_preview.clone(),
+            form.trigger_ref_issues.clone(),
+            form.show_trigger_help,
+            ws_ref.dynamic_trigger_presets_for_edit_col(cx),
             ws_ref.available_trigger_watch_columns(Some(&form.col_name), cx),
             form.col_type,
             form.ref_table.clone(),
@@ -1264,14 +1478,19 @@ pub(super) fn render_edit_col_popover(
                     let ws_trg_watch = ws.clone();
                     let ws_trg_create = ws.clone();
                     let ws_trg_preset = ws.clone();
+                    let ws_trg_help = ws.clone();
+                    let ws_trg_snippet = ws.clone();
+                    let ws_trg_fix = ws.clone();
                     el.child(render_trigger_formula_section(
                         "ec-trg",
-                        cur_type,
                         &trigger_formula_input,
                         &trigger_watch_columns,
                         &available_watch_cols,
                         trigger_on_create,
                         trigger_preview,
+                        &trigger_ref_issues,
+                        &dynamic_presets,
+                        show_trigger_help,
                         locale,
                         is_dark,
                         move |cname, window, cx| {
@@ -1286,9 +1505,31 @@ pub(super) fn render_edit_col_popover(
                             });
                             cx.notify();
                         },
-                        move |expr, watch_col, window, cx| {
+                        move |expr, watch_cols, on_create, window, cx| {
                             let _ = ws_trg_preset.update(cx, |ws, cx| {
-                                ws.apply_edit_col_trigger_preset(expr, watch_col, window, cx);
+                                ws.apply_edit_col_trigger_preset(
+                                    expr, watch_cols, on_create, window, cx,
+                                );
+                            });
+                            cx.notify();
+                        },
+                        move |cx| {
+                            let _ = ws_trg_help.update(cx, |ws, cx| {
+                                ws.toggle_edit_col_trigger_help(cx);
+                            });
+                            cx.notify();
+                        },
+                        move |snippet, window, cx| {
+                            let _ = ws_trg_snippet.update(cx, |ws, cx| {
+                                ws.insert_edit_col_trigger_snippet(snippet, window, cx);
+                            });
+                            cx.notify();
+                        },
+                        move |root, wrong, right, window, cx| {
+                            let _ = ws_trg_fix.update(cx, |ws, cx| {
+                                ws.fix_edit_col_trigger_column_ref(
+                                    &root, &wrong, &right, window, cx,
+                                );
                             });
                             cx.notify();
                         },

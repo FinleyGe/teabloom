@@ -73,8 +73,53 @@ impl WorkspaceView {
             .columns
             .iter()
             .filter(|c| !c.is_virtual() && exclude_col != Some(c.name.as_str()))
-            .map(|c| (c.name.clone(), c.display_name.clone()))
+            .map(|c| {
+                (
+                    c.name.clone(),
+                    crate::sheets::format_trigger_column_label(&c.display_name, &c.name),
+                )
+            })
             .collect()
+    }
+
+    pub fn dynamic_trigger_presets_for_quick_add(
+        &self,
+        cx: &gpui_kit::App,
+    ) -> Vec<crate::sheets::DynamicTriggerPreset> {
+        let Some(form) = &self.quick_add_col_popover else {
+            return Vec::new();
+        };
+        let snap = &self.table_state.read(cx).delegate().snapshot;
+        let target_choices = if matches!(form.col_type, ColType::SingleSelect | ColType::MultiSelect)
+        {
+            crate::sheets::parse_choices_csv(&form.choices_input.read(cx).value())
+        } else {
+            Vec::new()
+        };
+        crate::sheets::build_dynamic_trigger_presets(
+            &snap.schema,
+            None,
+            form.col_type,
+            &target_choices,
+            current_locale(cx),
+        )
+    }
+
+    pub fn dynamic_trigger_presets_for_edit_col(
+        &self,
+        cx: &gpui_kit::App,
+    ) -> Vec<crate::sheets::DynamicTriggerPreset> {
+        let Some(form) = &self.edit_col_popover else {
+            return Vec::new();
+        };
+        let snap = &self.table_state.read(cx).delegate().snapshot;
+        crate::sheets::build_dynamic_trigger_presets(
+            &snap.schema,
+            Some(&form.col_name),
+            form.col_type,
+            &form.choices,
+            current_locale(cx),
+        )
     }
 
     fn sample_physical_row_for_trigger_preview(
@@ -154,7 +199,7 @@ impl WorkspaceView {
                 }
             }
             self.refresh_quick_add_default_formula_preview(window, cx);
-            self.refresh_quick_add_trigger_formula_preview(window, cx);
+            self.refresh_quick_add_trigger_formula_preview(false, window, cx);
             self.table_state.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
@@ -205,7 +250,7 @@ impl WorkspaceView {
             };
             focus_target.update(cx, |s, cx| s.focus(window, cx));
             self.refresh_quick_add_default_formula_preview(window, cx);
-            self.refresh_quick_add_trigger_formula_preview(window, cx);
+            self.refresh_quick_add_trigger_formula_preview(false, window, cx);
             self.table_state.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
@@ -224,7 +269,7 @@ impl WorkspaceView {
                 input.set_value(expr, window, cx);
             });
             self.refresh_quick_add_default_formula_preview(window, cx);
-            self.refresh_quick_add_trigger_formula_preview(window, cx);
+            self.refresh_quick_add_trigger_formula_preview(false, window, cx);
             self.table_state.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
@@ -247,7 +292,7 @@ impl WorkspaceView {
                 input.set_placeholder(ph, window, cx);
             });
             self.refresh_edit_col_default_formula_preview(window, cx);
-            self.refresh_edit_col_trigger_formula_preview(window, cx);
+            self.refresh_edit_col_trigger_formula_preview(false, window, cx);
             self.table_state.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
@@ -273,7 +318,7 @@ impl WorkspaceView {
             };
             focus_target.update(cx, |s, cx| s.focus(window, cx));
             self.refresh_edit_col_default_formula_preview(window, cx);
-            self.refresh_edit_col_trigger_formula_preview(window, cx);
+            self.refresh_edit_col_trigger_formula_preview(false, window, cx);
             self.table_state.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
@@ -292,7 +337,7 @@ impl WorkspaceView {
                 input.set_value(expr, window, cx);
             });
             self.refresh_edit_col_default_formula_preview(window, cx);
-            self.refresh_edit_col_trigger_formula_preview(window, cx);
+            self.refresh_edit_col_trigger_formula_preview(false, window, cx);
             self.table_state.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
@@ -413,7 +458,7 @@ impl WorkspaceView {
                 form.trigger_watch_columns.push(col_name);
             }
             form.error = None;
-            self.refresh_quick_add_trigger_formula_preview(window, cx);
+            self.refresh_quick_add_trigger_formula_preview(false, window, cx);
             self.table_state.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
@@ -428,7 +473,7 @@ impl WorkspaceView {
         if let Some(form) = &mut self.quick_add_col_popover {
             form.trigger_on_create = on_create;
             form.error = None;
-            self.refresh_quick_add_trigger_formula_preview(window, cx);
+            self.refresh_quick_add_trigger_formula_preview(false, window, cx);
             self.table_state.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
@@ -436,23 +481,75 @@ impl WorkspaceView {
 
     pub fn apply_quick_add_col_trigger_preset(
         &mut self,
-        expr: &str,
-        watch_col: Option<String>,
+        expr: String,
+        watch_cols: Vec<String>,
+        trigger_on_create: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(form) = &mut self.quick_add_col_popover {
-            if let Some(w) = watch_col
-                && !form.trigger_watch_columns.contains(&w)
-            {
-                form.trigger_watch_columns.push(w);
+            for w in watch_cols {
+                if !form.trigger_watch_columns.contains(&w) {
+                    form.trigger_watch_columns.push(w);
+                }
             }
-            form.trigger_on_create = true;
+            form.trigger_on_create = trigger_on_create;
             form.error = None;
             form.trigger_formula_input.update(cx, |input, cx| {
                 input.set_value(expr, window, cx);
             });
-            self.refresh_quick_add_trigger_formula_preview(window, cx);
+            self.refresh_quick_add_trigger_formula_preview(false, window, cx);
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_quick_add_trigger_help(&mut self, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.quick_add_col_popover {
+            form.show_trigger_help = !form.show_trigger_help;
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn insert_quick_add_trigger_snippet(
+        &mut self,
+        snippet: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(form) = &mut self.quick_add_col_popover {
+            let current = form.trigger_formula_input.read(cx).value().to_string();
+            let next = if current.trim().is_empty() {
+                snippet.to_string()
+            } else {
+                format!("{current}{snippet}")
+            };
+            form.trigger_formula_input.update(cx, |input, cx| {
+                input.set_value(next, window, cx);
+                input.focus(window, cx);
+            });
+            self.refresh_quick_add_trigger_formula_preview(false, window, cx);
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn fix_quick_add_trigger_column_ref(
+        &mut self,
+        root: &str,
+        wrong: &str,
+        correct: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(form) = &mut self.quick_add_col_popover {
+            let current = form.trigger_formula_input.read(cx).value().to_string();
+            let fixed = crate::sheets::replace_trigger_column_ref(&current, root, wrong, correct);
+            form.trigger_formula_input.update(cx, |input, cx| {
+                input.set_value(fixed, window, cx);
+            });
+            self.refresh_quick_add_trigger_formula_preview(false, window, cx);
             self.table_state.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
@@ -475,7 +572,7 @@ impl WorkspaceView {
                 form.trigger_watch_columns.push(col_name);
             }
             form.error = None;
-            self.refresh_edit_col_trigger_formula_preview(window, cx);
+            self.refresh_edit_col_trigger_formula_preview(false, window, cx);
             self.table_state.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
@@ -490,7 +587,7 @@ impl WorkspaceView {
         if let Some(form) = &mut self.edit_col_popover {
             form.trigger_on_create = on_create;
             form.error = None;
-            self.refresh_edit_col_trigger_formula_preview(window, cx);
+            self.refresh_edit_col_trigger_formula_preview(false, window, cx);
             self.table_state.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
@@ -498,24 +595,75 @@ impl WorkspaceView {
 
     pub fn apply_edit_col_trigger_preset(
         &mut self,
-        expr: &str,
-        watch_col: Option<String>,
+        expr: String,
+        watch_cols: Vec<String>,
+        trigger_on_create: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(form) = &mut self.edit_col_popover {
-            if let Some(w) = watch_col
-                && w != form.col_name
-                && !form.trigger_watch_columns.contains(&w)
-            {
-                form.trigger_watch_columns.push(w);
+            for w in watch_cols {
+                if w != form.col_name && !form.trigger_watch_columns.contains(&w) {
+                    form.trigger_watch_columns.push(w);
+                }
             }
-            form.trigger_on_create = true;
+            form.trigger_on_create = trigger_on_create;
             form.error = None;
             form.trigger_formula_input.update(cx, |input, cx| {
                 input.set_value(expr, window, cx);
             });
-            self.refresh_edit_col_trigger_formula_preview(window, cx);
+            self.refresh_edit_col_trigger_formula_preview(false, window, cx);
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_edit_col_trigger_help(&mut self, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.edit_col_popover {
+            form.show_trigger_help = !form.show_trigger_help;
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn insert_edit_col_trigger_snippet(
+        &mut self,
+        snippet: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(form) = &mut self.edit_col_popover {
+            let current = form.trigger_formula_input.read(cx).value().to_string();
+            let next = if current.trim().is_empty() {
+                snippet.to_string()
+            } else {
+                format!("{current}{snippet}")
+            };
+            form.trigger_formula_input.update(cx, |input, cx| {
+                input.set_value(next, window, cx);
+                input.focus(window, cx);
+            });
+            self.refresh_edit_col_trigger_formula_preview(false, window, cx);
+            self.table_state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    pub fn fix_edit_col_trigger_column_ref(
+        &mut self,
+        root: &str,
+        wrong: &str,
+        correct: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(form) = &mut self.edit_col_popover {
+            let current = form.trigger_formula_input.read(cx).value().to_string();
+            let fixed = crate::sheets::replace_trigger_column_ref(&current, root, wrong, correct);
+            form.trigger_formula_input.update(cx, |input, cx| {
+                input.set_value(fixed, window, cx);
+            });
+            self.refresh_edit_col_trigger_formula_preview(false, window, cx);
             self.table_state.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
@@ -523,44 +671,78 @@ impl WorkspaceView {
 
     pub(super) fn refresh_quick_add_trigger_formula_preview(
         &mut self,
+        debounced: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let (schema, sample_row) = self.sample_physical_row_for_trigger_preview(cx);
+        let locale = current_locale(cx);
         let Some(form) = &mut self.quick_add_col_popover else {
             return;
         };
         form.trigger_formula_preview_seq = form.trigger_formula_preview_seq.wrapping_add(1);
         let seq = form.trigger_formula_preview_seq;
+        form.trigger_formula_preview_task = None;
+
+        let raw_expr = form.trigger_formula_input.read(cx).value().trim().to_string();
+        let mut known_cols = teabloom_core::trigger_addressable_column_names(&schema);
         let Some(req) = form.build_trigger_formula_preview_request(&sample_row, cx) else {
             form.trigger_formula_preview = None;
+            form.trigger_ref_issues.clear();
             return;
         };
+        if !known_cols.contains(&req.col_name) {
+            known_cols.push(req.col_name.clone());
+        }
+        form.trigger_ref_issues =
+            teabloom_core::diagnose_trigger_column_refs(&raw_expr, &known_cols);
+
         let DbBackend::Ready { core, .. } = &self.db else {
             return;
         };
-        if !core.backend_kind().is_remote() {
-            form.trigger_formula_preview =
-                form.preview_trigger_formula_with(&schema, &sample_row, core.formula(), cx);
-            return;
-        }
         let core = core.clone();
         let table = self.active_table_name.clone();
-        let rx = self
-            .tokio
-            .spawn(async move { core.preview_trigger_formula(&table, &req).await });
-        cx.spawn_in(window, async move |weak, cx| {
+        let sample_value = req.sample_value.clone();
+        let delay = if debounced {
+            std::time::Duration::from_millis(crate::sheets::TRIGGER_PREVIEW_DEBOUNCE_MS)
+        } else {
+            std::time::Duration::ZERO
+        };
+
+        let task = cx.spawn_in(window, async move |weak, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
+            let rx_opt = weak
+                .update(cx, |this, _cx| {
+                    let form = this.quick_add_col_popover.as_ref()?;
+                    if form.trigger_formula_preview_seq != seq {
+                        return None;
+                    }
+                    let core_c = core.clone();
+                    let table_c = table.clone();
+                    let req_c = req.clone();
+                    Some(
+                        this.tokio
+                            .spawn(async move { core_c.preview_trigger_formula(&table_c, &req_c).await }),
+                    )
+                })
+                .ok()
+                .flatten();
+            let Some(rx) = rx_opt else {
+                return;
+            };
             let res = rx.await;
             let _ = weak.update(cx, |this, cx| {
                 if let Some(form) = &mut this.quick_add_col_popover
                     && form.trigger_formula_preview_seq == seq
                 {
                     form.trigger_formula_preview = match res {
-                        Ok(Ok(val)) => Some(Ok(if val.is_null() {
-                            "null".to_string()
-                        } else {
-                            val.display_string()
-                        })),
+                        Ok(Ok(outcome)) => Some(Ok(crate::sheets::format_trigger_preview_outcome(
+                            &outcome,
+                            &sample_value,
+                            locale,
+                        ))),
                         Ok(Err(err)) => Some(Err(err.to_string())),
                         Err(_) => None,
                     };
@@ -568,50 +750,83 @@ impl WorkspaceView {
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        });
+        if let Some(form) = &mut self.quick_add_col_popover {
+            form.trigger_formula_preview_task = Some(task);
+        }
     }
 
     pub(super) fn refresh_edit_col_trigger_formula_preview(
         &mut self,
+        debounced: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let (schema, sample_row) = self.sample_physical_row_for_trigger_preview(cx);
+        let locale = current_locale(cx);
         let Some(form) = &mut self.edit_col_popover else {
             return;
         };
         form.trigger_formula_preview_seq = form.trigger_formula_preview_seq.wrapping_add(1);
         let seq = form.trigger_formula_preview_seq;
+        form.trigger_formula_preview_task = None;
+
+        let raw_expr = form.trigger_formula_input.read(cx).value().trim().to_string();
+        let known_cols = teabloom_core::trigger_addressable_column_names(&schema);
         let Some(req) = form.build_trigger_formula_preview_request(&sample_row, cx) else {
             form.trigger_formula_preview = None;
+            form.trigger_ref_issues.clear();
             return;
         };
+        form.trigger_ref_issues =
+            teabloom_core::diagnose_trigger_column_refs(&raw_expr, &known_cols);
+
         let DbBackend::Ready { core, .. } = &self.db else {
             return;
         };
-        if !core.backend_kind().is_remote() {
-            form.trigger_formula_preview =
-                form.preview_trigger_formula_with(&schema, &sample_row, core.formula(), cx);
-            return;
-        }
         let core = core.clone();
         let table = self.active_table_name.clone();
-        let rx = self
-            .tokio
-            .spawn(async move { core.preview_trigger_formula(&table, &req).await });
-        cx.spawn_in(window, async move |weak, cx| {
+        let sample_value = req.sample_value.clone();
+        let delay = if debounced {
+            std::time::Duration::from_millis(crate::sheets::TRIGGER_PREVIEW_DEBOUNCE_MS)
+        } else {
+            std::time::Duration::ZERO
+        };
+
+        let task = cx.spawn_in(window, async move |weak, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
+            let rx_opt = weak
+                .update(cx, |this, _cx| {
+                    let form = this.edit_col_popover.as_ref()?;
+                    if form.trigger_formula_preview_seq != seq {
+                        return None;
+                    }
+                    let core_c = core.clone();
+                    let table_c = table.clone();
+                    let req_c = req.clone();
+                    Some(
+                        this.tokio
+                            .spawn(async move { core_c.preview_trigger_formula(&table_c, &req_c).await }),
+                    )
+                })
+                .ok()
+                .flatten();
+            let Some(rx) = rx_opt else {
+                return;
+            };
             let res = rx.await;
             let _ = weak.update(cx, |this, cx| {
                 if let Some(form) = &mut this.edit_col_popover
                     && form.trigger_formula_preview_seq == seq
                 {
                     form.trigger_formula_preview = match res {
-                        Ok(Ok(val)) => Some(Ok(if val.is_null() {
-                            "null".to_string()
-                        } else {
-                            val.display_string()
-                        })),
+                        Ok(Ok(outcome)) => Some(Ok(crate::sheets::format_trigger_preview_outcome(
+                            &outcome,
+                            &sample_value,
+                            locale,
+                        ))),
                         Ok(Err(err)) => Some(Err(err.to_string())),
                         Err(_) => None,
                     };
@@ -619,8 +834,10 @@ impl WorkspaceView {
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        });
+        if let Some(form) = &mut self.edit_col_popover {
+            form.trigger_formula_preview_task = Some(task);
+        }
     }
 
     pub fn set_edit_col_ref_table(&mut self, table: String, cx: &mut Context<Self>) {
@@ -967,11 +1184,16 @@ impl WorkspaceView {
                         }
                     }
                     InputEvent::Change => {
+                        let is_composing =
+                            state.update(cx, |s, cx| s.marked_text_range(window, cx).is_some());
+                        if is_composing {
+                            return;
+                        }
                         if let Some(f) = &mut this.quick_add_col_popover {
                             f.error = None;
                         }
                         this.refresh_quick_add_default_formula_preview(window, cx);
-                        this.refresh_quick_add_trigger_formula_preview(window, cx);
+                        this.refresh_quick_add_trigger_formula_preview(true, window, cx);
                         this.table_state.update(cx, |_, cx| cx.notify());
                         cx.notify();
                     }
@@ -1045,11 +1267,16 @@ impl WorkspaceView {
                         }
                     }
                     InputEvent::Change => {
+                        let is_composing =
+                            state.update(cx, |s, cx| s.marked_text_range(window, cx).is_some());
+                        if is_composing {
+                            return;
+                        }
                         if let Some(f) = &mut this.edit_col_popover {
                             f.error = None;
                         }
                         this.refresh_edit_col_default_formula_preview(window, cx);
-                        this.refresh_edit_col_trigger_formula_preview(window, cx);
+                        this.refresh_edit_col_trigger_formula_preview(true, window, cx);
                         this.table_state.update(cx, |_, cx| cx.notify());
                         cx.notify();
                     }
@@ -1092,7 +1319,7 @@ impl WorkspaceView {
         window.focus(&table_handle, cx);
         self.edit_col_popover = Some(form);
         self.refresh_edit_col_default_formula_preview(window, cx);
-        self.refresh_edit_col_trigger_formula_preview(window, cx);
+        self.refresh_edit_col_trigger_formula_preview(false, window, cx);
         self.table_state.update(cx, |_, cx| cx.notify());
         cx.notify();
     }

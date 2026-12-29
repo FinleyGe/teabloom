@@ -514,33 +514,38 @@ impl DetailCardPanel {
                             ),
                     )
                     .when(!entry.changed_fields.is_empty(), |el| el.child(diffs))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_end()
-                            .child(
-                                Button::new(("detail-rollback", audit_id as usize))
-                                    .xsmall()
-                                    .outline()
-                                    .icon(IconName::Undo2)
-                                    .disabled(is_read_only || any_rollback_in_flight)
-                                    .label(if is_rolling_back_this {
-                                        locale.history_rollback_running()
-                                    } else {
-                                        locale.history_rollback_btn()
-                                    })
-                                    .on_click(move |_, window, cx| {
-                                        let _ = ws_rb.update(cx, |ws, cx| {
-                                            ws.rollback_row_to_audit(
-                                                tbl_rb.clone(),
-                                                row_id,
-                                                audit_id,
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    }),
-                            ),
+                    .when(
+                        entry.op != teabloom_core::AUDIT_OP_TRIGGER_WARNING,
+                        |el| {
+                            el.child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_end()
+                                    .child(
+                                        Button::new(("detail-rollback", audit_id as usize))
+                                            .xsmall()
+                                            .outline()
+                                            .icon(IconName::Undo2)
+                                            .disabled(is_read_only || any_rollback_in_flight)
+                                            .label(if is_rolling_back_this {
+                                                locale.history_rollback_running()
+                                            } else {
+                                                locale.history_rollback_btn()
+                                            })
+                                            .on_click(move |_, window, cx| {
+                                                let _ = ws_rb.update(cx, |ws, cx| {
+                                                    ws.rollback_row_to_audit(
+                                                        tbl_rb.clone(),
+                                                        row_id,
+                                                        audit_id,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    ),
+                            )
+                        },
                     ),
             );
         }

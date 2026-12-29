@@ -6,7 +6,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
-use crate::formula::{FormulaClock, FormulaEngine, RefTableIndex, TriggerPlan};
+use crate::formula::{FormulaClock, FormulaEngine, RefTableIndex, TriggerPlan, TriggerWarning};
 use crate::import_export::{
     DataFileFormat, ImportCommitPlan, ImportCommitResult, PasteCommitPlan, PasteCommitResult,
     PasteUndoRedoResult,
@@ -14,9 +14,9 @@ use crate::import_export::{
 use crate::model::{
     ActorSource, AuditContext, BatchRowOp, BatchWriteResult, CellValue, ChildDeletePolicy, ColType,
     ColumnOptions, ColumnSchema, ColumnUpdatePatch, GetTreeOptions, NewColumnDef, NewTableDef,
-    PageLayout, QueryRowsOptions, RollbackResult, RowAuditEntry, RowData, RowId, SortSpec,
-    TableSchema, TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink, supports_trigger_formula,
-    validate_column_options,
+    PageLayout, QueryRowsOptions, RollbackResult, RowAuditEntry, RowData, RowId, RowWriteResult,
+    SortSpec, TableSchema, TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink,
+    supports_trigger_formula, validate_column_options,
 };
 use crate::protocol::{PreviewDefaultFormulaRequest, PreviewTriggerFormulaRequest};
 use crate::store::{ChangeReceiver, MaybeSendSync, StoreKind, WorkspaceStore};
@@ -109,6 +109,36 @@ impl CoreService {
 
     pub fn subscribe_changes(&self) -> Result<Option<ChangeReceiver>> {
         self.store.subscribe_changes()
+    }
+
+    async fn persist_trigger_warnings_audit(
+        &self,
+        table: &str,
+        row_id: RowId,
+        warnings: &mut [TriggerWarning],
+        audit_override: Option<&AuditContext>,
+    ) {
+        if warnings.is_empty() {
+            return;
+        }
+        for w in warnings.iter_mut() {
+            if w.row_id.is_none() {
+                w.row_id = Some(row_id);
+            }
+        }
+        if let Err(_err) = self
+            .store
+            .record_trigger_warnings_audit(table, row_id, warnings, audit_override)
+            .await
+        {
+            #[cfg(feature = "native")]
+            tracing::warn!(
+                table = %table,
+                row_id,
+                error = %_err,
+                "failed to persist trigger_warning audit log entry"
+            );
+        }
     }
 
     pub async fn seed_sample_tables(&self) -> Result<Vec<String>> {
@@ -472,7 +502,8 @@ impl CoreService {
         };
 
         let mut enriched: Vec<BatchRowOp> = Vec::with_capacity(ops.len());
-        for op in ops {
+        let mut op_warnings: Vec<(usize, Option<RowId>, Vec<TriggerWarning>)> = Vec::new();
+        for (op_idx, op) in ops.iter().enumerate() {
             match op {
                 BatchRowOp::Create {
                     client_ref,
@@ -489,12 +520,15 @@ impl CoreService {
                             .apply_configured_column_defaults(&schema, &mut typed, &clock);
                     }
                     if need_triggers {
-                        self.formula.apply_trigger_formulas_for_create(
+                        let warns = self.formula.apply_trigger_formulas_for_create(
                             &schema,
                             &mut typed,
                             &explicit_keys,
                             &clock,
                         );
+                        if !warns.is_empty() {
+                            op_warnings.push((op_idx, None, warns));
+                        }
                     }
                     for (k, v) in &typed {
                         if !explicit_keys.contains(k) {
@@ -529,13 +563,16 @@ impl CoreService {
                         }
                         let mut typed_patch = parse_json_values(&schema, patch)?;
                         let explicit_keys: HashSet<String> = typed_patch.keys().cloned().collect();
-                        self.formula.apply_trigger_formulas_for_update(
+                        let warns = self.formula.apply_trigger_formulas_for_update(
                             &schema,
                             &old_row.values,
                             &mut typed_patch,
                             &explicit_keys,
                             &clock,
                         );
+                        if !warns.is_empty() {
+                            op_warnings.push((op_idx, Some(*row_id), warns));
+                        }
                         let mut merged_json = patch.clone();
                         for (k, v) in &typed_patch {
                             if !explicit_keys.contains(k) {
@@ -555,9 +592,25 @@ impl CoreService {
                 other => enriched.push(other.clone()),
             }
         }
-        self.store
+        let mut result = self
+            .store
             .batch_write_rows(table, &enriched, audit_override)
-            .await
+            .await?;
+        if !op_warnings.is_empty() {
+            let batch_audit = audit_override
+                .cloned()
+                .unwrap_or_else(|| self.store.audit_context().clone())
+                .with_batch_id(result.batch_id.clone());
+            for (op_idx, explicit_rid, mut warns) in op_warnings {
+                let rid = explicit_rid
+                    .or_else(|| result.results.get(op_idx).and_then(|r| r.row_id))
+                    .unwrap_or(0);
+                self.persist_trigger_warnings_audit(table, rid, &mut warns, Some(&batch_audit))
+                    .await;
+                result.trigger_warnings.extend(warns);
+            }
+        }
+        Ok(result)
     }
 
     /// Atomically import 1..=5,000 pre-validated rows inside a single PostgreSQL transaction,
@@ -623,25 +676,42 @@ impl CoreService {
         if !self.store.kind().is_remote() && (has_defaults || has_triggers) {
             let clock = clock_override.cloned().unwrap_or_else(FormulaClock::now);
             let mut enriched = plan.clone();
-            for row in &mut enriched.rows {
+            let mut row_warnings: Vec<(usize, Vec<TriggerWarning>)> = Vec::new();
+            for (idx, row) in enriched.rows.iter_mut().enumerate() {
                 let explicit_keys: HashSet<String> = row.values.keys().cloned().collect();
                 if has_defaults {
                     self.formula
                         .apply_configured_column_defaults(&schema, &mut row.values, &clock);
                 }
                 if has_triggers {
-                    self.formula.apply_trigger_formulas_for_create(
+                    let warns = self.formula.apply_trigger_formulas_for_create(
                         &schema,
                         &mut row.values,
                         &explicit_keys,
                         &clock,
                     );
+                    if !warns.is_empty() {
+                        row_warnings.push((idx, warns));
+                    }
                 }
             }
-            return self
+            let mut result = self
                 .store
                 .import_rows_atomic(&schema, &enriched, audit_override)
-                .await;
+                .await?;
+            if !row_warnings.is_empty() {
+                let batch_audit = audit_override
+                    .cloned()
+                    .unwrap_or_else(|| self.store.audit_context().clone())
+                    .with_batch_id(result.batch_id.clone());
+                for (idx, mut warns) in row_warnings {
+                    let rid = result.inserted_rows.get(idx).map(|r| r.id).unwrap_or(0);
+                    self.persist_trigger_warnings_audit(table, rid, &mut warns, Some(&batch_audit))
+                        .await;
+                    result.trigger_warnings.extend(warns);
+                }
+            }
+            return Ok(result);
         }
         self.store
             .import_rows_atomic(&schema, plan, audit_override)
@@ -752,19 +822,24 @@ impl CoreService {
         {
             let clock = clock_override.cloned().unwrap_or_else(FormulaClock::now);
             let mut enriched = plan.clone();
-            for ins in &mut enriched.inserts {
+            let mut insert_warnings: Vec<(usize, Vec<TriggerWarning>)> = Vec::new();
+            let mut update_warnings: Vec<(RowId, Vec<TriggerWarning>)> = Vec::new();
+            for (idx, ins) in enriched.inserts.iter_mut().enumerate() {
                 let explicit_keys: HashSet<String> = ins.values.keys().cloned().collect();
                 if has_defaults {
                     self.formula
                         .apply_configured_column_defaults(&schema, &mut ins.values, &clock);
                 }
                 if has_triggers {
-                    self.formula.apply_trigger_formulas_for_create(
+                    let warns = self.formula.apply_trigger_formulas_for_create(
                         &schema,
                         &mut ins.values,
                         &explicit_keys,
                         &clock,
                     );
+                    if !warns.is_empty() {
+                        insert_warnings.push((idx, warns));
+                    }
                 }
             }
             if has_triggers && !enriched.updates.is_empty() {
@@ -781,20 +856,41 @@ impl CoreService {
                 for upd in &mut enriched.updates {
                     if let Some(old_row) = old_rows_by_id.get(&upd.row_id) {
                         let explicit_keys: HashSet<String> = upd.patch.keys().cloned().collect();
-                        self.formula.apply_trigger_formulas_for_update(
+                        let warns = self.formula.apply_trigger_formulas_for_update(
                             &schema,
                             &old_row.values,
                             &mut upd.patch,
                             &explicit_keys,
                             &clock,
                         );
+                        if !warns.is_empty() {
+                            update_warnings.push((upd.row_id, warns));
+                        }
                     }
                 }
             }
-            return self
+            let mut result = self
                 .store
                 .paste_rows_atomic(&schema, &enriched, audit_override)
-                .await;
+                .await?;
+            if !update_warnings.is_empty() || !insert_warnings.is_empty() {
+                let batch_audit = audit_override
+                    .cloned()
+                    .unwrap_or_else(|| self.store.audit_context().clone())
+                    .with_batch_id(result.batch_id.clone());
+                for (rid, mut warns) in update_warnings {
+                    self.persist_trigger_warnings_audit(table, rid, &mut warns, Some(&batch_audit))
+                        .await;
+                    result.trigger_warnings.extend(warns);
+                }
+                for (idx, mut warns) in insert_warnings {
+                    let rid = result.inserted_rows.get(idx).map(|r| r.id).unwrap_or(0);
+                    self.persist_trigger_warnings_audit(table, rid, &mut warns, Some(&batch_audit))
+                        .await;
+                    result.trigger_warnings.extend(warns);
+                }
+            }
+            return Ok(result);
         }
 
         self.store
@@ -1329,15 +1425,28 @@ impl CoreService {
         parent_id: Option<RowId>,
         sort_order: Option<f64>,
     ) -> Result<RowData> {
+        self.create_row_json_detailed(table, values, parent_id, sort_order)
+            .await
+            .map(|r| r.row)
+    }
+
+    pub async fn create_row_json_detailed(
+        &self,
+        table: &str,
+        values: &serde_json::Map<String, serde_json::Value>,
+        parent_id: Option<RowId>,
+        sort_order: Option<f64>,
+    ) -> Result<RowWriteResult> {
         let schema = self.store.load_table_schema(table).await?;
         let mut typed = parse_json_values(&schema, values)?;
+        let mut warnings = Vec::new();
         if !self.store.kind().is_remote() {
             let explicit_keys: HashSet<String> = typed.keys().cloned().collect();
             let clock = FormulaClock::now();
             self.formula
                 .apply_configured_column_defaults(&schema, &mut typed, &clock);
             if schema_has_triggers(&schema) {
-                self.formula.apply_trigger_formulas_for_create(
+                warnings = self.formula.apply_trigger_formulas_for_create(
                     &schema,
                     &mut typed,
                     &explicit_keys,
@@ -1363,7 +1472,10 @@ impl CoreService {
             }
         };
 
-        self.store.create_row(&schema, &typed, parent_id, order).await
+        let row = self.store.create_row(&schema, &typed, parent_id, order).await?;
+        self.persist_trigger_warnings_audit(&schema.name, row.id, &mut warnings, None)
+            .await;
+        Ok(RowWriteResult::with_warnings(row, warnings))
     }
 
     pub async fn update_row(
@@ -1386,8 +1498,29 @@ impl CoreService {
         clock_override: Option<&FormulaClock>,
         skip_triggers: bool,
     ) -> Result<RowData> {
+        self.update_row_with_options_detailed(
+            schema,
+            row_id,
+            patch,
+            expected_row_version,
+            clock_override,
+            skip_triggers,
+        )
+        .await
+        .map(|r| r.row)
+    }
+
+    pub async fn update_row_with_options_detailed(
+        &self,
+        schema: &TableSchema,
+        row_id: RowId,
+        patch: &BTreeMap<String, CellValue>,
+        expected_row_version: i64,
+        clock_override: Option<&FormulaClock>,
+        skip_triggers: bool,
+    ) -> Result<RowWriteResult> {
         if self.store.kind().is_remote() {
-            return self
+            let row = self
                 .store
                 .update_row_with_options(
                     schema,
@@ -1396,7 +1529,8 @@ impl CoreService {
                     expected_row_version,
                     skip_triggers,
                 )
-                .await;
+                .await?;
+            return Ok(RowWriteResult::ok(row));
         }
         if !skip_triggers
             && schema_has_triggers(schema)
@@ -1412,21 +1546,26 @@ impl CoreService {
             let explicit_keys: HashSet<String> = patch.keys().cloned().collect();
             let mut effective_patch = patch.clone();
             let clock = clock_override.cloned().unwrap_or_else(FormulaClock::now);
-            self.formula.apply_trigger_formulas_for_update(
+            let mut warnings = self.formula.apply_trigger_formulas_for_update(
                 schema,
                 &old_row.values,
                 &mut effective_patch,
                 &explicit_keys,
                 &clock,
             );
-            return self
+            let row = self
                 .store
                 .update_row(schema, row_id, &effective_patch, expected_row_version)
+                .await?;
+            self.persist_trigger_warnings_audit(&schema.name, row.id, &mut warnings, None)
                 .await;
+            return Ok(RowWriteResult::with_warnings(row, warnings));
         }
-        self.store
+        let row = self
+            .store
             .update_row(schema, row_id, patch, expected_row_version)
-            .await
+            .await?;
+        Ok(RowWriteResult::ok(row))
     }
 
     pub async fn update_row_json(
@@ -1436,6 +1575,18 @@ impl CoreService {
         patch: &serde_json::Map<String, serde_json::Value>,
         expected_row_version: Option<i64>,
     ) -> Result<RowData> {
+        self.update_row_json_detailed(table, row_id, patch, expected_row_version)
+            .await
+            .map(|r| r.row)
+    }
+
+    pub async fn update_row_json_detailed(
+        &self,
+        table: &str,
+        row_id: RowId,
+        patch: &serde_json::Map<String, serde_json::Value>,
+        expected_row_version: Option<i64>,
+    ) -> Result<RowWriteResult> {
         let schema = self.store.load_table_schema(table).await?;
         let typed = parse_json_values(&schema, patch)?;
 
@@ -1453,7 +1604,8 @@ impl CoreService {
                 .row_version,
         };
 
-        self.update_row(&schema, row_id, &typed, version).await
+        self.update_row_with_options_detailed(&schema, row_id, &typed, version, None, false)
+            .await
     }
 
     pub async fn create_row_with_schema(
@@ -1495,28 +1647,56 @@ impl CoreService {
         clock_override: Option<&FormulaClock>,
         skip_triggers: bool,
     ) -> Result<RowData> {
+        self.create_row_with_schema_and_options_detailed(
+            schema,
+            values,
+            parent_id,
+            sort_order,
+            clock_override,
+            skip_triggers,
+        )
+        .await
+        .map(|r| r.row)
+    }
+
+    pub async fn create_row_with_schema_and_options_detailed(
+        &self,
+        schema: &TableSchema,
+        values: &BTreeMap<String, CellValue>,
+        parent_id: Option<RowId>,
+        sort_order: f64,
+        clock_override: Option<&FormulaClock>,
+        skip_triggers: bool,
+    ) -> Result<RowWriteResult> {
         if self.store.kind().is_remote() {
-            return self
+            let row = self
                 .store
                 .create_row_with_options(schema, values, parent_id, sort_order, skip_triggers)
-                .await;
+                .await?;
+            return Ok(RowWriteResult::ok(row));
         }
         let explicit_keys: HashSet<String> = values.keys().cloned().collect();
         let mut filled = values.clone();
         let clock = clock_override.cloned().unwrap_or_else(FormulaClock::now);
         self.formula
             .apply_configured_column_defaults(schema, &mut filled, &clock);
-        if !skip_triggers && schema_has_triggers(schema) {
+        let mut warnings = if !skip_triggers && schema_has_triggers(schema) {
             self.formula.apply_trigger_formulas_for_create(
                 schema,
                 &mut filled,
                 &explicit_keys,
                 &clock,
-            );
-        }
-        self.store
+            )
+        } else {
+            Vec::new()
+        };
+        let row = self
+            .store
             .create_row(schema, &filled, parent_id, sort_order)
-            .await
+            .await?;
+        self.persist_trigger_warnings_audit(&schema.name, row.id, &mut warnings, None)
+            .await;
+        Ok(RowWriteResult::with_warnings(row, warnings))
     }
 
     pub async fn delete_row(
@@ -1611,8 +1791,32 @@ impl CoreService {
         max_value: Option<f64>,
         clock_override: Option<&FormulaClock>,
     ) -> Result<RowData> {
+        self.adjust_numeric_with_clock_detailed(
+            table,
+            row_id,
+            column,
+            delta,
+            min_value,
+            max_value,
+            clock_override,
+        )
+        .await
+        .map(|r| r.row)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn adjust_numeric_with_clock_detailed(
+        &self,
+        table: &str,
+        row_id: RowId,
+        column: &str,
+        delta: f64,
+        min_value: Option<f64>,
+        max_value: Option<f64>,
+        clock_override: Option<&FormulaClock>,
+    ) -> Result<RowWriteResult> {
         let schema = self.store.load_table_schema(table).await?;
-        self.adjust_numeric_with_schema_and_clock(
+        self.adjust_numeric_with_schema_and_clock_detailed(
             &schema,
             row_id,
             column,
@@ -1650,6 +1854,30 @@ impl CoreService {
         max_value: Option<f64>,
         clock_override: Option<&FormulaClock>,
     ) -> Result<RowData> {
+        self.adjust_numeric_with_schema_and_clock_detailed(
+            schema,
+            row_id,
+            column,
+            delta,
+            min_value,
+            max_value,
+            clock_override,
+        )
+        .await
+        .map(|r| r.row)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn adjust_numeric_with_schema_and_clock_detailed(
+        &self,
+        schema: &TableSchema,
+        row_id: RowId,
+        column: &str,
+        delta: f64,
+        min_value: Option<f64>,
+        max_value: Option<f64>,
+        clock_override: Option<&FormulaClock>,
+    ) -> Result<RowWriteResult> {
         if !self.store.kind().is_remote() && schema_has_triggers(schema) {
             let col = schema.column_by_name(column).ok_or_else(|| {
                 CoreError::UnknownColumn {
@@ -1692,7 +1920,7 @@ impl CoreService {
                 let mut patch = BTreeMap::new();
                 patch.insert(column.to_string(), next_cell);
                 return self
-                    .update_row_with_options(
+                    .update_row_with_options_detailed(
                         schema,
                         row_id,
                         &patch,
@@ -1703,9 +1931,11 @@ impl CoreService {
                     .await;
             }
         }
-        self.store
+        let row = self
+            .store
             .adjust_numeric(schema, row_id, column, delta, min_value, max_value)
-            .await
+            .await?;
+        Ok(RowWriteResult::ok(row))
     }
 
     /// Validate syntax, verify DAG has no cycles, dry-run on sample rows, and only then persist
@@ -1888,11 +2118,11 @@ impl CoreService {
         &self,
         table: &str,
         req: &PreviewTriggerFormulaRequest,
-    ) -> Result<CellValue> {
+    ) -> Result<crate::formula::TriggerEvalOutcome> {
         if self.store.kind().is_remote()
-            && let Some(val) = self.store.preview_trigger_formula(table, req).await?
+            && let Some(outcome) = self.store.preview_trigger_formula(table, req).await?
         {
-            return Ok(val);
+            return Ok(outcome);
         }
         let mut opts = req.options.clone();
         opts.trigger_formula = Some(req.formula_expr.clone());

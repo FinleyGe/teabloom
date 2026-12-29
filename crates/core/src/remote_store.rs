@@ -1292,9 +1292,9 @@ impl WorkspaceStore for RemoteHttpStore {
         &self,
         table_name: &str,
         req: &PreviewTriggerFormulaRequest,
-    ) -> Result<Option<CellValue>> {
+    ) -> Result<Option<crate::formula::TriggerEvalOutcome>> {
         let resp = self.preview_trigger_formula_remote(table_name, req).await?;
-        Ok(Some(resp.value))
+        Ok(Some(resp.into_outcome()))
     }
 }
 
@@ -2507,6 +2507,7 @@ mod tests {
                     applied_count: 1,
                     ref_map: BTreeMap::new(),
                     results: vec![],
+                    trigger_warnings: Vec::new(),
                 }),
                 // 14. import_rows_atomic
                 json_ok(&ImportCommitResult {
@@ -2514,6 +2515,7 @@ mod tests {
                     batch_id: "imp-1".into(),
                     inserted_count: 1,
                     inserted_rows: vec![row.clone()],
+                    trigger_warnings: Vec::new(),
                 }),
                 // 15. delete_rows_by_ids
                 json_ok(&DeleteRowsResponse { deleted_count: 2 }),
@@ -2523,6 +2525,7 @@ mod tests {
                     batch_id: "paste-1".into(),
                     updated_rows: vec![row.clone()],
                     inserted_rows: vec![],
+                    trigger_warnings: Vec::new(),
                 }),
                 // 17. apply_paste_undo_redo_atomic
                 json_ok(&PasteUndoRedoResult {

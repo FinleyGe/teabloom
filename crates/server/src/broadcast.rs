@@ -631,6 +631,18 @@ impl WorkspaceStore for BroadcastingStore {
         Ok(res)
     }
 
+    async fn record_trigger_warnings_audit(
+        &self,
+        table_name: &str,
+        row_id: RowId,
+        warnings: &[teabloom_core::TriggerWarning],
+        audit_override: Option<&AuditContext>,
+    ) -> Result<()> {
+        self.inner
+            .record_trigger_warnings_audit(table_name, row_id, warnings, audit_override)
+            .await
+    }
+
     async fn seed_sample_tables(&self) -> Result<Vec<String>> {
         let created = self.inner.seed_sample_tables().await?;
         if !created.is_empty() {
