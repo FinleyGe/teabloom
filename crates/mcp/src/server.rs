@@ -953,7 +953,8 @@ fn build_server_info() -> ServerConfig {
              - Save tokens on large tables by passing `columns` and `omit_nulls: true` (or reusing a saved `view_id`) on query_rows / get_tree.\n\
              - Structured filters support exact `eq`/`ne`, `contains`, `starts_with`, `gt`/`gte`/`lt`/`lte` (numbers & YYYY-MM-DD dates), `in`, `not_in`, and `is_null`.\n\
              - Use `batch_write_rows` (with `client_ref` / `parent_ref`) for multi-row imports or multi-level trees so writes commit atomically under one audit `batch_id`.\n\
-             - QuickJS formulas receive `(row, children, parent, ref, descendants)` (`descendants` is a read-only preorder array of all subtree descendants with `_depth` and `_is_leaf`) with built-ins: sum, count, avg, min, max, round, clamp, daysBetween, formatDate.\n\
+             - All formulas (virtual formula columns, `default_formula`, and `trigger_formula`) run on the single unified QuickJS `FormulaEngine` with shared built-ins: sum, count, avg, min, max, round, floor, ceil, abs, clamp, concat, upper, lower, trim, today, now, addDays, dateAdd, startOfWeek, endOfWeek, startOfMonth, endOfMonth, startOfYear, endOfYear, year, month, day, weekday, daysBetween, formatDate.\n\
+             - Virtual formula columns receive `(row, children, parent, ref, descendants)` (`descendants` is a read-only preorder array of all subtree descendants with `_depth` and `_is_leaf`); `default_formula` has no row context; `trigger_formula` receives read-only `(row, old, value)`.\n\
              - All mutations are audited in `teabloom_meta.row_audit_log` (inspect via `list_row_history`; rollbacks are performed only in the desktop UI).",
         )
 }

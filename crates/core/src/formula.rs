@@ -292,10 +292,10 @@ function avg(arr) {
 }
 
 function min(arr) {
-    if (!Array.isArray(arr)) return null;
+    const items = arguments.length === 1 && Array.isArray(arr) ? arr : arguments;
     let m = null;
-    for (let i = 0; i < arr.length; i++) {
-        const v = arr[i];
+    for (let i = 0; i < items.length; i++) {
+        const v = items[i];
         if (typeof v === "number" && Number.isFinite(v)) {
             if (m === null || v < m) m = v;
         }
@@ -304,10 +304,10 @@ function min(arr) {
 }
 
 function max(arr) {
-    if (!Array.isArray(arr)) return null;
+    const items = arguments.length === 1 && Array.isArray(arr) ? arr : arguments;
     let m = null;
-    for (let i = 0; i < arr.length; i++) {
-        const v = arr[i];
+    for (let i = 0; i < items.length; i++) {
+        const v = items[i];
         if (typeof v === "number" && Number.isFinite(v)) {
             if (m === null || v > m) m = v;
         }
@@ -322,8 +322,32 @@ function round(n, digits) {
     return Math.round(n * factor) / factor;
 }
 
+function floor(n) {
+    if (typeof n !== "number" || !Number.isFinite(n)) return null;
+    return Math.floor(n);
+}
+
+function ceil(n) {
+    if (typeof n !== "number" || !Number.isFinite(n)) return null;
+    return Math.ceil(n);
+}
+
+function abs(n) {
+    if (typeof n !== "number" || !Number.isFinite(n)) return null;
+    return Math.abs(n);
+}
+
 function clamp(v, lo, hi) {
-    if (typeof v !== "number" || !Number.isFinite(v)) return null;
+    if (
+        typeof v !== "number" || !Number.isFinite(v) ||
+        typeof lo !== "number" || !Number.isFinite(lo) ||
+        typeof hi !== "number" || !Number.isFinite(hi)
+    ) {
+        return null;
+    }
+    if (lo > hi) {
+        throw new Error("clamp: min must be <= max");
+    }
     return Math.min(hi, Math.max(lo, v));
 }
 
@@ -334,6 +358,21 @@ function concat() {
         if (v !== null && v !== undefined) out += String(v);
     }
     return out;
+}
+
+function upper(s) {
+    if (s === null || s === undefined) return "";
+    return String(s).toUpperCase();
+}
+
+function lower(s) {
+    if (s === null || s === undefined) return "";
+    return String(s).toLowerCase();
+}
+
+function trim(s) {
+    if (s === null || s === undefined) return "";
+    return String(s).trim();
 }
 
 function __tb_pad2(n) {
@@ -569,6 +608,7 @@ var start_of_month = startOfMonth;
 var end_of_month = endOfMonth;
 var start_of_year = startOfYear;
 var end_of_year = endOfYear;
+var days_between = daysBetween;
 var format_date = formatDate;
 
 var __teabloom_empty_arr = Object.freeze([]);
@@ -4832,5 +4872,139 @@ mod tests {
         // Self-watch rejected
         schema.columns[1].options.trigger_watch_columns = vec!["finish_date".into()];
         assert!(TriggerPlan::build(&schema).is_err());
+    }
+
+    #[test]
+    fn unified_quickjs_string_math_and_variadic_min_max_helpers_work_across_all_formula_modes() {
+        let engine = FormulaEngine::new();
+        let opts = ColumnOptions::default();
+        let clock = FormulaClock::from_local_date(NaiveDate::from_ymd_opt(2026, 12, 24).unwrap());
+
+        // 1. Default-value formula mode: full parity for string & math helpers
+        assert_eq!(
+            engine
+                .evaluate_default_formula(
+                    "title",
+                    ColType::Text,
+                    &opts,
+                    "upper(trim('  hello  ')) + '-' + lower('WORLD')",
+                    &clock,
+                )
+                .unwrap(),
+            CellValue::Text("HELLO-world".into())
+        );
+        assert_eq!(
+            engine
+                .evaluate_default_formula(
+                    "score",
+                    ColType::Number,
+                    &opts,
+                    "round(clamp(max(1, 3.456), 0, 10), 2)",
+                    &clock,
+                )
+                .unwrap(),
+            CellValue::Number(3.46)
+        );
+        assert_eq!(
+            engine
+                .evaluate_default_formula(
+                    "qty",
+                    ColType::Integer,
+                    &opts,
+                    "floor(3.9) + ceil(1.1) + abs(-5) - min(2, 4)",
+                    &clock,
+                )
+                .unwrap(),
+            CellValue::Integer(8)
+        );
+        assert_eq!(
+            engine
+                .evaluate_default_formula(
+                    "d",
+                    ColType::Integer,
+                    &opts,
+                    "days_between('2026-12-20', today())",
+                    &clock,
+                )
+                .unwrap(),
+            CellValue::Integer(4)
+        );
+        // Null/edge safety
+        assert_eq!(
+            engine
+                .evaluate_default_formula("t", ColType::Text, &opts, "upper(null) + lower(undefined) + trim(null)", &clock)
+                .unwrap(),
+            CellValue::Null
+        );
+        assert_eq!(
+            engine
+                .evaluate_default_formula("n", ColType::Number, &opts, "min([])", &clock)
+                .unwrap(),
+            CellValue::Null
+        );
+        assert_eq!(
+            engine
+                .evaluate_default_formula("n", ColType::Number, &opts, "max()", &clock)
+                .unwrap(),
+            CellValue::Null
+        );
+        assert!(
+            engine
+                .evaluate_default_formula("n", ColType::Number, &opts, "clamp(5, 10, 1)", &clock)
+                .is_err()
+        );
+
+        // 2. Virtual formula column mode: both array and variadic min/max + string/math helpers
+        let schema = TableSchema {
+            id: 1,
+            name: "items".into(),
+            display_name: "Items".into(),
+            tree_enabled: false,
+            primary_col_id: Some(1),
+            columns: vec![
+                col(1, "raw", ColType::Text),
+                col(2, "a", ColType::Number),
+                col(3, "b", ColType::Number),
+                formula_col(4, "norm", "upper(trim(row.raw))"),
+                formula_col(5, "hi_var", "max(row.a, row.b)"),
+                formula_col(6, "lo_arr", "min([row.a, row.b, null])"),
+                formula_col(7, "math_mix", "floor(row.a) + ceil(row.b) + abs(-3)"),
+            ],
+        };
+        let mut snap = TableSnapshot::new(
+            schema,
+            vec![row(
+                1,
+                None,
+                vec![
+                    ("raw", CellValue::Text("  tea  ".into())),
+                    ("a", CellValue::Number(3.7)),
+                    ("b", CellValue::Number(1.2)),
+                ],
+            )],
+        );
+        engine
+            .evaluate_snapshot_with_clock(&mut snap, &RefTableIndex::default(), &clock)
+            .unwrap();
+        assert_eq!(snap.computed.get(&(1, 4)), Some(&CellValue::Text("TEA".into())));
+        assert_eq!(snap.computed.get(&(1, 5)), Some(&CellValue::Number(3.7)));
+        assert_eq!(snap.computed.get(&(1, 6)), Some(&CellValue::Number(1.2)));
+        assert_eq!(snap.computed.get(&(1, 7)), Some(&CellValue::Integer(8)));
+
+        // 3. Trigger formula mode shares the exact same QuickJS helpers
+        let trigger_row = BTreeMap::from([("raw".into(), CellValue::Text("  Done  ".into()))]);
+        let trig_res = engine
+            .evaluate_trigger_formula(
+                "norm",
+                ColType::Text,
+                &opts,
+                "lower(trim(row.raw))",
+                &trigger_row,
+                None,
+                &CellValue::Null,
+                &clock,
+            )
+            .unwrap();
+        assert_eq!(trig_res, CellValue::Text("done".into()));
     }
 }

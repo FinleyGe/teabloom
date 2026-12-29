@@ -21,13 +21,18 @@ Each object in `descendants` carries two read-only metadata properties:
 
 ## Built-In Helpers
 
-The formula runtime preloads pure helper functions for common calculations:
+The unified QuickJS formula runtime (shared by virtual formula columns, column `default_formula`, and column `trigger_formula`) preloads pure helper functions for common calculations:
 
-- `sum(arr)`, `avg(arr)`, `count(arr)`, `min(arr)`, `max(arr)` — ignore `null`, `undefined`, and non-finite values safely.
-- `round(n, digits)` — rounds to `0..10` decimal places.
-- `clamp(v, lo, hi)` — clamps a number to `[lo, hi]`.
-- `daysBetween(a, b)` — integer day difference between two `YYYY-MM-DD` dates.
-- `formatDate(d)` — formats a date value as `YYYY-MM-DD`.
+- **Aggregation & Math**: `sum(arr)`, `avg(arr)`, `count(arr)`, `min(arr | ...nums)`, `max(arr | ...nums)`, `round(n, digits?)`, `floor(n)`, `ceil(n)`, `abs(n)`, `clamp(v, lo, hi)`.
+- **Strings**: `concat(...vals)`, `upper(s)`, `lower(s)`, `trim(s)`.
+- **Dates & Clock** (per-job injected `FormulaClock`): `today()`, `now()`, `addDays(date, days)`, `dateAdd(date, amount, unit)`, `startOfWeek(date?)`, `endOfWeek(date?)`, `startOfMonth(date?)`, `endOfMonth(date?)`, `startOfYear(date?)`, `endOfYear(date?)`, `year(date?)`, `month(date?)`, `day(date?)`, `weekday(date?)`, `daysBetween(a, b)`, `formatDate(d, fmt?)`.
+
+## Default-Value & Trigger Formulas
+
+Beyond read-only virtual `formula` columns, editable physical columns can also run QuickJS expressions on the same engine:
+
+- **Default-Value Formula (`default_formula`)**: Evaluated once when creating a new row (no row context; e.g. `today()`, `addDays(today(), 7)`, `'Task-' + formatDate(today(), 'YYYYMMDD')`). Mutually exclusive with static `default_value`.
+- **Column Trigger Formula (`trigger_formula`)**: Evaluated in topological order when watched physical columns (`trigger_watch_columns`) change (or on create when `trigger_on_create` is enabled). Receives read-only `(row, old, value)` — for example, automatically stamping a completion date while preserving manual edits: `row.status === "Done" ? (value ?? today()) : value`.
 
 ## Sandbox Limits & DAG Safety
 
@@ -78,5 +83,5 @@ return supplier ? `${supplier.name} (${supplier.lead_days}d)` : "—";
 
 ```js
 if (!row.due_date || row.status === "Done") return null;
-return daysBetween(formatDate(new Date()), row.due_date);
+return daysBetween(today(), row.due_date);
 ```

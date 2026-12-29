@@ -21,13 +21,18 @@ Teabloom 内嵌 **沙箱化 QuickJS（`rquickjs`）** JavaScript 公式引擎，
 
 ## 内置辅助函数
 
-运行时预置了多组纯函数，可直接在公式中调用：
+统一的 QuickJS 公式运行时（虚拟公式列、列默认值公式 `default_formula` 与列触发公式 `trigger_formula` 共用）预置了以下纯函数：
 
-- `sum(arr)`、`avg(arr)`、`count(arr)`、`min(arr)`、`max(arr)` — 自动安全忽略 `null`、`undefined` 与非有限数值。
-- `round(n, digits)` — 四舍五入保留 `0..10` 位小数。
-- `clamp(v, lo, hi)` — 将数值钳制在 `[lo, hi]` 闭区间内。
-- `daysBetween(a, b)` — 计算两个 `YYYY-MM-DD` 日期相差的整数天数。
-- `formatDate(d)` — 将日期格式化为 `YYYY-MM-DD`。
+- **聚合与数学**：`sum(arr)`、`avg(arr)`、`count(arr)`、`min(arr | ...nums)`、`max(arr | ...nums)`、`round(n, digits?)`、`floor(n)`、`ceil(n)`、`abs(n)`、`clamp(v, lo, hi)`。
+- **字符串**：`concat(...vals)`、`upper(s)`、`lower(s)`、`trim(s)`。
+- **日期与时间**（由每任务显式注入的 `FormulaClock` 提供）：`today()`、`now()`、`addDays(date, days)`、`dateAdd(date, amount, unit)`、`startOfWeek(date?)`、`endOfWeek(date?)`、`startOfMonth(date?)`、`endOfMonth(date?)`、`startOfYear(date?)`、`endOfYear(date?)`、`year(date?)`、`month(date?)`、`day(date?)`、`weekday(date?)`、`daysBetween(a, b)`、`formatDate(d, fmt?)`。
+
+## 默认值公式与列触发公式
+
+除只读虚拟公式列外，可编辑物理列同样直接复用同一套 QuickJS 引擎：
+
+- **列默认值公式（`default_formula`）**：新建行时无行上下文求值一次（如 `today()`、`addDays(today(), 7)`、`'任务-' + formatDate(today(), 'YYYYMMDD')`），与静态 `default_value` 互斥。
+- **列触发公式（`trigger_formula`）**：当监听的物理列（`trigger_watch_columns`）发生变化（或开启 `trigger_on_create` 建行）时按拓扑序执行，接收只读 `(row, old, value)`。例如状态改为完成时自动记录完成日期且保留已有值：`row.status === "Done" ? (value ?? today()) : value`。
 
 ## 沙箱限额与 DAG 防环
 
@@ -78,5 +83,5 @@ return supplier ? `${supplier.name} (${supplier.lead_days}天)` : "—";
 
 ```js
 if (!row.due_date || row.status === "Done") return null;
-return daysBetween(formatDate(new Date()), row.due_date);
+return daysBetween(today(), row.due_date);
 ```

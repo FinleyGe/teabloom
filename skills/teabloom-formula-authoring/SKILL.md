@@ -25,14 +25,34 @@ Formulas receive five arguments and can be either a single JS expression or a st
 
 ### Built-in Helper Functions
 
-- `sum(arr)` — sums finite numbers in an array (`0` if empty/non-array)
-- `count(arr)` — counts non-null/non-undefined items
-- `avg(arr)` — arithmetic mean of finite numbers (`0` if none)
-- `min(arr)` / `max(arr)` — minimum/maximum finite number (`null` if none)
-- `round(n, digits)` — rounds `n` to `0..=10` decimal places (`null` if non-number)
-- `clamp(v, lo, hi)` — clamps `v` to `[lo, hi]`
-- `daysBetween(a, b)` — integer days from date `a` to date `b` (`null` if invalid)
-- `formatDate(d)` — formats a date value as `YYYY-MM-DD`
+All three formula modes (virtual formula columns, `default_formula`, and `trigger_formula`) run on the single unified QuickJS `FormulaEngine` and share the same preloaded helper library:
+
+- **Aggregation & Math**:
+  - `sum(arr)` — sums finite numbers in an array (`0` if empty/non-array)
+  - `count(arr)` — counts non-null/non-undefined items
+  - `avg(arr)` — arithmetic mean of finite numbers (`0` if none)
+  - `min(arr | ...nums)` / `max(arr | ...nums)` — minimum/maximum finite number from an array or variadic arguments (`null` if none)
+  - `round(n, digits)` — rounds `n` to `0..=10` decimal places (`null` if non-number)
+  - `floor(n)` / `ceil(n)` / `abs(n)` — null-safe math helpers (`null` if non-finite)
+  - `clamp(v, lo, hi)` — clamps `v` to `[lo, hi]` (throws if `lo > hi`)
+- **Strings**:
+  - `concat(...vals)` — joins non-null/non-undefined values as a string
+  - `upper(s)` / `lower(s)` / `trim(s)` — null-safe string helpers (`""` for `null`/`undefined`)
+- **Dates & Clock** (backed by per-job injected `FormulaClock`, never ambient mutable state):
+  - `today()` — local calendar date `"YYYY-MM-DD"`
+  - `now()` — local RFC 3339 timestamp string
+  - `addDays(date, days)` — adds integer days to `"YYYY-MM-DD"` (standard JS replacement; do **not** write `today() + 7`)
+  - `dateAdd(date, amount, unit)` — adds `"day"`/`"week"`/`"month"`/`"year"` (clamping month-end / leap-year dates)
+  - `startOfWeek(date?)` / `endOfWeek(date?)` — ISO-8601 Monday..Sunday bounds (defaults to `today()`)
+  - `startOfMonth(date?)` / `endOfMonth(date?)` / `startOfYear(date?)` / `endOfYear(date?)`
+  - `year(date?)` / `month(date?)` / `day(date?)` / `weekday(date?)` (`1` = Monday .. `7` = Sunday)
+  - `daysBetween(a, b)` — integer days from date `a` to date `b` (`null` if invalid)
+  - `formatDate(d, fmt?)` — formats a date/timestamp using `YYYY`/`MM`/`DD`/`HH`/`mm` (defaults to `"YYYY-MM-DD"`)
+
+### Column Default & Trigger Formulas
+
+- **`default_formula`** (set via `create_table` / `add_column` / `update_column`, mutually exclusive with `default_value`): runs once on row creation with **no row context** (`row`, `children`, `parent`, `descendants`, `ref` are disallowed), e.g. `today()`, `addDays(today(), 7)`, `concat('Task-', formatDate(today(), 'YYYYMMDD'))`.
+- **`trigger_formula`** (with `trigger_watch_columns` and `trigger_on_create`): runs on editable physical columns when watched columns change (or on create), receiving read-only `(row, old, value)` (`old` is `null` on create; `value` is the column's previous value), e.g. `row.status === 'Done' ? (value ?? today()) : value`.
 
 ## Workflow
 

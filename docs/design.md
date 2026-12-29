@@ -343,8 +343,15 @@ ref("supplier_id")?.name ?? "未指定"
   - `parent`：父节点原始列（为避免上下双向依赖成环，`parent` 仅暴露非树汇总列，排除引用 `children` 或 `descendants` 的列）。
   - `ref(colName)`：按外键列同步查询已加载目标表的对应行（只读）。
   - `descendants`：只读先序 DFS 扁平数组，包含当前节点子树下全部后代（严格不含 `row` 自身；叶子节点或非树表恒为 `[]`），按 `(sort_order ASC, id ASC)` 规范排序，每个元素附带只读树元字段 `_depth`（相对深度，直接子节点为 `1`）与 `_is_leaf`（是否叶子节点）；内置环防护与护栏上限（深度 > `64` 或单行后代 > `10,000` 时显式返回 `#ERR` 并提示改用 `children` 逐层汇总）。
-  - 纯函数辅助库：`sum`, `avg`, `min`, `max`, `count`, `round`, `clamp`, `daysBetween`, `formatDate`。
-- **禁用能力**：沙箱内不注入网络、文件系统、定时器或随机非确定性 API，保证公式纯函数、可重复求值。
+  - **三类公式统一收口于唯一 QuickJS `FormulaEngine`**（已移除独立纯 Rust 表达式求值器，避免语义分叉）：
+    1. **虚拟公式列（`ColType::Formula`）**：`(row, children, parent, ref, descendants)` 只读批量/增量求值；
+    2. **列默认值公式（`ColumnOptions.default_formula`）**：无行上下文，建行时由 `CoreService` 按每任务注入的 `FormulaClock` 求值一次并严格按目标列类型强转校验（Web/远程客户端委托 `teabloom-server` 权威预览与落库）；
+    3. **列触发公式（`ColumnOptions.trigger_formula`）**：接收只读 `(row, old, value)`，监听 `trigger_watch_columns` 变更（或 `trigger_on_create` 建行），经 `TriggerPlan` 拓扑无环校验后在 `CoreService` 单事务内级联执行并安全降级运行时异常。
+  - **共享纯函数辅助库**（公式列、默认值公式与触发公式共用）：
+    - 聚合与数学：`sum(arr)`, `avg(arr)`, `count(arr)`, `min(arr | ...nums)`, `max(arr | ...nums)`, `round(n, digits?)`, `floor(n)`, `ceil(n)`, `abs(n)`, `clamp(v, lo, hi)`；
+    - 字符串：`concat(...vals)`, `upper(s)`, `lower(s)`, `trim(s)`；
+    - 日期/时间（由每任务显式注入的 `FormulaClock` 提供，任务结束自动清理，零跨任务污染）：`today()`, `now()`, `addDays(date, days)`, `dateAdd(date, amount, unit)`, `startOfWeek(date?)`, `endOfWeek(date?)`, `startOfMonth(date?)`, `endOfMonth(date?)`, `startOfYear(date?)`, `endOfYear(date?)`, `year(date?)`, `month(date?)`, `day(date?)`, `weekday(date?)`, `daysBetween(a, b)`, `formatDate(d, fmt?)`（同时保留 `add_days`/`date_add`/`start_of_week`..`end_of_year`/`days_between`/`format_date` 兼容别名）。
+- **禁用能力**：沙箱内不注入网络、文件系统、定时器等副作用 API，日期/时间统一经显式 `FormulaClock` 注入，保证公式纯函数、可重复求值。
 
 ### 5.2 依赖 DAG 与自底向上求值
 
