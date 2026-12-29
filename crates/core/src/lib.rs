@@ -52,13 +52,16 @@ pub use filter::{
     is_cell_empty,
 };
 pub use formula::{
-    DEFAULT_BATCH_TIMEOUT_MS, DEFAULT_CELL_TIMEOUT_MS, FormulaClock, FormulaColPlan, FormulaDeps,
-    FormulaEngine, FormulaHelperCategory, FormulaHelperSpec, FormulaPlan, MAX_DESCENDANT_DEPTH,
+    DEFAULT_BATCH_TIMEOUT_MS, DEFAULT_CELL_TIMEOUT_MS, FormulaAutocompleteContext, FormulaClock,
+    FormulaColPlan, FormulaCompletionItem, FormulaCompletionKind, FormulaDeps, FormulaEngine,
+    FormulaHelperCategory, FormulaHelperSpec, FormulaPlan, MAX_DESCENDANT_DEPTH,
     MAX_DESCENDANTS_PER_ROW, MAX_TRIGGER_EVALS_PER_WRITE, RefTableIndex, TRIGGER_FORMULA_HELPERS,
     TriggerColPlan, TriggerColumnRefIssue, TriggerEvalOutcome, TriggerPlan, TriggerWarning,
     TriggerWarningKind, analyze_formula_deps, diagnose_trigger_column_refs,
-    diagnose_trigger_column_refs_for_schema, trigger_addressable_column_names,
-    validate_default_formula_static, validate_trigger_formula_static,
+    diagnose_trigger_column_refs_for_schema, format_formula_member_access,
+    formula_autocomplete_candidates, formula_autocomplete_for_columns, is_valid_js_identifier,
+    trigger_addressable_column_names, validate_default_formula_static,
+    validate_trigger_formula_static,
 };
 pub use gantt::{
     GANTT_HEADER_HEIGHT_PX, GANTT_RESIZE_HANDLE_PX, GANTT_ROW_HEIGHT_PX, GanttBoardState,

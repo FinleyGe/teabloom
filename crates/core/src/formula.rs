@@ -1388,6 +1388,8 @@ fn find_cycle_path(
 enum JsToken {
     Ident(String),
     StringLit(String),
+    Number,
+    EqOp,
     Dot,
     LBracket,
     RBracket,
@@ -1396,11 +1398,37 @@ enum JsToken {
     Other,
 }
 
-fn tokenize_js(src: &str) -> Vec<JsToken> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SpannedJsToken {
+    kind: JsToken,
+    start: usize,
+    end: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JsTailState {
+    Code,
+    LineComment,
+    BlockComment,
+    StringLiteral {
+        quote: u8,
+        content_start: usize,
+        content: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JsScanResult {
+    tokens: Vec<SpannedJsToken>,
+    tail_state: JsTailState,
+}
+
+fn scan_js_tokens(src: &str) -> JsScanResult {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut i = 0;
     let mut tokens = Vec::new();
+    let mut tail_state = JsTailState::Code;
 
     while i < len {
         let b = bytes[i];
@@ -1411,34 +1439,58 @@ fn tokenize_js(src: &str) -> Vec<JsToken> {
         // Single-line comment
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
             i += 2;
-            while i < len && bytes[i] != b'\n' {
+            let mut closed = false;
+            while i < len {
+                if bytes[i] == b'\n' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
                 i += 1;
+            }
+            if !closed {
+                tail_state = JsTailState::LineComment;
+                break;
             }
             continue;
         }
         // Block comment
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+            let mut closed = false;
+            while i + 1 < len {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
                 i += 1;
             }
-            i = (i + 2).min(len);
+            if !closed {
+                tail_state = JsTailState::BlockComment;
+                break;
+            }
             continue;
         }
         // String literal ('...' or "..." or `...`)
         if b == b'\'' || b == b'"' || b == b'`' {
             let quote = b;
+            let quote_start = i;
             i += 1;
+            let content_start = i;
             let mut s = String::new();
+            let mut closed = false;
             while i < len {
                 let c = bytes[i];
                 if c == b'\\' && i + 1 < len {
-                    s.push(bytes[i + 1] as char);
-                    i += 2;
+                    let escaped = src[i + 1..].chars().next().unwrap();
+                    s.push(escaped);
+                    i += 1 + escaped.len_utf8();
                     continue;
                 }
                 if c == quote {
                     i += 1;
+                    closed = true;
                     break;
                 }
                 // Handle UTF-8 char cleanly
@@ -1446,7 +1498,20 @@ fn tokenize_js(src: &str) -> Vec<JsToken> {
                 s.push(ch);
                 i += ch.len_utf8();
             }
-            tokens.push(JsToken::StringLit(s));
+            if closed {
+                tokens.push(SpannedJsToken {
+                    kind: JsToken::StringLit(s),
+                    start: quote_start,
+                    end: i,
+                });
+            } else {
+                tail_state = JsTailState::StringLiteral {
+                    quote,
+                    content_start,
+                    content: s,
+                };
+                break;
+            }
             continue;
         }
         // Identifier
@@ -1458,27 +1523,1044 @@ fn tokenize_js(src: &str) -> Vec<JsToken> {
             {
                 i += 1;
             }
-            tokens.push(JsToken::Ident(src[start..i].to_string()));
+            tokens.push(SpannedJsToken {
+                kind: JsToken::Ident(src[start..i].to_string()),
+                start,
+                end: i,
+            });
+            continue;
+        }
+        // Number literal
+        if b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            tokens.push(SpannedJsToken {
+                kind: JsToken::Number,
+                start,
+                end: i,
+            });
+            continue;
+        }
+        // Equality / inequality operators (`===`, `!==`, `==`, `!=`)
+        if (b == b'=' || b == b'!') && i + 1 < len && bytes[i + 1] == b'=' {
+            let start = i;
+            i += if i + 2 < len && bytes[i + 2] == b'=' {
+                3
+            } else {
+                2
+            };
+            tokens.push(SpannedJsToken {
+                kind: JsToken::EqOp,
+                start,
+                end: i,
+            });
             continue;
         }
         // Optional chaining `?.` treated as Dot for member access scanning
         if b == b'?' && i + 1 < len && bytes[i + 1] == b'.' {
-            tokens.push(JsToken::Dot);
+            let start = i;
             i += 2;
+            tokens.push(SpannedJsToken {
+                kind: JsToken::Dot,
+                start,
+                end: i,
+            });
             continue;
         }
-        match b {
-            b'.' => tokens.push(JsToken::Dot),
-            b'[' => tokens.push(JsToken::LBracket),
-            b']' => tokens.push(JsToken::RBracket),
-            b'(' => tokens.push(JsToken::LParen),
-            b')' => tokens.push(JsToken::RParen),
-            _ => tokens.push(JsToken::Other),
-        }
-        i += 1;
+        let start = i;
+        let kind = match b {
+            b'.' => {
+                i += 1;
+                JsToken::Dot
+            }
+            b'[' => {
+                i += 1;
+                JsToken::LBracket
+            }
+            b']' => {
+                i += 1;
+                JsToken::RBracket
+            }
+            b'(' => {
+                i += 1;
+                JsToken::LParen
+            }
+            b')' => {
+                i += 1;
+                JsToken::RParen
+            }
+            _ => {
+                let ch = src[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+                JsToken::Other
+            }
+        };
+        tokens.push(SpannedJsToken {
+            kind,
+            start,
+            end: i,
+        });
     }
 
+    JsScanResult { tokens, tail_state }
+}
+
+fn tokenize_js(src: &str) -> Vec<JsToken> {
+    let scan = scan_js_tokens(src);
+    let mut tokens: Vec<JsToken> = scan.tokens.into_iter().map(|t| t.kind).collect();
+    if let JsTailState::StringLiteral { content, .. } = scan.tail_state {
+        tokens.push(JsToken::StringLit(content));
+    }
     tokens
+}
+
+// ---------------------------------------------------------------------------
+// Context-aware formula autocomplete (reuses `scan_js_tokens`, no extra parser)
+// ---------------------------------------------------------------------------
+
+/// Formula editing context used to isolate top-level variables, addressable columns,
+/// and QuickJS sandbox helper functions during autocomplete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FormulaAutocompleteContext {
+    /// Column `trigger_formula`: exposes `row`, `old`, `value` (physical columns only) + helpers.
+    Trigger,
+    /// Column `default_formula`: row-context-free; exposes QuickJS helpers only.
+    Default,
+    /// Virtual formula column (`ColType::Formula`): exposes `row`, `children`, `parent`,
+    /// `descendants`, `ref` (all columns) + all QuickJS helpers including `sum`/`count`/`avg`.
+    Formula,
+    /// Single-row / unit formula context: exposes `row` (all columns) + standard helpers
+    /// (no `old`, `value`, or tree variables).
+    Unit,
+    /// Summary / formula studio panel (`SummaryBarPanel`): edits formula-column expressions
+    /// (`row`, `children`, `parent`, `descendants`, `ref` + all QuickJS helpers).
+    Summary,
+}
+
+impl FormulaAutocompleteContext {
+    fn allows_root(self, root: &str) -> bool {
+        match self {
+            Self::Trigger => matches!(root, "row" | "old"),
+            Self::Default => false,
+            Self::Formula | Self::Summary => matches!(root, "row" | "parent"),
+            Self::Unit => root == "row",
+        }
+    }
+
+    fn allows_virtual_columns(self) -> bool {
+        !matches!(self, Self::Trigger)
+    }
+
+    fn allows_aggregate_helpers(self) -> bool {
+        matches!(self, Self::Formula | Self::Summary)
+    }
+}
+
+/// Category of an autocomplete candidate returned by [`formula_autocomplete_candidates`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FormulaCompletionKind {
+    /// Column reference under `row.` / `old.` / `parent.` (or bracket notation for non-JS identifiers).
+    Column,
+    /// Context top-level variable (`row`, `old`, `value`, `children`, `parent`, `descendants`).
+    Variable,
+    /// QuickJS sandbox helper function (`today()`, `addDays(...)`, `sum(...)`, `ref(...)`, etc.).
+    Function,
+    /// Option value for a `single_select` / `multi_select` column inside comparison quotes.
+    SelectOption,
+}
+
+/// Single autocomplete candidate produced by the core formula engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormulaCompletionItem {
+    /// Candidate kind.
+    pub kind: FormulaCompletionKind,
+    /// Display label (e.g. `"状态 (status)"`, `"today()"`, `"row"`, `"Done"`).
+    pub label: String,
+    /// Exact text to insert into the editor, replacing `replace_start..before_cursor.len()`.
+    ///
+    /// - For valid JS column names: `"row.status"` / `"old.status"` (preserving `?.` if typed).
+    /// - For non-JS-identifier column names (spaces, hyphens, leading digits, etc.):
+    ///   `"row[\"col name\"]"` / `"old[\"col name\"]"`.
+    /// - For select options inside quotes: escaped option value without opening or closing quotes
+    ///   so single/double quotes are both respected without duplicating closing quotes.
+    pub insert_text: String,
+    /// UTF-8 byte offset in `before_cursor` where replacement begins.
+    pub replace_start: usize,
+    /// Optional function signature or column type metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Concise English description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desc_en: Option<String>,
+    /// Concise Simplified Chinese description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desc_zh: Option<String>,
+}
+
+/// Returns `true` iff `name` is a valid ASCII JavaScript identifier (`^[a-zA-Z_$][a-zA-Z0-9_$]*$`)
+/// safe for dot notation (`row.<name>`) and static scanner recognition.
+pub fn is_valid_js_identifier(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+}
+
+fn escape_js_string_inner(raw: &str, quote: char) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Format a member access expression on `root` (`"row"`, `"old"`, `"parent"`) for physical column
+/// `col_name`. Uses dot notation when [`is_valid_js_identifier`] holds, otherwise bracket notation
+/// `root["col_name"]` (or `root?.["col_name"]` when `optional_chain` is `true`).
+pub fn format_formula_member_access(root: &str, col_name: &str, optional_chain: bool) -> String {
+    if is_valid_js_identifier(col_name) {
+        if optional_chain {
+            format!("{root}?.{col_name}")
+        } else {
+            format!("{root}.{col_name}")
+        }
+    } else {
+        let escaped = escape_js_string_inner(col_name, '"');
+        if optional_chain {
+            format!("{root}?.[\"{escaped}\"]")
+        } else {
+            format!("{root}[\"{escaped}\"]")
+        }
+    }
+}
+
+struct AutocompleteVarSpec {
+    name: &'static str,
+    detail: &'static str,
+    desc_en: &'static str,
+    desc_zh: &'static str,
+}
+
+struct AutocompleteFnSpec {
+    name: &'static str,
+    signature: &'static str,
+    insert_text: &'static str,
+    desc_en: &'static str,
+    desc_zh: &'static str,
+    aggregate_only: bool,
+}
+
+const AUTOCOMPLETE_VAR_ROW: AutocompleteVarSpec = AutocompleteVarSpec {
+    name: "row",
+    detail: "object",
+    desc_en: "Current row values",
+    desc_zh: "当前行各列值",
+};
+
+const AUTOCOMPLETE_VAR_OLD: AutocompleteVarSpec = AutocompleteVarSpec {
+    name: "old",
+    detail: "object | null",
+    desc_en: "Previous row values before edit (null on create)",
+    desc_zh: "编辑前旧行值（新建时为 null）",
+};
+
+const AUTOCOMPLETE_VAR_VALUE: AutocompleteVarSpec = AutocompleteVarSpec {
+    name: "value",
+    detail: "any",
+    desc_en: "Current column's existing value before trigger",
+    desc_zh: "当前列触发前的既有值",
+};
+
+const AUTOCOMPLETE_VAR_CHILDREN: AutocompleteVarSpec = AutocompleteVarSpec {
+    name: "children",
+    detail: "Array<object>",
+    desc_en: "Direct child rows in tree",
+    desc_zh: "直接子行数组",
+};
+
+const AUTOCOMPLETE_VAR_PARENT: AutocompleteVarSpec = AutocompleteVarSpec {
+    name: "parent",
+    detail: "object | null",
+    desc_en: "Direct parent row (null at root)",
+    desc_zh: "直接父行（顶层为 null）",
+};
+
+const AUTOCOMPLETE_VAR_DESCENDANTS: AutocompleteVarSpec = AutocompleteVarSpec {
+    name: "descendants",
+    detail: "Array<object>",
+    desc_en: "All descendant rows (_depth, _is_leaf)",
+    desc_zh: "全部后代行数组（含 _depth、_is_leaf）",
+};
+
+const AUTOCOMPLETE_FN_REF: AutocompleteFnSpec = AutocompleteFnSpec {
+    name: "ref",
+    signature: "ref(colName)",
+    insert_text: "ref(",
+    desc_en: "Read linked row from a Reference column",
+    desc_zh: "读取关联列指向的目标行",
+    aggregate_only: false,
+};
+
+/// Canonical QuickJS sandbox helper catalog for autocomplete (in sync with `HELPER_PRELUDE`).
+const AUTOCOMPLETE_SANDBOX_FUNCTIONS: &[AutocompleteFnSpec] = &[
+    // Date helpers
+    AutocompleteFnSpec {
+        name: "today",
+        signature: "today()",
+        insert_text: "today()",
+        desc_en: "Local date YYYY-MM-DD",
+        desc_zh: "本地日期 YYYY-MM-DD",
+        aggregate_only: false,
+    },
+    AutocompleteFnSpec {
+        name: "now",
+        signature: "now()",
+        insert_text: "now()",
+        desc_en: "Local timestamp (RFC3339)",
+        desc_zh: "本地时间戳 (RFC3339)",
+        aggregate_only: false,
+    },
+    AutocompleteFnSpec {
+        name: "addDays",
+        signature: "addDays(date, days)",
+        insert_text: "addDays(",
+        desc_en: "Offset date by n days",
+        desc_zh: "日期加减 n 天",
+        aggregate_only: false,
+    },
+    AutocompleteFnSpec {
+        name: "dateAdd",
+        signature: "dateAdd(date, amount, unit)",
+        insert_text: "dateAdd(",
+        desc_en: "Add day/week/month/year to date",
+        desc_zh: "按日/周/月/年增减日期",
+        aggregate_only: false,
+    },
+    AutocompleteFnSpec {
+        name: "daysBetween",
+        signature: "daysBetween(a, b)",
+        insert_text: "daysBetween(",
+        desc_en: "Days from date a to date b",
+        desc_zh: "两日期间隔天数",
+        aggregate_only: false,
+    },
+    AutocompleteFnSpec {
+        name: "formatDate",
+        signature: "formatDate(date, fmt?)",
+        insert_text: "formatDate(",
+        desc_en: "Format date string (YYYY-MM-DD HH:mm)",
+        desc_zh: "格式化日期字符串",
+        aggregate_only: false,
+    },
+    AutocompleteFnSpec {
+        name: "startOfWeek",
+        signature: "startOfWeek(date?)",
+        insert_text: "startOfWeek(",
+        desc_en: "Monday of week",
+        desc_zh: "本周周一",
+        aggregate_only: false,
+    },
+    AutocompleteFnSpec {
+        name: "endOfWeek",
+        signature: "endOfWeek(date?)",
+        insert_text: "endOfWeek(",
+        desc_en: "Sunday of week",
+        desc_zh: "本周周日",
+        aggregate_only: false,
+    },
+    AutocompleteFnSpec {
+        name: "startOfMonth",
+        signature: "startOfMonth(date?)",
+        insert_text: "startOfMonth(",
+        desc_en: "First day of month",
+        desc_zh: "当月第一天",
+        aggregate_only: false,
+    },
+    AutocompleteFnSpec {
+        name: "endOfMonth",
+        signature: "endOfMonth(date?)",
+        insert_text: "endOfMonth(",
+        desc_en: "Last day of month",
+        desc_zh: "当月最后一天",
+        aggregate_only: false,
+    },
+    AutocompleteFnSpec {
+        name: "startOfYear",
+        signature: "startOfYear(date?)",
+        insert_text: "startOfYear(",
+        desc_en: "First day of year",
+        desc_zh: "当年第一天",
+        aggregate_only: false,
+    },
+    AutocompleteFnSpec {
+        name: "endOfYear",
+        signature: "endOfYear(date?)",
+        insert_text: "endOfYear(",
+        desc_en: "Last day of year",
+        desc_zh: "当年最后一天",
+        aggregate_only: false,
+    },
+    AutocompleteFnSpec {
+        name: "year",
+        signature: "year(date?)",
+        insert_text: "year(",
+        desc_en: "Calendar year",
+        desc_zh: "提取年份",
+        aggregate_only: false,
+    },
+    AutocompleteFnSpec {
+        name: "month",
+        signature: "month(date?)",
+        insert_text: "month(",
+        desc_en: "Calendar month (1..12)",
+        desc_zh: "提取月份 (1-12)",
+        aggregate_only: false,
+    },
+    AutocompleteFnSpec {
+        name: "day",
+        signature: "day(date?)",
+        insert_text: "day(",
+        desc_en: "Day of month (1..31)",
+        desc_zh: "提取日 (1-31)",
+        aggregate_only: false,
+    },
+    AutocompleteFnSpec {
+        name: "weekday",
+        signature: "weekday(date?)",
+        insert_text: "weekday(",
+        desc_en: "ISO weekday (1=Mon..7=Sun)",
+        desc_zh: "星期几 (1-7)",
+        aggregate_only: false,
+    },
+    // Text helpers
+    AutocompleteFnSpec {
+        name: "concat",
+        signature: "concat(a, b, ...)",
+        insert_text: "concat(",
+        desc_en: "Join values as text",
+        desc_zh: "拼接文本",
+        aggregate_only: false,
+    },
+    AutocompleteFnSpec {
+        name: "trim",
+        signature: "trim(s)",
+        insert_text: "trim(",
+        desc_en: "Strip leading/trailing spaces",
+        desc_zh: "去除首尾空格",
+        aggregate_only: false,
+    },
+    AutocompleteFnSpec {
+        name: "upper",
+        signature: "upper(s)",
+        insert_text: "upper(",
+        desc_en: "Convert to UPPERCASE",
+        desc_zh: "转大写",
+        aggregate_only: false,
+    },
+    AutocompleteFnSpec {
+        name: "lower",
+        signature: "lower(s)",
+        insert_text: "lower(",
+        desc_en: "Convert to lowercase",
+        desc_zh: "转小写",
+        aggregate_only: false,
+    },
+    // Math helpers
+    AutocompleteFnSpec {
+        name: "round",
+        signature: "round(n, digits?)",
+        insert_text: "round(",
+        desc_en: "Round to d decimals",
+        desc_zh: "四舍五入",
+        aggregate_only: false,
+    },
+    AutocompleteFnSpec {
+        name: "floor",
+        signature: "floor(n)",
+        insert_text: "floor(",
+        desc_en: "Floor integer",
+        desc_zh: "向下取整",
+        aggregate_only: false,
+    },
+    AutocompleteFnSpec {
+        name: "ceil",
+        signature: "ceil(n)",
+        insert_text: "ceil(",
+        desc_en: "Ceiling integer",
+        desc_zh: "向上取整",
+        aggregate_only: false,
+    },
+    AutocompleteFnSpec {
+        name: "abs",
+        signature: "abs(n)",
+        insert_text: "abs(",
+        desc_en: "Absolute value",
+        desc_zh: "绝对值",
+        aggregate_only: false,
+    },
+    AutocompleteFnSpec {
+        name: "clamp",
+        signature: "clamp(v, lo, hi)",
+        insert_text: "clamp(",
+        desc_en: "Clamp number to [lo, hi]",
+        desc_zh: "限制在 [lo, hi]",
+        aggregate_only: false,
+    },
+    AutocompleteFnSpec {
+        name: "min",
+        signature: "min(a, b, ...)",
+        insert_text: "min(",
+        desc_en: "Minimum of numbers or array",
+        desc_zh: "最小值",
+        aggregate_only: false,
+    },
+    AutocompleteFnSpec {
+        name: "max",
+        signature: "max(a, b, ...)",
+        insert_text: "max(",
+        desc_en: "Maximum of numbers or array",
+        desc_zh: "最大值",
+        aggregate_only: false,
+    },
+    // Array / tree aggregation helpers
+    AutocompleteFnSpec {
+        name: "sum",
+        signature: "sum(arr)",
+        insert_text: "sum(",
+        desc_en: "Sum numeric values in array",
+        desc_zh: "数组数值求和",
+        aggregate_only: true,
+    },
+    AutocompleteFnSpec {
+        name: "count",
+        signature: "count(arr)",
+        insert_text: "count(",
+        desc_en: "Count non-null items in array",
+        desc_zh: "统计数组非空项数量",
+        aggregate_only: true,
+    },
+    AutocompleteFnSpec {
+        name: "avg",
+        signature: "avg(arr)",
+        insert_text: "avg(",
+        desc_en: "Average of numeric values in array",
+        desc_zh: "数组数值平均值",
+        aggregate_only: true,
+    },
+];
+
+/// Unicode/CJK-safe fuzzy match returning a higher score for stronger matches.
+/// Empty query always matches with score `0`.
+fn fuzzy_match_score(query: &str, candidate: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let q_lower: Vec<char> = query.to_lowercase().chars().collect();
+    let c_orig: Vec<char> = candidate.chars().collect();
+    let c_lower: Vec<char> = candidate.to_lowercase().chars().collect();
+
+    if c_lower == q_lower {
+        return Some(1000);
+    }
+    if c_lower.starts_with(&q_lower) {
+        let penalty = (c_lower.len().saturating_sub(q_lower.len())).min(200) as i32;
+        return Some(850 - penalty);
+    }
+    if q_lower.len() <= c_lower.len() {
+        for start in 0..=(c_lower.len() - q_lower.len()) {
+            if c_lower[start..start + q_lower.len()] == q_lower[..] {
+                let at_boundary = start == 0
+                    || matches!(c_orig.get(start - 1), Some('_' | '-' | ' '))
+                    || (c_orig[start].is_uppercase()
+                        && c_orig
+                            .get(start - 1)
+                            .is_some_and(|prev| prev.is_lowercase()));
+                let base = if at_boundary { 700 } else { 600 };
+                let penalty = (start.min(100) + c_lower.len().saturating_sub(q_lower.len()).min(100))
+                    as i32;
+                return Some(base - penalty);
+            }
+        }
+    }
+
+    // Ordered subsequence fuzzy match
+    let mut qi = 0usize;
+    let mut score = 300i32;
+    let mut prev_match: Option<usize> = None;
+    for (ci, &ch) in c_lower.iter().enumerate() {
+        if ch == q_lower[qi] {
+            if let Some(prev) = prev_match {
+                if ci == prev + 1 {
+                    score += 20;
+                } else {
+                    score -= ((ci - prev).min(15)) as i32;
+                }
+            } else {
+                score -= (ci.min(30)) as i32;
+            }
+            let at_boundary = ci == 0
+                || matches!(c_orig.get(ci - 1), Some('_' | '-' | ' '))
+                || (c_orig[ci].is_uppercase()
+                    && c_orig.get(ci - 1).is_some_and(|p| p.is_lowercase()));
+            if at_boundary {
+                score += 15;
+            }
+            prev_match = Some(ci);
+            qi += 1;
+            if qi == q_lower.len() {
+                return Some(score.max(1));
+            }
+        }
+    }
+
+    None
+}
+
+fn format_column_completion_label(col: &ColumnSchema) -> String {
+    let disp = col.display_name.trim();
+    if !disp.is_empty() && disp != col.name {
+        format!("{disp} ({})", col.name)
+    } else {
+        col.name.clone()
+    }
+}
+
+fn is_root_not_chained(tokens: &[SpannedJsToken], root_idx: usize) -> bool {
+    root_idx == 0 || tokens[root_idx - 1].kind != JsToken::Dot
+}
+
+/// Extract `(root, col_name)` if `tokens` ends with a column access followed by `==`/`===`/`!=`/`!==`.
+/// Supports `row.col ==`, `row?.col ===`, `row["col"] !=`, `row?.['col'] !==`, and same for `old`/`parent`.
+fn extract_comparison_column_before_quote(
+    tokens: &[SpannedJsToken],
+    ctx: FormulaAutocompleteContext,
+) -> Option<String> {
+    let len = tokens.len();
+    if len < 4 || tokens[len - 1].kind != JsToken::EqOp {
+        return None;
+    }
+    let expr_end = len - 1; // exclusive index of the LHS expression
+
+    // Pattern 1: `<root> . <ident>` (3 tokens)
+    if expr_end >= 3
+        && let JsToken::Ident(root) = &tokens[expr_end - 3].kind
+        && tokens[expr_end - 2].kind == JsToken::Dot
+        && let JsToken::Ident(col_name) = &tokens[expr_end - 1].kind
+        && ctx.allows_root(root)
+        && is_root_not_chained(tokens, expr_end - 3)
+    {
+        return Some(col_name.clone());
+    }
+
+    // Pattern 2: `<root> [ "col" ]` (4 tokens)
+    if expr_end >= 4
+        && let JsToken::Ident(root) = &tokens[expr_end - 4].kind
+        && tokens[expr_end - 3].kind == JsToken::LBracket
+        && let JsToken::StringLit(col_name) = &tokens[expr_end - 2].kind
+        && tokens[expr_end - 1].kind == JsToken::RBracket
+        && ctx.allows_root(root)
+        && is_root_not_chained(tokens, expr_end - 4)
+    {
+        return Some(col_name.clone());
+    }
+
+    // Pattern 3: `<root> ?. [ "col" ]` (5 tokens)
+    if expr_end >= 5
+        && let JsToken::Ident(root) = &tokens[expr_end - 5].kind
+        && tokens[expr_end - 4].kind == JsToken::Dot
+        && tokens[expr_end - 3].kind == JsToken::LBracket
+        && let JsToken::StringLit(col_name) = &tokens[expr_end - 2].kind
+        && tokens[expr_end - 1].kind == JsToken::RBracket
+        && ctx.allows_root(root)
+        && is_root_not_chained(tokens, expr_end - 5)
+    {
+        return Some(col_name.clone());
+    }
+
+    None
+}
+
+fn is_member_query_char(ch: char) -> bool {
+    if ch.is_ascii() {
+        ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$' | '-')
+    } else {
+        !ch.is_whitespace()
+    }
+}
+
+fn is_expr_prefix_operator_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'+' | b'-'
+            | b'*'
+            | b'/'
+            | b'%'
+            | b'='
+            | b'!'
+            | b'<'
+            | b'>'
+            | b'&'
+            | b'|'
+            | b'^'
+            | b'~'
+            | b'?'
+            | b':'
+            | b','
+            | b';'
+            | b'{'
+            | b'('
+            | b'['
+    )
+}
+
+fn is_js_prefix_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "return"
+            | "else"
+            | "case"
+            | "throw"
+            | "typeof"
+            | "void"
+            | "new"
+            | "in"
+            | "of"
+            | "await"
+            | "yield"
+            | "delete"
+    )
+}
+
+fn build_column_candidates(
+    columns: &[ColumnSchema],
+    ctx: FormulaAutocompleteContext,
+    root: &str,
+    replace_start: usize,
+    optional_chain: bool,
+    query: &str,
+) -> Vec<FormulaCompletionItem> {
+    let mut scored: Vec<(i32, usize, FormulaCompletionItem)> = Vec::new();
+    for (idx, col) in columns.iter().enumerate() {
+        if !ctx.allows_virtual_columns() && col.is_virtual() {
+            continue;
+        }
+        let name_score = fuzzy_match_score(query, &col.name);
+        let disp_score = if col.display_name.trim().is_empty() {
+            None
+        } else {
+            fuzzy_match_score(query, &col.display_name)
+        };
+        let best = match (name_score, disp_score) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some(score) = best else {
+            continue;
+        };
+        let label = format_column_completion_label(col);
+        let insert_text = format_formula_member_access(root, &col.name, optional_chain);
+        scored.push((
+            score,
+            idx,
+            FormulaCompletionItem {
+                kind: FormulaCompletionKind::Column,
+                label,
+                insert_text,
+                replace_start,
+                detail: Some(col.col_type.as_str().to_string()),
+                desc_en: Some(format!("Column `{}` ({})", col.name, col.col_type.as_str())),
+                desc_zh: Some(format!("列 `{}`（{}）", col.name, col.col_type.as_str())),
+            },
+        ));
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, item)| item).collect()
+}
+
+fn build_top_level_candidates(
+    ctx: FormulaAutocompleteContext,
+    query: &str,
+    replace_start: usize,
+) -> Vec<FormulaCompletionItem> {
+    let vars: &[&AutocompleteVarSpec] = match ctx {
+        FormulaAutocompleteContext::Trigger => &[
+            &AUTOCOMPLETE_VAR_ROW,
+            &AUTOCOMPLETE_VAR_OLD,
+            &AUTOCOMPLETE_VAR_VALUE,
+        ],
+        FormulaAutocompleteContext::Default => &[],
+        FormulaAutocompleteContext::Formula | FormulaAutocompleteContext::Summary => &[
+            &AUTOCOMPLETE_VAR_ROW,
+            &AUTOCOMPLETE_VAR_CHILDREN,
+            &AUTOCOMPLETE_VAR_PARENT,
+            &AUTOCOMPLETE_VAR_DESCENDANTS,
+        ],
+        FormulaAutocompleteContext::Unit => &[&AUTOCOMPLETE_VAR_ROW],
+    };
+
+    // (score, kind_priority: 0=var / 1=fn, catalog_index, item)
+    let mut scored: Vec<(i32, u8, usize, FormulaCompletionItem)> = Vec::new();
+    for (idx, var) in vars.iter().enumerate() {
+        let Some(score) = fuzzy_match_score(query, var.name) else {
+            continue;
+        };
+        scored.push((
+            score,
+            0,
+            idx,
+            FormulaCompletionItem {
+                kind: FormulaCompletionKind::Variable,
+                label: var.name.to_string(),
+                insert_text: var.name.to_string(),
+                replace_start,
+                detail: Some(var.detail.to_string()),
+                desc_en: Some(var.desc_en.to_string()),
+                desc_zh: Some(var.desc_zh.to_string()),
+            },
+        ));
+    }
+
+    let mut fn_order = 0usize;
+    if matches!(
+        ctx,
+        FormulaAutocompleteContext::Formula | FormulaAutocompleteContext::Summary
+    ) {
+        if let Some(score) = fuzzy_match_score(query, AUTOCOMPLETE_FN_REF.name) {
+            scored.push((
+                score,
+                0,
+                vars.len(),
+                FormulaCompletionItem {
+                    kind: FormulaCompletionKind::Function,
+                    label: AUTOCOMPLETE_FN_REF.signature.to_string(),
+                    insert_text: AUTOCOMPLETE_FN_REF.insert_text.to_string(),
+                    replace_start,
+                    detail: Some(AUTOCOMPLETE_FN_REF.signature.to_string()),
+                    desc_en: Some(AUTOCOMPLETE_FN_REF.desc_en.to_string()),
+                    desc_zh: Some(AUTOCOMPLETE_FN_REF.desc_zh.to_string()),
+                },
+            ));
+        }
+        fn_order += 1;
+    }
+
+    for spec in AUTOCOMPLETE_SANDBOX_FUNCTIONS {
+        if spec.aggregate_only && !ctx.allows_aggregate_helpers() {
+            continue;
+        }
+        let idx = fn_order;
+        fn_order += 1;
+        let Some(score) = fuzzy_match_score(query, spec.name) else {
+            continue;
+        };
+        scored.push((
+            score,
+            1,
+            idx,
+            FormulaCompletionItem {
+                kind: FormulaCompletionKind::Function,
+                label: spec.signature.to_string(),
+                insert_text: spec.insert_text.to_string(),
+                replace_start,
+                detail: Some(spec.signature.to_string()),
+                desc_en: Some(spec.desc_en.to_string()),
+                desc_zh: Some(spec.desc_zh.to_string()),
+            },
+        ));
+    }
+
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    scored.into_iter().map(|(_, _, _, item)| item).collect()
+}
+
+/// Compute context-isolated formula autocomplete candidates given `columns`, `ctx`, and the
+/// editor text immediately preceding the cursor (`before_cursor`).
+///
+/// Reuses the same lexical scanner (`scan_js_tokens`) that backs static formula validation and
+/// dependency analysis — no secondary JS parser is constructed.
+///
+/// Behavior summary:
+/// - **Comments (`//...`, `/*...*/`) & arbitrary strings (`'...'`, `"..."`, `` `...` ``)**:
+///   returns an empty list.
+/// - **Select option completion**: inside single or double quotes directly following
+///   `row.<col>` / `old.<col>` / `row["<col>"]` + `==` / `===` / `!=` / `!==` on a
+///   `single_select` or `multi_select` column, returns fuzzy-filtered option values with
+///   `insert_text` containing the quote-escaped value without opening or closing quotes
+///   (preventing duplicate closing quotes).
+/// - **Member column completion**: after `row.` / `old.` / `parent.` (respecting context
+///   isolation and optional chaining `?.`), returns columns labeled `display_name (physical_name)`
+///   with fuzzy matching against both display and physical names. Non-JS-identifier physical
+///   names (spaces, hyphens, leading digits, etc.) return `row["<name>"]` / `old["<name>"]`.
+/// - **Top-level variables & QuickJS sandbox helpers**: filtered by identifier prefix and
+///   isolated by `ctx` (`old` and `value` are exposed in `Trigger` only; `Default` exposes
+///   helpers only without row/tree variables).
+pub fn formula_autocomplete_for_columns(
+    columns: &[ColumnSchema],
+    ctx: FormulaAutocompleteContext,
+    before_cursor: &str,
+) -> Vec<FormulaCompletionItem> {
+    let scan = scan_js_tokens(before_cursor);
+
+    match scan.tail_state {
+        JsTailState::LineComment | JsTailState::BlockComment => return Vec::new(),
+        JsTailState::StringLiteral {
+            quote,
+            content_start,
+            content,
+        } => {
+            // Only single/double quotes immediately after `row.<col> ==/===/!=/!==` complete options.
+            if quote != b'\'' && quote != b'"' {
+                return Vec::new();
+            }
+            let Some(col_name) = extract_comparison_column_before_quote(&scan.tokens, ctx) else {
+                return Vec::new();
+            };
+            let Some(col) = columns.iter().find(|c| {
+                c.name == col_name && (ctx.allows_virtual_columns() || !c.is_virtual())
+            }) else {
+                return Vec::new();
+            };
+            if !matches!(col.col_type, ColType::SingleSelect | ColType::MultiSelect)
+                || col.options.choices.is_empty()
+            {
+                return Vec::new();
+            }
+            let quote_char = quote as char;
+            let mut scored: Vec<(i32, usize, FormulaCompletionItem)> = Vec::new();
+            for (idx, choice) in col.options.choices.iter().enumerate() {
+                let Some(score) = fuzzy_match_score(&content, &choice.value) else {
+                    continue;
+                };
+                scored.push((
+                    score,
+                    idx,
+                    FormulaCompletionItem {
+                        kind: FormulaCompletionKind::SelectOption,
+                        label: choice.value.clone(),
+                        insert_text: escape_js_string_inner(&choice.value, quote_char),
+                        replace_start: content_start,
+                        detail: Some(col.name.clone()),
+                        desc_en: Some(format!("Option for {}", col.display_name)),
+                        desc_zh: Some(format!("{} 的选项值", col.display_name)),
+                    },
+                ));
+            }
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            return scored.into_iter().map(|(_, _, item)| item).collect();
+        }
+        JsTailState::Code => {}
+    }
+
+    let tokens = &scan.tokens;
+
+    // 1. Check member access (`row.`, `row.st`, `row.状态`, `row.1st`, `row.due-`, `old?.st`, etc.)
+    if let Some(dot_idx) = tokens.iter().rposition(|t| t.kind == JsToken::Dot) {
+        let dot_tok = &tokens[dot_idx];
+        let tail = &before_cursor[dot_tok.end..];
+        if tail.chars().all(is_member_query_char) {
+            let has_hyphen = tail.contains('-');
+            let is_allowed_root = dot_idx >= 1
+                && is_root_not_chained(tokens, dot_idx - 1)
+                && matches!(
+                    &tokens[dot_idx - 1].kind,
+                    JsToken::Ident(root) if ctx.allows_root(root)
+                );
+            if is_allowed_root {
+                let root_tok = &tokens[dot_idx - 1];
+                let JsToken::Ident(root) = &root_tok.kind else {
+                    unreachable!();
+                };
+                let optional_chain = &before_cursor[dot_tok.start..dot_tok.end] == "?.";
+                let candidates = build_column_candidates(
+                    columns,
+                    ctx,
+                    root,
+                    root_tok.start,
+                    optional_chain,
+                    tail,
+                );
+                // If the tail contains `-` (e.g. `row.qty-to`), only claim it as a hyphenated
+                // column query when at least one column actually matches; otherwise fall through
+                // so subtraction like `row.qty-tod` still completes `today()`.
+                if !has_hyphen || !candidates.is_empty() {
+                    return candidates;
+                }
+            } else if !has_hyphen {
+                // Member access on a disallowed root (e.g. `old.` in Formula, `row.` in Default)
+                // or on an arbitrary object (`foo.`, `row.status.to`) must not suggest top-level items.
+                return Vec::new();
+            }
+        }
+    }
+
+    // 2. Top-level identifier prefix completion (e.g. `ro`, `tod`, `if (ol`)
+    if let Some(last) = tokens.last()
+        && last.end == before_cursor.len()
+        && let JsToken::Ident(prefix) = &last.kind
+    {
+        if tokens.len() >= 2 && tokens[tokens.len() - 2].kind == JsToken::Dot {
+            return Vec::new();
+        }
+        return build_top_level_candidates(ctx, prefix, last.start);
+    }
+
+    // 3. Empty-prefix top-level completion at expression-start positions (e.g. `""`, `"if ("`, `"row.a + "`)
+    let Some(last) = tokens.last() else {
+        return build_top_level_candidates(ctx, "", before_cursor.len());
+    };
+
+    let has_trailing_ws = last.end < before_cursor.len();
+    let can_start_expr = match &last.kind {
+        JsToken::LParen | JsToken::LBracket | JsToken::EqOp => true,
+        JsToken::Other => {
+            let raw = &before_cursor[last.start..last.end];
+            raw.len() == 1 && is_expr_prefix_operator_byte(raw.as_bytes()[0])
+        }
+        JsToken::Ident(ident) => has_trailing_ws && is_js_prefix_keyword(ident),
+        JsToken::Dot | JsToken::RParen | JsToken::RBracket | JsToken::StringLit(_) | JsToken::Number => {
+            false
+        }
+    };
+
+    if can_start_expr {
+        build_top_level_candidates(ctx, "", before_cursor.len())
+    } else {
+        Vec::new()
+    }
+}
+
+/// Convenience wrapper over [`formula_autocomplete_for_columns`] accepting a [`TableSchema`].
+pub fn formula_autocomplete_candidates(
+    schema: &TableSchema,
+    ctx: FormulaAutocompleteContext,
+    before_cursor: &str,
+) -> Vec<FormulaCompletionItem> {
+    formula_autocomplete_for_columns(&schema.columns, ctx, before_cursor)
 }
 
 pub fn analyze_formula_deps(expr: &str, known_columns: &HashSet<&str>) -> FormulaDeps {
@@ -5861,6 +6943,511 @@ mod tests {
                     suggestion: None,
                 },
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod autocomplete_tests {
+    use super::*;
+    use crate::model::{ColumnOptions, SelectOption};
+
+    fn autocomplete_test_schema() -> TableSchema {
+        TableSchema {
+            id: 10,
+            name: "orders".into(),
+            display_name: "Orders".into(),
+            tree_enabled: true,
+            primary_col_id: Some(1),
+            columns: vec![
+                ColumnSchema {
+                    id: 1,
+                    table_id: 10,
+                    name: "title".into(),
+                    display_name: "标题".into(),
+                    col_type: ColType::Text,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 1,
+                    options: ColumnOptions::default(),
+                    width_px: 180.0,
+                    position: 0,
+                },
+                ColumnSchema {
+                    id: 2,
+                    table_id: 10,
+                    name: "status".into(),
+                    display_name: "状态".into(),
+                    col_type: ColType::SingleSelect,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 1,
+                    options: ColumnOptions {
+                        choices: vec![
+                            SelectOption::new("Todo", None),
+                            SelectOption::new("In Progress", None),
+                            SelectOption::new("进行中", None),
+                            SelectOption::new("Won't Fix", None),
+                            SelectOption::new("Say \"Hi\"", None),
+                            SelectOption::new("Done", None),
+                        ],
+                        ..Default::default()
+                    },
+                    width_px: 120.0,
+                    position: 1,
+                },
+                ColumnSchema {
+                    id: 3,
+                    table_id: 10,
+                    name: "tags".into(),
+                    display_name: "标签".into(),
+                    col_type: ColType::MultiSelect,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 1,
+                    options: ColumnOptions {
+                        choices: vec![
+                            SelectOption::new("Urgent", None),
+                            SelectOption::new("Backend", None),
+                            SelectOption::new("Frontend", None),
+                        ],
+                        ..Default::default()
+                    },
+                    width_px: 140.0,
+                    position: 2,
+                },
+                ColumnSchema {
+                    id: 4,
+                    table_id: 10,
+                    name: "finish_date".into(),
+                    display_name: "完成日期".into(),
+                    col_type: ColType::Date,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 1,
+                    options: ColumnOptions::default(),
+                    width_px: 120.0,
+                    position: 3,
+                },
+                // Non-JS-identifier physical column names (spaces, hyphens, leading digits)
+                ColumnSchema {
+                    id: 5,
+                    table_id: 10,
+                    name: "due date".into(),
+                    display_name: "截止时间".into(),
+                    col_type: ColType::Date,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 1,
+                    options: ColumnOptions::default(),
+                    width_px: 120.0,
+                    position: 4,
+                },
+                ColumnSchema {
+                    id: 6,
+                    table_id: 10,
+                    name: "task-priority".into(),
+                    display_name: "优先级".into(),
+                    col_type: ColType::SingleSelect,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 1,
+                    options: ColumnOptions {
+                        choices: vec![
+                            SelectOption::new("P0", None),
+                            SelectOption::new("P1", None),
+                        ],
+                        ..Default::default()
+                    },
+                    width_px: 120.0,
+                    position: 5,
+                },
+                ColumnSchema {
+                    id: 7,
+                    table_id: 10,
+                    name: "1st_quarter".into(),
+                    display_name: "第一季度".into(),
+                    col_type: ColType::Number,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 1,
+                    options: ColumnOptions::default(),
+                    width_px: 120.0,
+                    position: 6,
+                },
+                ColumnSchema {
+                    id: 8,
+                    table_id: 10,
+                    name: "qty".into(),
+                    display_name: "qty".into(),
+                    col_type: ColType::Integer,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 1,
+                    options: ColumnOptions::default(),
+                    width_px: 100.0,
+                    position: 7,
+                },
+                // Virtual columns (formula + system timestamp)
+                ColumnSchema {
+                    id: 9,
+                    table_id: 10,
+                    name: "total_calc".into(),
+                    display_name: "total_calc".into(),
+                    col_type: ColType::Formula,
+                    is_formula: true,
+                    formula_expr: Some("row.qty * 2".into()),
+                    formula_version: 1,
+                    options: ColumnOptions::default(),
+                    width_px: 120.0,
+                    position: 8,
+                },
+                ColumnSchema {
+                    id: 10,
+                    table_id: 10,
+                    name: "created_at".into(),
+                    display_name: "创建时间".into(),
+                    col_type: ColType::CreatedAt,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 1,
+                    options: ColumnOptions::default(),
+                    width_px: 140.0,
+                    position: 9,
+                },
+            ],
+        }
+    }
+
+    fn apply_completion(before_cursor: &str, item: &FormulaCompletionItem) -> String {
+        format!("{}{}", &before_cursor[..item.replace_start], item.insert_text)
+    }
+
+    #[test]
+    fn autocomplete_js_identifier_and_member_formatting() {
+        assert!(is_valid_js_identifier("status"));
+        assert!(is_valid_js_identifier("_private"));
+        assert!(is_valid_js_identifier("$col2"));
+        assert!(!is_valid_js_identifier(""));
+        assert!(!is_valid_js_identifier("due date"));
+        assert!(!is_valid_js_identifier("task-priority"));
+        assert!(!is_valid_js_identifier("1st_quarter"));
+        assert!(!is_valid_js_identifier("状态"));
+
+        assert_eq!(format_formula_member_access("row", "status", false), "row.status");
+        assert_eq!(format_formula_member_access("old", "status", true), "old?.status");
+        assert_eq!(
+            format_formula_member_access("row", "due date", false),
+            r#"row["due date"]"#
+        );
+        assert_eq!(
+            format_formula_member_access("old", "task-priority", false),
+            r#"old["task-priority"]"#
+        );
+        assert_eq!(
+            format_formula_member_access("row", "1st_quarter", false),
+            r#"row["1st_quarter"]"#
+        );
+        assert_eq!(
+            format_formula_member_access("old", "due date", true),
+            r#"old?.["due date"]"#
+        );
+        assert_eq!(
+            format_formula_member_access("row", r#"a"b"#, false),
+            r#"row["a\"b"]"#
+        );
+    }
+
+    #[test]
+    fn autocomplete_row_and_old_columns_fuzzy_and_invalid_js_idents() {
+        let schema = autocomplete_test_schema();
+
+        // Trigger: `row.` lists only physical columns (excludes virtual formula & created_at)
+        let items = formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Trigger, "row.");
+        assert!(items.iter().all(|i| i.kind == FormulaCompletionKind::Column));
+        let inserts: Vec<&str> = items.iter().map(|i| i.insert_text.as_str()).collect();
+        assert!(inserts.contains(&"row.status"));
+        assert!(inserts.contains(&r#"row["due date"]"#));
+        assert!(inserts.contains(&r#"row["task-priority"]"#));
+        assert!(inserts.contains(&r#"row["1st_quarter"]"#));
+        assert!(!inserts.contains(&"row.total_calc"));
+        assert!(!inserts.contains(&"row.created_at"));
+
+        // Label format: `展示名 (物理名)` when distinct, plain `物理名` when equal
+        let status_item = items.iter().find(|i| i.insert_text == "row.status").unwrap();
+        assert_eq!(status_item.label, "状态 (status)");
+        let qty_item = items.iter().find(|i| i.insert_text == "row.qty").unwrap();
+        assert_eq!(qty_item.label, "qty");
+
+        // Fuzzy filter by Chinese display name (`row.完日` -> `完成日期 (finish_date)`)
+        let before = "if (row.完日";
+        let zh_items = formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Trigger, before);
+        assert_eq!(zh_items.len(), 1);
+        assert_eq!(zh_items[0].label, "完成日期 (finish_date)");
+        assert_eq!(apply_completion(before, &zh_items[0]), "if (row.finish_date");
+
+        // Fuzzy filter by physical name subsequence (`row.fd` -> `finish_date`)
+        let fd_items = formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Trigger, "row.fd");
+        assert_eq!(fd_items[0].insert_text, "row.finish_date");
+
+        // Non-JS identifier column names via `row.` and `old.`
+        let space_items =
+            formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Trigger, "if (row.截止");
+        assert_eq!(space_items.len(), 1);
+        assert_eq!(space_items[0].label, "截止时间 (due date)");
+        assert_eq!(
+            apply_completion("if (row.截止", &space_items[0]),
+            r#"if (row["due date"]"#
+        );
+
+        let hyphen_items =
+            formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Trigger, "old.task-");
+        assert_eq!(hyphen_items.len(), 1);
+        assert_eq!(
+            apply_completion("old.task-", &hyphen_items[0]),
+            r#"old["task-priority"]"#
+        );
+
+        let digit_items =
+            formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Trigger, "old.1st");
+        assert_eq!(digit_items.len(), 1);
+        assert_eq!(
+            apply_completion("old.1st", &digit_items[0]),
+            r#"old["1st_quarter"]"#
+        );
+
+        // Optional chaining preserved on `old?.`
+        let opt_items =
+            formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Trigger, "old?.due");
+        assert_eq!(
+            apply_completion("old?.due", &opt_items[0]),
+            r#"old?.["due date"]"#
+        );
+
+        // Subtraction `row.qty-tod` (no column matches `qty-tod`) still completes `today()`!
+        let sub_items =
+            formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Trigger, "row.qty-tod");
+        assert_eq!(sub_items[0].insert_text, "today()");
+        assert_eq!(apply_completion("row.qty-tod", &sub_items[0]), "row.qty-today()");
+
+        // Formula & Summary contexts include virtual columns on `row.` and `parent.`
+        for ctx in [FormulaAutocompleteContext::Formula, FormulaAutocompleteContext::Summary] {
+            let f_items = formula_autocomplete_candidates(&schema, ctx, "row.");
+            let f_inserts: Vec<&str> = f_items.iter().map(|i| i.insert_text.as_str()).collect();
+            assert!(f_inserts.contains(&"row.total_calc"));
+            assert!(f_inserts.contains(&"row.created_at"));
+
+            let p_items = formula_autocomplete_candidates(&schema, ctx, "parent.st");
+            assert_eq!(p_items[0].insert_text, "parent.status");
+        }
+    }
+
+    #[test]
+    fn autocomplete_context_isolation_across_all_five_contexts() {
+        let schema = autocomplete_test_schema();
+
+        let top_labels = |ctx: FormulaAutocompleteContext| -> Vec<String> {
+            formula_autocomplete_candidates(&schema, ctx, "")
+                .into_iter()
+                .map(|c| c.label)
+                .collect()
+        };
+
+        // 1. Trigger: has `row`, `old`, `value`, helpers like `today()`; NO `children`/`parent`/`descendants`/`ref`/`sum`
+        let trig = top_labels(FormulaAutocompleteContext::Trigger);
+        assert!(trig.contains(&"row".to_string()));
+        assert!(trig.contains(&"old".to_string()));
+        assert!(trig.contains(&"value".to_string()));
+        assert!(trig.contains(&"today()".to_string()));
+        assert!(!trig.contains(&"children".to_string()));
+        assert!(!trig.contains(&"parent".to_string()));
+        assert!(!trig.contains(&"descendants".to_string()));
+        assert!(!trig.contains(&"ref(colName)".to_string()));
+        assert!(!trig.contains(&"sum(arr)".to_string()));
+
+        // 2. Default: NO top-level variables at all; helpers like `today()` available; `row.`/`old.` empty
+        let def = top_labels(FormulaAutocompleteContext::Default);
+        for forbidden in ["row", "old", "value", "children", "parent", "descendants", "ref(colName)", "sum(arr)"] {
+            assert!(!def.contains(&forbidden.to_string()), "Default must not expose `{forbidden}`");
+        }
+        assert!(def.contains(&"today()".to_string()));
+        assert!(def.contains(&"addDays(date, days)".to_string()));
+        assert!(formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Default, "row.").is_empty());
+        assert!(formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Default, "old.").is_empty());
+
+        // 3. Formula & 4. Summary: `row`, `children`, `parent`, `descendants`, `ref(colName)`, `sum(arr)`, `today()`; NO `old` / `value`
+        for ctx in [FormulaAutocompleteContext::Formula, FormulaAutocompleteContext::Summary] {
+            let labels = top_labels(ctx);
+            assert!(labels.contains(&"row".to_string()));
+            assert!(labels.contains(&"children".to_string()));
+            assert!(labels.contains(&"parent".to_string()));
+            assert!(labels.contains(&"descendants".to_string()));
+            assert!(labels.contains(&"ref(colName)".to_string()));
+            assert!(labels.contains(&"sum(arr)".to_string()));
+            assert!(labels.contains(&"today()".to_string()));
+            assert!(!labels.contains(&"old".to_string()), "{ctx:?} must not expose `old`");
+            assert!(!labels.contains(&"value".to_string()), "{ctx:?} must not expose `value`");
+            assert!(formula_autocomplete_candidates(&schema, ctx, "old.").is_empty());
+            assert!(formula_autocomplete_candidates(&schema, ctx, "old.st").is_empty());
+            assert!(formula_autocomplete_candidates(&schema, ctx, "old.状态").is_empty());
+        }
+
+        // 5. Unit: `row` + standard helpers; NO `old`, `value`, `children`, `parent`, `descendants`, `ref`
+        let unit = top_labels(FormulaAutocompleteContext::Unit);
+        assert!(unit.contains(&"row".to_string()));
+        assert!(unit.contains(&"today()".to_string()));
+        for forbidden in ["old", "value", "children", "parent", "descendants", "ref(colName)", "sum(arr)"] {
+            assert!(!unit.contains(&forbidden.to_string()), "Unit must not expose `{forbidden}`");
+        }
+        assert!(formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Unit, "old.").is_empty());
+        assert!(!formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Unit, "row.").is_empty());
+
+        // Every sandbox function includes signature & bilingual descriptions
+        let trig_fns: Vec<FormulaCompletionItem> =
+            formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Trigger, "tod");
+        let today_item = trig_fns.iter().find(|i| i.insert_text == "today()").unwrap();
+        assert_eq!(today_item.kind, FormulaCompletionKind::Function);
+        assert_eq!(today_item.detail.as_deref(), Some("today()"));
+        assert!(today_item.desc_en.as_deref().is_some_and(|s| !s.is_empty()));
+        assert!(today_item.desc_zh.as_deref().is_some_and(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn autocomplete_select_option_values_in_comparison_quotes() {
+        let schema = autocomplete_test_schema();
+
+        // SingleSelect with all 4 comparison operators and both single & double quotes
+        for (op, quote) in [
+            ("==", '"'),
+            ("===", '\''),
+            ("!=", '"'),
+            ("!==", '\''),
+        ] {
+            let before = format!("row.status {op} {quote}");
+            let items = formula_autocomplete_candidates(
+                &schema,
+                FormulaAutocompleteContext::Trigger,
+                &before,
+            );
+            assert_eq!(items.len(), 6, "failed for `{before}`");
+            assert!(items.iter().all(|i| i.kind == FormulaCompletionKind::SelectOption));
+            let done = items.iter().find(|i| i.label == "Done").unwrap();
+            // Insert text omits opening & closing quotes so auto-closed quote is never duplicated
+            assert_eq!(done.insert_text, "Done");
+            let simulated_auto_closed = format!("{}{}{}", &before[..done.replace_start], done.insert_text, quote);
+            assert_eq!(simulated_auto_closed, format!("row.status {op} {quote}Done{quote}"));
+        }
+
+        // Quote-aware escaping: single-quote escapes `'`, double-quote escapes `"`
+        let sq_before = "row.status === 'Won";
+        let sq_items = formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Trigger, sq_before);
+        assert_eq!(sq_items.len(), 1);
+        assert_eq!(sq_items[0].label, "Won't Fix");
+        assert_eq!(sq_items[0].insert_text, r"Won\'t Fix");
+        assert_eq!(
+            format!("{}{}'", &sq_before[..sq_items[0].replace_start], sq_items[0].insert_text),
+            r"row.status === 'Won\'t Fix'"
+        );
+
+        let dq_before = r#"row.status === "Say"#;
+        let dq_items = formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Trigger, dq_before);
+        assert_eq!(dq_items.len(), 1);
+        assert_eq!(dq_items[0].label, r#"Say "Hi""#);
+        assert_eq!(dq_items[0].insert_text, r#"Say \"Hi\""#);
+
+        // CJK option fuzzy filter inside quotes
+        let zh_before = r#"row.status == "进"#;
+        let zh_items = formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Formula, zh_before);
+        assert_eq!(zh_items.len(), 1);
+        assert_eq!(zh_items[0].insert_text, "进行中");
+        assert_eq!(
+            format!("{}{}\"", &zh_before[..zh_items[0].replace_start], zh_items[0].insert_text),
+            r#"row.status == "进行中""#
+        );
+
+        // MultiSelect column completion
+        let ms_before = "row.tags != 'Ur";
+        let ms_items = formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Formula, ms_before);
+        assert_eq!(ms_items.len(), 1);
+        assert_eq!(ms_items[0].insert_text, "Urgent");
+
+        // Invalid JS identifier column accessed via bracket notation before `==`
+        let br_before = r#"row["task-priority"] === ""#;
+        let br_items = formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Trigger, br_before);
+        let labels: Vec<&str> = br_items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, vec!["P0", "P1"]);
+
+        // `old.status == "` works in Trigger, rejected in Formula & Default
+        assert!(!formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Trigger, r#"old.status == ""#).is_empty());
+        assert!(formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Formula, r#"old.status == ""#).is_empty());
+        assert!(formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Default, r#"row.status == ""#).is_empty());
+
+        // Non-select column, single `=`, backtick, chained `foo.row.status`, and closed quote must not pop up
+        for no_popup in [
+            r#"row.title == ""#,
+            r#"row.status = ""#,
+            "row.status == `",
+            r#"foo.row.status == ""#,
+            r#"row.status == "Done""#,
+        ] {
+            assert!(
+                formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Trigger, no_popup).is_empty(),
+                "expected no popup for `{no_popup}`"
+            );
+        }
+    }
+
+    #[test]
+    fn autocomplete_suppressed_in_strings_comments_and_non_expression_positions() {
+        let schema = autocomplete_test_schema();
+
+        for suppressed in [
+            "// row.",
+            "// today",
+            r#"// row.status == ""#,
+            "/* row.",
+            "/* today",
+            "/*/",
+            r#""row."#,
+            "'today",
+            "`row.",
+            r#"concat("row."#,
+            r#"row.status == "Done" && "row."#,
+            r#"row.title == "a\"row."#,
+            "foo.",
+            "foo.st",
+            "row.status.to",
+            "foo.row.",
+            "42",
+            "today()",
+            "'Done'",
+            "row.status ",
+        ] {
+            let items = formula_autocomplete_candidates(
+                &schema,
+                FormulaAutocompleteContext::Trigger,
+                suppressed,
+            );
+            assert!(
+                items.is_empty(),
+                "expected empty completions for `{suppressed}`, got {:?}",
+                items.iter().map(|i| &i.label).collect::<Vec<_>>()
+            );
+        }
+
+        // Closed comments resume normal completion
+        assert!(
+            !formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Trigger, "// note\nrow.")
+                .is_empty()
+        );
+        assert!(
+            !formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Trigger, "/* note */ row.")
+                .is_empty()
+        );
+        assert!(
+            formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Trigger, "return tod")
+                .iter()
+                .any(|i| i.insert_text == "today()")
         );
     }
 }
