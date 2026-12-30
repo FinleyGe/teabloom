@@ -4078,6 +4078,44 @@ impl Locale {
         self.pick("Switched to manual order", "已切换为手动排序")
     }
 
+    pub fn ctx_show_row_numbers(self) -> &'static str {
+        self.pick("Show row numbers", "显示行号")
+    }
+
+    pub fn row_drag_badge_set_as_child(self) -> &'static str {
+        self.pick("Set as child", "设为子项")
+    }
+
+    pub fn row_drag_badge_top_level(self) -> &'static str {
+        self.pick("Top level", "提为顶层")
+    }
+
+    pub fn row_drag_badge_blocked_cycle(self) -> &'static str {
+        self.pick("Cannot drop into self or child", "不可移入自身或子项")
+    }
+
+    pub fn row_drag_badge_blocked_cross_group(self) -> &'static str {
+        self.pick("Cannot drag across groups", "不可跨分组拖拽")
+    }
+
+    pub fn row_drag_badge_blocked_sort(self) -> &'static str {
+        self.pick("Clear sort to reorder", "清除排序后可调序")
+    }
+
+    pub fn banner_sort_active_reorder_blocked(self) -> &'static str {
+        self.pick(
+            "Sorting is active. Clear sort to reorder rows manually.",
+            "当前已启用排序，清除排序后可手动调序",
+        )
+    }
+
+    pub fn row_drag_ghost_multi_rows(self, count: usize) -> String {
+        match self {
+            Locale::En => format!("{count} rows"),
+            Locale::ZhCn => format!("{count} 行"),
+        }
+    }
+
     pub fn banner_child_created_hidden_by_filter(self) -> &'static str {
         self.pick(
             "Child item created (hidden by current filter)",
@@ -5404,6 +5442,38 @@ mod tests {
         assert_ne!(
             Locale::En.banner_switched_to_manual_order(),
             Locale::ZhCn.banner_switched_to_manual_order()
+        );
+        assert_ne!(
+            Locale::En.ctx_show_row_numbers(),
+            Locale::ZhCn.ctx_show_row_numbers()
+        );
+        assert_ne!(
+            Locale::En.row_drag_badge_set_as_child(),
+            Locale::ZhCn.row_drag_badge_set_as_child()
+        );
+        assert_ne!(
+            Locale::En.row_drag_badge_top_level(),
+            Locale::ZhCn.row_drag_badge_top_level()
+        );
+        assert_ne!(
+            Locale::En.row_drag_badge_blocked_cycle(),
+            Locale::ZhCn.row_drag_badge_blocked_cycle()
+        );
+        assert_ne!(
+            Locale::En.row_drag_badge_blocked_cross_group(),
+            Locale::ZhCn.row_drag_badge_blocked_cross_group()
+        );
+        assert_ne!(
+            Locale::En.row_drag_badge_blocked_sort(),
+            Locale::ZhCn.row_drag_badge_blocked_sort()
+        );
+        assert_ne!(
+            Locale::En.banner_sort_active_reorder_blocked(),
+            Locale::ZhCn.banner_sort_active_reorder_blocked()
+        );
+        assert_ne!(
+            Locale::En.row_drag_ghost_multi_rows(3),
+            Locale::ZhCn.row_drag_ghost_multi_rows(3)
         );
         assert_ne!(
             Locale::En.banner_child_created_hidden_by_filter(),

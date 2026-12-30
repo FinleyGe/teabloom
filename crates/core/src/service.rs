@@ -2753,6 +2753,7 @@ mod tests {
         assert!(validate_batch_ops_structure(&too_many).is_err());
     }
 
+    #[cfg(feature = "native")]
     async fn assert_reorder_views_contract(core: &CoreService) {
         use crate::model::{ColType, NewColumnDef, NewTableDef, ViewConfig, ViewType};
 
@@ -2880,6 +2881,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "native")]
     #[tokio::test]
     async fn reorder_views_contract_in_memory_and_sqlite() {
         let mem = CoreService::from_store(
@@ -2904,6 +2906,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "native")]
     async fn assert_trigger_formula_contract(core: &CoreService) {
         let fixed_clock =
             FormulaClock::from_local_date(NaiveDate::from_ymd_opt(2026, 12, 28).unwrap());
@@ -3114,6 +3117,7 @@ mod tests {
         assert!(tier_col.options.trigger_watch_columns.is_empty());
     }
 
+    #[cfg(feature = "native")]
     #[tokio::test]
     async fn trigger_formula_contract_in_memory_and_sqlite() {
         let mem = CoreService::from_store(

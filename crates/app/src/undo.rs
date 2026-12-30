@@ -61,7 +61,7 @@ pub fn build_row_undo_entry(
 }
 
 /// Reversible mutation recorded for per-table Undo / Redo.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BatchRowMove {
     pub row_id: RowId,
     pub old_parent_id: Option<RowId>,

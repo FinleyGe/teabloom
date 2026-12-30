@@ -381,11 +381,22 @@ impl Render for TreeGridPanel {
                     }
                 });
                 let series = event.modifiers.alt;
+                let ws_defer = ws_fill_up.clone();
                 let _ = ws_fill_up.update(cx, |ws, cx| {
                     if ws.has_active_fill_drag(cx) {
                         ws.finish_fill_drag(series, window, cx);
                     }
-                    ws.clear_row_drag_target(cx);
+                    if !cx.has_active_drag() {
+                        ws.clear_row_drag_target(cx);
+                    } else {
+                        window.defer(cx, move |_window, cx| {
+                            if !cx.has_active_drag() {
+                                let _ = ws_defer.update(cx, |ws, cx| {
+                                    ws.clear_row_drag_target(cx);
+                                });
+                            }
+                        });
+                    }
                 });
             })
             .on_action(move |_: &StartEditCell, window, cx| {

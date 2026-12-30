@@ -65,3 +65,19 @@ web-sys = { version = "0.3", features = [
     "Response",
     "Window",
 ] }
+
+[[test]]
+name = "attachments_s3"
+required-features = ["s3"]
+
+[[test]]
+name = "in_memory_store"
+required-features = ["native"]
+
+[[test]]
+name = "pg_integration"
+required-features = ["native"]
+
+[[test]]
+name = "sqlite_store"
+required-features = ["native"]

@@ -1,6 +1,7 @@
 mod column_popovers;
 mod subtree_highlight;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -21,7 +22,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, AnyElement, App, AppContext as _, Context, CursorStyle, DragMoveEvent, Entity,
+    Anchor, AnyElement, App, AppContext as _, Bounds, Context, CursorStyle, DragMoveEvent, Entity,
     Focusable as _, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, WeakEntity, Window, div, px,
@@ -40,22 +41,31 @@ use crate::i18n::current_locale;
 use crate::sheets::EditColumnTab;
 use crate::theme;
 use crate::workspace::{
-    FillDragState, RowDragPayload, RowDropPosition, RowDropTarget, WorkspaceView, count_descendants,
+    FillDragState, RowDragPayload, RowDropAnchor, RowDropBlockReason, RowDropPosition,
+    RowDropPreview, RowDropTarget, WorkspaceView, count_batch_descendants, dedupe_drag_roots,
+    is_pull_left_to_root,
 };
 use column_popovers::{render_edit_col_popover, render_quick_add_col_popover};
 
-/// Floating ghost preview rendered under the cursor while dragging a TreeGrid row.
+const ROW_SELECT_COL_WIDTH_PX: f32 = 34.0;
+const ROW_HANDLE_WIDTH_WITH_NUMBERS_PX: f32 = 40.0;
+const ROW_HANDLE_WIDTH_COMPACT_PX: f32 = 22.0;
+
+/// Floating ghost preview rendered under the cursor while dragging one or more TreeGrid rows.
 struct RowDragGhost {
     title: String,
+    moved_count: usize,
     descendant_count: usize,
 }
 
 impl Render for RowDragGhost {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let count = self.descendant_count;
+        let locale = current_locale(cx);
+        let moved = self.moved_count;
+        let desc = self.descendant_count;
         h_flex()
-            .max_w(px(260.0))
+            .max_w(px(280.0))
             .px_2p5()
             .py_1()
             .gap_1p5()
@@ -82,18 +92,32 @@ impl Render for RowDragGhost {
                     .text_ellipsis()
                     .child(self.title.clone()),
             )
-            .when(count > 0, |el| {
+            .when(moved > 1, |el| {
                 el.child(
                     div()
                         .flex_shrink_0()
                         .px_1p5()
                         .py(px(1.0))
                         .rounded(px(4.0))
-                        .bg(theme.primary.opacity(0.14))
+                        .bg(theme.primary.opacity(0.16))
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.primary)
-                        .child(format!("+{count}")),
+                        .child(locale.row_drag_ghost_multi_rows(moved)),
+                )
+            })
+            .when(desc > 0, |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(theme.primary.opacity(0.12))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.primary)
+                        .child(format!("+{desc}")),
                 )
             })
     }
@@ -152,7 +176,7 @@ pub struct TreeGridDelegate {
     pub active_cell: Option<(RowId, String)>,
     pub fill_drag: Option<FillDragState>,
     pub hovered_row_id: Option<RowId>,
-    pub row_drop_target: Option<RowDropTarget>,
+    pub row_drop_preview: Option<RowDropPreview>,
     pub focused_row_id: Option<RowId>,
     pub selected_rows: HashSet<RowId>,
     selection_revision: u64,
@@ -187,7 +211,7 @@ impl TreeGridDelegate {
             active_cell: None,
             fill_drag: None,
             hovered_row_id: None,
-            row_drop_target: None,
+            row_drop_preview: None,
             focused_row_id: None,
             selected_rows: HashSet::new(),
             selection_revision: 0,
@@ -252,7 +276,7 @@ impl TreeGridDelegate {
         self.quick_add_draft = None;
         self.fill_drag = None;
         self.hovered_row_id = None;
-        self.row_drop_target = None;
+        self.row_drop_preview = None;
         self.focused_row_id = None;
         self.selection_revision = self.selection_revision.wrapping_add(1);
         self.subtree_block_cache_key = (u64::MAX, u64::MAX);
@@ -343,8 +367,30 @@ impl TreeGridDelegate {
         !self.snapshot.schema.columns.is_empty()
     }
 
+    /// The row-handle / row-number gutter column is ALWAYS present when the table has columns
+    /// (AC-D1: decoupling drag handle availability from `show_row_numbers`).
+    /// When `show_row_numbers == false`, it collapses into a compact 22px drag-handle strip.
     pub fn has_row_num_col(&self) -> bool {
-        self.show_row_numbers && !self.snapshot.schema.columns.is_empty()
+        !self.snapshot.schema.columns.is_empty()
+    }
+
+    pub fn row_handle_col_width_px(&self) -> f32 {
+        if !self.has_row_num_col() {
+            0.0
+        } else if self.show_row_numbers {
+            ROW_HANDLE_WIDTH_WITH_NUMBERS_PX
+        } else {
+            ROW_HANDLE_WIDTH_COMPACT_PX
+        }
+    }
+
+    pub fn gutter_width_px(&self) -> f32 {
+        let select_w = if self.has_selection_col() {
+            ROW_SELECT_COL_WIDTH_PX
+        } else {
+            0.0
+        };
+        select_w + self.row_handle_col_width_px()
     }
 
     pub fn data_col_offset(&self) -> usize {
@@ -433,10 +479,42 @@ impl TreeGridDelegate {
     }
 
     pub fn can_drag_rows(&self) -> bool {
-        !self.read_only
-            && !self.snapshot.is_grouped()
-            && !self.is_editing()
-            && self.fill_drag.is_none()
+        !self.read_only && !self.is_editing() && self.fill_drag.is_none()
+    }
+
+    /// Build the drag payload for grabbing `row_id`'s handle.
+    /// When `row_id` belongs to a multi-row selection, drags the entire ancestor-deduplicated
+    /// batch in preserved visible order (AC-D4); otherwise drags just `[row_id]`.
+    pub(crate) fn build_row_drag_payload(&self, row_id: RowId) -> RowDragPayload {
+        let dragged_row_ids = if self.selected_rows.contains(&row_id) && self.selected_rows.len() > 1
+        {
+            let mut ordered = Vec::with_capacity(self.selected_rows.len());
+            let mut seen = HashSet::with_capacity(self.selected_rows.len());
+            for vis in &self.snapshot.tree.visible_rows {
+                if self.selected_rows.contains(&vis.row_id) && seen.insert(vis.row_id) {
+                    ordered.push(vis.row_id);
+                }
+            }
+            let mut hidden: Vec<RowId> = self
+                .selected_rows
+                .iter()
+                .copied()
+                .filter(|id| !seen.contains(id) && self.snapshot.rows.contains_key(id))
+                .collect();
+            hidden.sort_unstable();
+            ordered.extend(hidden);
+            let roots = dedupe_drag_roots(&self.snapshot, &ordered);
+            if roots.is_empty() { vec![row_id] } else { roots }
+        } else {
+            vec![row_id]
+        };
+        let title_row_id = dragged_row_ids.first().copied().unwrap_or(row_id);
+        let descendant_count = count_batch_descendants(&self.snapshot, &dragged_row_ids);
+        RowDragPayload {
+            dragged_row_ids,
+            title: self.row_drag_title(title_row_id),
+            descendant_count,
+        }
     }
 
     fn row_drag_title(&self, row_id: RowId) -> String {
@@ -1695,10 +1773,10 @@ impl TreeGridDelegate {
                 .h_full()
                 .items_center()
                 .justify_end()
-                .pr(px(4.0))
+                .pr(px(8.0))
                 .text_xs()
                 .text_color(theme.muted_foreground.opacity(0.6))
-                .child("+")
+                .when(self.show_row_numbers, |el| el.child("+"))
                 .into_any_element();
         }
 
@@ -2517,9 +2595,11 @@ impl TableDelegate for TreeGridDelegate {
     fn column(&self, col_ix: usize, _cx: &App) -> Column {
         if self.is_selection_col(col_ix) {
             let mut c = Column::new("__select__", "")
-                .width(px(34.0))
-                .min_width(px(34.0))
-                .max_width(px(34.0))
+                .width(px(ROW_SELECT_COL_WIDTH_PX))
+                .min_width(px(ROW_SELECT_COL_WIDTH_PX))
+                .max_width(px(ROW_SELECT_COL_WIDTH_PX))
+                .p_0()
+                .selectable(false)
                 .resizable(false)
                 .movable(false);
             if self.freeze_first_column {
@@ -2528,10 +2608,14 @@ impl TableDelegate for TreeGridDelegate {
             return c;
         }
         if self.is_row_num_col(col_ix) {
-            let mut c = Column::new("__row_num__", "#")
-                .width(px(40.0))
-                .min_width(px(40.0))
-                .max_width(px(40.0))
+            let w = self.row_handle_col_width_px();
+            let label = if self.show_row_numbers { "#" } else { "" };
+            let mut c = Column::new("__row_num__", label)
+                .width(px(w))
+                .min_width(px(w))
+                .max_width(px(w))
+                .p_0()
+                .selectable(false)
                 .resizable(false)
                 .movable(false);
             if self.freeze_first_column {
@@ -2632,27 +2716,36 @@ impl TableDelegate for TreeGridDelegate {
         }
         if self.is_row_num_col(col_ix) {
             let ws_rn = self.workspace.clone();
+            let show_nums = self.show_row_numbers;
             return h_flex()
                 .id("grid-hdr-row-num")
                 .w_full()
                 .h_full()
                 .items_center()
-                .justify_end()
-                .pr(px(4.0))
+                .when(show_nums, |el| el.justify_end().pr(px(8.0)))
+                .when(!show_nums, |el| el.justify_center())
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .context_menu(move |menu, _, cx| {
                     let locale = current_locale(cx);
                     let ws_t = ws_rn.clone();
                     menu.item(
-                        PopupMenuItem::new(locale.ctx_hide_row_numbers())
-                            .icon(IconName::EyeOff)
-                            .on_click(move |_, window, cx| {
-                                let _ = ws_t.update(cx, |ws, cx| ws.toggle_row_numbers(window, cx));
-                            }),
+                        PopupMenuItem::new(if show_nums {
+                            locale.ctx_hide_row_numbers()
+                        } else {
+                            locale.ctx_show_row_numbers()
+                        })
+                        .icon(if show_nums {
+                            IconName::EyeOff
+                        } else {
+                            IconName::Eye
+                        })
+                        .on_click(move |_, window, cx| {
+                            let _ = ws_t.update(cx, |ws, cx| ws.toggle_row_numbers(window, cx));
+                        }),
                     )
                 })
-                .child("#")
+                .when(show_nums, |el| el.child("#"))
                 .into_any_element();
         }
 
@@ -2882,19 +2975,180 @@ impl TableDelegate for TreeGridDelegate {
             .into_any_element()
     }
 
+    fn render_header(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let mut header = div().id("header").relative();
+        let can_root_drop = self.can_drag_rows() && !self.snapshot.is_grouped();
+        if can_root_drop {
+            let ws_move = self.workspace.clone();
+            let ws_drop = self.workspace.clone();
+            header = header
+                .on_drag_move::<RowDragPayload>(
+                    move |e: &DragMoveEvent<RowDragPayload>, window, cx| {
+                        if e.bounds.contains(&e.event.position) {
+                            let ids = e.drag(cx).dragged_row_ids.clone();
+                            let _ = ws_move.update(cx, |ws, cx| {
+                                ws.update_row_drag_root_zone(&ids, true, window, cx);
+                            });
+                        } else {
+                            let _ = ws_move.update(cx, |ws, cx| {
+                                ws.clear_row_drag_target_if(RowDropAnchor::TopRoot, cx);
+                            });
+                        }
+                    },
+                )
+                .on_drop::<RowDragPayload>(move |payload, window, cx| {
+                    let ids = payload.dragged_row_ids.clone();
+                    let _ = ws_drop.update(cx, |ws, cx| {
+                        ws.commit_row_drag_drop(
+                            ids,
+                            RowDropAnchor::TopRoot,
+                            None,
+                            false,
+                            window,
+                            cx,
+                        );
+                    });
+                });
+        }
+
+        if cx.has_active_drag()
+            && let Some(preview) = self
+                .row_drop_preview
+                .filter(|p| p.anchor() == RowDropAnchor::TopRoot)
+        {
+            let primary = cx.theme().primary;
+            let is_dark = cx.theme().is_dark();
+            let locale = current_locale(cx);
+            let indent_px = self.gutter_width_px()
+                + if self.snapshot.is_tree_view() {
+                    8.0
+                } else {
+                    0.0
+                };
+            match preview {
+                RowDropPreview::Allowed(target) => {
+                    header = header.child(render_drop_insertion_line(
+                        indent_px,
+                        false,
+                        target.promotes_to_root,
+                        primary,
+                        cx.theme().primary_foreground,
+                        locale,
+                    ));
+                }
+                RowDropPreview::Blocked { reason, .. } => {
+                    let danger = theme::error_color(is_dark);
+                    header = header
+                        .bg(danger.opacity(0.08))
+                        .child(render_drop_badge_right(
+                            blocked_reason_label(reason, locale),
+                            danger,
+                            cx.theme().background,
+                        ));
+                }
+            }
+        }
+
+        header
+    }
+
     fn render_tr(
         &mut self,
         row_ix: usize,
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
-        let mut row = div().id(("row", row_ix));
-        if self.is_quick_add_row(row_ix) {
-            if self.quick_add_draft.is_some() {
+        let mut row = div().id(("row", row_ix)).relative();
+        let can_drag = self.can_drag_rows();
+        let is_grouped = self.snapshot.is_grouped();
+
+        // Quick-add row and empty filler rows below the last data row act as the bottom root drop zone (AC-D2).
+        let is_bottom_root_slot =
+            self.is_quick_add_row(row_ix) || self.snapshot.display_row(row_ix).is_none();
+        if is_bottom_root_slot {
+            if self.is_quick_add_row(row_ix) && self.quick_add_draft.is_some() {
                 row = row.bg(cx.theme().primary.opacity(0.06));
+            }
+            if can_drag && !is_grouped {
+                let ws_move = self.workspace.clone();
+                let ws_drop = self.workspace.clone();
+                row = row
+                    .on_drag_move::<RowDragPayload>(
+                        move |e: &DragMoveEvent<RowDragPayload>, window, cx| {
+                            if e.bounds.contains(&e.event.position) {
+                                let ids = e.drag(cx).dragged_row_ids.clone();
+                                let _ = ws_move.update(cx, |ws, cx| {
+                                    ws.update_row_drag_root_zone(&ids, false, window, cx);
+                                });
+                            } else {
+                                let _ = ws_move.update(cx, |ws, cx| {
+                                    ws.clear_row_drag_target_if(RowDropAnchor::BottomRoot, cx);
+                                });
+                            }
+                        },
+                    )
+                    .on_drop::<RowDragPayload>(move |payload, window, cx| {
+                        let ids = payload.dragged_row_ids.clone();
+                        let _ = ws_drop.update(cx, |ws, cx| {
+                            ws.commit_row_drag_drop(
+                                ids,
+                                RowDropAnchor::BottomRoot,
+                                None,
+                                false,
+                                window,
+                                cx,
+                            );
+                        });
+                    });
+
+                // Render the bottom root insertion indicator cleanly on the first row directly below data rows.
+                let is_first_bottom_row = row_ix == self.snapshot.display_count();
+                if is_first_bottom_row
+                    && cx.has_active_drag()
+                    && let Some(preview) = self
+                        .row_drop_preview
+                        .filter(|p| p.anchor() == RowDropAnchor::BottomRoot)
+                {
+                    let primary = cx.theme().primary;
+                    let is_dark = cx.theme().is_dark();
+                    let locale = current_locale(cx);
+                    let indent_px = self.gutter_width_px()
+                        + if self.snapshot.is_tree_view() {
+                            8.0
+                        } else {
+                            0.0
+                        };
+                    match preview {
+                        RowDropPreview::Allowed(target) => {
+                            row = row.child(render_drop_insertion_line(
+                                indent_px,
+                                true,
+                                target.promotes_to_root,
+                                primary,
+                                cx.theme().primary_foreground,
+                                locale,
+                            ));
+                        }
+                        RowDropPreview::Blocked { reason, .. } => {
+                            let danger = theme::error_color(is_dark);
+                            row = row
+                                .bg(danger.opacity(0.08))
+                                .child(render_drop_badge_right(
+                                    blocked_reason_label(reason, locale),
+                                    danger,
+                                    cx.theme().background,
+                                ));
+                        }
+                    }
+                }
             }
             return row;
         }
+
         match self.snapshot.display_row(row_ix) {
             Some(DisplayRow::GroupHeader(_)) => row
                 .bg(cx.theme().secondary.opacity(0.65))
@@ -2902,16 +3156,16 @@ impl TableDelegate for TreeGridDelegate {
                 .border_color(cx.theme().border.opacity(0.65)),
             Some(DisplayRow::Data(vis)) => {
                 let row_id = vis.row_id;
-                let can_drag = self.can_drag_rows();
                 let is_tree = self.snapshot.is_tree_view();
-                let drop_target = if cx.has_active_drag() {
-                    self.row_drop_target
-                        .filter(|t| t.target_row_id == row_id)
+                let gutter_px = self.gutter_width_px();
+                let drop_preview = if cx.has_active_drag() {
+                    self.row_drop_preview
+                        .filter(|p| p.anchor() == RowDropAnchor::Row(row_id))
                 } else {
                     None
                 };
 
-                row = row.relative().on_hover(cx.listener(
+                row = row.on_hover(cx.listener(
                     move |table, hovered: &bool, _window, cx| {
                         let d = table.delegate_mut();
                         if *hovered {
@@ -2936,36 +3190,80 @@ impl TableDelegate for TreeGridDelegate {
                 if can_drag {
                     let ws_drag_move = self.workspace.clone();
                     let ws_drop = self.workspace.clone();
+                    // Capture exact painted row bounds so `on_drop` can always compute exact
+                    // fallback drop geometry even on fast drags / WASM pointermove coalescing.
+                    let row_bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
+                    let bounds_prepaint = row_bounds.clone();
+                    let bounds_drop = row_bounds;
                     row = row
+                        .child(
+                            gpui_kit::canvas(
+                                move |bounds, _, _| {
+                                    bounds_prepaint.set(bounds);
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                        )
                         .on_drag_move::<RowDragPayload>(
-                            move |e: &DragMoveEvent<RowDragPayload>, _window, cx| {
+                            move |e: &DragMoveEvent<RowDragPayload>, window, cx| {
                                 if e.bounds.contains(&e.event.position)
                                     && e.bounds.size.height > px(0.0)
                                 {
                                     let y_ratio = ((e.event.position.y - e.bounds.origin.y)
                                         / e.bounds.size.height)
                                         .clamp(0.0, 1.0);
-                                    let dragged_id = e.drag(cx).row_id;
+                                    let x_in_row = f32::from(e.event.position.x - e.bounds.origin.x);
+                                    let pull_left = is_pull_left_to_root(x_in_row, gutter_px);
+                                    let dragged_ids = e.drag(cx).dragged_row_ids.clone();
                                     let _ = ws_drag_move.update(cx, |ws, cx| {
-                                        ws.update_row_drag_target(dragged_id, row_id, y_ratio, cx);
+                                        ws.update_row_drag_target(
+                                            &dragged_ids,
+                                            row_id,
+                                            y_ratio,
+                                            pull_left,
+                                            window,
+                                            cx,
+                                        );
                                     });
                                 } else {
                                     let _ = ws_drag_move.update(cx, |ws, cx| {
-                                        ws.clear_row_drag_target_if(row_id, cx);
+                                        ws.clear_row_drag_target_if(RowDropAnchor::Row(row_id), cx);
                                     });
                                 }
                             },
                         )
                         .on_drop::<RowDragPayload>(move |payload, window, cx| {
-                            let dragged_id = payload.row_id;
+                            let b = bounds_drop.get();
+                            let pos = window.mouse_position();
+                            let fallback_y_ratio = (b.size.height > px(0.0))
+                                .then(|| ((pos.y - b.origin.y) / b.size.height).clamp(0.0, 1.0));
+                            let fallback_pull_left = b.size.width > px(0.0)
+                                && is_pull_left_to_root(
+                                    f32::from(pos.x - b.origin.x),
+                                    gutter_px,
+                                );
+                            let dragged_ids = payload.dragged_row_ids.clone();
                             let _ = ws_drop.update(cx, |ws, cx| {
-                                ws.commit_row_drag_drop(dragged_id, row_id, window, cx);
+                                ws.commit_row_drag_drop(
+                                    dragged_ids,
+                                    RowDropAnchor::Row(row_id),
+                                    fallback_y_ratio,
+                                    fallback_pull_left,
+                                    window,
+                                    cx,
+                                );
                             });
                         });
                 }
 
                 let is_dark = cx.theme().is_dark();
                 let primary = cx.theme().primary;
+                let primary_fg = cx.theme().primary_foreground;
+                let locale = current_locale(cx);
                 let subtree_block = self.active_subtree_block();
                 let in_subtree_block = subtree_block.is_some_and(|b| b.contains(row_ix));
                 let is_block_root = subtree_block.is_some_and(|b| b.is_root(row_ix));
@@ -2995,21 +3293,28 @@ impl TableDelegate for TreeGridDelegate {
                     None
                 };
 
-                let is_drop_into = matches!(
-                    drop_target,
-                    Some(RowDropTarget {
-                        position: RowDropPosition::Into,
-                        ..
-                    })
+                let suppress_subtree_rail = matches!(
+                    drop_preview,
+                    Some(
+                        RowDropPreview::Allowed(RowDropTarget {
+                            position: RowDropPosition::Into,
+                            ..
+                        }) | RowDropPreview::Blocked { .. }
+                    )
                 );
 
-                if let Some(target) = drop_target {
-                    match target.position {
+                match drop_preview {
+                    Some(RowDropPreview::Allowed(target)) => match target.position {
                         RowDropPosition::Into => {
                             row = row
-                                .bg(primary.opacity(0.10))
+                                .bg(primary.opacity(0.11))
                                 .border_1()
-                                .border_color(primary);
+                                .border_color(primary)
+                                .child(render_drop_badge_right(
+                                    locale.row_drag_badge_set_as_child(),
+                                    primary,
+                                    primary_fg,
+                                ));
                         }
                         RowDropPosition::Before | RowDropPosition::After => {
                             if self.selected_rows.contains(&row_id) {
@@ -3020,8 +3325,6 @@ impl TableDelegate for TreeGridDelegate {
                                     row = row.bg(bg);
                                 }
                             }
-                            let gutter_px = if self.has_selection_col() { 34.0 } else { 0.0 }
-                                + if self.has_row_num_col() { 40.0 } else { 0.0 };
                             let indent_px = gutter_px
                                 + if is_tree {
                                     (target.indicator_depth as f32) * 18.0 + 8.0
@@ -3029,39 +3332,42 @@ impl TableDelegate for TreeGridDelegate {
                                     0.0
                                 };
                             let is_before = target.position == RowDropPosition::Before;
-                            row = row.child(
-                                div()
-                                    .absolute()
-                                    .left(px(indent_px))
-                                    .right_0()
-                                    .h(px(2.0))
-                                    .bg(primary)
-                                    .when(is_before, |el| el.top_0())
-                                    .when(!is_before, |el| el.bottom_0())
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .left(px(-3.0))
-                                            .top(px(-2.0))
-                                            .w(px(6.0))
-                                            .h(px(6.0))
-                                            .rounded_full()
-                                            .bg(primary),
-                                    ),
-                            );
+                            row = row.child(render_drop_insertion_line(
+                                indent_px,
+                                is_before,
+                                target.promotes_to_root,
+                                primary,
+                                primary_fg,
+                                locale,
+                            ));
                         }
+                    },
+                    Some(RowDropPreview::Blocked { reason, .. }) => {
+                        let danger = theme::error_color(is_dark);
+                        row = row
+                            .bg(danger.opacity(0.08))
+                            .border_1()
+                            .border_color(danger.opacity(0.75))
+                            .child(render_drop_badge_right(
+                                blocked_reason_label(reason, locale),
+                                danger,
+                                cx.theme().background,
+                            ));
                     }
-                } else if self.selected_rows.contains(&row_id) {
-                    row = row.bg(primary.opacity(0.11));
-                } else {
-                    let row_style = self.resolve_row_style(row_id, is_dark);
-                    if let Some(bg) = row_style.bg.or(block_bg) {
-                        row = row.bg(bg);
+                    None => {
+                        if self.selected_rows.contains(&row_id) {
+                            row = row.bg(primary.opacity(0.11));
+                        } else {
+                            let row_style = self.resolve_row_style(row_id, is_dark);
+                            if let Some(bg) = row_style.bg.or(block_bg) {
+                                row = row.bg(bg);
+                            }
+                        }
                     }
                 }
 
                 // Continuous left accent rail + subtle top/bottom hairlines delineating the active parent block.
-                if in_subtree_block && !is_drop_into {
+                if in_subtree_block && !suppress_subtree_rail {
                     let rail_alpha = if is_block_root || is_direct_parent {
                         if is_dark { 0.78 } else { 0.72 }
                     } else if in_direct_subblock {
@@ -3367,6 +3673,7 @@ impl TableDelegate for TreeGridDelegate {
                 return div().into_any_element();
             };
             let row_id = visible.row_id;
+            let show_nums = self.show_row_numbers;
             let data_num = if self.snapshot.is_grouped() {
                 self.snapshot
                     .tree
@@ -3383,26 +3690,31 @@ impl TableDelegate for TreeGridDelegate {
             let read_only = self.read_only;
             let can_drag = self.can_drag_rows();
             let show_grip = can_drag && self.hovered_row_id == Some(row_id);
-            let drag_payload = can_drag.then(|| RowDragPayload {
-                row_id,
-                title: self.row_drag_title(row_id),
-                descendant_count: count_descendants(&self.snapshot, row_id),
-            });
+            let drag_payload = can_drag.then(|| self.build_row_drag_payload(row_id));
             return h_flex()
                 .id(("row-num-cell", row_id as usize))
                 .w_full()
                 .h_full()
                 .items_center()
-                .when(show_grip, |el| el.justify_center())
-                .when(!show_grip, |el| el.justify_end().pr(px(4.0)))
-                .when(can_drag, |el| el.cursor(CursorStyle::OpenHand))
+                .when(show_grip || !show_nums, |el| el.justify_center())
+                .when(!show_grip && show_nums, |el| el.justify_end().pr(px(8.0)))
+                .when(can_drag, |el| {
+                    el.cursor(CursorStyle::OpenHand)
+                        // Stop Left MouseDown from bubbling to `TableState`'s cell/row `on_click`
+                        // while still allowing this element's own `on_drag` to record pending_mouse_down.
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                })
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_xs()
                 .text_color(cx.theme().muted_foreground.opacity(0.8))
                 .when_some(drag_payload, |el, payload| {
-                    el.on_drag(payload, |payload, _pos, _window, cx| {
+                    el.on_drag(payload, |payload, _pos, window, cx| {
+                        cx.set_active_drag_cursor_style(CursorStyle::ClosedHand, window);
                         cx.new(|_| RowDragGhost {
                             title: payload.title.clone(),
+                            moved_count: payload.dragged_row_ids.len(),
                             descendant_count: payload.descendant_count,
                         })
                     })
@@ -3426,13 +3738,15 @@ impl TableDelegate for TreeGridDelegate {
                         cx,
                     )
                 })
-                .child(if show_grip {
-                    Icon::new(IconName::GripVertical)
-                        .size(px(13.0))
-                        .text_color(cx.theme().muted_foreground)
-                        .into_any_element()
-                } else {
-                    div().child(format!("{data_num}")).into_any_element()
+                .when(show_grip, |el| {
+                    el.child(
+                        Icon::new(IconName::GripVertical)
+                            .size(px(13.0))
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                })
+                .when(!show_grip && show_nums, |el| {
+                    el.child(div().child(format!("{data_num}")))
                 })
                 .into_any_element();
         }
@@ -3851,7 +4165,7 @@ impl TableDelegate for TreeGridDelegate {
                 && !self.snapshot.is_grouped()
                 && !self.is_editing()
                 && self.fill_drag.is_none()
-                && self.row_drop_target.is_none()
+                && self.row_drop_preview.is_none()
                 && !cx.has_active_drag()
                 && self.hovered_row_id == Some(row_id);
 
@@ -4407,6 +4721,86 @@ pub fn format_formula_display(value: &CellValue, unit: Option<&str>) -> String {
     }
 }
 
+fn blocked_reason_label(
+    reason: RowDropBlockReason,
+    locale: crate::i18n::Locale,
+) -> &'static str {
+    match reason {
+        RowDropBlockReason::SelfOrDescendant => locale.row_drag_badge_blocked_cycle(),
+        RowDropBlockReason::CrossGroup => locale.row_drag_badge_blocked_cross_group(),
+        RowDropBlockReason::SortActiveSameParent => locale.row_drag_badge_blocked_sort(),
+    }
+}
+
+fn render_drop_badge_right(
+    label: &'static str,
+    bg: gpui_kit::Hsla,
+    fg: gpui_kit::Hsla,
+) -> impl IntoElement {
+    div()
+        .absolute()
+        .right(px(10.0))
+        .top_0()
+        .bottom_0()
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .bg(bg)
+                .text_color(fg)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .child(label),
+        )
+}
+
+fn render_drop_insertion_line(
+    indent_px: f32,
+    is_top_edge: bool,
+    promotes_to_root: bool,
+    primary: gpui_kit::Hsla,
+    primary_fg: gpui_kit::Hsla,
+    locale: crate::i18n::Locale,
+) -> impl IntoElement {
+    div()
+        .absolute()
+        .left(px(indent_px))
+        .right_0()
+        .h(px(2.0))
+        .bg(primary)
+        .when(is_top_edge, |el| el.top_0())
+        .when(!is_top_edge, |el| el.bottom_0())
+        .child(
+            div()
+                .absolute()
+                .left(px(-3.0))
+                .top(px(-2.0))
+                .w(px(6.0))
+                .h(px(6.0))
+                .rounded_full()
+                .bg(primary),
+        )
+        .when(promotes_to_root, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .right(px(10.0))
+                    .top(px(-8.0))
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(primary)
+                    .text_color(primary_fg)
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(locale.row_drag_badge_top_level()),
+            )
+        })
+}
+
 fn render_selection_box(
     checked: bool,
     indeterminate: bool,
@@ -4773,5 +5167,118 @@ mod tests {
         delegate.set_read_only(false);
         assert!(delegate.is_column_movable(3));
         assert!(delegate.is_column_movable(4));
+    }
+
+    #[test]
+    fn delegate_keeps_compact_drag_handle_when_row_numbers_hidden_and_allows_grouped_drag() {
+        let now = Utc::now();
+        let schema = TableSchema {
+            id: 1,
+            name: "tasks".into(),
+            display_name: "Tasks".into(),
+            tree_enabled: true,
+            primary_col_id: Some(1),
+            columns: vec![
+                ColumnSchema {
+                    id: 1,
+                    table_id: 1,
+                    name: "title".into(),
+                    display_name: "Title".into(),
+                    col_type: ColType::Text,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 0,
+                    options: ColumnOptions::default(),
+                    width_px: 180.0,
+                    position: 0,
+                },
+                ColumnSchema {
+                    id: 2,
+                    table_id: 1,
+                    name: "status".into(),
+                    display_name: "Status".into(),
+                    col_type: ColType::SingleSelect,
+                    is_formula: false,
+                    formula_expr: None,
+                    formula_version: 0,
+                    options: ColumnOptions::default(),
+                    width_px: 140.0,
+                    position: 1,
+                },
+            ],
+        };
+        let rows = vec![
+            RowData {
+                id: 1,
+                parent_id: None,
+                sort_order: 1000.0,
+                row_version: 1,
+                values: BTreeMap::from([
+                    ("title".into(), CellValue::Text("Root A".into())),
+                    ("status".into(), CellValue::Text("Todo".into())),
+                ]),
+                created_at: now,
+                updated_at: now,
+            },
+            RowData {
+                id: 2,
+                parent_id: Some(1),
+                sort_order: 1000.0,
+                row_version: 1,
+                values: BTreeMap::from([
+                    ("title".into(), CellValue::Text("Child A1".into())),
+                    ("status".into(), CellValue::Text("Todo".into())),
+                ]),
+                created_at: now,
+                updated_at: now,
+            },
+            RowData {
+                id: 3,
+                parent_id: None,
+                sort_order: 2000.0,
+                row_version: 1,
+                values: BTreeMap::from([
+                    ("title".into(), CellValue::Text("Root B".into())),
+                    ("status".into(), CellValue::Text("Todo".into())),
+                ]),
+                created_at: now,
+                updated_at: now,
+            },
+        ];
+        let mut snap = TableSnapshot::new(schema, rows);
+        snap.expand_all();
+        let mut delegate = TreeGridDelegate::new(
+            snap,
+            RefTableIndex::default(),
+            HashMap::new(),
+            WeakEntity::new_invalid(),
+        );
+
+        // AC-D1: Hiding row numbers shrinks gutter handle to 22px instead of removing it.
+        delegate.set_view_projection(&[], &[], false, true, &BTreeMap::new(), false, false);
+        assert!(delegate.has_row_num_col());
+        assert_eq!(delegate.row_handle_col_width_px(), 22.0);
+        assert_eq!(delegate.data_col_offset(), 2);
+        assert!(delegate.can_drag_rows());
+
+        // AC-D4: Multi-select payload deduplicates parent + child and preserves relative order.
+        delegate.set_selected_rows(HashSet::from([1, 2, 3]));
+        let payload = delegate.build_row_drag_payload(2);
+        assert_eq!(payload.dragged_row_ids, vec![1, 3]);
+        assert_eq!(payload.descendant_count, 1);
+
+        // Dragging an unselected row drags only that single row.
+        delegate.set_selected_rows(HashSet::from([1, 2]));
+        let single_payload = delegate.build_row_drag_payload(3);
+        assert_eq!(single_payload.dragged_row_ids, vec![3]);
+        assert_eq!(single_payload.descendant_count, 0);
+
+        // AC-D3 / CTO 2: Grouped mode keeps row dragging enabled.
+        delegate.snapshot.set_group_by(Some(teabloom_core::GroupByConfig {
+            column: "status".to_string(),
+            aggregations: BTreeMap::new(),
+        }));
+        assert!(delegate.snapshot.is_grouped());
+        assert!(delegate.can_drag_rows());
     }
 }

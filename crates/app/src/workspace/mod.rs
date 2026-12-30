@@ -70,7 +70,10 @@ use crate::widgets::{
 };
 use self::command_palette::CommandPaletteState;
 pub use self::fill_handle::FillDragState;
-pub use self::row_drag::{RowDragPayload, RowDropPosition, RowDropTarget, count_descendants};
+pub use self::row_drag::{
+    RowDragPayload, RowDropAnchor, RowDropBlockReason, RowDropPosition, RowDropPreview,
+    RowDropTarget, count_batch_descendants, dedupe_drag_roots, is_pull_left_to_root,
+};
 #[cfg(not(target_family = "wasm"))]
 use self::updater::{UpdaterPhase, UpdaterState, download_percentage};
 use self::welcome::{OnboardingState, WelcomeState};
@@ -1342,6 +1345,17 @@ impl Render for WorkspaceView {
                     }
                     if !cx.has_active_drag() {
                         this.clear_view_tab_drag_target(cx);
+                        this.clear_row_drag_target(cx);
+                    } else {
+                        let weak = cx.entity().downgrade();
+                        window.defer(cx, move |_window, cx| {
+                            if !cx.has_active_drag() {
+                                let _ = weak.update(cx, |ws, cx| {
+                                    ws.clear_view_tab_drag_target(cx);
+                                    ws.clear_row_drag_target(cx);
+                                });
+                            }
+                        });
                     }
                 }),
             )
