@@ -814,6 +814,13 @@ pub(crate) struct McpViewConfigParam {
     /// Set to `true` to clear existing structured filters on `update_view`.
     #[serde(default)]
     pub(crate) clear_filters: Option<bool>,
+    /// Optional JavaScript filter formula expression evaluated per row via QuickJS
+    /// (e.g. `isSame(row.start_date, today(), 'month')`). Passing an empty string clears it.
+    #[serde(default)]
+    pub(crate) filter_formula: Option<String>,
+    /// Set to `true` to clear an existing saved `filter_formula` on `update_view`.
+    #[serde(default)]
+    pub(crate) clear_filter_formula: Option<bool>,
     /// Optional single-select Group By & subtotal aggregation configuration.
     #[serde(default)]
     pub(crate) group_by: Option<McpGroupByConfigParam>,
@@ -919,6 +926,17 @@ impl McpViewConfigParam {
         }
         if let Some(filters_param) = self.filters {
             base.filters = Some(filters_param.into_filter_group()?);
+        }
+        if self.clear_filter_formula == Some(true) {
+            base.filter_formula = None;
+        }
+        if let Some(raw_formula) = self.filter_formula {
+            let trimmed = raw_formula.trim();
+            base.filter_formula = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
         }
         if self.clear_group_by == Some(true) {
             base.group_by = None;

@@ -2104,6 +2104,10 @@ pub struct ViewConfig {
     /// Structured field filter group persisted with the view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filters: Option<FilterGroup>,
+    /// Optional JavaScript filter formula expression evaluated per row via QuickJS
+    /// (`row.<col>` + `HELPER_PRELUDE`). Intersected (`AND`) with `filters` and `filter_query`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_formula: Option<String>,
     /// Single-select Group By & subtotal aggregation configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_by: Option<GroupByConfig>,
@@ -2292,6 +2296,7 @@ impl Default for ViewConfig {
             kanban: None,
             gantt: None,
             filters: None,
+            filter_formula: None,
             group_by: None,
             locked: false,
             extra: BTreeMap::new(),
@@ -3093,6 +3098,7 @@ mod tests {
                     value_end: None,
                 }],
             }),
+            filter_formula: Some("isSame(row.start_date, today(), 'month')".into()),
             group_by: Some(GroupByConfig {
                 column: "status".into(),
                 aggregations,
@@ -3128,8 +3134,32 @@ mod tests {
         assert_eq!(copy.kanban, source.kanban);
         assert_eq!(copy.gantt, source.gantt);
         assert_eq!(copy.filters, source.filters);
+        assert_eq!(copy.filter_formula, source.filter_formula);
         assert_eq!(copy.group_by, source.group_by);
         assert_eq!(copy.extra, source.extra);
+    }
+
+    #[test]
+    fn view_config_filter_formula_serde_backward_compatible() {
+        // Legacy JSON without `filter_formula` deserializes cleanly to `None`.
+        let legacy_json = r#"{"filter_query":"abc","hidden_columns":["notes"]}"#;
+        let parsed: ViewConfig = serde_json::from_str(legacy_json).expect("legacy ViewConfig");
+        assert_eq!(parsed.filter_query, "abc");
+        assert_eq!(parsed.filter_formula, None);
+
+        // Serializing `filter_formula: None` omits the field completely.
+        let serialized_none = serde_json::to_value(&parsed).unwrap();
+        assert!(serialized_none.get("filter_formula").is_none());
+
+        // Round-tripping `Some(expr)` preserves exact value.
+        let mut with_formula = parsed;
+        with_formula.filter_formula = Some("isSame(row.start_date, today(), 'month')".into());
+        let json_str = serde_json::to_string(&with_formula).unwrap();
+        let roundtrip: ViewConfig = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(
+            roundtrip.filter_formula.as_deref(),
+            Some("isSame(row.start_date, today(), 'month')")
+        );
     }
 
     #[test]

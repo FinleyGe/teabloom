@@ -59,6 +59,7 @@ impl WorkspaceView {
         also_manifest: bool,
         cx: &mut Context<Self>,
     ) {
+        self.maybe_reevaluate_active_filter_formula(cx);
         if !self.is_postgres_connected() || self.active_table_name.is_empty() {
             return;
         }
@@ -66,8 +67,9 @@ impl WorkspaceView {
         if snap.schema.name.is_empty() || snap.schema.name != self.active_table_name {
             return;
         }
-        if !snap.filter_query.is_empty() {
+        if !snap.filter_query.is_empty() || snap.formula_matched_row_ids.is_some() {
             snap.filter_query.clear();
+            snap.formula_matched_row_ids = None;
             snap.rebuild_index();
         }
         let table_name = snap.schema.name.clone();
@@ -347,6 +349,7 @@ impl WorkspaceView {
         PreservedViewState {
             filter_query: snap.filter_query.clone(),
             structured_filters: snap.structured_filters.clone(),
+            formula_matched_row_ids: snap.formula_matched_row_ids.clone(),
             group_by: snap.group_by.clone(),
             collapsed_groups: snap.collapsed_groups.clone(),
             sorts: snap.sorts.clone(),
@@ -370,7 +373,21 @@ impl WorkspaceView {
                 snap.schema.tree_enabled,
             );
         }
+        let prev_table_name = self.active_table_name.clone();
+        let prev_view_id = self.active_view().map(|v| v.id);
         let active_view = self.active_view_for(&table_name).cloned();
+        let active_view_id = active_view.as_ref().map(|v| v.id);
+        let active_view_has_formula = active_view
+            .as_ref()
+            .and_then(|v| v.config.filter_formula.as_deref())
+            .is_some_and(|s| !s.trim().is_empty());
+        if prev_table_name != table_name
+            && !prev_table_name.is_empty()
+            && let Some(old_vid) = prev_view_id
+        {
+            self.filter_eval_tracker
+                .cancel_inflight(&prev_table_name, old_vid);
+        }
         let (
             flat_mode,
             view_filter,
@@ -415,6 +432,11 @@ impl WorkspaceView {
         if let Some(prev) = preserved {
             snap.filter_query = prev.filter_query;
             snap.structured_filters = prev.structured_filters;
+            snap.formula_matched_row_ids = if active_view_has_formula {
+                prev.formula_matched_row_ids
+            } else {
+                None
+            };
             snap.group_by = prev.group_by;
             snap.collapsed_groups = prev.collapsed_groups;
             snap.sorts = prev.sorts;
@@ -426,6 +448,15 @@ impl WorkspaceView {
         } else {
             snap.filter_query = view_filter;
             snap.structured_filters = view_structured_filters;
+            snap.formula_matched_row_ids = if active_view_has_formula {
+                active_view_id.and_then(|vid| {
+                    self.filter_eval_tracker
+                        .last_valid_matched(&table_name, vid)
+                        .cloned()
+                })
+            } else {
+                None
+            };
             snap.group_by = view_group_by;
             snap.sorts = view_sorts;
         }
@@ -490,6 +521,7 @@ impl WorkspaceView {
             }
             ch.notify_data_updated(cx);
         });
+        self.maybe_reevaluate_active_filter_formula(cx);
     }
 
     /// Transition the workspace into the clean connected-but-empty-tables state

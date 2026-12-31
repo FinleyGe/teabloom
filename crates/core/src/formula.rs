@@ -32,6 +32,77 @@ pub const QUICKJS_MEMORY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_DESCENDANT_DEPTH: usize = 64;
 pub const MAX_DESCENDANTS_PER_ROW: usize = 10_000;
 pub const MAX_TRIGGER_EVALS_PER_WRITE: usize = 32;
+pub const MAX_FILTER_FORMULA_LEN: usize = 4096;
+
+fn is_false_flag(b: &bool) -> bool {
+    !*b
+}
+
+/// First runtime error sample captured while evaluating a view/table `filter_formula`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilterFormulaErrorSample {
+    pub row_id: RowId,
+    pub message: String,
+}
+
+/// Authoritative evaluation result of a view/table `filter_formula` across all rows.
+///
+/// User formula errors (syntax errors or all-row runtime errors) are reported via structured
+/// fields (`syntax_error`, `all_rows_errored`, `error_count`, `first_error`) rather than
+/// failing the RPC / HTTP transport so clients never misdiagnose a bad formula as a server
+/// outage and never blank the table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvaluateFilterFormulaResult {
+    /// Row IDs whose filter formula evaluated to JS truthy.
+    /// Empty when `is_formula_error()` is true (callers MUST NOT clear the table).
+    pub matched_row_ids: Vec<RowId>,
+    /// Total number of rows in the table at evaluation time.
+    pub total_rows: usize,
+    /// Non-empty when QuickJS failed to compile the formula (syntax error or invalid length).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syntax_error: Option<String>,
+    /// True when `total_rows > 0 && error_count == total_rows` (e.g. misspelled column name or
+    /// universal runtime failure). Treated as a formula error: callers MUST NOT blank the table.
+    #[serde(default, skip_serializing_if = "is_false_flag")]
+    pub all_rows_errored: bool,
+    /// Number of rows where formula execution threw a runtime exception or timed out.
+    #[serde(default)]
+    pub error_count: usize,
+    /// First runtime error sample (`row_id` + message) when `error_count > 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_error: Option<FilterFormulaErrorSample>,
+}
+
+impl EvaluateFilterFormulaResult {
+    /// True when the formula itself failed (syntax error or every row errored).
+    pub fn is_formula_error(&self) -> bool {
+        self.syntax_error.is_some() || self.all_rows_errored
+    }
+
+    /// Primary human-readable error message when `is_formula_error()` is true.
+    pub fn error_message(&self) -> Option<String> {
+        if let Some(ref err) = self.syntax_error {
+            return Some(err.clone());
+        }
+        if self.all_rows_errored {
+            if let Some(ref sample) = self.first_error {
+                return Some(sample.message.clone());
+            }
+            return Some("Filter formula failed on all rows".to_string());
+        }
+        None
+    }
+
+    /// Convert matched row IDs into a `HashSet<RowId>` ready for
+    /// [`TableSnapshot::set_formula_matched_row_ids`], or `None` if `is_formula_error()` is true.
+    pub fn matched_set(&self) -> Option<HashSet<RowId>> {
+        if self.is_formula_error() {
+            None
+        } else {
+            Some(self.matched_row_ids.iter().copied().collect())
+        }
+    }
+}
 
 /// Category of a non-fatal trigger formula degradation warning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +227,13 @@ pub const TRIGGER_FORMULA_HELPERS: &[FormulaHelperSpec] = &[
         snippet: "weekday()",
         desc_en: "ISO weekday 1..7",
         desc_zh: "星期几 (1-7)",
+    },
+    FormulaHelperSpec {
+        category: FormulaHelperCategory::Date,
+        signature: "isSame(a, b, unit)",
+        snippet: "isSame(row.start_date, today(), 'month')",
+        desc_en: "Same day/week/month/year",
+        desc_zh: "判断是否同日/周/月/年",
     },
     FormulaHelperSpec {
         category: FormulaHelperCategory::Text,
@@ -891,6 +969,32 @@ function formatDate(d, fmt) {
         .replace(/mm/g, minStr);
 }
 
+function isSame(a, b, unit) {
+    if (a === null || a === undefined || b === null || b === undefined) return false;
+    if (typeof unit !== "string") return false;
+    const pa = __tb_parse_ymd(a);
+    const pb = __tb_parse_ymd(b);
+    if (!pa || !pb) return false;
+    const u = unit.trim().toLowerCase();
+    if (u === "day") {
+        return pa.y === pb.y && pa.m === pb.m && pa.d === pb.d;
+    }
+    if (u === "week") {
+        try {
+            return startOfWeek(a) === startOfWeek(b);
+        } catch (_) {
+            return false;
+        }
+    }
+    if (u === "month") {
+        return pa.y === pb.y && pa.m === pb.m;
+    }
+    if (u === "year") {
+        return pa.y === pb.y;
+    }
+    return false;
+}
+
 // Lightweight compatibility aliases for persisted snake_case configs.
 var add_days = addDays;
 var date_add = dateAdd;
@@ -902,6 +1006,7 @@ var start_of_year = startOfYear;
 var end_of_year = endOfYear;
 var days_between = daysBetween;
 var format_date = formatDate;
+var is_same = isSame;
 
 var __teabloom_empty_arr = Object.freeze([]);
 
@@ -927,6 +1032,18 @@ function __teabloom_compile_trigger(expr) {
     } catch (e1) {
         return new Function("row", "old", "value", expr);
     }
+}
+
+function __teabloom_compile_filter(expr) {
+    let fn;
+    try {
+        fn = new Function("row", "return (\n" + expr + "\n);");
+    } catch (e1) {
+        fn = new Function("row", expr);
+    }
+    return function(row) {
+        return Boolean(fn(row));
+    };
 }
 
 function __teabloom_set_clock(localDate, localDateTime) {
@@ -1949,6 +2066,14 @@ const AUTOCOMPLETE_SANDBOX_FUNCTIONS: &[AutocompleteFnSpec] = &[
         insert_text: "weekday(",
         desc_en: "ISO weekday (1=Mon..7=Sun)",
         desc_zh: "星期几 (1-7)",
+        aggregate_only: false,
+    },
+    AutocompleteFnSpec {
+        name: "isSame",
+        signature: "isSame(a, b, unit)",
+        insert_text: "isSame(",
+        desc_en: "Check if two dates share the same day/week/month/year",
+        desc_zh: "判断两个日期是否同日/周/月/年",
         aggregate_only: false,
     },
     // Text helpers
@@ -3007,6 +3132,18 @@ struct EvalTriggerFormulaRequest {
     reply: mpsc::Sender<Result<TriggerEvalOutcome>>,
 }
 
+struct EvalFilterFormulaRequest {
+    schema: TableSchema,
+    rows: HashMap<RowId, HashMap<String, CellValue>>,
+    computed: HashMap<(RowId, ColId), CellValue>,
+    row_order: Vec<RowId>,
+    expr: String,
+    clock: FormulaClock,
+    cell_timeout_ms: u64,
+    batch_timeout_ms: u64,
+    reply: mpsc::Sender<Result<EvaluateFilterFormulaResult>>,
+}
+
 struct SyntaxCheckRequest {
     expr: String,
     reply: mpsc::Sender<std::result::Result<(), String>>,
@@ -3019,6 +3156,7 @@ enum WorkerJob {
     EvalBatch(Box<EvalBatchRequest>),
     EvalDefaultFormula(Box<EvalDefaultFormulaRequest>),
     EvalTriggerFormula(Box<EvalTriggerFormulaRequest>),
+    EvalFilterFormula(Box<EvalFilterFormulaRequest>),
     CheckSyntax(SyntaxCheckRequest),
 }
 
@@ -3371,6 +3509,81 @@ impl FormulaEngine {
             })?;
         reply_rx.recv().map_err(|_| CoreError::FormulaError {
             column: column_name.to_string(),
+            detail: "QuickJS worker failed to respond".to_string(),
+        })?
+    }
+
+    /// Evaluate a view/table `filter_formula` against every row in `snapshot` (whose formula
+    /// columns must already be populated in `snapshot.computed`), returning matched row IDs and
+    /// structured syntax/runtime diagnostics.
+    pub fn evaluate_filter_formula(
+        &self,
+        snapshot: &TableSnapshot,
+        expr: &str,
+        clock: &FormulaClock,
+    ) -> Result<EvaluateFilterFormulaResult> {
+        let mut row_order: Vec<RowId> = snapshot.rows.keys().copied().collect();
+        row_order.sort_unstable();
+        let total_rows = row_order.len();
+        let trimmed = expr.trim();
+        if trimmed.is_empty() {
+            return Ok(EvaluateFilterFormulaResult {
+                matched_row_ids: row_order,
+                total_rows,
+                syntax_error: None,
+                all_rows_errored: false,
+                error_count: 0,
+                first_error: None,
+            });
+        }
+        if trimmed.len() > MAX_FILTER_FORMULA_LEN {
+            return Ok(EvaluateFilterFormulaResult {
+                matched_row_ids: Vec::new(),
+                total_rows,
+                syntax_error: Some(format!(
+                    "Filter formula is too long ({} bytes, max {MAX_FILTER_FORMULA_LEN})",
+                    trimmed.len()
+                )),
+                all_rows_errored: false,
+                error_count: 0,
+                first_error: None,
+            });
+        }
+
+        let rows: HashMap<RowId, HashMap<String, CellValue>> = snapshot
+            .rows
+            .iter()
+            .map(|(&id, row)| {
+                let vals: HashMap<String, CellValue> = row
+                    .values
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                (id, vals)
+            })
+            .collect();
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(WorkerJob::EvalFilterFormula(Box::new(
+                EvalFilterFormulaRequest {
+                    schema: snapshot.schema.clone(),
+                    rows,
+                    computed: snapshot.computed.clone(),
+                    row_order,
+                    expr: trimmed.to_string(),
+                    clock: clock.clone(),
+                    cell_timeout_ms: self.cell_timeout_ms,
+                    batch_timeout_ms: self.batch_timeout_ms,
+                    reply: reply_tx,
+                },
+            )))
+            .map_err(|_| CoreError::FormulaError {
+                column: "<filter>".to_string(),
+                detail: "QuickJS worker thread terminated".to_string(),
+            })?;
+        reply_rx.recv().map_err(|_| CoreError::FormulaError {
+            column: "<filter>".to_string(),
             detail: "QuickJS worker failed to respond".to_string(),
         })?
     }
@@ -3849,8 +4062,201 @@ fn run_quickjs_worker(rx: mpsc::Receiver<WorkerJob>) {
                 let res = eval_trigger_formula_in_worker(&mut state, *req);
                 let _ = res.1.send(res.0);
             }
+            WorkerJob::EvalFilterFormula(req) => {
+                let res = eval_filter_formula_in_worker(&mut state, *req);
+                let _ = res.1.send(res.0);
+            }
         }
     }
+}
+
+fn eval_filter_formula_in_worker(
+    state: &mut WorkerState,
+    req: EvalFilterFormulaRequest,
+) -> (
+    Result<EvaluateFilterFormulaResult>,
+    mpsc::Sender<Result<EvaluateFilterFormulaResult>>,
+) {
+    let EvalFilterFormulaRequest {
+        schema,
+        rows,
+        computed,
+        row_order,
+        expr,
+        clock,
+        cell_timeout_ms,
+        batch_timeout_ms,
+        reply,
+    } = req;
+
+    let total_rows = row_order.len();
+    if let Err(msg) = state.set_clock(&clock) {
+        return (
+            Err(CoreError::FormulaError {
+                column: "<filter>".to_string(),
+                detail: msg,
+            }),
+            reply,
+        );
+    }
+
+    // Compile once before iterating rows so syntax errors report immediately (even on 0-row tables).
+    let compile_res: std::result::Result<(), String> = state.context.with(|ctx| {
+        state.deadline_ms.store(0, AtomicOrdering::Relaxed);
+        let compile_fn: Function = ctx
+            .globals()
+            .get("__teabloom_compile_filter")
+            .map_err(|e| e.to_string())?;
+        let compiled = compile_fn
+            .call::<_, Function>((expr.as_str(),))
+            .catch(&ctx)
+            .map_err(|e| format_caught_error(&e))?;
+        ctx.globals()
+            .set("__teabloom_curr_filter_fn", compiled)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    });
+
+    if let Err(syntax_err) = compile_res {
+        state.clear_clock();
+        return (
+            Ok(EvaluateFilterFormulaResult {
+                matched_row_ids: Vec::new(),
+                total_rows,
+                syntax_error: Some(syntax_err),
+                all_rows_errored: false,
+                error_count: 0,
+                first_error: None,
+            }),
+            reply,
+        );
+    }
+
+    let mut matched_row_ids: Vec<RowId> = Vec::new();
+    let mut error_count: usize = 0;
+    let mut first_error: Option<FilterFormulaErrorSample> = None;
+    let mut needs_runtime_reset = false;
+    let batch_start = Instant::now();
+
+    for &row_id in &row_order {
+        if batch_start.elapsed() > Duration::from_millis(batch_timeout_ms) {
+            error_count += 1;
+            if first_error.is_none() {
+                first_error = Some(FilterFormulaErrorSample {
+                    row_id,
+                    message: "Filter formula batch execution timed out".to_string(),
+                });
+            }
+            continue;
+        }
+
+        if needs_runtime_reset {
+            state.reset();
+            let _ = state.set_clock(&clock);
+            needs_runtime_reset = false;
+            let recompile = state.context.with(|ctx| {
+                let compile_fn: Function = ctx.globals().get("__teabloom_compile_filter").ok()?;
+                let compiled = compile_fn.call::<_, Function>((expr.as_str(),)).ok()?;
+                ctx.globals()
+                    .set("__teabloom_curr_filter_fn", compiled)
+                    .ok()?;
+                Some(())
+            });
+            if recompile.is_none() {
+                error_count += 1;
+                if first_error.is_none() {
+                    first_error = Some(FilterFormulaErrorSample {
+                        row_id,
+                        message: "Out of memory while resetting QuickJS runtime".to_string(),
+                    });
+                }
+                continue;
+            }
+        }
+
+        let eval_res: std::result::Result<bool, (String, bool)> = state.context.with(|ctx| {
+            state.deadline_ms.store(0, AtomicOrdering::Relaxed);
+            let js_row = build_row_js_object(&ctx, row_id, &rows, &computed, &schema, None)
+                .map_err(|e| (e, false))?;
+            let freeze_fn: Function = ctx
+                .globals()
+                .get("__teabloom_freeze")
+                .map_err(|e| (e.to_string(), false))?;
+            let frozen_row: JsValue = freeze_fn
+                .call((js_row,))
+                .map_err(|e| (e.to_string(), false))?;
+            let func: Function = ctx
+                .globals()
+                .get("__teabloom_curr_filter_fn")
+                .map_err(|e| (e.to_string(), false))?;
+
+            let deadline = state.now_ms().saturating_add(cell_timeout_ms).max(1);
+            state.deadline_ms.store(deadline, AtomicOrdering::Relaxed);
+            let call_result = func.call::<_, bool>((frozen_row,)).catch(&ctx);
+            let timed_out = state.now_ms() >= deadline;
+            state.deadline_ms.store(0, AtomicOrdering::Relaxed);
+
+            match call_result {
+                Ok(matched) => Ok(matched),
+                Err(caught) => {
+                    let msg = format_caught_error(&caught);
+                    let lower = msg.to_lowercase();
+                    if timed_out || lower.contains("interrupted") {
+                        Err(("Filter formula execution timed out".to_string(), false))
+                    } else if lower.contains("out of memory") {
+                        Err(("Filter formula exceeded memory limit".to_string(), true))
+                    } else {
+                        Err((msg, false))
+                    }
+                }
+            }
+        });
+
+        match eval_res {
+            Ok(true) => matched_row_ids.push(row_id),
+            Ok(false) => {}
+            Err((msg, reset_needed)) => {
+                if reset_needed {
+                    needs_runtime_reset = true;
+                }
+                error_count += 1;
+                if first_error.is_none() {
+                    first_error = Some(FilterFormulaErrorSample {
+                        row_id,
+                        message: msg,
+                    });
+                }
+            }
+        }
+    }
+
+    state.deadline_ms.store(0, AtomicOrdering::Relaxed);
+    if !needs_runtime_reset {
+        let _ = state.context.with(|ctx| {
+            ctx.eval::<(), _>("globalThis.__teabloom_curr_filter_fn = null;")
+        });
+    } else {
+        state.reset();
+    }
+    state.runtime.run_gc();
+    state.clear_clock();
+
+    let all_rows_errored = total_rows > 0 && error_count == total_rows;
+    if all_rows_errored {
+        matched_row_ids.clear();
+    }
+
+    (
+        Ok(EvaluateFilterFormulaResult {
+            matched_row_ids,
+            total_rows,
+            syntax_error: None,
+            all_rows_errored,
+            error_count,
+            first_error,
+        }),
+        reply,
+    )
 }
 
 #[derive(Debug)]
@@ -5153,6 +5559,19 @@ impl FormulaEngine {
         _clock: &FormulaClock,
     ) -> Vec<TriggerWarning> {
         Vec::new()
+    }
+
+    pub fn evaluate_filter_formula(
+        &self,
+        _snapshot: &TableSnapshot,
+        _expr: &str,
+        _clock: &FormulaClock,
+    ) -> Result<EvaluateFilterFormulaResult> {
+        Err(CoreError::FormulaError {
+            column: "<filter>".to_string(),
+            detail: "Formula filter requires a connected server or native QuickJS runtime"
+                .to_string(),
+        })
     }
 
     pub fn validate_and_dry_run(
@@ -7697,5 +8116,112 @@ mod autocomplete_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn autocomplete_unit_context_exposes_is_same_and_formula_columns() {
+        let mut schema = autocomplete_test_schema();
+        schema.columns.push(ColumnSchema {
+            id: 99,
+            table_id: 1,
+            name: "is_finished".into(),
+            display_name: "Is Finished".into(),
+            col_type: ColType::Formula,
+            is_formula: true,
+            formula_expr: Some("row.status === 'Done'".into()),
+            formula_version: 1,
+            options: ColumnOptions::default(),
+            position: 99,
+            width_px: 120.0,
+        });
+
+        let fn_items = formula_autocomplete_candidates(
+            &schema,
+            FormulaAutocompleteContext::Unit,
+            "isSa",
+        );
+        assert!(
+            fn_items
+                .iter()
+                .any(|i| i.kind == FormulaCompletionKind::Function && i.insert_text == "isSame("),
+            "expected isSame( in Unit autocomplete: {fn_items:?}"
+        );
+
+        let col_items = formula_autocomplete_candidates(
+            &schema,
+            FormulaAutocompleteContext::Unit,
+            "row.is_f",
+        );
+        assert!(
+            col_items
+                .iter()
+                .any(|i| i.kind == FormulaCompletionKind::Column && i.insert_text == "row.is_finished"),
+            "expected formula column row.is_finished in Unit autocomplete: {col_items:?}"
+        );
+
+        let opt_items = formula_autocomplete_candidates(
+            &schema,
+            FormulaAutocompleteContext::Unit,
+            r#"row.status === ""#,
+        );
+        assert!(!opt_items.is_empty());
+        assert!(
+            formula_autocomplete_candidates(&schema, FormulaAutocompleteContext::Unit, "old.")
+                .is_empty()
+        );
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn is_same_helper_covers_units_cross_year_week_and_invalid_inputs() {
+        let engine = FormulaEngine::new();
+        let clock = FormulaClock::from_local_date(NaiveDate::from_ymd_opt(2026, 12, 31).unwrap());
+        let opts = ColumnOptions::default();
+
+        let eval_bool = |expr: &str| -> bool {
+            match engine
+                .evaluate_default_formula("flag", ColType::Boolean, &opts, expr, &clock)
+                .unwrap_or_else(|e| panic!("expr `{expr}` failed: {e}"))
+            {
+                CellValue::Boolean(b) => b,
+                other => panic!("expected boolean for `{expr}`, got {other:?}"),
+            }
+        };
+
+        // day
+        assert!(eval_bool("isSame('2026-12-31', '2026-12-31', 'day')"));
+        assert!(eval_bool("isSame('2026-12-31T08:00:00Z', '2026-12-31 23:59:59', 'day')"));
+        assert!(!eval_bool("isSame('2026-12-31', '2027-01-01', 'day')"));
+
+        // week (Monday-start via startOfWeek, including cross-year week 2026-12-31 / 2027-01-01)
+        assert!(eval_bool("isSame('2026-12-31', '2027-01-01', 'week')"));
+        assert!(eval_bool("isSame('2026-12-28', '2027-01-03', 'week')")); // Mon..Sun same week
+        assert!(!eval_bool("isSame('2026-12-27', '2026-12-28', 'week')")); // Sun vs next Mon
+        assert!(!eval_bool("isSame('2027-01-03', '2027-01-04', 'week')")); // Sun vs next Mon
+        assert!(eval_bool("isSame('2026-12-31', today(), 'week')"));
+
+        // month
+        assert!(eval_bool("isSame('2026-12-01', '2026-12-31', 'month')"));
+        assert!(!eval_bool("isSame('2026-12-31', '2027-01-01', 'month')"));
+        assert!(!eval_bool("isSame('2025-12-15', '2026-12-15', 'month')"));
+
+        // year
+        assert!(eval_bool("isSame('2026-01-01', '2026-12-31', 'year')"));
+        assert!(!eval_bool("isSame('2026-12-31', '2027-01-01', 'year')"));
+
+        // case-insensitive unit
+        assert!(eval_bool("isSame('2026-12-31', '2027-01-01', ' WEEK ')"));
+
+        // null / undefined / invalid date / unknown unit safely return false
+        assert!(!eval_bool("isSame(null, '2026-12-31', 'day')"));
+        assert!(!eval_bool("isSame('2026-12-31', null, 'day')"));
+        assert!(!eval_bool("isSame(undefined, '2026-12-31', 'week')"));
+        assert!(!eval_bool("isSame('2026-12-31', undefined, 'month')"));
+        assert!(!eval_bool("isSame('not-a-date', '2026-12-31', 'day')"));
+        assert!(!eval_bool("isSame('2026-02-30', '2026-02-28', 'month')"));
+        assert!(!eval_bool("isSame('2026-12-31', '2026-12-31', 'quarter')"));
+        assert!(!eval_bool("isSame('2026-12-31', '2026-12-31', '')"));
+        assert!(!eval_bool("isSame('2026-12-31', '2026-12-31', null)"));
+        assert!(!eval_bool("isSame('2026-12-31', '2026-12-31', 123)"));
     }
 }

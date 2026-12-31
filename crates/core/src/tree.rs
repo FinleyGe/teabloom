@@ -78,6 +78,10 @@ pub struct TableSnapshot {
     pub sorts: Vec<SortSpec>,
     pub filter_query: String,
     pub structured_filters: Option<FilterGroup>,
+    /// Optional row-ID allowlist produced by evaluating a view's `filter_formula` via QuickJS.
+    /// Intersected (`AND`) with `structured_filters`, `filter_query`, and `foreign_key_filter`
+    /// while sharing the same tree ancestor-preservation pipeline.
+    pub formula_matched_row_ids: Option<HashSet<RowId>>,
     pub group_by: Option<GroupByConfig>,
     pub collapsed_groups: HashSet<Option<String>>,
     pub display_rows: Vec<DisplayRow>,
@@ -134,6 +138,7 @@ impl TableSnapshot {
             sorts: Vec::new(),
             filter_query: String::new(),
             structured_filters: None,
+            formula_matched_row_ids: None,
             group_by: None,
             collapsed_groups: HashSet::new(),
             display_rows: Vec::new(),
@@ -313,6 +318,13 @@ impl TableSnapshot {
     pub fn set_structured_filters(&mut self, filters: Option<FilterGroup>) {
         if self.structured_filters != filters {
             self.structured_filters = filters;
+            self.rebuild_visible_rows();
+        }
+    }
+
+    pub fn set_formula_matched_row_ids(&mut self, matched: Option<HashSet<RowId>>) {
+        if self.formula_matched_row_ids != matched {
+            self.formula_matched_row_ids = matched;
             self.rebuild_visible_rows();
         }
     }
@@ -1070,8 +1082,11 @@ impl TableSnapshot {
             .as_ref()
             .filter(|fg| count_active_filter_rules(&self.schema, fg) > 0)
             .cloned();
-        let filter_active =
-            has_text_filter || fk_filter.is_some() || active_structured.is_some();
+        let active_formula_filter = self.formula_matched_row_ids.as_ref();
+        let filter_active = has_text_filter
+            || fk_filter.is_some()
+            || active_structured.is_some()
+            || active_formula_filter.is_some();
 
         let (matched, included): (HashSet<RowId>, HashSet<RowId>) = if filter_active {
             let mut matched = HashSet::new();
@@ -1094,6 +1109,13 @@ impl TableSnapshot {
                     true
                 };
                 if !text_ok {
+                    continue;
+                }
+                let formula_ok = match active_formula_filter {
+                    Some(allowed) => allowed.contains(&id),
+                    None => true,
+                };
+                if !formula_ok {
                     continue;
                 }
                 let structured_ok = match &active_structured {

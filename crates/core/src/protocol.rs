@@ -662,6 +662,18 @@ pub struct EvaluateFormulasResponse {
     pub computed: BTreeMap<RowId, BTreeMap<String, CellValue>>,
 }
 
+/// Request body for `POST /api/v1/tables/{table}/evaluate-filter`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvaluateFilterFormulaRequest {
+    pub formula: String,
+    /// Optional client local calendar date (`"YYYY-MM-DD"`) so `today()` matches the caller's calendar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_date: Option<String>,
+}
+
+/// Response body for `POST /api/v1/tables/{table}/evaluate-filter`.
+pub type EvaluateFilterFormulaResponse = crate::formula::EvaluateFilterFormulaResult;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreviewFormulaRequest {
     pub col_name: String,

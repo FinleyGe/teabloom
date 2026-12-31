@@ -36,7 +36,8 @@ use crate::protocol::{
     API_PREFIX, AddColumnRequest, AdjustNumericRequest, ApiError, ApplyPasteUndoRedoRequest,
     AuditEntriesResponse, AuditEntryResponse, BatchWriteRowsRequest, CreateRowRequest,
     CreateTableRequest, CreateViewRequest, DeleteFormulaColumnResponse, DeleteRowsByIdsRequest,
-    DeleteRowsResponse, EVENTS_PATH, EvaluateFormulasRequest, EvaluateFormulasResponse,
+    DeleteRowsResponse, EVENTS_PATH, EvaluateFilterFormulaRequest, EvaluateFilterFormulaResponse,
+    EvaluateFormulasRequest, EvaluateFormulasResponse,
     FetchRowResponse, FetchRowsByIdsRequest, FetchRowsResponse, HEADER_ACTOR_DETAIL,
     HEADER_ACTOR_SOURCE, HEADER_REQUEST_ID, HEALTH_PATH, HealthResponse, ImportRowsAtomicRequest,
     ListTablesResponse, ListViewsResponse, ListWidgetLinksResponse, LoadPageLayoutResponse,
@@ -405,6 +406,25 @@ impl RemoteHttpStore {
     ) -> Result<PreviewTriggerFormulaResponse> {
         let path = format!(
             "{API_PREFIX}/tables/{}/formulas/preview-trigger",
+            encode_segment(table_name)
+        );
+        let mut req_with_date = req.clone();
+        if req_with_date.local_date.is_none() {
+            req_with_date.local_date = Some(FormulaClock::now().local_date_string());
+        }
+        self.request_json(HttpMethod::Post, &path, Some(&req_with_date), None)
+            .await
+    }
+
+    /// Request server-side authoritative QuickJS filter formula evaluation
+    /// (`POST /api/v1/tables/{table}/evaluate-filter`).
+    pub async fn evaluate_filter_formula_remote(
+        &self,
+        table_name: &str,
+        req: &EvaluateFilterFormulaRequest,
+    ) -> Result<EvaluateFilterFormulaResponse> {
+        let path = format!(
+            "{API_PREFIX}/tables/{}/evaluate-filter",
             encode_segment(table_name)
         );
         let mut req_with_date = req.clone();
@@ -1295,6 +1315,15 @@ impl WorkspaceStore for RemoteHttpStore {
     ) -> Result<Option<crate::formula::TriggerEvalOutcome>> {
         let resp = self.preview_trigger_formula_remote(table_name, req).await?;
         Ok(Some(resp.into_outcome()))
+    }
+
+    async fn evaluate_filter_formula(
+        &self,
+        table_name: &str,
+        req: &EvaluateFilterFormulaRequest,
+    ) -> Result<Option<crate::formula::EvaluateFilterFormulaResult>> {
+        let resp = self.evaluate_filter_formula_remote(table_name, req).await?;
+        Ok(Some(resp))
     }
 }
 

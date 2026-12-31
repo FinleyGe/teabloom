@@ -20,7 +20,8 @@ use teabloom_core::protocol::{
     AuditEntriesResponse, AuditEntryResponse, BatchWriteRowsRequest, BatchWriteRowsResponse,
     ColumnSchemaResponse, CreateRowRequest, CreateTableRequest, CreateViewRequest,
     DeleteFormulaColumnResponse, DeleteRowQuery, DeleteRowsByIdsRequest, DeleteRowsResponse,
-    EvaluateFormulasRequest, EvaluateFormulasResponse, FetchRowResponse, FetchRowsByIdsRequest,
+    EvaluateFilterFormulaRequest, EvaluateFilterFormulaResponse, EvaluateFormulasRequest,
+    EvaluateFormulasResponse, FetchRowResponse, FetchRowsByIdsRequest,
     FetchRowsResponse, ImportRowsAtomicRequest, ImportRowsAtomicResponse, ListTablesResponse,
     ListViewsResponse, ListWidgetLinksResponse, LoadPageLayoutResponse, MoveNodeRequest,
     PasteRowsAtomicRequest, PasteRowsAtomicResponse, PreviewDefaultFormulaRequest,
@@ -156,6 +157,10 @@ pub fn build_router(state: AppState, mcp_config: StreamableHttpServerConfig) -> 
         .route(
             "/api/v1/tables/{table}/formulas/preview-trigger",
             post(preview_trigger_formula),
+        )
+        .route(
+            "/api/v1/tables/{table}/evaluate-filter",
+            post(evaluate_filter_formula),
         )
         // Rows CRUD, Tree & Atomic Bulk Ops
         .route("/api/v1/tables/{table}/rows", post(create_row))
@@ -531,6 +536,15 @@ async fn preview_trigger_formula(
         outcome,
         &req.sample_value,
     )))
+}
+
+async fn evaluate_filter_formula(
+    State(state): State<AppState>,
+    Path(table): Path<String>,
+    Json(req): Json<EvaluateFilterFormulaRequest>,
+) -> AppResult<Json<EvaluateFilterFormulaResponse>> {
+    let result = state.core.evaluate_filter_formula(&table, &req).await?;
+    Ok(Json(result))
 }
 
 // ===========================================================================

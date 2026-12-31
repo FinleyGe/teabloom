@@ -242,6 +242,18 @@ impl WorkspaceView {
         let flat = matches!(view.view_type, ViewType::Grid | ViewType::Kanban);
         let effective_sorts = view.config.effective_sorts();
         let is_read_only = self.is_read_only();
+        let has_filter_formula = view
+            .config
+            .filter_formula
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let cached_formula_matches = if has_filter_formula {
+            self.filter_eval_tracker
+                .last_valid_matched(&self.active_table_name, view.id)
+                .cloned()
+        } else {
+            None
+        };
         self.table_state.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
             delegate.snapshot.set_flat_mode(flat);
@@ -249,6 +261,9 @@ impl WorkspaceView {
             delegate
                 .snapshot
                 .set_structured_filters(view.config.filters);
+            delegate
+                .snapshot
+                .set_formula_matched_row_ids(cached_formula_matches);
             delegate.snapshot.set_group_by(view.config.group_by);
             delegate.snapshot.set_sorts(effective_sorts);
             delegate.set_view_projection(
@@ -532,8 +547,18 @@ impl WorkspaceView {
                         _ => true,
                     };
                     if this.active_table_name == table_name && active_view_changed {
+                        if let Some(prev) = prev_active.as_ref()
+                            && Some(prev.id) != next_active.map(|v| v.id)
+                        {
+                            this.filter_eval_tracker
+                                .cancel_inflight(&table_name, prev.id);
+                        }
                         this.sync_filter_input_from_active_view(window, cx);
                         this.apply_active_view_to_grid(cx);
+                        if this.filter_panel.is_some() {
+                            this.rebuild_filter_panel_inputs(window, cx);
+                        }
+                        this.maybe_reevaluate_active_filter_formula(cx);
                     }
                     cx.notify();
                 });
@@ -720,6 +745,14 @@ impl WorkspaceView {
         if self.active_table_name.is_empty() {
             return;
         }
+        let prev_view_id = self.active_view().map(|v| v.id);
+        let active_table = self.active_table_name.clone();
+        if let Some(old_id) = prev_view_id
+            && old_id != view_id
+        {
+            self.filter_eval_tracker
+                .cancel_inflight(&active_table, old_id);
+        }
         self.cancel_active_edit(window, cx);
         self.sort_panel_open = false;
         self.active_view_id_by_table
@@ -733,6 +766,7 @@ impl WorkspaceView {
         if self.filter_panel.is_some() {
             self.rebuild_filter_panel_inputs(window, cx);
         }
+        self.maybe_reevaluate_active_filter_formula(cx);
         cx.notify();
     }
 

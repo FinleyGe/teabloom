@@ -52,10 +52,11 @@ pub use filter::{
     is_cell_empty,
 };
 pub use formula::{
-    DEFAULT_BATCH_TIMEOUT_MS, DEFAULT_CELL_TIMEOUT_MS, FormulaAutocompleteContext, FormulaClock,
-    FormulaColPlan, FormulaCompletionItem, FormulaCompletionKind, FormulaDeps, FormulaEngine,
+    DEFAULT_BATCH_TIMEOUT_MS, DEFAULT_CELL_TIMEOUT_MS, EvaluateFilterFormulaResult,
+    FilterFormulaErrorSample, FormulaAutocompleteContext, FormulaClock, FormulaColPlan,
+    FormulaCompletionItem, FormulaCompletionKind, FormulaDeps, FormulaEngine,
     FormulaHelperCategory, FormulaHelperSpec, FormulaPlan, MAX_DESCENDANT_DEPTH,
-    MAX_DESCENDANTS_PER_ROW, MAX_TRIGGER_EVALS_PER_WRITE, RefTableIndex, TRIGGER_FORMULA_HELPERS,
+    MAX_DESCENDANTS_PER_ROW, MAX_FILTER_FORMULA_LEN, MAX_TRIGGER_EVALS_PER_WRITE, RefTableIndex, TRIGGER_FORMULA_HELPERS,
     TriggerColPlan, TriggerColumnRefIssue, TriggerEvalOutcome, TriggerPlan, TriggerWarning,
     TriggerWarningKind, analyze_formula_deps, diagnose_trigger_column_refs,
     diagnose_trigger_column_refs_for_schema, format_formula_member_access,
@@ -113,9 +114,9 @@ pub use model::{
 #[cfg(feature = "native")]
 pub use pg::PgStore;
 pub use protocol::{
-    API_PREFIX, ApiError, ApiErrorCode, ApiErrorDetail, EVENTS_PATH, HEALTH_PATH,
-    HEADER_ACTOR_DETAIL, HEADER_ACTOR_SOURCE, HEADER_REQUEST_ID, HealthResponse, SseEvent,
-    TableSnapshotResponse,
+    API_PREFIX, ApiError, ApiErrorCode, ApiErrorDetail, EVENTS_PATH, EvaluateFilterFormulaRequest,
+    EvaluateFilterFormulaResponse, HEALTH_PATH, HEADER_ACTOR_DETAIL, HEADER_ACTOR_SOURCE,
+    HEADER_REQUEST_ID, HealthResponse, SseEvent, TableSnapshotResponse,
 };
 #[cfg(feature = "native")]
 pub use realtime::spawn_change_listener;

@@ -704,11 +704,17 @@ impl WorkspaceView {
             .into_iter()
             .map(|c| c.name)
             .collect();
-            let active_filters = snap
+            let active_structured_filters = snap
                 .structured_filters
                 .as_ref()
                 .map(|fg| teabloom_core::count_active_filter_rules(&snap.schema, fg))
                 .unwrap_or(0);
+            let active_formula_filter = usize::from(
+                self.active_view()
+                    .and_then(|v| v.config.filter_formula.as_deref())
+                    .is_some_and(|s| !s.trim().is_empty()),
+            );
+            let active_filters = active_structured_filters + active_formula_filter;
             let group_title = snap
                 .effective_group_by_column()
                 .map(|c| c.display_name.clone());

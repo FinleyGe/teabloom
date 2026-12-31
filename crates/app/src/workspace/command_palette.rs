@@ -572,7 +572,8 @@ impl WorkspaceView {
                 .is_some_and(|fg| teabloom_core::count_active_filter_rules(&snap.schema, fg) > 0);
             let has_filter = !snap.filter_query.trim().is_empty()
                 || snap.foreign_key_filter.is_some()
-                || has_structured;
+                || has_structured
+                || snap.formula_matched_row_ids.is_some();
             let currently_visible = snap.display_index_of_row(row_id).is_some();
 
             if has_filter && (hint_hidden_by_filter || !currently_visible) {
@@ -599,6 +600,7 @@ impl WorkspaceView {
                 }
                 snap.set_filter("");
                 snap.set_structured_filters(None);
+                snap.set_formula_matched_row_ids(None);
                 snap.set_foreign_key_filter(None);
                 cleared_filter = true;
             }
@@ -616,6 +618,7 @@ impl WorkspaceView {
             let mut pos = snap.display_index_of_row(row_id);
             let still_filtered = !snap.filter_query.trim().is_empty()
                 || snap.foreign_key_filter.is_some()
+                || snap.formula_matched_row_ids.is_some()
                 || snap
                     .structured_filters
                     .as_ref()
@@ -628,6 +631,7 @@ impl WorkspaceView {
                 }
                 snap.set_filter("");
                 snap.set_structured_filters(None);
+                snap.set_formula_matched_row_ids(None);
                 snap.set_foreign_key_filter(None);
                 cleared_filter = true;
                 if snap.is_grouped() {
@@ -667,6 +671,11 @@ impl WorkspaceView {
             if let Some(view) = self.active_view_mut() {
                 view.config.filter_query.clear();
                 view.config.filters = None;
+                view.config.filter_formula = None;
+            }
+            if let Some(vid) = self.active_view().map(|v| v.id) {
+                let tbl = self.active_table_name.clone();
+                self.filter_eval_tracker.cancel_and_clear(&tbl, vid);
             }
             if self.filter_panel.is_some() {
                 self.rebuild_filter_panel_inputs(window, cx);

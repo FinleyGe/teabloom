@@ -307,6 +307,7 @@ impl WorkspaceView {
                                 this.active_view_id_by_table
                                     .insert(active_name, first_id);
                                 this.apply_active_view_to_grid(cx);
+                                this.maybe_reevaluate_active_filter_formula(cx);
                             }
                         } else {
                             this.apply_empty_tables_state(cx);
@@ -468,6 +469,9 @@ impl WorkspaceView {
             return;
         }
         if let Some(fp) = &self.filter_panel {
+            if sync_ime_from_input_state(&fp.formula_input, window, cx) {
+                return;
+            }
             for row in &fp.rows {
                 if sync_ime_from_input_state(&row.value_input, window, cx)
                     || sync_ime_from_input_state(&row.value_end_input, window, cx)

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
@@ -16,18 +16,201 @@ use gpui_kit::{
     ParentElement as _, Styled as _, Subscription, Window, div, px,
 };
 use teabloom_core::{
-    ColType, ColumnSchema, FilterCombinator, FilterGroup, FilterOp, FilterRule, FilterRuleStatus,
-    GroupAggOp, GroupByConfig, allowed_filter_ops, check_filter_rule_status, default_filter_op,
+    ColType, ColumnSchema, EvaluateFilterFormulaRequest, EvaluateFilterFormulaResult,
+    FilterCombinator, FilterFormulaErrorSample, FilterGroup, FilterOp, FilterRule,
+    FilterRuleStatus, FormulaAutocompleteContext, FormulaClock, GroupAggOp, GroupByConfig, RowId,
+    allowed_filter_ops, check_filter_rule_status, default_filter_op,
 };
 
 use crate::date_picker::{
     DatePickerCallbacks, DatePickerState, format_iso_date, parse_iso_date,
     render_date_picker_popover,
 };
+use crate::formula_autocomplete::FormulaAutocompleteState;
 use crate::i18n::current_locale;
 use crate::theme;
 
 use super::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterFormulaErrorKind {
+    Syntax,
+    AllRowsErrored,
+    LocalMessage,
+}
+
+/// Visual and diagnostic evaluation status for a view's `filter_formula`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum FilterFormulaEvalStatus {
+    #[default]
+    Idle,
+    Evaluating,
+    Applied {
+        matched_count: usize,
+        total_rows: usize,
+        error_count: usize,
+        first_error: Option<FilterFormulaErrorSample>,
+    },
+    Error {
+        kind: FilterFormulaErrorKind,
+        message: String,
+        error_count: usize,
+        first_error: Option<FilterFormulaErrorSample>,
+    },
+}
+
+/// Action returned by [`FilterFormulaEvalTracker::apply_response`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilterFormulaApplyAction {
+    /// Response belongs to an older sequence or a view/table that is no longer active; discard.
+    IgnoredStale,
+    /// Formula failed (syntax error, all-rows error, or transport/WASM error); keep the table's
+    /// previous valid rows or full rows untouched so the grid is never blanked.
+    PreserveExistingTable,
+    /// Valid evaluation result; apply the matched row IDs to `TableSnapshot`.
+    ApplyMatchedRows(HashSet<RowId>),
+}
+
+/// Pure `(table, view_id)` monotonic sequence tracker protecting async `evaluate_filter_formula`
+/// calls from out-of-order overwrites across view switches, rapid Apply clicks, and Clear actions.
+#[derive(Debug, Default)]
+pub struct FilterFormulaEvalTracker {
+    seq_by_key: HashMap<(String, i64), u64>,
+    status_by_key: HashMap<(String, i64), FilterFormulaEvalStatus>,
+    last_valid_matched_by_key: HashMap<(String, i64), HashSet<RowId>>,
+}
+
+impl FilterFormulaEvalTracker {
+    pub fn next_seq(&mut self, table: &str, view_id: i64) -> u64 {
+        let key = (table.to_string(), view_id);
+        let next = self.seq_by_key.get(&key).copied().unwrap_or(0).wrapping_add(1);
+        self.seq_by_key.insert(key.clone(), next);
+        self.status_by_key
+            .insert(key, FilterFormulaEvalStatus::Evaluating);
+        next
+    }
+
+    /// Increment the sequence for `(table, view_id)` so any in-flight evaluation becomes stale,
+    /// while preserving cached valid matches and status for when the user returns to this view.
+    pub fn cancel_inflight(&mut self, table: &str, view_id: i64) -> u64 {
+        let key = (table.to_string(), view_id);
+        let next = self.seq_by_key.get(&key).copied().unwrap_or(0).wrapping_add(1);
+        self.seq_by_key.insert(key.clone(), next);
+        if matches!(
+            self.status_by_key.get(&key),
+            Some(FilterFormulaEvalStatus::Evaluating)
+        ) {
+            self.status_by_key.insert(key, FilterFormulaEvalStatus::Idle);
+        }
+        next
+    }
+
+    /// Clear the active formula filter and increment the sequence to discard any in-flight eval.
+    pub fn cancel_and_clear(&mut self, table: &str, view_id: i64) -> u64 {
+        let key = (table.to_string(), view_id);
+        let next = self.seq_by_key.get(&key).copied().unwrap_or(0).wrapping_add(1);
+        self.seq_by_key.insert(key.clone(), next);
+        self.last_valid_matched_by_key.remove(&key);
+        self.status_by_key.insert(key, FilterFormulaEvalStatus::Idle);
+        next
+    }
+
+    /// Record a synchronous local error (e.g. local WASM unsupported or offline) without wiping
+    /// `last_valid_matched_by_key` or blanking the grid.
+    pub fn set_local_error(&mut self, table: &str, view_id: i64, message: String) -> u64 {
+        let key = (table.to_string(), view_id);
+        let next = self.seq_by_key.get(&key).copied().unwrap_or(0).wrapping_add(1);
+        self.seq_by_key.insert(key.clone(), next);
+        self.status_by_key.insert(
+            key,
+            FilterFormulaEvalStatus::Error {
+                kind: FilterFormulaErrorKind::LocalMessage,
+                message,
+                error_count: 0,
+                first_error: None,
+            },
+        );
+        next
+    }
+
+    pub fn status(&self, table: &str, view_id: i64) -> &FilterFormulaEvalStatus {
+        static IDLE: FilterFormulaEvalStatus = FilterFormulaEvalStatus::Idle;
+        self.status_by_key
+            .get(&(table.to_string(), view_id))
+            .unwrap_or(&IDLE)
+    }
+
+    pub fn last_valid_matched(&self, table: &str, view_id: i64) -> Option<&HashSet<RowId>> {
+        self.last_valid_matched_by_key
+            .get(&(table.to_string(), view_id))
+    }
+
+    pub fn apply_response(
+        &mut self,
+        table: &str,
+        view_id: i64,
+        seq: u64,
+        current_active: (&str, i64),
+        outcome: std::result::Result<EvaluateFilterFormulaResult, String>,
+    ) -> FilterFormulaApplyAction {
+        let key = (table.to_string(), view_id);
+        if self.seq_by_key.get(&key).copied() != Some(seq) {
+            return FilterFormulaApplyAction::IgnoredStale;
+        }
+        if current_active.0 != table || current_active.1 != view_id {
+            return FilterFormulaApplyAction::IgnoredStale;
+        }
+
+        match outcome {
+            Err(err_msg) => {
+                self.status_by_key.insert(
+                    key,
+                    FilterFormulaEvalStatus::Error {
+                        kind: FilterFormulaErrorKind::LocalMessage,
+                        message: err_msg,
+                        error_count: 0,
+                        first_error: None,
+                    },
+                );
+                FilterFormulaApplyAction::PreserveExistingTable
+            }
+            Ok(res) if res.is_formula_error() => {
+                let kind = if res.syntax_error.is_some() {
+                    FilterFormulaErrorKind::Syntax
+                } else {
+                    FilterFormulaErrorKind::AllRowsErrored
+                };
+                let message = res.error_message().unwrap_or_default();
+                self.status_by_key.insert(
+                    key,
+                    FilterFormulaEvalStatus::Error {
+                        kind,
+                        message,
+                        error_count: res.error_count,
+                        first_error: res.first_error,
+                    },
+                );
+                FilterFormulaApplyAction::PreserveExistingTable
+            }
+            Ok(res) => {
+                let matched_set: HashSet<RowId> = res.matched_row_ids.iter().copied().collect();
+                let matched_count = res.matched_row_ids.len();
+                self.last_valid_matched_by_key
+                    .insert(key.clone(), matched_set.clone());
+                self.status_by_key.insert(
+                    key,
+                    FilterFormulaEvalStatus::Applied {
+                        matched_count,
+                        total_rows: res.total_rows,
+                        error_count: res.error_count,
+                        first_error: res.first_error,
+                    },
+                );
+                FilterFormulaApplyAction::ApplyMatchedRows(matched_set)
+            }
+        }
+    }
+}
 
 pub(super) struct FilterRuleInputRow {
     pub value_input: Entity<InputState>,
@@ -42,6 +225,9 @@ pub(super) struct FilterPanelState {
     pub rows: Vec<FilterRuleInputRow>,
     /// Currently open date picker popover: `(rule_idx, is_end)`.
     pub open_date_picker: Option<(usize, bool)>,
+    pub formula_input: Entity<InputState>,
+    pub formula_ac: Entity<FormulaAutocompleteState>,
+    _formula_subs: Vec<Subscription>,
 }
 
 fn json_value_to_input_string(v: Option<&serde_json::Value>) -> String {
@@ -147,7 +333,29 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.rebuild_filter_panel_inputs_with_draft(false, window, cx);
+    }
+
+    fn rebuild_filter_panel_inputs_with_draft(
+        &mut self,
+        preserve_formula_draft: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let locale = current_locale(cx);
+        let existing_formula_draft = if preserve_formula_draft {
+            self.filter_panel
+                .as_ref()
+                .filter(|p| p.table_name == self.active_table_name)
+                .map(|p| p.formula_input.read(cx).value().to_string())
+        } else {
+            None
+        };
+        let formula_initial = existing_formula_draft.unwrap_or_else(|| {
+            self.active_view()
+                .and_then(|v| v.config.filter_formula.clone())
+                .unwrap_or_default()
+        });
         let schema = self.table_state.read(cx).delegate().snapshot.schema.clone();
         let rules: Vec<FilterRule> = self
             .active_view()
@@ -242,11 +450,264 @@ impl WorkspaceView {
             });
         }
 
+        let formula_input = cx.new(|cx| {
+            let mut st =
+                InputState::new(window, cx).placeholder(locale.filter_formula_placeholder());
+            if !formula_initial.is_empty() {
+                st.set_value(&formula_initial, window, cx);
+            }
+            st
+        });
+        let weak_table = self.table_state.downgrade();
+        let formula_ac = cx.new(|cx| {
+            FormulaAutocompleteState::new(
+                formula_input.clone(),
+                FormulaAutocompleteContext::Unit,
+                move |cx| {
+                    weak_table
+                        .upgrade()
+                        .map(|t| t.read(cx).delegate().snapshot.schema.columns.clone())
+                        .unwrap_or_default()
+                },
+                window,
+                cx,
+            )
+        });
+        let ac_for_sub = formula_ac.clone();
+        let formula_sub = cx.subscribe_in(
+            &formula_input,
+            window,
+            move |this, state, event, window, cx| match event {
+                InputEvent::PressEnter {
+                    secondary: true, ..
+                } => {
+                    let is_composing = state
+                        .update(cx, |s, cx| s.marked_text_range(window, cx).is_some());
+                    if is_composing {
+                        return;
+                    }
+                    ac_for_sub.update(cx, |ac, cx| ac.close(cx));
+                    this.apply_formula_filter_from_panel(window, cx);
+                }
+                InputEvent::Change => {
+                    // Only re-render panel button enablement (Clear button); never auto-evaluate on keystroke.
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+
         self.filter_panel = Some(FilterPanelState {
             table_name: self.active_table_name.clone(),
             rows,
             open_date_picker: None,
+            formula_input,
+            formula_ac,
+            _formula_subs: vec![formula_sub],
         });
+    }
+
+    pub fn apply_formula_filter_from_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_view_unlocked(cx) {
+            return;
+        }
+        let raw = match self.filter_panel.as_ref() {
+            Some(panel) => panel.formula_input.read(cx).value().to_string(),
+            None => return,
+        };
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            self.clear_formula_filter(window, cx);
+            return;
+        }
+        if let Some(view) = self.active_view_mut() {
+            view.config.filter_formula = Some(trimmed);
+        }
+        self.schedule_active_view_save(window, cx);
+        self.evaluate_active_filter_formula(cx);
+    }
+
+    pub fn clear_formula_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_view_unlocked(cx) {
+            return;
+        }
+        if let Some(panel) = self.filter_panel.as_ref() {
+            panel.formula_ac.update(cx, |ac, cx| {
+                ac.suppress_next_change();
+                ac.close(cx);
+            });
+            panel.formula_input.update(cx, |inp, cx| {
+                inp.set_value("", window, cx);
+            });
+        }
+        let table_name = self.active_table_name.clone();
+        let view_id = self.active_view().map(|v| v.id);
+        if let Some(view) = self.active_view_mut() {
+            view.config.filter_formula = None;
+        }
+        if let Some(vid) = view_id {
+            self.filter_eval_tracker.cancel_and_clear(&table_name, vid);
+        }
+        self.table_state.update(cx, |table, cx| {
+            table
+                .delegate_mut()
+                .snapshot
+                .set_formula_matched_row_ids(None);
+            table.refresh(cx);
+        });
+        self.selection.update(cx, |ch, cx| {
+            ch.notify_data_updated(cx);
+        });
+        self.schedule_active_view_save(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn maybe_reevaluate_active_filter_formula(&mut self, cx: &mut Context<Self>) {
+        if self.active_table_name.is_empty() {
+            return;
+        }
+        let has_formula = self
+            .active_view()
+            .and_then(|v| v.config.filter_formula.as_deref())
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_formula {
+            self.evaluate_active_filter_formula(cx);
+        } else {
+            let needs_clear = self
+                .table_state
+                .read(cx)
+                .delegate()
+                .snapshot
+                .formula_matched_row_ids
+                .is_some();
+            if needs_clear {
+                self.table_state.update(cx, |table, cx| {
+                    table
+                        .delegate_mut()
+                        .snapshot
+                        .set_formula_matched_row_ids(None);
+                    table.refresh(cx);
+                });
+            }
+        }
+    }
+
+    pub(super) fn evaluate_active_filter_formula(&mut self, cx: &mut Context<Self>) {
+        let table_name = self.active_table_name.clone();
+        if table_name.is_empty() {
+            return;
+        }
+        let Some(view) = self.active_view().cloned() else {
+            return;
+        };
+        let view_id = view.id;
+        let expr = view
+            .config
+            .filter_formula
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if expr.is_empty() {
+            self.filter_eval_tracker
+                .cancel_and_clear(&table_name, view_id);
+            self.table_state.update(cx, |table, cx| {
+                table
+                    .delegate_mut()
+                    .snapshot
+                    .set_formula_matched_row_ids(None);
+                table.refresh(cx);
+            });
+            cx.notify();
+            return;
+        }
+
+        // On Web/WASM builds without a connected remote server, explicitly report unsupported
+        // instead of ever falling back to browser `eval`.
+        #[cfg(target_family = "wasm")]
+        {
+            let is_remote = matches!(
+                self.db,
+                DbBackend::Ready {
+                    kind: BackendKind::Remote,
+                    ..
+                }
+            );
+            if !is_remote {
+                let msg = current_locale(cx)
+                    .filter_formula_wasm_unsupported()
+                    .to_string();
+                self.filter_eval_tracker
+                    .set_local_error(&table_name, view_id, msg);
+                cx.notify();
+                return;
+            }
+        }
+
+        let Some(core) = self.active_core() else {
+            let msg = current_locale(cx)
+                .filter_formula_offline_error()
+                .to_string();
+            self.filter_eval_tracker
+                .set_local_error(&table_name, view_id, msg);
+            cx.notify();
+            return;
+        };
+
+        let seq = self.filter_eval_tracker.next_seq(&table_name, view_id);
+        cx.notify();
+
+        let target_table = table_name.clone();
+        let req = EvaluateFilterFormulaRequest {
+            formula: expr,
+            local_date: Some(FormulaClock::now().local_date_string()),
+        };
+        let rx = self.tokio.spawn(async move {
+            core.evaluate_filter_formula(&target_table, &req).await
+        });
+
+        cx.spawn(async move |weak, cx| {
+            let res = rx.await;
+            let _ = weak.update(cx, |this, cx| {
+                let active_table = this.active_table_name.clone();
+                let active_view_id = this.active_view().map(|v| v.id).unwrap_or(i64::MIN);
+                let outcome = match res {
+                    Ok(Ok(eval_res)) => Ok(eval_res),
+                    Ok(Err(err)) => Err(err.to_string()),
+                    Err(_) => Err("Filter formula evaluation task cancelled".to_string()),
+                };
+                match this.filter_eval_tracker.apply_response(
+                    &table_name,
+                    view_id,
+                    seq,
+                    (&active_table, active_view_id),
+                    outcome,
+                ) {
+                    FilterFormulaApplyAction::IgnoredStale => {}
+                    FilterFormulaApplyAction::PreserveExistingTable => {
+                        cx.notify();
+                    }
+                    FilterFormulaApplyAction::ApplyMatchedRows(matched_set) => {
+                        this.table_state.update(cx, |table, cx| {
+                            table
+                                .delegate_mut()
+                                .snapshot
+                                .set_formula_matched_row_ids(Some(matched_set));
+                            table.refresh(cx);
+                        });
+                        this.selection.update(cx, |ch, cx| {
+                            ch.notify_data_updated(cx);
+                        });
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn apply_structured_filters_and_save(
@@ -317,7 +778,7 @@ impl WorkspaceView {
         });
 
         self.apply_structured_filters_and_save(Some(fg), window, cx);
-        self.rebuild_filter_panel_inputs(window, cx);
+        self.rebuild_filter_panel_inputs_with_draft(true, window, cx);
         if let Some(last) = self.filter_panel.as_ref().and_then(|p| p.rows.last()) {
             let fh = last.value_input.read(cx).focus_handle(cx);
             window.focus(&fh, cx);
@@ -339,14 +800,14 @@ impl WorkspaceView {
         }
         self.apply_structured_filters_and_save(Some(fg), window, cx);
         if self.filter_panel.is_some() {
-            self.rebuild_filter_panel_inputs(window, cx);
+            self.rebuild_filter_panel_inputs_with_draft(true, window, cx);
         }
     }
 
     pub fn clear_all_filter_rules(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.apply_structured_filters_and_save(None, window, cx);
         if self.filter_panel.is_some() {
-            self.rebuild_filter_panel_inputs(window, cx);
+            self.rebuild_filter_panel_inputs_with_draft(true, window, cx);
         }
     }
 
@@ -381,7 +842,7 @@ impl WorkspaceView {
         }
         self.apply_structured_filters_and_save(Some(fg), window, cx);
         if self.filter_panel.is_some() {
-            self.rebuild_filter_panel_inputs(window, cx);
+            self.rebuild_filter_panel_inputs_with_draft(true, window, cx);
         }
     }
 
@@ -407,7 +868,7 @@ impl WorkspaceView {
         }
         self.apply_structured_filters_and_save(Some(fg), window, cx);
         if self.filter_panel.is_some() {
-            self.rebuild_filter_panel_inputs(window, cx);
+            self.rebuild_filter_panel_inputs_with_draft(true, window, cx);
         }
     }
 
@@ -1139,8 +1600,204 @@ impl WorkspaceView {
                     )
                 })
                 .children(rule_rows)
+                .child(self.render_formula_filter_section(panel, &theme, is_dark, cx))
                 .into_any_element(),
         )
+    }
+
+    fn render_formula_filter_section(
+        &self,
+        panel: &FilterPanelState,
+        theme: &gpui_kit::component::theme::Theme,
+        is_dark: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let locale = current_locale(cx);
+        let ws_weak = cx.entity().downgrade();
+        let active_view_id = self.active_view().map(|v| v.id).unwrap_or(0);
+        let saved_formula = self
+            .active_view()
+            .and_then(|v| v.config.filter_formula.as_deref())
+            .map(str::trim)
+            .unwrap_or("");
+        let draft_value = panel.formula_input.read(cx).value().to_string();
+        let status = self
+            .filter_eval_tracker
+            .status(&self.active_table_name, active_view_id)
+            .clone();
+        let is_evaluating = matches!(status, FilterFormulaEvalStatus::Evaluating);
+        let is_error = matches!(status, FilterFormulaEvalStatus::Error { .. });
+        let can_clear = !draft_value.trim().is_empty()
+            || !saved_formula.is_empty()
+            || !matches!(status, FilterFormulaEvalStatus::Idle);
+
+        let ws_apply = ws_weak.clone();
+        let ws_clear = ws_weak;
+
+        let feedback_el: Option<AnyElement> = match &status {
+            FilterFormulaEvalStatus::Idle => None,
+            FilterFormulaEvalStatus::Evaluating => Some(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(locale.filter_formula_evaluating())
+                    .into_any_element(),
+            ),
+            FilterFormulaEvalStatus::Applied {
+                matched_count,
+                total_rows,
+                error_count,
+                first_error,
+            } => {
+                let mut block = v_flex().w_full().gap_1().child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(theme::live_accent(is_dark))
+                        .child(locale.filter_formula_matched_summary(*matched_count, *total_rows)),
+                );
+                if *error_count > 0 {
+                    let warn_text = match first_error {
+                        Some(sample) => locale.filter_formula_partial_error_warning(
+                            *error_count,
+                            sample.row_id,
+                            &sample.message,
+                        ),
+                        None => locale.filter_formula_partial_error_warning_no_sample(*error_count),
+                    };
+                    let warn_color = theme::warning_color(is_dark);
+                    block = block.child(
+                        div()
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(warn_color.opacity(0.45))
+                            .bg(warn_color.opacity(0.10))
+                            .text_xs()
+                            .text_color(warn_color)
+                            .child(warn_text),
+                    );
+                }
+                Some(block.into_any_element())
+            }
+            FilterFormulaEvalStatus::Error {
+                kind,
+                message,
+                error_count,
+                first_error,
+            } => {
+                let err_text = match kind {
+                    FilterFormulaErrorKind::Syntax => locale.filter_formula_syntax_error(message),
+                    FilterFormulaErrorKind::AllRowsErrored => match first_error {
+                        Some(sample) => locale.filter_formula_all_rows_errored(
+                            *error_count,
+                            sample.row_id,
+                            &sample.message,
+                        ),
+                        None => locale.filter_formula_syntax_error(message),
+                    },
+                    FilterFormulaErrorKind::LocalMessage => message.clone(),
+                };
+                Some(
+                    div()
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(theme.danger.opacity(0.55))
+                        .bg(theme.danger.opacity(0.10))
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .child(err_text)
+                        .into_any_element(),
+                )
+            }
+        };
+
+        v_flex()
+            .w_full()
+            .pt_2()
+            .mt_1()
+            .gap_1p5()
+            .border_t_1()
+            .border_color(theme.border.opacity(0.75))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child(locale.filter_formula_section_title()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(locale.filter_formula_and_hint()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(locale.filter_formula_shortcut_hint()),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .rounded(px(6.0))
+                            .when(is_error, |el| {
+                                el.border_1().border_color(theme.danger.opacity(0.75))
+                            })
+                            .child(panel.formula_ac.clone()),
+                    )
+                    .child(
+                        Button::new("flt-formula-apply")
+                            .xsmall()
+                            .primary()
+                            .disabled(is_evaluating)
+                            .label(locale.filter_formula_apply())
+                            .on_click(move |_, window, cx| {
+                                let _ = ws_apply.update(cx, |ws, cx| {
+                                    ws.apply_formula_filter_from_panel(window, cx);
+                                });
+                            }),
+                    )
+                    .when(can_clear, |el| {
+                        el.child(
+                            Button::new("flt-formula-clear")
+                                .xsmall()
+                                .ghost()
+                                .label(locale.filter_formula_clear())
+                                .on_click(move |_, window, cx| {
+                                    let _ = ws_clear.update(cx, |ws, cx| {
+                                        ws.clear_formula_filter(window, cx);
+                                    });
+                                }),
+                        )
+                    }),
+            )
+            .children(feedback_el)
+            .into_any_element()
     }
 
     pub(super) fn render_group_by_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1629,5 +2286,231 @@ impl WorkspaceView {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use teabloom_core::build_sample_todos_snapshot;
+
+    fn ok_eval(matched: Vec<RowId>, total_rows: usize) -> EvaluateFilterFormulaResult {
+        EvaluateFilterFormulaResult {
+            matched_row_ids: matched,
+            total_rows,
+            syntax_error: None,
+            all_rows_errored: false,
+            error_count: 0,
+            first_error: None,
+        }
+    }
+
+    #[test]
+    fn filter_eval_seq_discards_stale_responses_across_reapply_clear_and_view_switch() {
+        let mut tracker = FilterFormulaEvalTracker::default();
+
+        // 1. Rapid Apply clicks on (todos, view 1): seq 1 arrives after seq 2 -> discarded.
+        let seq1 = tracker.next_seq("todos", 1);
+        let seq2 = tracker.next_seq("todos", 1);
+        assert!(seq2 > seq1);
+
+        let stale = tracker.apply_response(
+            "todos",
+            1,
+            seq1,
+            ("todos", 1),
+            Ok(ok_eval(vec![1], 5)),
+        );
+        assert_eq!(stale, FilterFormulaApplyAction::IgnoredStale);
+        assert_eq!(
+            tracker.status("todos", 1),
+            &FilterFormulaEvalStatus::Evaluating
+        );
+
+        let fresh = tracker.apply_response(
+            "todos",
+            1,
+            seq2,
+            ("todos", 1),
+            Ok(ok_eval(vec![2, 3], 5)),
+        );
+        assert_eq!(
+            fresh,
+            FilterFormulaApplyAction::ApplyMatchedRows(HashSet::from([2, 3]))
+        );
+        assert_eq!(
+            tracker.status("todos", 1),
+            &FilterFormulaEvalStatus::Applied {
+                matched_count: 2,
+                total_rows: 5,
+                error_count: 0,
+                first_error: None,
+            }
+        );
+
+        // 2. View switch while seq 3 is in flight on view 1 -> cancelled & discarded.
+        let seq3 = tracker.next_seq("todos", 1);
+        let _cancelled = tracker.cancel_inflight("todos", 1);
+        let switched = tracker.apply_response(
+            "todos",
+            1,
+            seq3,
+            ("todos", 2),
+            Ok(ok_eval(vec![4], 5)),
+        );
+        assert_eq!(switched, FilterFormulaApplyAction::IgnoredStale);
+
+        // Even if seq matches current_seq on view 1, arriving while view 2 is active is discarded.
+        let seq4 = tracker.next_seq("todos", 1);
+        let wrong_view = tracker.apply_response(
+            "todos",
+            1,
+            seq4,
+            ("todos", 2),
+            Ok(ok_eval(vec![5], 5)),
+        );
+        assert_eq!(wrong_view, FilterFormulaApplyAction::IgnoredStale);
+
+        // 3. Clear during in-flight eval discards late response and resets to Idle.
+        let seq5 = tracker.next_seq("todos", 2);
+        let clear_seq = tracker.cancel_and_clear("todos", 2);
+        assert!(clear_seq > seq5);
+        assert_eq!(tracker.status("todos", 2), &FilterFormulaEvalStatus::Idle);
+        assert!(tracker.last_valid_matched("todos", 2).is_none());
+        let after_clear = tracker.apply_response(
+            "todos",
+            2,
+            seq5,
+            ("todos", 2),
+            Ok(ok_eval(vec![1], 5)),
+        );
+        assert_eq!(after_clear, FilterFormulaApplyAction::IgnoredStale);
+    }
+
+    #[test]
+    fn filter_eval_errors_preserve_existing_table_and_recover_after_fix() {
+        let mut snap = build_sample_todos_snapshot();
+        let all_row_ids: Vec<RowId> = snap.rows.keys().copied().collect();
+        let total = all_row_ids.len();
+        assert!(total >= 2);
+        let first_id = all_row_ids[0];
+        let second_id = all_row_ids[1];
+
+        let mut tracker = FilterFormulaEvalTracker::default();
+
+        // 1. Syntax error on unfiltered table -> PreserveExistingTable, snapshot keeps all rows!
+        let s1 = tracker.next_seq("todos", 1);
+        let act1 = tracker.apply_response(
+            "todos",
+            1,
+            s1,
+            ("todos", 1),
+            Ok(EvaluateFilterFormulaResult {
+                matched_row_ids: Vec::new(),
+                total_rows: total,
+                syntax_error: Some("Unexpected token".into()),
+                all_rows_errored: false,
+                error_count: 0,
+                first_error: None,
+            }),
+        );
+        assert_eq!(act1, FilterFormulaApplyAction::PreserveExistingTable);
+        assert!(snap.formula_matched_row_ids.is_none());
+        assert_eq!(snap.visible_count(), total);
+        assert!(matches!(
+            tracker.status("todos", 1),
+            FilterFormulaEvalStatus::Error {
+                kind: FilterFormulaErrorKind::Syntax,
+                ..
+            }
+        ));
+
+        // 2. Valid formula applied -> filters to [first_id]
+        let s2 = tracker.next_seq("todos", 1);
+        let act2 = tracker.apply_response(
+            "todos",
+            1,
+            s2,
+            ("todos", 1),
+            Ok(ok_eval(vec![first_id], total)),
+        );
+        let FilterFormulaApplyAction::ApplyMatchedRows(matched) = act2 else {
+            panic!("expected ApplyMatchedRows");
+        };
+        snap.set_formula_matched_row_ids(Some(matched));
+        assert_eq!(snap.matched_row_ids, vec![first_id]);
+
+        // 3. All-rows runtime error after valid filter -> PreserveExistingTable, keeps [first_id] (NOT blanked!)
+        let s3 = tracker.next_seq("todos", 1);
+        let act3 = tracker.apply_response(
+            "todos",
+            1,
+            s3,
+            ("todos", 1),
+            Ok(EvaluateFilterFormulaResult {
+                matched_row_ids: Vec::new(),
+                total_rows: total,
+                syntax_error: None,
+                all_rows_errored: true,
+                error_count: total,
+                first_error: Some(FilterFormulaErrorSample {
+                    row_id: first_id,
+                    message: "TypeError: cannot read property".into(),
+                }),
+            }),
+        );
+        assert_eq!(act3, FilterFormulaApplyAction::PreserveExistingTable);
+        assert_eq!(snap.matched_row_ids, vec![first_id]);
+        assert!(matches!(
+            tracker.status("todos", 1),
+            FilterFormulaEvalStatus::Error {
+                kind: FilterFormulaErrorKind::AllRowsErrored,
+                ..
+            }
+        ));
+
+        // 4. Local error (e.g. non-native local WASM unsupported) -> keeps last valid rows, never blanks!
+        let _s4 = tracker.set_local_error("todos", 1, "WASM unsupported".into());
+        assert_eq!(snap.matched_row_ids, vec![first_id]);
+        assert!(matches!(
+            tracker.status("todos", 1),
+            FilterFormulaEvalStatus::Error {
+                kind: FilterFormulaErrorKind::LocalMessage,
+                ..
+            }
+        ));
+
+        // 5. Fixing formula clears error state and applies new matched rows [second_id]
+        let s5 = tracker.next_seq("todos", 1);
+        let act5 = tracker.apply_response(
+            "todos",
+            1,
+            s5,
+            ("todos", 1),
+            Ok(EvaluateFilterFormulaResult {
+                matched_row_ids: vec![second_id],
+                total_rows: total,
+                syntax_error: None,
+                all_rows_errored: false,
+                error_count: 1,
+                first_error: Some(FilterFormulaErrorSample {
+                    row_id: first_id,
+                    message: "TypeError: null".into(),
+                }),
+            }),
+        );
+        let FilterFormulaApplyAction::ApplyMatchedRows(matched2) = act5 else {
+            panic!("expected ApplyMatchedRows after fix");
+        };
+        snap.set_formula_matched_row_ids(Some(matched2));
+        assert_eq!(snap.matched_row_ids, vec![second_id]);
+        assert!(matches!(
+            tracker.status("todos", 1),
+            FilterFormulaEvalStatus::Applied {
+                matched_count: 1,
+                error_count: 1,
+                ..
+            }
+        ));
     }
 }

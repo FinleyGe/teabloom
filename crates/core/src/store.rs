@@ -13,7 +13,9 @@ use crate::model::{
     RowAuditEntry, RowData, RowId, TableSchema, TableSummary, ViewConfig, ViewDef, ViewType,
     WidgetLink,
 };
-use crate::protocol::{PreviewDefaultFormulaRequest, PreviewTriggerFormulaRequest};
+use crate::protocol::{
+    EvaluateFilterFormulaRequest, PreviewDefaultFormulaRequest, PreviewTriggerFormulaRequest,
+};
 #[cfg(feature = "native")]
 use crate::realtime::RealtimeEvent;
 use crate::tree::TableSnapshot;
@@ -545,6 +547,17 @@ pub trait WorkspaceStore: ChangeSubscriber + MaybeSendSync {
         _table_name: &str,
         _req: &PreviewTriggerFormulaRequest,
     ) -> Result<Option<crate::formula::TriggerEvalOutcome>> {
+        Ok(None)
+    }
+
+    /// Optional remote authoritative filter formula evaluation
+    /// (`POST /api/v1/tables/{table}/evaluate-filter`).
+    /// Local stores return `Ok(None)` and `CoreService` evaluates via its local `FormulaEngine`.
+    async fn evaluate_filter_formula(
+        &self,
+        _table_name: &str,
+        _req: &EvaluateFilterFormulaRequest,
+    ) -> Result<Option<crate::formula::EvaluateFilterFormulaResult>> {
         Ok(None)
     }
 }

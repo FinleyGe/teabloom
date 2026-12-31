@@ -6,7 +6,10 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
-use crate::formula::{FormulaClock, FormulaEngine, RefTableIndex, TriggerPlan, TriggerWarning};
+use crate::formula::{
+    EvaluateFilterFormulaResult, FormulaClock, FormulaEngine, RefTableIndex, TriggerPlan,
+    TriggerWarning,
+};
 use crate::import_export::{
     DataFileFormat, ImportCommitPlan, ImportCommitResult, PasteCommitPlan, PasteCommitResult,
     PasteUndoRedoResult,
@@ -18,7 +21,9 @@ use crate::model::{
     SortSpec, TableSchema, TableSummary, ViewConfig, ViewDef, ViewType, WidgetLink,
     supports_trigger_formula, validate_column_options,
 };
-use crate::protocol::{PreviewDefaultFormulaRequest, PreviewTriggerFormulaRequest};
+use crate::protocol::{
+    EvaluateFilterFormulaRequest, PreviewDefaultFormulaRequest, PreviewTriggerFormulaRequest,
+};
 use crate::store::{ChangeReceiver, MaybeSendSync, StoreKind, WorkspaceStore};
 use crate::tree::{SortOrderPlan, TableSnapshot};
 
@@ -1215,6 +1220,12 @@ impl CoreService {
         let projected_columns =
             resolve_projected_columns(&schema, options.columns.as_deref(), view.as_ref())?;
 
+        let view_filter_formula = view
+            .as_ref()
+            .and_then(|v| v.config.filter_formula.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
         let need_formulas = should_evaluate_formulas(
             &schema,
             options.include_formulas,
@@ -1223,6 +1234,7 @@ impl CoreService {
             &effective_sorts,
             view.as_ref().map(|v| v.config.filter_query.as_str()),
             view.as_ref().and_then(|v| v.config.filters.as_ref()),
+            view_filter_formula,
         );
 
         let (mut snapshot, _, _) = if need_formulas {
@@ -1241,6 +1253,24 @@ impl CoreService {
             }
             if v.config.filters.is_some() {
                 snapshot.set_structured_filters(v.config.filters.clone());
+            }
+            if let Some(expr) = view_filter_formula {
+                let eval_res = if self.store.kind().is_remote() {
+                    let req = EvaluateFilterFormulaRequest {
+                        formula: expr.to_string(),
+                        local_date: None,
+                    };
+                    self.evaluate_filter_formula(table, &req).await.ok()
+                } else {
+                    self.formula
+                        .evaluate_filter_formula(&snapshot, expr, &FormulaClock::now())
+                        .ok()
+                };
+                if let Some(res) = eval_res
+                    && let Some(matched) = res.matched_set()
+                {
+                    snapshot.set_formula_matched_row_ids(Some(matched));
+                }
             }
         }
         if !effective_sorts.is_empty() {
@@ -1318,6 +1348,7 @@ impl CoreService {
             projected_columns.as_ref(),
             None,
             &[],
+            None,
             None,
             None,
         );
@@ -2166,6 +2197,32 @@ impl CoreService {
             &clock,
         )
     }
+
+    /// Authoritatively evaluate a view/table `filter_formula` against every row of `table`.
+    ///
+    /// - Remote backends (`RemoteHttpStore`) delegate to `POST /api/v1/tables/{table}/evaluate-filter`.
+    /// - Local backends first ensure all formula columns on `table` are fully evaluated
+    ///   (so filter formulas may reference formula columns like `row.is_finished`), then run
+    ///   QuickJS with `HELPER_PRELUDE` and return structured match IDs and diagnostics.
+    pub async fn evaluate_filter_formula(
+        &self,
+        table: &str,
+        req: &EvaluateFilterFormulaRequest,
+    ) -> Result<EvaluateFilterFormulaResult> {
+        if self.store.kind().is_remote()
+            && let Some(res) = self.store.evaluate_filter_formula(table, req).await?
+        {
+            return Ok(res);
+        }
+        let clock = FormulaClock::from_optional_local_date(req.local_date.as_deref())?;
+        let (mut snapshot, ref_index, _) = self.load_evaluated_snapshot(table).await?;
+        if req.local_date.is_some() && snapshot.schema.has_formula_columns() {
+            self.formula
+                .evaluate_snapshot_with_clock(&mut snapshot, &ref_index, &clock)?;
+        }
+        self.formula
+            .evaluate_filter_formula(&snapshot, &req.formula, &clock)
+    }
 }
 
 fn schema_has_triggers(schema: &TableSchema) -> bool {
@@ -2240,6 +2297,7 @@ fn resolve_projected_columns(
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn should_evaluate_formulas(
     schema: &TableSchema,
     include_formulas: bool,
@@ -2248,6 +2306,7 @@ fn should_evaluate_formulas(
     sorts: &[SortSpec],
     view_filter_query: Option<&str>,
     view_structured_filters: Option<&crate::model::FilterGroup>,
+    view_filter_formula: Option<&str>,
 ) -> bool {
     let formula_cols: HashSet<&str> = schema
         .columns
@@ -2259,6 +2318,9 @@ fn should_evaluate_formulas(
         return false;
     }
     if view_filter_query.is_some_and(|q| !q.trim().is_empty()) {
+        return true;
+    }
+    if view_filter_formula.is_some_and(|f| !f.trim().is_empty()) {
         return true;
     }
     if view_structured_filters
@@ -2639,6 +2701,7 @@ mod tests {
             &[],
             None,
             None,
+            None,
         ));
 
         // Secondary sort on a formula column MUST trigger formula evaluation.
@@ -2658,6 +2721,7 @@ mod tests {
             projected.as_ref(),
             None,
             &secondary_formula_sorts,
+            None,
             None,
             None,
         ));
@@ -2680,6 +2744,18 @@ mod tests {
             &[],
             None,
             Some(&formula_filter),
+            None,
+        ));
+        // When a view's filter_formula is non-empty, formulas MUST be evaluated.
+        assert!(should_evaluate_formulas(
+            &snap.schema,
+            false,
+            projected.as_ref(),
+            None,
+            &[],
+            None,
+            None,
+            Some("row.progress > 50"),
         ));
 
         let first_id = snap.tree.visible_rows[0].row_id;
@@ -3140,5 +3216,306 @@ mod tests {
         let sqlite = CoreService::from_store(sqlite_store, FormulaEngine::new());
         assert_trigger_formula_contract(&sqlite).await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn evaluate_filter_formula_full_contract_and_tree_intersection() {
+        use crate::model::{
+            ColumnOptions, FilterCombinator, FilterGroup, FilterOp, FilterRule, NewColumnDef,
+            NewTableDef, QueryRowsOptions, SelectOption, ViewConfig, ViewType,
+        };
+
+        let core = CoreService::from_store(
+            crate::memory_store::InMemoryStore::new(),
+            FormulaEngine::new(),
+        );
+
+        let schema = core
+            .create_table(&NewTableDef {
+                name: "ff_tasks".into(),
+                display_name: "FF Tasks".into(),
+                tree_enabled: true,
+                primary_column_name: Some("task".into()),
+                columns: vec![
+                    NewColumnDef {
+                        name: "task".into(),
+                        display_name: "Task".into(),
+                        col_type: ColType::Text,
+                        is_formula: false,
+                        formula_expr: None,
+                        options: ColumnOptions::default(),
+                        width_px: 180.0,
+                    },
+                    NewColumnDef {
+                        name: "status".into(),
+                        display_name: "Status".into(),
+                        col_type: ColType::SingleSelect,
+                        is_formula: false,
+                        formula_expr: None,
+                        options: ColumnOptions {
+                            choices: vec![
+                                SelectOption::new("Todo", Some("slate")),
+                                SelectOption::new("Done", Some("green")),
+                            ],
+                            ..Default::default()
+                        },
+                        width_px: 120.0,
+                    },
+                    NewColumnDef {
+                        name: "start_date".into(),
+                        display_name: "Start Date".into(),
+                        col_type: ColType::Date,
+                        is_formula: false,
+                        formula_expr: None,
+                        options: ColumnOptions::default(),
+                        width_px: 120.0,
+                    },
+                    NewColumnDef {
+                        name: "score".into(),
+                        display_name: "Score".into(),
+                        col_type: ColType::Integer,
+                        is_formula: false,
+                        formula_expr: None,
+                        options: ColumnOptions::default(),
+                        width_px: 90.0,
+                    },
+                ],
+            })
+            .await
+            .expect("create ff_tasks");
+
+        // Add a formula column `is_finished` to verify filter formulas see computed formula columns.
+        core.upsert_formula_column(
+            "ff_tasks",
+            "is_finished",
+            "Is Finished",
+            "row.status === 'Done'",
+            None,
+        )
+        .await
+        .expect("add is_finished formula column");
+
+        // Row 1: Parent epic (Todo, 2026-11-15, score=0)
+        let r1 = core
+            .create_row_with_schema(
+                &schema,
+                &BTreeMap::from([
+                    ("task".into(), CellValue::Text("Epic Alpha".into())),
+                    ("status".into(), CellValue::Text("Todo".into())),
+                    (
+                        "start_date".into(),
+                        CellValue::Date(NaiveDate::from_ymd_opt(2026, 11, 15).unwrap()),
+                    ),
+                    ("score".into(), CellValue::Integer(0)),
+                ]),
+                None,
+                1000.0,
+            )
+            .await
+            .unwrap();
+
+        // Row 2: Child of r1 (Done, 2026-12-31, score=10, task="Ship filter")
+        let r2 = core
+            .create_row_with_schema(
+                &schema,
+                &BTreeMap::from([
+                    ("task".into(), CellValue::Text("Ship filter".into())),
+                    ("status".into(), CellValue::Text("Done".into())),
+                    (
+                        "start_date".into(),
+                        CellValue::Date(NaiveDate::from_ymd_opt(2026, 12, 31).unwrap()),
+                    ),
+                    ("score".into(), CellValue::Integer(10)),
+                ]),
+                Some(r1.id),
+                1000.0,
+            )
+            .await
+            .unwrap();
+
+        // Row 3: Sibling child of r1 (Done, 2027-01-01, score=5, task=Null -> triggers partial TypeError on .includes)
+        let r3 = core
+            .create_row_with_schema(
+                &schema,
+                &BTreeMap::from([
+                    ("task".into(), CellValue::Null),
+                    ("status".into(), CellValue::Text("Done".into())),
+                    (
+                        "start_date".into(),
+                        CellValue::Date(NaiveDate::from_ymd_opt(2027, 1, 1).unwrap()),
+                    ),
+                    ("score".into(), CellValue::Integer(5)),
+                ]),
+                Some(r1.id),
+                2000.0,
+            )
+            .await
+            .unwrap();
+
+        // Row 4: Unrelated root (Todo, 2026-12-10, score=0, task="")
+        let r4 = core
+            .create_row_with_schema(
+                &schema,
+                &BTreeMap::from([
+                    ("task".into(), CellValue::Text(String::new())),
+                    ("status".into(), CellValue::Text("Todo".into())),
+                    (
+                        "start_date".into(),
+                        CellValue::Date(NaiveDate::from_ymd_opt(2026, 12, 10).unwrap()),
+                    ),
+                    ("score".into(), CellValue::Integer(0)),
+                ]),
+                None,
+                2000.0,
+            )
+            .await
+            .unwrap();
+
+        // 1. Referencing formula column `row.is_finished` + cross-year `isSame(..., today(), 'week')`
+        let res_week = core
+            .evaluate_filter_formula(
+                "ff_tasks",
+                &EvaluateFilterFormulaRequest {
+                    formula: "row.is_finished && isSame(row.start_date, today(), 'week')".into(),
+                    local_date: Some("2026-12-31".into()),
+                },
+            )
+            .await
+            .expect("eval week + formula col");
+        assert!(!res_week.is_formula_error());
+        assert_eq!(res_week.total_rows, 4);
+        assert_eq!(res_week.error_count, 0);
+        assert_eq!(res_week.matched_row_ids, vec![r2.id, r3.id]);
+
+        // 2. JS truthy/falsy semantics (`0`, `""`, `null`, `undefined`, `false` => falsy)
+        let res_score = core
+            .evaluate_filter_formula(
+                "ff_tasks",
+                &EvaluateFilterFormulaRequest {
+                    formula: "row.score".into(),
+                    local_date: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_score.matched_row_ids, vec![r2.id, r3.id]);
+
+        let res_task = core
+            .evaluate_filter_formula(
+                "ff_tasks",
+                &EvaluateFilterFormulaRequest {
+                    formula: "row.task".into(),
+                    local_date: None,
+                },
+            )
+            .await
+            .unwrap();
+        // r3.task is null, r4.task is "" => both falsy!
+        assert_eq!(res_task.matched_row_ids, vec![r1.id, r2.id]);
+
+        // 3. Syntax error => structured syntax_error, is_formula_error == true, matched_set == None
+        let res_syntax = core
+            .evaluate_filter_formula(
+                "ff_tasks",
+                &EvaluateFilterFormulaRequest {
+                    formula: "row.status === (".into(),
+                    local_date: None,
+                },
+            )
+            .await
+            .expect("syntax error returns Ok with structured field");
+        assert!(res_syntax.is_formula_error());
+        assert!(res_syntax.syntax_error.is_some());
+        assert!(!res_syntax.all_rows_errored);
+        assert!(res_syntax.matched_set().is_none());
+
+        // 4. Single-row runtime error (`row.task` is null on r3) => r3 is false, others still evaluated
+        let res_partial = core
+            .evaluate_filter_formula(
+                "ff_tasks",
+                &EvaluateFilterFormulaRequest {
+                    formula: "row.task.includes('Ship')".into(),
+                    local_date: None,
+                },
+            )
+            .await
+            .expect("partial runtime error");
+        assert!(!res_partial.is_formula_error());
+        assert!(!res_partial.all_rows_errored);
+        assert_eq!(res_partial.matched_row_ids, vec![r2.id]);
+        assert_eq!(res_partial.error_count, 1);
+        let first_err = res_partial.first_error.as_ref().expect("first error sample");
+        assert_eq!(first_err.row_id, r3.id);
+        assert!(!first_err.message.is_empty());
+
+        // 5. All-rows runtime error fallback (typo column -> every row throws TypeError)
+        let res_all_err = core
+            .evaluate_filter_formula(
+                "ff_tasks",
+                &EvaluateFilterFormulaRequest {
+                    formula: "row.nonexistent_field.toUpperCase()".into(),
+                    local_date: None,
+                },
+            )
+            .await
+            .expect("all-rows runtime error");
+        assert!(res_all_err.is_formula_error());
+        assert!(res_all_err.syntax_error.is_none());
+        assert!(res_all_err.all_rows_errored);
+        assert_eq!(res_all_err.error_count, 4);
+        assert!(res_all_err.matched_row_ids.is_empty());
+        assert!(res_all_err.matched_set().is_none());
+        assert_eq!(res_all_err.first_error.as_ref().unwrap().row_id, r1.id);
+
+        // 6. AND intersection with structured_filters + tree ancestor preservation
+        let (mut snap, _, _) = core.load_evaluated_snapshot("ff_tasks").await.unwrap();
+        snap.set_structured_filters(Some(FilterGroup {
+            combinator: FilterCombinator::And,
+            rules: vec![FilterRule {
+                column: "score".into(),
+                op: FilterOp::Gte,
+                value: Some(serde_json::json!(10)),
+                value_end: None,
+            }],
+        }));
+        snap.set_formula_matched_row_ids(res_week.matched_set());
+        // Formula matched [r2, r3], structured filter matched [r2] => AND intersection is [r2].
+        // Tree view keeps r1 as context ancestor so r2 stays visible in hierarchy, and drops r3 & r4!
+        assert_eq!(snap.matched_row_ids, vec![r2.id]);
+        let vis_ids: Vec<(RowId, bool)> = snap
+            .tree
+            .visible_rows
+            .iter()
+            .map(|vr| (vr.row_id, vr.is_context_ancestor))
+            .collect();
+        assert_eq!(vis_ids, vec![(r1.id, true), (r2.id, false)]);
+
+        // 7. query_rows_with_options with saved view's filter_formula produces identical matches
+        let view = core
+            .create_view(
+                "ff_tasks",
+                "High Score Finished",
+                ViewType::TreeGrid,
+                &ViewConfig {
+                    filter_formula: Some("row.is_finished && row.score >= 10".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let qres = core
+            .query_rows_with_options(
+                "ff_tasks",
+                &QueryRowsOptions {
+                    view_id: Some(view.id),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(qres.total_matched, 1);
+        assert_eq!(qres.rows[0].id, r2.id);
+        let _ = r4;
     }
 }

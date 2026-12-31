@@ -434,7 +434,7 @@ impl TeabloomMcpServer {
 
     #[tool(
         name = "create_view",
-        description = "Create a new saved view (`tree_grid`, `grid`, `kanban`, or `gantt`) on a table with optional filter_query, structured filters, group_by, default sort, hidden_columns, column_order, locked, kanban, and gantt settings."
+        description = "Create a new saved view (`tree_grid`, `grid`, `kanban`, or `gantt`) on a table with optional filter_query, structured filters, filter_formula, group_by, default sort, hidden_columns, column_order, locked, kanban, and gantt settings."
     )]
     async fn create_view(
         &self,
@@ -473,7 +473,7 @@ impl TeabloomMcpServer {
 
     #[tool(
         name = "update_view",
-        description = "Partially update a saved view's name, view_type (`tree_grid` | `grid` | `kanban` | `gantt`), or configuration (filter_query, structured filters, group_by, sort, hidden_columns, column_order, locked, kanban, gantt) while preserving untouched namespaces. Locked views reject updates unless `config.locked` is set to `false`."
+        description = "Partially update a saved view's name, view_type (`tree_grid` | `grid` | `kanban` | `gantt`), or configuration (filter_query, structured filters, filter_formula, group_by, sort, hidden_columns, column_order, locked, kanban, gantt) while preserving untouched namespaces. Locked views reject updates unless `config.locked` is set to `false`."
     )]
     async fn update_view(
         &self,
@@ -1481,6 +1481,92 @@ mod tests {
             .delete_view(Parameters(del_params2))
             .await
             .expect("delete unlocked view");
+    }
+
+    #[tokio::test]
+    async fn mcp_create_and_update_view_passthrough_filter_formula() {
+        use teabloom_core::{CoreService, FormulaEngine, InMemoryStore};
+
+        let store = InMemoryStore::with_sample_tables();
+        let core = std::sync::Arc::new(CoreService::from_store(store, FormulaEngine::new()));
+        let server = TeabloomMcpServer::new(core);
+
+        // 1. create_view with filter_formula
+        let create_params: crate::params::CreateViewParams = serde_json::from_value(json!({
+            "table": "todos",
+            "name": "This Month Active",
+            "view_type": "tree_grid",
+            "config": {
+                "filter_formula": "isSame(row.due_date, today(), 'month')"
+            }
+        }))
+        .unwrap();
+        let created = server
+            .create_view(Parameters(create_params))
+            .await
+            .expect("create_view with filter_formula");
+        let created_json: serde_json::Value =
+            serde_json::from_str(created.content[0].as_text().unwrap().text.as_str()).unwrap();
+        let view_id = created_json["id"].as_i64().unwrap();
+        assert_eq!(
+            created_json["config"]["filter_formula"],
+            json!("isSame(row.due_date, today(), 'month')")
+        );
+
+        // 2. list_views reads filter_formula back
+        let list_params: crate::params::ListViewsParams =
+            serde_json::from_value(json!({ "table": "todos" })).unwrap();
+        let listed = server
+            .list_views(Parameters(list_params))
+            .await
+            .expect("list_views");
+        let list_json: serde_json::Value =
+            serde_json::from_str(listed.content[0].as_text().unwrap().text.as_str()).unwrap();
+        let found = list_json["views"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == json!(view_id))
+            .expect("view in list");
+        assert_eq!(
+            found["config"]["filter_formula"],
+            json!("isSame(row.due_date, today(), 'month')")
+        );
+
+        // 3. update_view modifies filter_formula
+        let update_params: crate::params::UpdateViewParams = serde_json::from_value(json!({
+            "view_id": view_id,
+            "config": {
+                "filter_formula": "row.est_hours > 4"
+            }
+        }))
+        .unwrap();
+        let updated = server
+            .update_view(Parameters(update_params))
+            .await
+            .expect("update_view filter_formula");
+        let updated_json: serde_json::Value =
+            serde_json::from_str(updated.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(
+            updated_json["config"]["filter_formula"],
+            json!("row.est_hours > 4")
+        );
+
+        // 4. update_view clears filter_formula with `clear_filter_formula: true`
+        let clear_params: crate::params::UpdateViewParams = serde_json::from_value(json!({
+            "view_id": view_id,
+            "config": {
+                "clear_filter_formula": true
+            }
+        }))
+        .unwrap();
+        let cleared = server
+            .update_view(Parameters(clear_params))
+            .await
+            .expect("clear filter_formula");
+        let cleared_json: serde_json::Value =
+            serde_json::from_str(cleared.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert!(cleared_json["config"].get("filter_formula").is_none());
     }
 
     #[tokio::test]

@@ -1986,3 +1986,258 @@ async fn trigger_warnings_returned_in_rest_writes_and_persisted_to_audit() {
             .any(|e| e.op == teabloom_core::AUDIT_OP_TRIGGER_WARNING)
     );
 }
+
+#[tokio::test]
+async fn evaluate_filter_endpoint_handles_normal_partial_syntax_all_rows_and_remote_store() {
+    use teabloom_core::protocol::{
+        EvaluateFilterFormulaRequest, EvaluateFilterFormulaResponse, UpsertFormulaColumnRequest,
+    };
+
+    let app = build_in_memory_app();
+
+    // 1. Create table with text, date, status + formula column `is_finished`.
+    let (status, _): (StatusCode, TableSchemaResponse) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/tables",
+        Some(
+            serde_json::to_value(CreateTableRequest {
+                def: NewTableDef {
+                    name: "sprint_items".into(),
+                    display_name: "Sprint Items".into(),
+                    tree_enabled: false,
+                    primary_column_name: Some("task".into()),
+                    columns: vec![
+                        NewColumnDef {
+                            name: "task".into(),
+                            display_name: "Task".into(),
+                            col_type: ColType::Text,
+                            is_formula: false,
+                            formula_expr: None,
+                            options: ColumnOptions::default(),
+                            width_px: 180.0,
+                        },
+                        NewColumnDef {
+                            name: "status".into(),
+                            display_name: "Status".into(),
+                            col_type: ColType::Text,
+                            is_formula: false,
+                            formula_expr: None,
+                            options: ColumnOptions::default(),
+                            width_px: 120.0,
+                        },
+                        NewColumnDef {
+                            name: "start_date".into(),
+                            display_name: "Start Date".into(),
+                            col_type: ColType::Date,
+                            is_formula: false,
+                            formula_expr: None,
+                            options: ColumnOptions::default(),
+                            width_px: 120.0,
+                        },
+                    ],
+                },
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, _): (StatusCode, serde_json::Value) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v1/tables/sprint_items/formulas/is_finished",
+        Some(
+            serde_json::to_value(UpsertFormulaColumnRequest {
+                col_name: "is_finished".into(),
+                display_name: "Is Finished".into(),
+                formula_expr: "row.status === 'Done'".into(),
+                unit: None,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let create_row = |task: CellValue, status_val: &str, date_str: &str| {
+        serde_json::to_value(CreateRowRequest {
+            values: BTreeMap::from([
+                ("task".into(), task),
+                ("status".into(), CellValue::Text(status_val.into())),
+                (
+                    "start_date".into(),
+                    CellValue::Date(chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d").unwrap()),
+                ),
+            ]),
+            parent_id: None,
+            sort_order: 1000.0,
+            audit: None,
+            local_date: None,
+            skip_triggers: false,
+        })
+        .unwrap()
+    };
+
+    let (s1, r1): (StatusCode, teabloom_core::protocol::RowWriteResponse) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/tables/sprint_items/rows",
+        Some(create_row(
+            CellValue::Text("Build filter".into()),
+            "Done",
+            "2026-12-31",
+        )),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::CREATED);
+
+    let (s2, r2): (StatusCode, teabloom_core::protocol::RowWriteResponse) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/tables/sprint_items/rows",
+        Some(create_row(CellValue::Null, "Done", "2027-01-01")),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::CREATED);
+
+    let (s3, _r3): (StatusCode, teabloom_core::protocol::RowWriteResponse) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/tables/sprint_items/rows",
+        Some(create_row(
+            CellValue::Text("Next quarter".into()),
+            "Todo",
+            "2027-04-01",
+        )),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::CREATED);
+
+    // 2. Normal evaluation referencing formula col + cross-year isSame(..., today(), 'week') -> HTTP 200
+    let (status, ok_res): (StatusCode, EvaluateFilterFormulaResponse) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/tables/sprint_items/evaluate-filter",
+        Some(
+            serde_json::to_value(EvaluateFilterFormulaRequest {
+                formula: "row.is_finished && isSame(row.start_date, today(), 'week')".into(),
+                local_date: Some("2026-12-31".into()),
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!ok_res.is_formula_error());
+    assert_eq!(ok_res.total_rows, 3);
+    assert_eq!(ok_res.matched_row_ids, vec![r1.row.id, r2.row.id]);
+    assert_eq!(ok_res.error_count, 0);
+
+    // 3. Partial row runtime error -> HTTP 200 with error_count + first_error sample
+    let (status, partial_res): (StatusCode, EvaluateFilterFormulaResponse) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/tables/sprint_items/evaluate-filter",
+        Some(
+            serde_json::to_value(EvaluateFilterFormulaRequest {
+                formula: "row.task.includes('Build')".into(),
+                local_date: None,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!partial_res.is_formula_error());
+    assert_eq!(partial_res.matched_row_ids, vec![r1.row.id]);
+    assert_eq!(partial_res.error_count, 1);
+    assert_eq!(partial_res.first_error.as_ref().unwrap().row_id, r2.row.id);
+
+    // 4. Syntax error -> MUST return HTTP 200 (NEVER HTTP 500) with structured syntax_error
+    let (status, syntax_res): (StatusCode, EvaluateFilterFormulaResponse) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/tables/sprint_items/evaluate-filter",
+        Some(
+            serde_json::to_value(EvaluateFilterFormulaRequest {
+                formula: "row.status ===".into(),
+                local_date: None,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(syntax_res.is_formula_error());
+    assert!(syntax_res.syntax_error.is_some());
+    assert!(syntax_res.matched_row_ids.is_empty());
+
+    // 5. All-rows runtime error -> MUST return HTTP 200 (NEVER HTTP 500) with all_rows_errored: true
+    let (status, all_err_res): (StatusCode, EvaluateFilterFormulaResponse) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/tables/sprint_items/evaluate-filter",
+        Some(
+            serde_json::to_value(EvaluateFilterFormulaRequest {
+                formula: "row.typo_col.trim()".into(),
+                local_date: None,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(all_err_res.is_formula_error());
+    assert!(all_err_res.all_rows_errored);
+    assert_eq!(all_err_res.error_count, 3);
+    assert!(all_err_res.matched_row_ids.is_empty());
+    assert!(all_err_res.first_error.is_some());
+
+    // 6. Unknown table -> HTTP 404 (not 500)
+    let (status, _err): (StatusCode, ApiError) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/tables/no_such_table/evaluate-filter",
+        Some(
+            serde_json::to_value(EvaluateFilterFormulaRequest {
+                formula: "true".into(),
+                local_date: None,
+            })
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 7. Live TCP server + RemoteHttpStore end-to-end check
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let remote = RemoteHttpStore::from_config(
+        RemoteStoreConfig::new(format!("http://{addr}")).unwrap(),
+    )
+    .unwrap();
+    let remote_core = teabloom_core::CoreService::from_store(
+        remote,
+        teabloom_core::FormulaEngine::new(),
+    );
+    let remote_res = remote_core
+        .evaluate_filter_formula(
+            "sprint_items",
+            &EvaluateFilterFormulaRequest {
+                formula: "isSame(row.start_date, today(), 'month')".into(),
+                local_date: Some("2026-12-15".into()),
+            },
+        )
+        .await
+        .expect("RemoteHttpStore evaluate_filter_formula");
+    assert_eq!(remote_res.matched_row_ids, vec![r1.row.id]);
+    assert_eq!(remote_res.total_rows, 3);
+
+    server_handle.abort();
+}

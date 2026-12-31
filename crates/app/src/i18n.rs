@@ -4015,6 +4015,111 @@ impl Locale {
         self.pick("Incomplete (skipped)", "未填写（已跳过）")
     }
 
+    pub fn filter_formula_section_title(self) -> &'static str {
+        self.pick("Formula Filter", "公式筛选")
+    }
+
+    pub fn filter_formula_and_hint(self) -> &'static str {
+        self.pick(
+            "Combined with field filters (AND)",
+            "与字段条件按 AND 叠加",
+        )
+    }
+
+    pub fn filter_formula_placeholder(self) -> &'static str {
+        "isSame(row.start_date, today(), 'month')"
+    }
+
+    pub fn filter_formula_apply(self) -> &'static str {
+        self.pick("Apply", "应用")
+    }
+
+    pub fn filter_formula_clear(self) -> &'static str {
+        self.pick("Clear", "清空")
+    }
+
+    pub fn filter_formula_shortcut_hint(self) -> &'static str {
+        #[cfg(target_os = "macos")]
+        {
+            self.pick("⌘↵ to apply", "⌘↵ 应用")
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.pick("Ctrl+↵ to apply", "Ctrl+↵ 应用")
+        }
+    }
+
+    pub fn filter_formula_evaluating(self) -> &'static str {
+        self.pick("Evaluating…", "求值中…")
+    }
+
+    pub fn filter_formula_matched_summary(self, matched: usize, total: usize) -> String {
+        match self {
+            Self::En => format!("Matched {matched} / {total} rows"),
+            Self::ZhCn => format!("命中 {matched} / {total} 行"),
+        }
+    }
+
+    pub fn filter_formula_partial_error_warning(
+        self,
+        error_count: usize,
+        row_id: i64,
+        msg: &str,
+    ) -> String {
+        match self {
+            Self::En => {
+                format!("{error_count} row(s) errored (unmatched) — first #{row_id}: {msg}")
+            }
+            Self::ZhCn => {
+                format!("{error_count} 行求值异常（已判不命中）— 首条报错 #{row_id}: {msg}")
+            }
+        }
+    }
+
+    pub fn filter_formula_partial_error_warning_no_sample(self, error_count: usize) -> String {
+        match self {
+            Self::En => format!("{error_count} row(s) errored (unmatched)"),
+            Self::ZhCn => format!("{error_count} 行求值异常（已判不命中）"),
+        }
+    }
+
+    pub fn filter_formula_all_rows_errored(
+        self,
+        error_count: usize,
+        row_id: i64,
+        msg: &str,
+    ) -> String {
+        match self {
+            Self::En => format!(
+                "Formula failed on all {error_count} row(s) — e.g. #{row_id}: {msg} (table unchanged)"
+            ),
+            Self::ZhCn => format!(
+                "全部 {error_count} 行求值报错 — 首条 #{row_id}: {msg}（表格保持未筛空）"
+            ),
+        }
+    }
+
+    pub fn filter_formula_syntax_error(self, msg: &str) -> String {
+        match self {
+            Self::En => format!("Formula error: {msg} (table unchanged)"),
+            Self::ZhCn => format!("公式错误：{msg}（表格保持未筛空）"),
+        }
+    }
+
+    pub fn filter_formula_wasm_unsupported(self) -> &'static str {
+        self.pick(
+            "Formula filter requires a connected server and is not supported in local Web mode.",
+            "本地 Web 无服务端模式不支持公式筛选，请连接服务端后使用。",
+        )
+    }
+
+    pub fn filter_formula_offline_error(self) -> &'static str {
+        self.pick(
+            "Cannot evaluate formula filter while offline (table unchanged).",
+            "当前处于离线状态，无法计算公式筛选（表格保持未筛空）。",
+        )
+    }
+
     pub fn group_panel_title(self) -> &'static str {
         self.pick("Group By & Subtotals", "分组与每组小计")
     }

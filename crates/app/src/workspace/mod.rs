@@ -252,6 +252,7 @@ struct BannerMessage {
 struct PreservedViewState {
     filter_query: String,
     structured_filters: Option<FilterGroup>,
+    formula_matched_row_ids: Option<HashSet<RowId>>,
     group_by: Option<GroupByConfig>,
     collapsed_groups: HashSet<Option<String>>,
     sorts: Vec<SortSpec>,
@@ -321,6 +322,7 @@ pub struct WorkspaceView {
     edit_col_popover: Option<EditColumnForm>,
     batch_edit_popover: Option<BatchEditForm>,
     filter_panel: Option<filter_group::FilterPanelState>,
+    filter_eval_tracker: filter_group::FilterFormulaEvalTracker,
     sort_panel_open: bool,
     group_by_panel_open: bool,
     settings_page: Option<SettingsForm>,
@@ -950,6 +952,7 @@ impl WorkspaceView {
             edit_col_popover: None,
             batch_edit_popover: None,
             filter_panel: None,
+            filter_eval_tracker: filter_group::FilterFormulaEvalTracker::default(),
             sort_panel_open: false,
             group_by_panel_open: false,
             settings_page: None,
@@ -1433,6 +1436,7 @@ mod tests {
                     },
                 ],
             }),
+            formula_matched_row_ids: None,
             group_by: Some(GroupByConfig {
                 column: "status".to_string(),
                 aggregations: BTreeMap::from([("hours".to_string(), GroupAggOp::Sum)]),
